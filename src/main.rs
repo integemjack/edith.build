@@ -1,6 +1,7 @@
 //! EDITH 桌面端技术验证。
 //! 第 0 步：winit + wgpu + glyphon 画中文长对话、拼音输入框、Agent 树 2D / 3D（--replay 打开回放面板）。
-//! 第 1 步：接远程协议（qt/docs/REMOTE.md）——本机起 edith-friday --attach，或经 ssh 连远程的 friday-server --attach；
+//! 第 1 步：只接 EDITH——经 edith-friday 网关（说 qt/docs/REMOTE.md 的协议）：本机起 edith-friday --attach，
+//! 或经 ssh 跑那台的 ~/.edith/bin/edith-friday --attach；不接 Friday 的 friday-server；
 //! 左边会话列表，中间打开的会话（按消息增量更新、后台排版），可以新建、发话、看流式回复。
 //! 不动时不重画；--bench 跑脚本量帧耗时，--shot 截图。
 
@@ -82,7 +83,7 @@ fn opts() -> Opts {
         shot_after: 30,
         width: 1440.0,
         height: 900.0,
-        remote_cmd: "~/.friday-server/bin/friday-server --attach".into(),
+        remote_cmd: r#"exec "$HOME/.edith/bin/edith-friday" --attach"#.into(), // Friday 连远程 EDITH 时装的位置（RemoteEdith.swift）
         attach: "/Volumes/My Disk/edith.tools/tools/friday/target/release/edith-friday".into(),
         home: cwd.join("data/edith-home").to_string_lossy().into(),
         edith_bin: "/Volumes/My Disk/edith/target/release/edith".into(),
@@ -333,8 +334,13 @@ impl State {
         match req {
             Req::Hello => {
                 let s = &r["server"];
-                let what = if s["edith"].is_string() { format!("EDITH {}", s["edith"].as_str().unwrap_or("")) } else { format!("Friday {}", s["version"].as_str().unwrap_or("")) };
-                self.server = format!("{what} · {}@{}", s["user"].as_str().unwrap_or(""), s["hostname"].as_str().unwrap_or(""));
+                // 只接 EDITH（经 edith-friday 网关）：不是 EDITH 的服务端（Friday 的 friday-server）不连
+                let Some(edith) = s["edith"].as_str() else {
+                    self.status = format!("连上的不是 EDITH（{} {}），这个客户端只接 EDITH", s["name"].as_str().unwrap_or("服务端"), s["version"].as_str().unwrap_or(""));
+                    self.conn = None;
+                    return;
+                };
+                self.server = format!("EDITH {edith} · {}@{}", s["user"].as_str().unwrap_or(""), s["hostname"].as_str().unwrap_or(""));
                 self.status = String::new();
                 self.summaries = remote::summaries(&r["state"]["summaries"]);
                 self.set_runner(&r["state"]["runner"]);

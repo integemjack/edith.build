@@ -2,7 +2,9 @@
 
 2026-12-18，M1 16G（60 Hz，2× 缩放），release 构建。
 
-结论：**新客户端按 `qt/docs/REMOTE.md` 做纯协议客户端可行**。通过 EDITH 网关连上 EDITH 大脑后，以下功能都能用，各项压测里没有占位帧（跳转压测除外，是故意测最坏情况）：
+**只接 EDITH，不接 Friday 的 friday-server**（用户 12-18 定）。客户端经 EDITH 的 edith-friday 网关连接，说的是 `qt/docs/REMOTE.md` 那套协议；hello 回的 `server` 里没有 `edith` 字段就不连，底部显示「连上的不是 EDITH」。
+
+结论：**这样做纯协议客户端可行**。连上 EDITH 大脑后，以下功能都能用，各项压测里没有占位帧（跳转压测除外，是故意测最坏情况）：
 
 - 会话列表；
 - 打开 68 万字的长会话；
@@ -16,10 +18,10 @@
 
 ```
 edith-spike ──stdin/stdout──> edith-friday --attach ──> edith run（大脑）──> tools/fake_model.py
-             （或 ssh 主机 friday-server --attach）
+             （或 ssh 主机 ~/.edith/bin/edith-friday --attach）
 ```
 
-- **服务端**：本机 `edith.tools` 的网关 `edith-friday`（12-18 重新编译）和 EDITH 0.14.0。本机没有能跑的 C++ friday-server，所以测的是 EDITH 这条路。两者协议相同。
+- **服务端**：本机 `edith.tools` 的网关 `edith-friday`（12-18 重新编译）和 EDITH 0.14.0。
 - **数据**：用 `tools/make_home.py` 造了一个隔离的 `EDITH_HOME`（`data/edith-home`），不动 `~/.edith`。
   - 1 段长会话：21 篇 `qt/docs`，每篇是「讲讲 X → read_file → 全文」，开始时 63 万字，测试中加长到 68 万字。
   - 30 段短会话。
@@ -32,7 +34,7 @@ edith-spike ──stdin/stdout──> edith-friday --attach ──> edith run（
 - **连接**（`src/proto.rs`）：
   - 子进程的 stdin / stdout 上收发 JSON-RPC，一行一条。
   - 读线程解析好以后，用 `EventLoopProxy` 唤醒界面，界面不轮询。
-  - 本机直接起网关。`--ssh 主机` 时跑 `ssh -T 主机 <--remote-cmd>`，默认是 `~/.friday-server/bin/friday-server --attach`。
+  - 本机直接起网关。`--ssh 主机` 时跑 `ssh -T 主机 <--remote-cmd>`，默认是 `exec "$HOME/.edith/bin/edith-friday" --attach`，也就是 Friday 连远程 EDITH 时装的位置（`RemoteEdith.swift`）。
 - **会话数据**（`src/remote.rs`）：
   - 会话摘要和会话树：沿 `selectedChildren` 走出当前分支，没选的取最后一个孩子。
   - 消息转成显示行：文字照原样；思考显示成「思考 · N 字」；工具显示成「名字 · 标题 · 状态 · N 步」。
@@ -76,7 +78,7 @@ edith-spike ──stdin/stdout──> edith-friday --attach ──> edith run（
 ## 发现的问题
 
 1. **网关不支持 `messagePatch`**。每个 `message` 事件都发整条消息，所以一条 1.2 万字的回复要收 1550 个事件、**共 22 MB**，总量随回复长度平方增长。解码在读线程里做，界面不卡，但慢网络会拖慢。
-   - Friday 的 C++ 服务端已经支持 `messagePatch`。网关也应该支持；客户端同时要实现补丁合并（REMOTE.md §5）。
+   - 要网关支持 `messagePatch`（REMOTE.md §5 已经定义），客户端同时实现补丁合并。
 2. **新字的栅格化会卡一帧**（12–32 ms）。可以在启动后到后台预热常用汉字，3500 字、两三个字号；也可以自己管理图集，把栅格化挪到后台。glyphon 本身不支持后者。
 3. **cosmic-text 0.19 的坑：新加的行不排**。直接往 `buffer.lines` 里加行时，如果宽度没变，`shape_until_scroll` 不排新行。原因是新行的缓存状态是 `Empty`，不算失效，缓冲区也没有脏标记。表现是流式写的那段高度一直停在一行，内容画到了框外。
    - 修法：`chat::mark_dirty` 把滚动位置来回挪一下，只打脏标记，已经排好的行不受影响。测试 `growing_buffer`。
@@ -89,9 +91,9 @@ edith-spike ──stdin/stdout──> edith-friday --attach ──> edith run（
 
 - **交互**：切换分支、编辑重发、停止、批准和提问卡片、附件、展开工具和思考、选字复制。
 - **Markdown**：现在标题、列表、代码只是行样式，还没有真正解析。
-- **分页**：服务端不报 `conversationPaging`，现在一次拿整段会话。68 万字是 1.2 MB，本机 15 ms 就能拿到，远程慢网络会更久。网关应该补上分页，Friday 的服务端已经有。
+- **分页**：服务端不报 `conversationPaging`，现在一次拿整段会话。68 万字是 1.2 MB，本机 15 ms 就能拿到，远程慢网络会更久。网关应该补上分页（REMOTE.md §5「分批加载」）。
 - **重连**：断线后只显示原因，不会自动重连。
-- **真 friday-server（C++）**：协议相同，但还没连上去测过。要等有服务端包的机器，或者在本机编一个出来。
+- **远程 EDITH**：ssh 只用 ssh localhost 测过（`--remote-cmd` 指本机网关），还没连过真的装了 `~/.edith/bin` 的远程机器。
 
 ## 截图
 
@@ -108,7 +110,7 @@ cargo run --release                                      # 本机 EDITH 网关�
 cargo run --release -- --open "63 万字" --bench scroll   # open / scroll / scrollslow / jump / resize / stream，打印一行 JSON
 cargo run --release -- --open "63 万字" --at 0 --shot out/a.png --quit-after 4
 cargo run --release -- --send "短：你好"                 # 不带 --open：新对话里发
-cargo run --release -- --ssh 主机                        # 远程 friday-server --attach；--remote-cmd 换命令
+cargo run --release -- --ssh 主机                        # 远程 ~/.edith/bin/edith-friday --attach；--remote-cmd 换命令
 cargo run --release -- --replay --panel 3d              # 加上第 0 步的 Agent 树面板
 ```
 

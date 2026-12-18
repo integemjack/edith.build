@@ -1,5 +1,5 @@
-//! 远程协议的连接（Friday 仓库 qt/docs/REMOTE.md）：一条双向字节流，每行一条 JSON-RPC。
-//! 传输是一个子进程的标准输入 / 输出——本机直接起 `edith-friday --attach`，远程是 `ssh … friday-server --attach`，两者一样。
+//! 和 EDITH 网关（edith-friday --attach）的连接，协议是 Friday 仓库 qt/docs/REMOTE.md 那套：一条双向字节流，每行一条 JSON-RPC。
+//! 传输是一个子进程的标准输入 / 输出——本机直接起 `edith-friday --attach`，远程是 `ssh … ~/.edith/bin/edith-friday --attach`，两者一样。
 //! 读在后台线程（解析好的 JSON 经通道交给主线程、顺便叫醒事件循环），写在主线程（请求都很小）。
 
 use std::io::{BufRead, BufReader, Write};
