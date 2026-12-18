@@ -1,0 +1,267 @@
+//! GPU 初始化、圆角矩形（实例化，SDF 抗锯齿）、截图。
+//! 坐标一律用逻辑像素，乘缩放比交给着色器。
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use winit::window::Window;
+
+pub struct Gpu {
+    pub instance: wgpu::Instance,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub surface: wgpu::Surface<'static>,
+    pub config: wgpu::SurfaceConfiguration,
+    pub can_capture: bool,
+    pub adapter_name: String,
+}
+
+impl Gpu {
+    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Gpu {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
+        let surface = instance.create_surface(window.clone()).expect("create surface");
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .expect("no adapter");
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("no device");
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let can_capture = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if can_capture { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&device, &config);
+        Gpu { instance, device, queue, surface, config, can_capture, adapter_name }
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        self.config.width = w.max(1);
+        self.config.height = h.max(1);
+        self.surface.configure(&self.device, &self.config);
+    }
+}
+
+/// sRGB 十六进制颜色 → 线性（表面是 sRGB 格式，着色器里输出线性）
+pub fn rgba(hex: u32, a: f32) -> [f32; 4] {
+    let f = |c: u32| {
+        let v = c as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    [f((hex >> 16) & 255), f((hex >> 8) & 255), f(hex & 255), a]
+}
+
+pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Debug)]
+pub struct Quad {
+    pub rect: [f32; 4],
+    pub color: [f32; 4],
+    pub clip: [f32; 4],
+    pub radius: f32,
+    pub _pad: [f32; 3],
+}
+
+impl Quad {
+    pub fn new(x: f32, y: f32, w: f32, h: f32, color: [f32; 4], radius: f32, clip: [f32; 4]) -> Quad {
+        Quad { rect: [x, y, w, h], color, clip, radius, _pad: [0.0; 3] }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct QuadUniform {
+    screen: [f32; 2],
+    scale: f32,
+    _pad: f32,
+}
+
+const QUAD_WGSL: &str = r#"
+struct U { screen: vec2<f32>, scale: f32, _p: f32 };
+@group(0) @binding(0) var<uniform> u: U;
+struct I { @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>, @location(2) clip: vec4<f32>, @location(3) radius: f32 };
+struct O {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) p: vec2<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) rect: vec4<f32>,
+  @location(3) clip: vec4<f32>,
+  @location(4) radius: f32,
+};
+@vertex fn vs(@builtin(vertex_index) vi: u32, i: I) -> O {
+  let c = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
+  // 往外多画半个像素，抗锯齿的边不被切掉
+  let grow = 0.5 / u.scale;
+  let p = i.rect.xy - vec2<f32>(grow) + c * (i.rect.zw + vec2<f32>(2.0 * grow));
+  var o: O;
+  o.pos = vec4<f32>(p.x / u.screen.x * 2.0 - 1.0, 1.0 - p.y / u.screen.y * 2.0, 0.0, 1.0);
+  o.p = p; o.color = i.color; o.rect = i.rect; o.clip = i.clip; o.radius = i.radius;
+  return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4<f32> {
+  if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
+  let half = o.rect.zw * 0.5;
+  let r = min(o.radius, min(half.x, half.y));
+  let q = abs(o.p - (o.rect.xy + half)) - half + vec2<f32>(r);
+  let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+  let a = clamp(0.5 - d * u.scale, 0.0, 1.0) * o.color.a;
+  return vec4<f32>(o.color.rgb * a, a);
+}
+"#;
+
+pub struct QuadRenderer {
+    pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+    capacity: usize,
+    pub count: usize,
+}
+
+impl QuadRenderer {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> QuadRenderer {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("quad"), source: wgpu::ShaderSource::Wgsl(QUAD_WGSL.into()) });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quad uniform"),
+            size: std::mem::size_of::<QuadUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("quad layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quad bind"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quad pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Quad>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
+        let capacity = 4096;
+        let instances = Self::make_buffer(device, capacity);
+        QuadRenderer { pipeline, uniform, bind, instances, capacity, count: 0 }
+    }
+
+    fn make_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quad instances"),
+            size: (capacity * std::mem::size_of::<Quad>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, screen: [f32; 2], scale: f32, quads: &[Quad]) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&QuadUniform { screen, scale, _pad: 0.0 }));
+        if quads.len() > self.capacity {
+            self.capacity = quads.len().next_power_of_two();
+            self.instances = Self::make_buffer(device, self.capacity);
+        }
+        if !quads.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(quads));
+        }
+        self.count = quads.len();
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..4, range.start as u32..range.end as u32);
+    }
+}
+
+/// 把这一帧的画面拷出来存 PNG（表面支持 COPY_SRC 时）
+pub fn capture(gpu: &Gpu, texture: &wgpu::Texture, path: &str) {
+    let (w, h) = (gpu.config.width, gpu.config.height);
+    let bpr = (w * 4).div_ceil(256) * 256;
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("capture"),
+        size: (bpr * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit(Some(enc.finish()));
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let data = slice.get_mapped_range().expect("map capture");
+    let bgra = matches!(gpu.config.format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let row = &data[(y * bpr) as usize..(y * bpr + w * 4) as usize];
+        for px in row.chunks_exact(4) {
+            if bgra {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            } else {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    drop(data);
+    let file = std::fs::File::create(path).expect("create png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().and_then(|mut wr| wr.write_image_data(&rgba)).expect("write png");
+    eprintln!("截图：{path}（{w}×{h}）");
+}

@@ -1,0 +1,153 @@
+//! 文字：glyphon（cosmic-text 排版 + 字形图集）。一帧里各处只登记「画哪个 Buffer、在哪、裁到哪」，
+//! 最后一次 prepare。短标签按内容缓存。
+
+use std::collections::HashMap;
+
+use glyphon::{Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Wrap};
+
+pub const SANS: &str = "PingFang SC";
+pub const MONO: &str = "Menlo";
+
+/// 这一帧要画的一段文字从哪来
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Src {
+    Seg(usize),
+    Composer,
+    Label(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Item {
+    pub src: Src,
+    pub x: f32,
+    pub y: f32,
+    pub clip: [f32; 4],
+    pub color: u32,
+}
+
+pub struct Label {
+    pub buffer: Buffer,
+    pub w: f32,
+    pub h: f32,
+    used: u64,
+}
+
+pub struct TextSys {
+    pub fs: FontSystem,
+    swash: SwashCache,
+    viewport: Viewport,
+    atlas: TextAtlas,
+    renderer: TextRenderer,
+    pub labels: HashMap<u64, Label>,
+    frame: u64,
+    pub items: Vec<Item>,
+}
+
+impl TextSys {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> TextSys {
+        let t = std::time::Instant::now();
+        let mut fs = FontSystem::new();
+        fs.db_mut().set_sans_serif_family(SANS);
+        fs.db_mut().set_monospace_family(MONO);
+        eprintln!("字体库：{} 个字体，{:.0} ms", fs.db().len(), t.elapsed().as_secs_f64() * 1000.0);
+        let cache = Cache::new(device);
+        let viewport = Viewport::new(device, &cache);
+        let mut atlas = TextAtlas::new(device, queue, &cache, format);
+        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderer, labels: HashMap::new(), frame: 0, items: Vec::new() }
+    }
+
+    pub fn begin(&mut self) {
+        self.frame += 1;
+        self.items.clear();
+        // 很久没用的标签丢掉
+        if self.labels.len() > 3000 {
+            let f = self.frame;
+            self.labels.retain(|_, l| f - l.used < 120);
+        }
+    }
+
+    /// 单行（或限宽折行）标签，按内容缓存，返回尺寸
+    pub fn label(&mut self, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (text, size.to_bits(), bold, max_w.map(f32::to_bits)).hash(&mut h);
+        let key = h.finish();
+        let frame = self.frame;
+        if let Some(l) = self.labels.get_mut(&key) {
+            l.used = frame;
+            return (key, l.w, l.h);
+        }
+        let mut b = Buffer::new(&mut self.fs, Metrics::new(size, (size * 1.35).round()));
+        b.set_wrap(Wrap::None);
+        b.set_size(max_w, None);
+        let mut attrs = Attrs::new().family(Family::SansSerif);
+        if bold {
+            attrs = attrs.weight(glyphon::Weight::SEMIBOLD);
+        }
+        b.set_text(text, &attrs, Shaping::Advanced, None);
+        if max_w.is_some() {
+            b.set_ellipsize(cosmic_text::Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(1)));
+        }
+        b.shape_until_scroll(&mut self.fs, false);
+        let mut w: f32 = 0.0;
+        let mut hh: f32 = 0.0;
+        for r in b.layout_runs() {
+            w = w.max(r.line_w);
+            hh = r.line_top + r.line_height;
+        }
+        self.labels.insert(key, Label { buffer: b, w, h: hh, used: frame });
+        (key, w, hh)
+    }
+
+    pub fn push(&mut self, src: Src, x: f32, y: f32, clip: [f32; 4], color: u32) {
+        self.items.push(Item { src, x, y, clip, color });
+    }
+
+    /// 按登记的条目准备 glyphon；resolve 把 Src 换成 Buffer
+    pub fn prepare<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        res: (u32, u32),
+        scale: f32,
+        resolve: impl Fn(Src) -> Option<&'a Buffer>,
+    ) {
+        self.viewport.update(queue, Resolution { width: res.0, height: res.1 });
+        let labels = &self.labels;
+        let areas: Vec<TextArea> = self
+            .items
+            .iter()
+            .filter_map(|it| {
+                let buffer = match it.src {
+                    Src::Label(k) => &labels.get(&k)?.buffer,
+                    other => resolve(other)?,
+                };
+                let c = it.color;
+                Some(TextArea {
+                    buffer,
+                    left: it.x * scale,
+                    top: it.y * scale,
+                    scale,
+                    bounds: TextBounds {
+                        left: (it.clip[0] * scale).max(-1e6) as i32,
+                        top: (it.clip[1] * scale).max(-1e6) as i32,
+                        right: (it.clip[2] * scale).min(1e6) as i32,
+                        bottom: (it.clip[3] * scale).min(1e6) as i32,
+                    },
+                    default_color: Color::rgba((c >> 16) as u8, (c >> 8) as u8, c as u8, 255),
+                    custom_glyphs: &[],
+                })
+            })
+            .collect();
+        self.renderer.prepare(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas, &mut self.swash).expect("text prepare");
+    }
+
+    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.renderer.render(&self.atlas, &self.viewport, pass).expect("text render");
+    }
+
+    pub fn trim(&mut self) {
+        self.atlas.trim();
+    }
+}
