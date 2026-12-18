@@ -128,7 +128,7 @@ impl Composer {
     /// 画在 (x, y) 处（文字区左上角），返回组字下划线等
     pub fn draw(&self, x: f32, y: f32, clip: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, placeholder: bool) {
         if placeholder && self.text.is_empty() && self.preedit.is_none() {
-            let (k, _, _) = text.label("给 Friday 发消息…  Enter 发送，Shift+Enter 换行", FONT, false, None);
+            let (k, _, _) = text.label("给 EDITH 发消息…  Enter 发送，Shift+Enter 换行", FONT, false, None);
             text.push(Src::Label(k), x, y + (LINE - FONT * 1.35) / 2.0, clip, 0x6E727A);
         } else {
             text.push(Src::Composer, x, y, clip, 0xEDEAE3);

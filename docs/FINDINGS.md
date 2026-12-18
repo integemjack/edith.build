@@ -78,6 +78,8 @@ CPU 耗时是从帧开始到提交 GPU，不含等 drawable。所有压测的帧
 
 ## 怎么跑
 
+下面是第 0 步的命令，代码在提交 40f8049。第 1 步把 `main.rs` 换成了协议客户端，本地假回复、`--rate`、`--bench probe` 和 ⌘1 / ⌘2 都去掉了，现在的命令见 `FINDINGS-1.md`。
+
 ```bash
 cargo run --release                                   # 交互：滚轮、拖动、⌘1/⌘2 切 2D/3D、⌘P 暂停回放、回车发送假回复
 cargo run --release -- --bench stream --rate 2000     # 压测，打印一行 JSON
