@@ -26,6 +26,8 @@ pub struct Composer {
     /// 比框高时往上滚了多少
     pub scroll: f32,
     size: f32,
+    /// 密钥：画成星号、不让复制，只收看得见的 ASCII 字
+    pub secret: bool,
 }
 
 /// 光标怎么动
@@ -60,6 +62,7 @@ impl Composer {
             typing: false,
             scroll: 0.0,
             size,
+            secret: false,
         }
     }
 
@@ -69,7 +72,7 @@ impl Composer {
     }
 
     pub fn selected(&self) -> Option<&str> {
-        self.selection().map(|r| &self.text[r])
+        self.selection().filter(|_| !self.secret).map(|r| &self.text[r])
     }
 
     pub fn select(&mut self, from: usize, to: usize) {
@@ -181,6 +184,13 @@ impl Composer {
     }
 
     pub fn insert(&mut self, s: &str) {
+        let kept: String;
+        let s = if self.secret {
+            kept = s.chars().filter(char::is_ascii_graphic).collect();
+            &kept
+        } else {
+            s
+        };
         if !self.cut() {
             self.change(s.chars().count() < 12 && s != "\n");
         }
@@ -225,6 +235,9 @@ impl Composer {
         display.push_str(&self.text[..self.cursor]);
         display.push_str(pre);
         display.push_str(&self.text[self.cursor..]);
+        if self.secret {
+            display = "*".repeat(display.len());
+        }
         let caret_byte = self.cursor + if pre.is_empty() { 0 } else { pre_cur };
         self.pre_range = if pre.is_empty() { None } else { Some((self.cursor, self.cursor + pre.len())) };
         self.buffer.set_size(Some(w), None);
@@ -296,6 +309,20 @@ impl Composer {
 mod tests {
     use super::*;
     use crate::chat::FONT;
+
+    #[test]
+    fn a_key_is_not_shown_or_copied() {
+        let mut fs = FontSystem::new();
+        let mut c = Composer::new(&mut fs, FONT);
+        c.secret = true;
+        c.insert(" sk-1密\n2 ");
+        c.layout(&mut fs, 400.0);
+        assert_eq!((c.text.as_str(), c.buffer.lines[0].text()), ("sk-12", "*****"));
+        c.select(0, 5);
+        assert_eq!(c.selected(), None);
+        c.insert("x");
+        assert_eq!(c.text, "x");
+    }
 
     #[test]
     fn edits_and_undoes() {

@@ -1,0 +1,1016 @@
+//! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
+//! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
+
+use crate::brain::{self, Change};
+use crate::chat;
+use crate::composer::Composer;
+use crate::diff::{self, Row};
+use crate::gfx::{rgba, Quad, NO_CLIP};
+use crate::pictures::Look;
+use crate::places::{self, Place};
+use crate::text::Src;
+use crate::{inside, local, reveal, wrap, Hit, Hold, State, HEADER_H, ROW_H, SIDEBAR_W};
+
+/// 侧边栏的两个输入框（页上的从 0 数）
+const SEARCH: usize = 100;
+const RENAME: usize = 101;
+/// 问「全部撤回」时 confirm 里写的
+const ALL: usize = usize::MAX;
+
+const BLUE: u32 = 0x3A5F8A;
+const GRAY: u32 = 0x2A2D33;
+const RED: u32 = 0x7A3A34;
+const INK: u32 = 0xF2EFE8;
+const SOFT: u32 = 0xCFCCC5;
+const DIM: u32 = 0x8D9098;
+const FAINT: u32 = 0x7A7E86;
+const WARN: u32 = 0xE59A90;
+
+pub enum Kind {
+    Place { hosts: Vec<String> },
+    /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
+    Models { editing: bool, id: Option<String>, secret: &'static str },
+    /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行
+    Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>) },
+}
+
+pub struct Page {
+    kind: Kind,
+    pub fields: Vec<Composer>,
+    pub focus: usize,
+    pub scroll: f32,
+    /// 第几项等着再点一下确认
+    confirm: Option<usize>,
+}
+
+impl Page {
+    fn new(kind: Kind) -> Page {
+        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, confirm: None }
+    }
+
+    pub fn is_changes(&self) -> bool {
+        matches!(self.kind, Kind::Changes { .. })
+    }
+}
+
+/// 差异里折好的一行：+ / − / 空格 / …、行号（折下来的是 0）、字
+type Laid = (char, usize, String);
+
+/// 会话列表上的
+pub struct Side {
+    pub search: Composer,
+    searching: bool,
+    /// 正在改哪段会话的名字
+    pub rename: Option<(String, Composer)>,
+    /// 问着要不要删的
+    confirm: Option<String>,
+}
+
+impl Side {
+    pub fn new(fs: &mut glyphon::FontSystem) -> Side {
+        Side { search: Composer::new(fs, 13.0), searching: false, rename: None, confirm: None }
+    }
+
+    /// 不在这边打字了
+    pub fn leave(&mut self) {
+        (self.searching, self.rename, self.confirm) = (false, None, None);
+    }
+}
+
+pub fn field_of<'a>(page: &'a Option<Page>, side: &'a Side, i: usize) -> Option<&'a Composer> {
+    match i {
+        SEARCH => Some(&side.search),
+        RENAME => side.rename.as_ref().map(|r| &r.1),
+        _ => page.as_ref()?.fields.get(i),
+    }
+}
+
+/// 常用的服务：名字、接口地址、密钥的名字（和 Friday 一样，两边共用一把）
+const SERVICES: [(&str, &str, &str); 10] = [
+    ("DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    ("智谱", "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY"),
+    ("通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
+    ("Kimi", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
+    ("豆包", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
+    ("硅基流动", "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"),
+    ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    ("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    ("Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+];
+
+fn host(url: &str) -> &str {
+    url.split('/').nth(2).unwrap_or(url)
+}
+
+/// 差异按宽度折行：等宽字，汉字算两个
+fn lay(rows: &[Row], columns: usize) -> Vec<Laid> {
+    let mut out = Vec::new();
+    for row in rows {
+        let (mark, at, text) = match row {
+            Row::Gap(n) => {
+                out.push(('…', 0, format!("{n} 行没变")));
+                continue;
+            }
+            Row::Same(at, t) => (' ', *at, t),
+            Row::Add(at, t) => ('+', *at, t),
+            Row::Del(at, t) => ('−', *at, t),
+        };
+        let (mut line, mut used, mut at) = (String::new(), 0, at);
+        for c in text.chars() {
+            let wide = if c.is_ascii() { 1 } else { 2 };
+            if used + wide > columns {
+                out.push((mark, at, std::mem::take(&mut line)));
+                (used, at) = (0, 0);
+            }
+            line.push(c);
+            used += wide;
+        }
+        out.push((mark, at, line));
+    }
+    out
+}
+
+/// 图在框里最大能画多大：不放大，靠左上
+fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = (max_w / w).min(max_h / h).min(1.0);
+    ((w * k).max(1.0), (h * k).max(1.0))
+}
+
+impl State {
+    // ---------------- 打字打到哪 ----------------
+
+    /// 在哪个小输入框里（没有就是下面的大输入框，或者页上没有能打字的）
+    pub fn focus_id(&self) -> Option<usize> {
+        if self.side.rename.is_some() {
+            return Some(RENAME);
+        }
+        if self.side.searching {
+            return Some(SEARCH);
+        }
+        self.page.as_ref().filter(|p| !p.fields.is_empty()).map(|p| p.focus)
+    }
+
+    pub fn field_at(&self, i: usize) -> Option<&Composer> {
+        field_of(&self.page, &self.side, i)
+    }
+
+    pub fn field(&mut self) -> &mut Composer {
+        match (self.focus_id(), &mut self.page) {
+            (Some(RENAME), _) => &mut self.side.rename.as_mut().unwrap().1,
+            (Some(SEARCH), _) => &mut self.side.search,
+            (Some(i), Some(p)) => &mut p.fields[i],
+            (None, Some(_)) => &mut self.sink,
+            _ => &mut self.composer,
+        }
+    }
+
+    pub fn picking_place(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Place { .. }))
+    }
+
+    pub fn search(&mut self) {
+        self.side.leave();
+        self.side.searching = true;
+        let end = self.side.search.text.len();
+        self.side.search.select(0, end);
+    }
+
+    pub fn next_field(&mut self, back: bool) {
+        if let Some(p) = self.page.as_mut().filter(|p| !p.fields.is_empty()) {
+            let n = p.fields.len();
+            p.focus = (p.focus + if back { n - 1 } else { 1 }) % n;
+        }
+    }
+
+    /// 在小输入框、页上按回车；要去哪个目录就回它
+    pub fn enter(&mut self) -> Option<Place> {
+        if let Some((id, name)) = self.side.rename.take() {
+            let name = name.text.trim();
+            if !name.is_empty() {
+                self.brain.rename(&id, name);
+            }
+            return None;
+        }
+        if self.side.searching {
+            let first = self.found().first().map(|i| self.brain.summaries[*i].id.clone());
+            self.side.leave();
+            if let Some(id) = first {
+                self.page = None;
+                self.open(&id);
+            }
+            return None;
+        }
+        match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Place { .. }) => return self.typed_place(),
+            Some(Kind::Models { editing: true, .. }) => self.save_model(),
+            _ => {}
+        }
+        None
+    }
+
+    /// Esc：从最上面的一层退；退了回 true
+    pub fn leave(&mut self) -> bool {
+        if self.viewing.take().is_some() {
+            self.pictures.drop_full();
+        } else if self.focus_id().is_some_and(|i| i >= SEARCH) || self.side.confirm.is_some() {
+            if self.side.searching {
+                self.side.search.take();
+            }
+            self.side.leave();
+        } else if let Some(p) = self.page.as_mut() {
+            match &mut p.kind {
+                _ if p.confirm.is_some() => p.confirm = None,
+                Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
+                Kind::Changes { open, .. } if open.is_some() => *open = None,
+                _ if self.place.is_some() => self.page = None,
+                _ => {}
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    // ---------------- 点了什么 ----------------
+
+    /// 这几页、会话列表、放大的图上点了一下；归这里管的回 true
+    pub fn press_page(&mut self, hit: Option<Hit>) -> bool {
+        if self.viewing.is_some() {
+            if hit == Some(Hit::RevealView) {
+                let path = self.viewing.clone().unwrap();
+                self.show_file(path);
+            }
+            self.viewing = None;
+            self.pictures.drop_full();
+            return true;
+        }
+        // 点了别处：不搜了、名字不改了
+        if !matches!(hit, Some(Hit::Field(SEARCH | RENAME) | Hit::Remove(_))) {
+            self.side.leave();
+        }
+        if !matches!(hit, Some(Hit::RemoveModel(_) | Hit::Revert(_) | Hit::RevertAll))
+            && let Some(p) = self.page.as_mut()
+        {
+            p.confirm = None;
+        }
+        let Some(hit) = hit else { return false };
+        let model = |st: &State, i: usize| st.brain.models.get(i).map(|m| m.id.clone());
+        let session = |st: &State, i: usize| st.brain.summaries.get(i).map(|s| (s.id.clone(), s.title.clone()));
+        match hit {
+            Hit::Field(i) => {
+                if i == SEARCH {
+                    self.side.searching = true;
+                } else if i != RENAME
+                    && let Some(p) = self.page.as_mut()
+                {
+                    p.focus = i;
+                }
+                let (x, y) = self.mouse;
+                self.press_text(Hold::Field(i), x, y);
+            }
+            Hit::Host(i) => {
+                if let Some(Page { kind: Kind::Place { hosts }, fields, focus, .. }) = self.page.as_mut() {
+                    fields[0].set(&hosts[i].clone());
+                    *focus = 1;
+                }
+            }
+            Hit::Rename(i) => {
+                if let Some((id, title)) = session(self, i) {
+                    let mut name = Composer::new(&mut self.text.fs, 13.0);
+                    name.insert(&title);
+                    name.select(0, title.len());
+                    self.side.rename = Some((id, name));
+                }
+            }
+            Hit::AskRemove(i) => self.side.confirm = session(self, i).map(|s| s.0),
+            Hit::Remove(i) => {
+                // 等着点的时候列表动过：点的不是刚才问的那段就不删
+                if let Some((id, _)) = session(self, i).filter(|s| self.side.confirm.as_ref() == Some(&s.0)) {
+                    if self.brain.current() == Some(id.as_str()) {
+                        self.cancel_edit();
+                        self.page = None;
+                    }
+                    self.brain.remove(&id);
+                }
+                self.side.leave();
+            }
+            Hit::Keep | Hit::Unconfirm => {}
+            Hit::Models => self.open_models(),
+            Hit::NewModel => self.edit_model(None),
+            Hit::EditModel(i) => self.edit_model(model(self, i)),
+            Hit::BackToModels => self.list_models(),
+            Hit::Preset(i) => {
+                let (name, url, key) = SERVICES[i];
+                self.brain.offered.clear();
+                self.brain.model_error.clear();
+                if let Some(Page { kind: Kind::Models { secret, .. }, fields, focus, .. }) = self.page.as_mut() {
+                    *secret = key;
+                    fields[0].set(url);
+                    fields[3].set(name);
+                    fields[2].set("");
+                    *focus = 1;
+                }
+            }
+            Hit::Offered => {
+                if let Some([url, key, ..]) = self.page.as_ref().map(|p| &p.fields[..]) {
+                    self.brain.offered_models(url.text.trim(), &key.text);
+                }
+            }
+            Hit::Offer(i) => {
+                if let (Some(p), Some(name)) = (self.page.as_mut(), self.brain.offered.get(i)) {
+                    p.fields[2].set(name);
+                    p.focus = 2;
+                }
+            }
+            Hit::SaveModel => self.save_model(),
+            Hit::DefaultModel(i) => {
+                if let Some(id) = model(self, i) {
+                    self.brain.default_model(&id);
+                }
+            }
+            Hit::Confirm(i) => {
+                if let Some(p) = self.page.as_mut() {
+                    p.confirm = Some(i);
+                }
+            }
+            Hit::RemoveModel(i) => {
+                if let Some(id) = model(self, i) {
+                    self.brain.remove_model(&id);
+                }
+                self.unconfirm();
+            }
+            Hit::Changes => {
+                if self.page.as_ref().is_some_and(Page::is_changes) {
+                    self.page = None;
+                } else {
+                    self.page = Some(Page::new(Kind::Changes { open: None, rows: Vec::new(), note: String::new(), laid: Default::default() }));
+                }
+            }
+            Hit::File(i) => {
+                let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) else { return true };
+                if let Some(Page { kind: Kind::Changes { open, rows, note, laid }, .. }) = self.page.as_mut() {
+                    if open.as_ref() == Some(&path) {
+                        *open = None;
+                    } else {
+                        (*rows, *note, *laid) = (Vec::new(), "正在读…".into(), Default::default());
+                        *open = Some(path.clone());
+                        self.brain.look_diff(&path);
+                    }
+                }
+            }
+            Hit::Revert(i) => {
+                let path = self.brain.changes.get(i).map(|c| c.path.clone());
+                if let Some(path) = path.filter(|_| !self.brain.generating()) {
+                    self.brain.revert(Some(&path));
+                }
+                self.unconfirm();
+            }
+            Hit::RevertAll => {
+                if !self.brain.generating() {
+                    self.brain.revert(None);
+                }
+                self.unconfirm();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn unconfirm(&mut self) {
+        if let Some(p) = self.page.as_mut() {
+            p.confirm = None;
+            if let Kind::Changes { open, .. } = &mut p.kind {
+                *open = None;
+            }
+        }
+    }
+
+    /// 文件在这台上就在访达里指出来，在别的机器上就复制路径
+    pub fn show_file(&mut self, path: String) {
+        match self.place.as_ref().and_then(|p| p.host.clone()) {
+            None => reveal(&path),
+            Some(host) => {
+                self.copy(path);
+                self.say(format!("文件在 {host} 上，路径已复制"));
+            }
+        }
+    }
+
+    /// 大脑回了话：页跟着变，该叫人看的叫一声
+    pub fn follow_brain(&mut self) {
+        if std::mem::take(&mut self.brain.saved) {
+            if self.brain.unset {
+                self.page = None;
+                self.say("配好了，可以开始了".into());
+            } else if self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models { .. })) {
+                self.list_models();
+            }
+        }
+        if self.brain.unset && !self.asked_model && self.page.is_none() {
+            self.asked_model = true;
+            self.open_models();
+        }
+        if let Some((path, got)) = self.brain.diff.take()
+            && let Some(Page { kind: Kind::Changes { open, rows, note, laid }, .. }) = self.page.as_mut()
+            && open.as_ref() == Some(&path)
+        {
+            *laid = Default::default();
+            note.clear();
+            match got {
+                Err(e) => *note = format!("看不了：{e}"),
+                Ok(d) if d["binary"] == true => *note = "不是文字文件".into(),
+                Ok(d) if d["tooLarge"] == true => *note = "太大了，不显示差异".into(),
+                Ok(d) if d["known"] == false => *note = "不知道原来是什么样，看不了差异".into(),
+                Ok(d) => {
+                    *rows = diff::rows(d["old"].as_str().unwrap_or(""), d["new"].as_str().unwrap_or(""));
+                    if rows.is_empty() {
+                        *note = "和原来一样".into();
+                    }
+                }
+            }
+        }
+        for (path, got) in std::mem::take(&mut self.brain.read) {
+            if let Err(e) = &got {
+                eprintln!("读不了图 {path}：{e}");
+            }
+            self.pictures.loaded(&path, got.ok());
+        }
+        if std::mem::take(&mut self.brain.alert) && !self.focused {
+            eprintln!("提醒：做完了或者等批准");
+            self.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    // ---------------- 画的零件 ----------------
+
+    /// 单行的输入框：长了往左挪，光标总看得见
+    fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let on = self.focus_id() == Some(i);
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { 0x5AA9FF } else { 0x34373D }, 1.0), 8.0, clip));
+        quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(0x1F2226, 1.0), 7.0, clip));
+        self.hit_in(r, clip, Hit::Field(i));
+        let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
+        let State { page, side, text, .. } = self;
+        let field = match i {
+            SEARCH => &mut side.search,
+            RENAME => &mut side.rename.as_mut().unwrap().1,
+            _ => &mut page.as_mut().unwrap().fields[i],
+        };
+        let off = (field.caret.0 - (r[2] - 24.0)).max(0.0);
+        field.draw(Src::Field(i), r[0] + 10.0 - off, r[1] + (r[3] - chat::LINE) / 2.0, chat::LINE, inner, text, quads, hint, on);
+    }
+
+    /// 从 right 往左排几个按钮，返回最左边
+    fn buttons(&mut self, right: f32, y: f32, all: &[(&str, u32, Hit)], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let mut x = right;
+        for (label, bg, hit) in all.iter().rev() {
+            x -= self.text.label(label, 13.0, false, None).1 + 22.0;
+            self.button_in(x, y, label, *bg, INK, *hit, clip, quads);
+            x -= 6.0;
+        }
+        x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn words(&mut self, t: &str, size: f32, bold: bool, x: f32, y: f32, w: f32, clip: [f32; 4], color: u32) -> f32 {
+        let (k, lw, _) = self.text.label(t, size, bold, Some(w));
+        self.text.push(Src::Label(k), x, y, clip, color);
+        lw
+    }
+
+    /// 标题、说明、「关闭」；返回（左边、宽、下面从哪开始）
+    fn draw_head(&mut self, area: [f32; 4], wide: f32, title: &str, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
+        let w = (area[2] - 64.0).min(wide);
+        let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
+        self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, INK);
+        if self.place.is_some() {
+            self.button(x + w - 48.0, y, "关闭", GRAY, SOFT, Hit::ClosePicker, quads);
+        }
+        self.words(note, 12.5, false, x, y + 34.0, w, NO_CLIP, DIM);
+        (x, w, y + 72.0)
+    }
+
+    /// 能滚的一块：total 是里面一共多高，返回滚了多少
+    fn scrolled(&mut self, top: f32, bottom: f32, total: f32) -> f32 {
+        let Some(p) = self.page.as_mut() else { return 0.0 };
+        p.scroll = p.scroll.clamp(0.0, (total - (bottom - top)).max(0.0));
+        p.scroll
+    }
+
+    pub fn draw_page(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Place { .. }) => self.draw_places(area, quads),
+            Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
+            Some(Kind::Models { .. }) => self.draw_models(area, quads),
+            Some(Kind::Changes { .. }) => self.draw_changes(area, quads),
+            None => {}
+        }
+    }
+
+    // ---------------- 选目录 ----------------
+
+    pub fn pick_place(&mut self) {
+        let mut p = Page::new(Kind::Place { hosts: places::ssh_hosts() });
+        p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        self.page = Some(p);
+    }
+
+    /// 填好了：有主机就是远程，没有就是本机的
+    pub fn typed_place(&self) -> Option<Place> {
+        let p = self.page.as_ref().filter(|p| matches!(p.kind, Kind::Place { .. }))?;
+        let (host, dir) = (p.fields[0].text.trim(), p.fields[1].text.trim());
+        match (host, dir) {
+            ("", "") => None,
+            ("", dir) => Some(local(dir)),
+            (host, dir) => Some(Place { host: Some(host.into()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
+        }
+    }
+
+    fn draw_places(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let clip = [area[0], area[1], area[0] + area[2], area[1] + area[3]];
+        let (x, w, mut y) = self.draw_head(area, 600.0, "打开一个目录", "一个目录一个大脑，会话存在那台机器上，和 Friday 看到的是同一批", quads);
+        self.words("这台电脑", 13.0, true, x, y, w, clip, SOFT);
+        y += 26.0;
+        self.button(x, y, "选文件夹…", BLUE, INK, Hit::Browse, quads);
+        y += 52.0;
+        self.words("别的机器（经 SSH）", 13.0, true, x, y, w, clip, SOFT);
+        y += 26.0;
+        let go_w = 58.0;
+        let first = w * 0.34;
+        self.draw_field(0, [x, y, first, 36.0], "主机，如 user@1.2.3.4", clip, quads);
+        self.draw_field(1, [x + first + 8.0, y, w - first - go_w - 16.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
+        self.button(x + w - go_w, y + 4.0, "连接", BLUE, INK, Hit::Go, quads);
+        y += 46.0;
+        let hosts = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Place { hosts }) => hosts.clone(),
+            _ => Vec::new(),
+        };
+        let mut hx = x;
+        for (i, host) in hosts.iter().enumerate() {
+            let (_, lw, _) = self.text.label(host, 13.0, false, None);
+            if hx + lw + 22.0 > x + w {
+                break;
+            }
+            hx += self.button(hx, y, host, 0x24272C, 0x9DA3AC, Hit::Host(i), quads)[2] + 6.0;
+        }
+        y += if hosts.is_empty() { 14.0 } else { 48.0 };
+        if self.places.recent.is_empty() {
+            return;
+        }
+        self.words("最近", 13.0, true, x, y, w, clip, SOFT);
+        y += 26.0;
+        for (i, p) in self.places.recent.clone().iter().enumerate() {
+            if y + 46.0 > clip[3] - 12.0 {
+                break;
+            }
+            let r = [x - 10.0, y, w + 20.0, 44.0];
+            let over = inside(r, self.mouse.0, self.mouse.1);
+            if over || self.place.as_ref() == Some(p) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { 0x26292E } else { 0x1F2226 }, 1.0), 10.0, NO_CLIP));
+            }
+            self.words(&p.name(), 14.0, false, x, y + 4.0, w, clip, 0xE9E6DF);
+            self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, FAINT);
+            self.hits.push((r, Hit::Recent(i)));
+            if over {
+                let (k, lw, lh) = self.text.label("×", 16.0, false, None);
+                self.text.push(Src::Label(k), x + w - 6.0 - lw, y + (44.0 - lh) / 2.0, clip, 0x9DA3AC);
+                self.hits.push(([x + w - 26.0, y + 6.0, 32.0, 32.0], Hit::Forget(i)));
+            }
+            y += 46.0;
+        }
+    }
+
+    // ---------------- 模型 ----------------
+
+    pub fn open_models(&mut self) {
+        self.brain.look_models();
+        self.list_models();
+        if self.brain.models.is_empty() {
+            self.edit_model(None);
+        }
+    }
+
+    fn list_models(&mut self) {
+        self.brain.model_error.clear();
+        self.page = Some(Page::new(Kind::Models { editing: false, id: None, secret: "" }));
+    }
+
+    fn edit_model(&mut self, id: Option<String>) {
+        self.brain.offered.clear();
+        self.brain.model_error.clear();
+        let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
+        let mut p = Page::new(Kind::Models { editing: true, id, secret: "" });
+        p.fields = (0..4).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        p.fields[1].secret = true;
+        if let Some(m) = old {
+            for (i, text) in [(0, &m.url), (2, &m.name), (3, &m.title)] {
+                p.fields[i].set(text);
+            }
+            p.focus = 2;
+        }
+        self.page = Some(p);
+    }
+
+    fn save_model(&mut self) {
+        if self.brain.waiting {
+            return;
+        }
+        if let Some(Page { kind: Kind::Models { id, secret, .. }, fields, .. }) = &self.page {
+            let at = |i: usize| fields[i].text.trim();
+            // 地址改成别家的了：密钥的名字按地址起
+            let secret = SERVICES.iter().find(|s| s.2 == *secret && host(s.1) == host(at(0))).map_or("", |s| s.2);
+            self.brain.save_model(id.as_deref(), at(0), at(1), at(2), at(3), secret);
+        }
+    }
+
+    fn draw_model_error(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+        for line in wrap(&self.brain.model_error.clone(), 13.0, w).iter().take(4) {
+            self.words(line, 13.0, false, x, y, w, NO_CLIP, WARN);
+            y += 20.0;
+        }
+        y
+    }
+
+    fn draw_models(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, y) = self.draw_head(area, 640.0, "模型", "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
+        self.button(x, y, "加一个", BLUE, INK, Hit::NewModel, quads);
+        let top = self.draw_model_error(x, y + 40.0, w) + 4.0;
+        let bottom = area[1] + area[3];
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let models = self.brain.models.clone();
+        let row = 52.0;
+        let scroll = self.scrolled(top, bottom, models.len() as f32 * row + 20.0);
+        let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        for (i, m) in models.iter().enumerate() {
+            let ry = top + i as f32 * row - scroll;
+            if ry + row < top || ry > bottom {
+                continue;
+            }
+            let r = [x - 10.0, ry, w + 20.0, row - 4.0];
+            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
+            if over {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x26292E, 1.0), 10.0, clip));
+            }
+            if !m.fixed {
+                self.hit_in(r, clip, Hit::EditModel(i));
+            }
+            let default = m.id == self.brain.default_model;
+            let (right, by) = (x + w, ry + 10.0);
+            let left = if confirm == Some(i) {
+                self.buttons(right, by, &[("删掉", RED, Hit::RemoveModel(i)), ("留着", 0x3A3D43, Hit::Unconfirm)], clip, quads)
+            } else if over && !m.fixed {
+                let mut all = vec![("删掉…", 0x3A3D43, Hit::Confirm(i))];
+                if !default {
+                    all.insert(0, ("设为默认", 0x3A3D43, Hit::DefaultModel(i)));
+                }
+                self.buttons(right, by, &all, clip, quads)
+            } else {
+                right
+            };
+            let room = left - x - 12.0;
+            let lw = self.words(&m.title, 14.0, false, x, ry + 6.0, room - 40.0, clip, 0xE9E6DF);
+            if default {
+                self.words("默认", 11.5, false, x + lw + 10.0, ry + 8.0, 40.0, clip, 0x7DB8FF);
+            }
+            let mut detail = if m.url.is_empty() { m.name.clone() } else { format!("{} · {}", m.name, host(&m.url)) };
+            if m.fixed {
+                detail.push_str(" · 不在这里改");
+            } else if !m.key {
+                detail.push_str(" · 没有密钥");
+            }
+            self.words(&detail, 11.5, false, x, ry + 27.0, room, clip, FAINT);
+        }
+    }
+
+    fn draw_model_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(Kind::Models { id, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
+        let title = if id.is_some() { "改模型" } else { "加一个模型" };
+        let (x, w, mut y) = self.draw_head(area, 640.0, title, "兼容 OpenAI 接口的都行；密钥只存在大脑那台机器上", quads);
+        if old.is_none() {
+            let mut hx = x;
+            for (i, s) in SERVICES.iter().enumerate() {
+                let bw = self.text.label(s.0, 13.0, false, None).1 + 22.0;
+                if hx + bw > x + w {
+                    (hx, y) = (x, y + 34.0);
+                }
+                self.button(hx, y, s.0, 0x24272C, SOFT, Hit::Preset(i), quads);
+                hx += bw + 6.0;
+            }
+            y += 44.0;
+        }
+        let key = if old.as_ref().is_some_and(|m| m.key) { "存着一把，不换就空着" } else { "那台机器上存过的、本机的服务可以空着" };
+        let label_w = 76.0;
+        let ask_w = self.text.label("有哪些", 13.0, false, None).1 + 22.0;
+        let hints = ["https://…/v1", key, "服务商那边的名字，如 deepseek-chat", "显示用的，可以空着"];
+        for (i, (label, hint)) in ["接口地址", "密钥", "模型", "名字"].into_iter().zip(hints).enumerate() {
+            self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, SOFT);
+            let fw = w - label_w - if i == 2 { ask_w + 8.0 } else { 0.0 };
+            self.draw_field(i, [x + label_w, y, fw, 36.0], hint, NO_CLIP, quads);
+            if i == 2 {
+                self.button(x + w - ask_w, y + 4.0, "有哪些", GRAY, SOFT, Hit::Offered, quads);
+            }
+            y += 44.0;
+        }
+        y += 4.0;
+        let bx = x + label_w;
+        let r = self.button(bx, y, "保存", BLUE, INK, Hit::SaveModel, quads);
+        if !self.brain.models.is_empty() {
+            self.button(bx + r[2] + 8.0, y, "取消", GRAY, SOFT, Hit::BackToModels, quads);
+        }
+        if self.brain.waiting {
+            self.words("正在问…", 12.5, false, bx + 140.0, y + 6.0, 200.0, NO_CLIP, DIM);
+        }
+        y = self.draw_model_error(bx, y + 38.0, w - label_w);
+        // 接口报的：按填了的字筛，填的正好是其中一个就全列着
+        let typed = self.page.as_ref().map_or(String::new(), |p| p.fields[2].text.trim().to_lowercase());
+        let whole = self.brain.offered.iter().any(|m| m.to_lowercase() == typed);
+        let offered: Vec<(usize, String)> =
+            self.brain.offered.iter().enumerate().filter(|(_, m)| whole || m.to_lowercase().contains(&typed)).map(|(i, m)| (i, m.clone())).collect();
+        if offered.is_empty() {
+            return;
+        }
+        let (top, bottom) = (y + 4.0, area[1] + area[3]);
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let scroll = self.scrolled(top, bottom, offered.len() as f32 * 28.0 + 16.0);
+        for (n, (i, name)) in offered.iter().enumerate() {
+            let ry = top + n as f32 * 28.0 - scroll;
+            if ry + 28.0 < top || ry > bottom {
+                continue;
+            }
+            let r = [bx, ry, w - label_w, 28.0];
+            if name.to_lowercase() == typed || (inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2E35, 1.0), 6.0, clip));
+            }
+            self.words(name, 13.0, false, bx + 10.0, ry + 5.0, r[2] - 20.0, clip, SOFT);
+            self.hit_in(r, clip, Hit::Offer(*i));
+        }
+    }
+
+    // ---------------- 文件改动 ----------------
+
+    fn draw_changes(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let changes = self.brain.changes.clone();
+        let sum = |f: fn(&Change) -> u64| changes.iter().map(f).sum::<u64>();
+        let note = format!("这段会话改了 {} 个文件，+{} −{}", changes.len(), sum(|c| c.added), sum(|c| c.removed));
+        let (x, w, y) = self.draw_head(area, 980.0, "文件改动", if changes.is_empty() { "这段会话没有改动文件" } else { &note }, quads);
+        let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        let can = !self.brain.generating();
+        if can && changes.iter().filter(|c| c.known).count() > 1 {
+            let (right, by) = (x + w - 54.0, y - 72.0);
+            if confirm == Some(ALL) {
+                let left = self.buttons(right, by, &[("撤回", RED, Hit::RevertAll), ("不了", 0x3A3D43, Hit::Unconfirm)], NO_CLIP, quads);
+                self.text_right("都回到这段会话改之前的样子？", left - 6.0, by + 6.0, WARN);
+            } else {
+                self.buttons(right, by, &[("全部撤回…", 0x3A3D43, Hit::Confirm(ALL))], NO_CLIP, quads);
+            }
+        }
+        const FILE_H: f32 = 36.0;
+        const LINE_H: f32 = 18.0;
+        const SIZE: f32 = 12.0;
+        const NUMBER_W: f32 = 58.0;
+        let text_w = w - NUMBER_W - 26.0;
+        // 点开的那个：按现在的宽度折好
+        let (mut open, mut note, mut lines) = (None, String::new(), Vec::new());
+        if let Some(Page { kind: Kind::Changes { open: at, rows, note: why, laid }, .. }) = self.page.as_mut() {
+            if laid.0 != text_w {
+                *laid = (text_w, lay(rows, (text_w / (SIZE * 0.602)).floor().max(10.0) as usize));
+            }
+            open = at.as_ref().and_then(|path| changes.iter().position(|c| c.path == *path));
+            note = why.clone();
+            lines = std::mem::take(&mut laid.1);
+        }
+        let body = if open.is_none() { 0.0 } else { (lines.len().max(1)) as f32 * LINE_H + 16.0 };
+        let (top, bottom) = (y, area[1] + area[3]);
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let scroll = self.scrolled(top, bottom, changes.len() as f32 * FILE_H + body + 20.0);
+        let mut ry = top - scroll;
+        for (i, c) in changes.iter().enumerate() {
+            if ry + FILE_H > top && ry < bottom {
+                let r = [x - 10.0, ry, w + 20.0, FILE_H - 2.0];
+                let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
+                if over || open == Some(i) {
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x26292E, 1.0), 6.0, clip));
+                }
+                self.hit_in(r, clip, Hit::File(i));
+                let left = if confirm == Some(i) {
+                    self.buttons(x + w, ry + 3.0, &[("撤回", RED, Hit::Revert(i)), ("不了", 0x3A3D43, Hit::Unconfirm)], clip, quads)
+                } else if over && can && c.known {
+                    self.buttons(x + w, ry + 3.0, &[("撤回…", 0x3A3D43, Hit::Confirm(i))], clip, quads)
+                } else {
+                    x + w
+                };
+                let what = match c.status.as_str() {
+                    "A" => "新建",
+                    "D" => "删了",
+                    _ => "改了",
+                };
+                self.words(what, 12.0, false, x, ry + 9.0, 40.0, clip, DIM);
+                let counts = [(format!("+{}", c.added), 0x8CCB9B), (format!("−{}", c.removed), WARN)];
+                let room = left - x - 160.0;
+                let lw = self.words(self.brain.short(&c.path).to_string().as_str(), 13.5, false, x + 38.0, ry + 7.0, room, clip, 0xE9E6DF);
+                let mut cx = x + 38.0 + lw + 12.0;
+                for (text, color) in counts.iter().filter(|_| c.known) {
+                    cx += self.words(text, 12.0, false, cx, ry + 9.0, 60.0, clip, *color) + 6.0;
+                }
+            }
+            ry += FILE_H;
+            if open != Some(i) {
+                continue;
+            }
+            if lines.is_empty() {
+                self.words(&note, 12.5, false, x + 38.0, ry + 8.0, w - 40.0, clip, DIM);
+            } else {
+                quads.push(Quad::new(x, ry + 2.0, w, body - 8.0, rgba(0x1F2226, 1.0), 6.0, clip));
+            }
+            let from = ((top - ry - 8.0) / LINE_H).floor().max(0.0) as usize;
+            let count = ((bottom - top) / LINE_H).ceil() as usize + 1;
+            for (n, (mark, at, text)) in lines.iter().enumerate().skip(from).take(count) {
+                let ly = ry + 6.0 + n as f32 * LINE_H;
+                let (bg, color) = match mark {
+                    '+' => (Some(0x21382A), 0xBFE3C8),
+                    '−' => (Some(0x40272A), 0xF0BDB6),
+                    '…' => (None, 0x6B6F77),
+                    _ => (None, 0xA9AFB8),
+                };
+                if let Some(bg) = bg {
+                    quads.push(Quad::new(x, ly, w, LINE_H, rgba(bg, 1.0), 0.0, clip));
+                }
+                if *mark == '…' {
+                    self.words(&format!("… {text}"), 11.5, false, x + NUMBER_W, ly + 1.0, 200.0, clip, color);
+                    continue;
+                }
+                if *at > 0 {
+                    let (k, lw, lh) = self.text.mono(&at.to_string(), 11.0);
+                    self.text.push(Src::Label(k), x + NUMBER_W - 18.0 - lw, ly + (LINE_H - lh) / 2.0, clip, 0x5F636B);
+                    let (k, _, lh) = self.text.mono(&mark.to_string(), SIZE);
+                    self.text.push(Src::Label(k), x + NUMBER_W - 10.0, ly + (LINE_H - lh) / 2.0, clip, color);
+                }
+                let (k, _, lh) = self.text.mono(text, SIZE);
+                self.text.push(Src::Label(k), x + NUMBER_W + 8.0, ly + (LINE_H - lh) / 2.0, clip, color);
+            }
+            ry += body;
+        }
+        if let Some(Page { kind: Kind::Changes { laid, .. }, .. }) = self.page.as_mut() {
+            laid.1 = lines;
+        }
+    }
+
+    fn text_right(&mut self, t: &str, right: f32, y: f32, color: u32) {
+        let (k, lw, _) = self.text.label(t, 12.5, false, None);
+        self.text.push(Src::Label(k), right - lw, y, NO_CLIP, color);
+    }
+
+    // ---------------- 会话列表 ----------------
+
+    /// 搜到的（没在搜就是全部）：在会话列表里的第几个
+    fn found(&self) -> Vec<usize> {
+        let q = self.side.search.text.trim().to_lowercase();
+        let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || s.dir.to_lowercase().contains(w));
+        self.brain.summaries.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, _)| i).collect()
+    }
+
+    pub fn draw_conversations(&mut self, bottom: f32, quads: &mut Vec<Quad>) {
+        if self.place.is_none() {
+            return;
+        }
+        self.draw_field(SEARCH, [8.0, HEADER_H, SIDEBAR_W - 17.0, 30.0], "搜会话的名字", NO_CLIP, quads);
+        let top = HEADER_H + 36.0;
+        let list = [0.0, top, SIDEBAR_W, bottom];
+        let found = self.found();
+        if found.is_empty() && !self.side.search.text.trim().is_empty() {
+            self.words("没有搜到", 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, FAINT);
+        }
+        self.side_scroll = self.side_scroll.clamp(0.0, (found.len() as f32 * ROW_H - (bottom - top)).max(0.0));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let first = (self.side_scroll / ROW_H).floor() as usize;
+        let rows = ((bottom - top) / ROW_H).ceil() as usize + 1;
+        for (n, &i) in found.iter().enumerate().skip(first).take(rows) {
+            let y = top + n as f32 * ROW_H - self.side_scroll;
+            let s = self.brain.summaries[i].clone();
+            let sel = self.brain.current() == Some(s.id.as_str());
+            let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
+            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top && self.mouse.1 < bottom;
+            let (asked, renaming) = (self.side.confirm.as_ref() == Some(&s.id), self.side.rename.as_ref().is_some_and(|x| x.0 == s.id));
+            if sel || over || asked {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if sel { 0x2A2E35 } else { 0x22252A }, 1.0), 10.0, list));
+            }
+            self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
+            let asks = self.brain.approvals.iter().any(|a| a.session == s.id);
+            let busy = asks || self.brain.busy(&s.id);
+            let dot = match () {
+                _ if asks => Some(0xE0A050),
+                _ if busy => Some(0x5AA9FF),
+                _ if self.brain.unseen.contains(&s.id) => Some(0x7FB98A),
+                _ => None,
+            };
+            let tw = SIDEBAR_W - 36.0 - if dot.is_some() { 14.0 } else { 0.0 };
+            if renaming {
+                self.draw_field(RENAME, [12.0, y + 6.0, SIDEBAR_W - 25.0, 28.0], "", list, quads);
+                self.words("回车改好，Esc 不改", 11.5, false, 22.0, y + 35.0, tw, list, FAINT);
+                continue;
+            }
+            self.words(&s.title, 13.5, sel, 18.0, y + 9.0, tw, list, if sel { INK } else { SOFT });
+            if let Some(color) = dot {
+                quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(color, 1.0), 3.5, list));
+            }
+            // 第二行右边：移上去才有的
+            let mut links: Vec<(&str, u32, Hit)> = Vec::new();
+            if asked {
+                links = vec![("删掉", WARN, Hit::Remove(i)), ("留着", SOFT, Hit::Keep)];
+            } else if over && self.brain.connected() {
+                if self.brain.manage && !busy {
+                    links.push(("改名", 0x9DA3AC, Hit::Rename(i)));
+                }
+                links.push(("删除", 0x9DA3AC, Hit::AskRemove(i)));
+            }
+            let mut right = SIDEBAR_W - 16.0;
+            for (label, color, hit) in links.into_iter().rev() {
+                let (k, lw, _) = self.text.label(label, 11.5, false, None);
+                let b = [right - lw - 10.0, y + 26.0, lw + 10.0, 22.0];
+                let hot = inside(b, self.mouse.0, self.mouse.1);
+                self.text.push(Src::Label(k), b[0] + 5.0, y + 30.0, list, if hot { INK } else { color });
+                self.hit_in(b, list, hit);
+                right = b[0];
+            }
+            let sub = match () {
+                _ if asked => "删掉不能恢复".to_string(),
+                _ if s.dir.is_empty() => brain::ago(s.updated, now),
+                _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
+            };
+            self.words(&sub, 11.5, false, 18.0, y + 30.0, right - 24.0, list, if asked { WARN } else { FAINT });
+        }
+    }
+
+    // ---------------- 图 ----------------
+
+    /// 对话里的图：框里靠左上，没读到的先占着
+    pub fn draw_pictures(&mut self, list: [f32; 4], quads: &mut Vec<Quad>) {
+        let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
+        for (path, r) in std::mem::take(&mut self.chat.pictures) {
+            match self.pictures.look(&path, false) {
+                Look::Ready(w, h) => {
+                    let scale = self.scale();
+                    let (w, h) = fit(w / scale.max(1.0), h / scale.max(1.0), r[2], r[3]);
+                    self.pictures.push(&path, false, [r[0], r[1] + r[3] - h, w, h], clip, 6.0);
+                }
+                look => {
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x22252A, 1.0), 6.0, clip));
+                    let text = if matches!(look, Look::Failed) { "图看不了" } else { "正在读图…" };
+                    self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, FAINT);
+                }
+            }
+        }
+    }
+
+    /// 放大看：盖住整个窗口，点哪都关
+    pub fn draw_viewing(&mut self, w: f32, h: f32, over: &mut Vec<Quad>) {
+        let Some(path) = self.viewing.clone() else { return };
+        self.hits.push(([0.0, 0.0, w, h], Hit::CloseView));
+        over.push(Quad::new(0.0, 0.0, w, h, rgba(0x0C0D0F, 1.0), 0.0, NO_CLIP));
+        let (top, side) = (56.0, 40.0);
+        self.text.top = true;
+        match self.pictures.look(&path, true) {
+            Look::Ready(iw, ih) => {
+                let scale = self.scale();
+                let (iw, ih) = fit(iw / scale, ih / scale, w - side * 2.0, h - top - 40.0);
+                self.pictures.push(&path, true, [(w - iw) / 2.0, top + (h - top - 40.0 - ih) / 2.0, iw, ih], NO_CLIP, 0.0);
+            }
+            Look::Wait => {
+                self.words("正在读图…", 14.0, false, w / 2.0 - 34.0, h / 2.0, 200.0, NO_CLIP, DIM);
+            }
+            Look::Failed => {
+                self.words("图看不了", 14.0, false, w / 2.0 - 30.0, h / 2.0, 200.0, NO_CLIP, DIM);
+            }
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+        self.words(&name, 13.5, false, side, 18.0, w * 0.6, NO_CLIP, SOFT);
+        let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
+        let label = if !here {
+            "复制路径"
+        } else if cfg!(target_os = "macos") {
+            "在访达里看"
+        } else {
+            "看它在哪"
+        };
+        self.buttons(w - side, 12.0, &[(label, 0x3A3D43, Hit::RevealView), ("关闭", 0x3A3D43, Hit::CloseView)], NO_CLIP, over);
+        self.text.top = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lines_fold_and_keep_one_number() {
+        let rows = [Row::Gap(4), Row::Add(12, "abcdef汉字".into()), Row::Same(13, String::new())];
+        assert_eq!(
+            lay(&rows, 7),
+            [('…', 0, "4 行没变".into()), ('+', 12, "abcdef".into()), ('+', 0, "汉字".into()), (' ', 13, String::new())]
+        );
+        assert_eq!(fit(1000.0, 500.0, 200.0, 200.0), (200.0, 100.0));
+        assert_eq!(fit(10.0, 5.0, 200.0, 200.0), (10.0, 5.0));
+    }
+}

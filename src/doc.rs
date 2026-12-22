@@ -122,7 +122,13 @@ pub enum Kind {
     Code { indent: f32, first: bool, last: bool, lang: String },
     Cell { col: usize, header: bool, table: Arc<Table> },
     Rule,
+    /// 图（路径），下面接着名字那行
+    Picture(String),
 }
+
+/// 图在对话里占多大（不等读到就定好，读到了不会把下面的顶开）
+pub const PIC_W: f32 = 240.0;
+pub const PIC_H: f32 = 150.0;
 
 /// 一块。x / y / w / h 是排好以后在段里的位置（w 是文字能用的宽度，不是实际宽度）
 #[derive(Clone)]
@@ -150,6 +156,7 @@ impl Piece {
         let q = self.quote as f32 * 16.0;
         let (x, pw) = match &self.kind {
             Kind::Flow { indent } => (q + indent, w - q - indent),
+            Kind::Picture(_) => (q, w - q),
             Kind::Marker { indent, width } => (q + indent, *width),
             Kind::Code { indent, .. } => (q + indent + CODE_PAD, w - q - indent - CODE_PAD * 2.0),
             Kind::Cell { col, table, .. } => {
@@ -165,6 +172,7 @@ impl Piece {
         match &self.kind {
             Kind::Code { first, last, .. } => (if *first { CODE_HEAD } else { 0.0 }, if *last { CODE_FOOT } else { 0.0 }),
             Kind::Cell { .. } => (CELL_GAP, CELL_GAP),
+            Kind::Picture(_) => (PIC_H + 10.0, 2.0),
             _ => (0.0, 0.0),
         }
     }
@@ -200,6 +208,9 @@ pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
         for r in p.buffer.layout_runs() {
             h = r.line_top + r.line_height;
             mw = mw.max(r.line_w);
+        }
+        if matches!(p.kind, Kind::Picture(_)) {
+            mw = mw.max(PIC_W);
         }
         let (top, bottom) = p.pads();
         if p.new_row {
@@ -714,7 +725,8 @@ impl<'a> Builder<'a> {
             Line::File(path) => {
                 let base = sans(SMALL, SMALL_LINE, LINK);
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                let d = self.start(Kind::Flow { indent: 0.0 }, 0.0, 0);
+                let kind = if crate::brain::is_image(path) { Kind::Picture(path.clone()) } else { Kind::Flow { indent: 0.0 } };
+                let d = self.start(kind, 0.0, 0);
                 d.action = Some(format!("{FILE}{path}"));
                 d.lines.push((format!("附件 · {name}"), AttrsList::new(&base), None));
                 Ctx::None

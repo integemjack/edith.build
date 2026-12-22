@@ -88,6 +88,8 @@ pub enum Target {
     Link(String),
     /// 复制这一块代码：(第几段, 第几块)
     CopyCode(usize, usize),
+    /// 放大看这张图
+    Picture(String),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -118,6 +120,8 @@ pub struct Chat {
     clip: [f32; 4],
     /// 上一帧看得见的用户的话：(第几条, 框)
     pub bubbles: Vec<(usize, [f32; 4])>,
+    /// 上一帧看得见的图：路径、留给它的框
+    pub pictures: Vec<(String, [f32; 4])>,
     /// 选中的：按下的那头、现在的那头
     pub sel: Option<(Pos, Pos)>,
 }
@@ -141,6 +145,7 @@ impl Chat {
             shown: Vec::new(),
             clip: [0.0; 4],
             bubbles: Vec::new(),
+            pictures: Vec::new(),
             sel: None,
         }
     }
@@ -548,6 +553,7 @@ impl Chat {
         self.stats.visible = 0;
         self.shown.clear();
         self.bubbles.clear();
+        self.pictures.clear();
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let tw = (rect[2] - 48.0).min(MAX_TEXT_W);
         let x0 = rect[0] + (rect[2] - tw) / 2.0;
@@ -582,6 +588,15 @@ impl Chat {
             if ready {
                 self.shown.push((i, tx, body_y));
                 draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, text, quads);
+                for p in &seg.pieces {
+                    let y = body_y + p.y - doc::PIC_H - 6.0;
+                    if let Kind::Picture(path) = &p.kind
+                        && y < clip[3]
+                        && y + doc::PIC_H > clip[1]
+                    {
+                        self.pictures.push((path.clone(), [tx + p.x, y, doc::PIC_W, doc::PIC_H]));
+                    }
+                }
             } else {
                 // 占位条：大致按行画灰条
                 let rows = (body_h / LINE).floor().max(1.0) as usize;
@@ -661,6 +676,12 @@ impl Chat {
                     if (cx + cw - 60.0..cx + cw).contains(&px) && (p.y - doc::CODE_HEAD..p.y).contains(&py) {
                         return Some(Target::CopyCode(i, k));
                     }
+                }
+                if let Kind::Picture(path) = &p.kind
+                    && (p.x..p.x + doc::PIC_W).contains(&px)
+                    && (p.y - doc::PIC_H - 6.0..p.y - 6.0).contains(&py)
+                {
+                    return Some(Target::Picture(path.clone()));
                 }
                 if py < p.y || py > p.y + p.h {
                     continue;

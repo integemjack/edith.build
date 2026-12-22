@@ -1,0 +1,317 @@
+//! 对话里的图：要画哪张就登记哪张，没有的等着去读（大脑那台的文件）、在后台解码缩小，好了再画。
+//! 同一张图缩略的和放大看的是两份；很久没画的丢掉。
+
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+
+/// 缩略图的框、放大看时最长的一边（像素）
+const THUMB: (u32, u32) = (2 * crate::doc::PIC_W as u32, 2 * crate::doc::PIC_H as u32);
+const FULL: u32 = 2600;
+/// 留着多少张
+const KEEP: usize = 60;
+
+type Key = (String, bool);
+
+struct Decoded {
+    key: Key,
+    image: Option<(u32, u32, Vec<u8>)>,
+}
+
+enum Entry {
+    /// 要读、在读、在解码
+    Wanted,
+    Loading,
+    Ready { bind: wgpu::BindGroup, w: f32, h: f32, used: u64 },
+    Failed,
+}
+
+/// 现在能不能画
+pub enum Look {
+    Wait,
+    Failed,
+    /// 图本身多大（像素）
+    Ready(f32, f32),
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Inst {
+    rect: [f32; 4],
+    clip: [f32; 4],
+    radius: f32,
+    _pad: [f32; 3],
+}
+
+const WGSL: &str = r#"
+struct U { screen: vec2<f32>, scale: f32, _p: f32 };
+@group(0) @binding(0) var<uniform> u: U;
+@group(1) @binding(0) var t: texture_2d<f32>;
+@group(1) @binding(1) var s: sampler;
+struct I { @location(0) rect: vec4<f32>, @location(1) clip: vec4<f32>, @location(2) radius: f32 };
+struct O {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) p: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) rect: vec4<f32>,
+  @location(3) clip: vec4<f32>,
+  @location(4) radius: f32,
+};
+@vertex fn vs(@builtin(vertex_index) vi: u32, i: I) -> O {
+  let c = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
+  let p = i.rect.xy + c * i.rect.zw;
+  var o: O;
+  o.pos = vec4<f32>(p.x / u.screen.x * 2.0 - 1.0, 1.0 - p.y / u.screen.y * 2.0, 0.0, 1.0);
+  o.p = p; o.uv = c; o.rect = i.rect; o.clip = i.clip; o.radius = i.radius;
+  return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4<f32> {
+  let color = textureSample(t, s, o.uv);
+  if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
+  let half = o.rect.zw * 0.5;
+  let r = min(o.radius, min(half.x, half.y));
+  let q = abs(o.p - (o.rect.xy + half)) - half + vec2<f32>(r);
+  let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+  let a = clamp(0.5 - d * u.scale, 0.0, 1.0) * color.a;
+  return vec4<f32>(color.rgb * a, a);
+}
+"#;
+
+pub struct Pictures {
+    pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    instances: wgpu::Buffer,
+    cache: HashMap<Key, Entry>,
+    tx: Sender<Decoded>,
+    rx: Receiver<Decoded>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    frame: u64,
+    /// 这一帧要画的：下面一层的、放大看的
+    draws: Vec<(Key, Inst)>,
+}
+
+/// 一帧最多画几张
+const MAX: usize = 64;
+
+impl Pictures {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, wake: impl Fn() + Send + Sync + 'static) -> Pictures {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("picture"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+        let buffer = |size: usize, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some("picture"), size: size as u64, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let uniform = buffer(16, wgpu::BufferUsages::UNIFORM);
+        let instances = buffer(MAX * std::mem::size_of::<Inst>(), wgpu::BufferUsages::VERTEX);
+        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
+        let base = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("picture base"),
+            entries: &[entry(
+                0,
+                wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            )],
+        });
+        let texture = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("picture texture"),
+            entries: &[
+                entry(0, wgpu::ShaderStages::FRAGMENT, texture),
+                entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+            ],
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("picture base"),
+            layout: &base,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        let all = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&base), Some(&layout)], ..Default::default() });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("picture"),
+            layout: Some(&all),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &attrs })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let (tx, rx) = channel();
+        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, draws: Vec::new() }
+    }
+
+    /// 换了大脑：图都不是那边的了
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+
+    /// 重新连上了：没读成的再试
+    pub fn retry(&mut self) {
+        self.cache.retain(|_, e| !matches!(e, Entry::Failed));
+    }
+
+    /// 一帧开始：解好的放上显卡，太多了把很久没画的丢掉
+    pub fn begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.frame += 1;
+        self.draws.clear();
+        while let Ok(d) = self.rx.try_recv() {
+            // 等的时候清掉了的不要
+            if let Some(slot) = self.cache.get_mut(&d.key) {
+                *slot = match d.image {
+                    Some((w, h, pixels)) => Entry::Ready { bind: upload(device, queue, &self.layout, &self.sampler, w, h, &pixels), w: w as f32, h: h as f32, used: self.frame },
+                    None => Entry::Failed,
+                };
+            }
+        }
+        if self.cache.len() > KEEP {
+            let old = self.frame.saturating_sub(120);
+            self.cache.retain(|_, e| !matches!(e, Entry::Ready { used, .. } if *used < old));
+        }
+    }
+
+    pub fn look(&mut self, path: &str, full: bool) -> Look {
+        let frame = self.frame;
+        match self.cache.entry((path.to_string(), full)).or_insert(Entry::Wanted) {
+            Entry::Ready { w, h, used, .. } => {
+                *used = frame;
+                Look::Ready(*w, *h)
+            }
+            Entry::Failed => Look::Failed,
+            _ => Look::Wait,
+        }
+    }
+
+    pub fn push(&mut self, path: &str, full: bool, rect: [f32; 4], clip: [f32; 4], radius: f32) {
+        if self.draws.len() < MAX {
+            self.draws.push(((path.to_string(), full), Inst { rect, clip, radius, _pad: [0.0; 3] }));
+        }
+    }
+
+    /// 放大看的关掉了：那张大的不留
+    pub fn drop_full(&mut self) {
+        self.cache.retain(|k, _| !k.1);
+    }
+
+    /// 还没去读的
+    pub fn wanted(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (key, entry) in &mut self.cache {
+            if matches!(entry, Entry::Wanted) {
+                *entry = Entry::Loading;
+                if !out.contains(&key.0) {
+                    out.push(key.0.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 读到了（没读成是 None）：后台解码
+    pub fn loaded(&mut self, path: &str, bytes: Option<Vec<u8>>) {
+        let keys: Vec<Key> = self.cache.iter().filter(|(k, e)| k.0 == path && matches!(e, Entry::Loading)).map(|(k, _)| k.clone()).collect();
+        let Some(bytes) = bytes else {
+            for key in keys {
+                self.cache.insert(key, Entry::Failed);
+            }
+            return;
+        };
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            for key in keys {
+                // 坏图让解码的库崩了也只是这张看不了
+                let image = std::panic::catch_unwind(|| decode(&bytes, key.1)).ok().flatten();
+                let _ = tx.send(Decoded { key, image });
+            }
+            wake();
+        });
+    }
+
+    pub fn upload(&self, queue: &wgpu::Queue, screen: [f32; 2], scale: f32) {
+        if self.draws.is_empty() {
+            return;
+        }
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&[screen[0], screen[1], scale, 0.0]));
+        let all: Vec<Inst> = self.draws.iter().map(|d| d.1).collect();
+        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&all));
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, full: bool) {
+        for (i, (key, _)) in self.draws.iter().enumerate().filter(|(_, d)| d.0.1 == full) {
+            let Some(Entry::Ready { bind, .. }) = self.cache.get(key) else { continue };
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(1, bind, &[]);
+            pass.set_vertex_buffer(0, self.instances.slice(..));
+            pass.draw(0..4, i as u32..i as u32 + 1);
+        }
+    }
+}
+
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, w: u32, h: u32, pixels: &[u8]) -> wgpu::BindGroup {
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("picture"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(texture.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, size);
+    let view = texture.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("picture"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
+}
+
+/// 解码、转正（照片里记的方向）、缩到用得着的大小
+fn decode(bytes: &[u8], full: bool) -> Option<(u32, u32, Vec<u8>)> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(turn);
+    let (w, h) = if full { (FULL, FULL) } else { THUMB };
+    if image.width() > w || image.height() > h {
+        image = image.resize(w, h, image::imageops::FilterType::Triangle);
+    }
+    let image = image.into_rgba8();
+    Some((image.width(), image.height(), image.into_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinks_and_refuses_junk() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1000, 100, image::Rgba([9, 8, 7, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (w, h, pixels) = decode(png.get_ref(), false).unwrap();
+        assert_eq!((w, h), (THUMB.0, THUMB.0 / 10));
+        assert_eq!(&pixels[..4], [9, 8, 7, 255]);
+        assert_eq!(decode(png.get_ref(), true).unwrap().0, 1000);
+        assert!(decode(b"\x89PNG\r\n\x1a\nxxxx", false).is_none() && decode(b"", true).is_none());
+    }
+}

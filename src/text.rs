@@ -77,9 +77,19 @@ impl TextSys {
 
     /// 单行（或限宽折行）标签，按内容缓存，返回尺寸
     pub fn label(&mut self, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
+        self.label_in(Family::SansSerif, text, size, bold, max_w)
+    }
+
+    /// 等宽的一行
+    pub fn mono(&mut self, text: &str, size: f32) -> (u64, f32, f32) {
+        // 按名字：Family::Monospace 遇到要换字体的汉字，宽度会算成无穷大，画不出来
+        self.label_in(Family::Name(MONO), text, size, false, None)
+    }
+
+    fn label_in(&mut self, family: Family<'static>, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (text, size.to_bits(), bold, max_w.map(f32::to_bits)).hash(&mut h);
+        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family == Family::Name(MONO)).hash(&mut h);
         let key = h.finish();
         let frame = self.frame;
         if let Some(l) = self.labels.get_mut(&key) {
@@ -89,7 +99,7 @@ impl TextSys {
         let mut b = Buffer::new(&mut self.fs, Metrics::new(size, (size * 1.35).round()));
         b.set_wrap(Wrap::None);
         b.set_size(max_w, None);
-        let mut attrs = Attrs::new().family(Family::SansSerif);
+        let mut attrs = Attrs::new().family(family);
         if bold {
             attrs = attrs.weight(glyphon::Weight::SEMIBOLD);
         }

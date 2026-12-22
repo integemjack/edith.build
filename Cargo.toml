@@ -10,12 +10,14 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 cosmic-text = "0.19"
 glam = "0.34.3"
 glyphon = "0.12.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 png = "0.18.1"
 pollster = "1.0.3"
 rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
+similar = "3.3"
 wgpu = "30"
 winit = "0.30"
 

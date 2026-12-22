@@ -92,6 +92,23 @@ pub struct Model {
     pub id: String,
     pub title: String,
     pub levels: Vec<String>,
+    /// 设置页用的：服务商那边的名字、接口地址、有没有密钥、是不是这里改不了的（环境变量定的、能力提供的）
+    pub name: String,
+    pub url: String,
+    pub key: bool,
+    pub fixed: bool,
+}
+
+/// 这段会话改过的一个文件（changes.list）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub path: String,
+    /// A 新建、M 改了、D 删了
+    pub status: String,
+    /// 知道原来是什么样：不知道的看不了差异、也撤不回
+    pub known: bool,
+    pub added: u64,
+    pub removed: u64,
 }
 
 /// 这段会话上选的；没选过的是空的
@@ -192,7 +209,7 @@ fn with_files(text: &str, files: &[String]) -> String {
 }
 
 /// 模型能直接看的图
-fn is_image(path: &str) -> bool {
+pub fn is_image(path: &str) -> bool {
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
     ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
 }
@@ -207,6 +224,9 @@ struct Live {
 
 /// 打开时先取最近的几条存档，往上翻再取这么多（凑到一轮的开头）
 const PAGE: usize = 24;
+
+/// 图片最多读这么大
+const READ_MAX: usize = 40 << 20;
 
 pub struct Conv {
     pub id: String,
@@ -263,6 +283,18 @@ enum Req {
     Select { id: String },
     /// 传了一块附件：哪个、这块多长
     Put { file: String, len: u64 },
+    /// 模型设置：存、定默认、删，做完重新要一遍；问接口报哪些
+    SaveModel,
+    SetModel,
+    Offered,
+    /// 改名、删掉一段会话
+    Rename,
+    Remove { id: String },
+    Changes { id: String },
+    Diff { id: String, path: String },
+    Revert { id: String },
+    /// 读大脑那台的一个文件（图片），一块一块来
+    File { path: String },
     Other,
 }
 
@@ -297,7 +329,27 @@ pub struct Brain {
     pub returned: Option<String>,
     /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
     pub models: Vec<Model>,
-    default_model: String,
+    pub default_model: String,
+    /// 那边的 edith 会报模型 / 会改模型（也就会改会话名、读文件）
+    modern: bool,
+    pub manage: bool,
+    /// 连上才发现一个模型都没配：界面自己打开设置页
+    pub unset: bool,
+    /// 设置页在等回话、出的错、接口报了哪些、刚存好
+    pub waiting: bool,
+    pub model_error: String,
+    pub offered: Vec<String>,
+    pub saved: bool,
+    /// 打开着的会话改过哪些文件、点开的那个的差异（没看成的写着原因）
+    pub changes: Vec<Change>,
+    pub diff: Option<(String, Result<Value, String>)>,
+    /// 要叫人看一眼（一轮做完、等批准），界面取走
+    pub alert: bool,
+    /// 做完了还没看过的会话
+    pub unseen: HashSet<String>,
+    /// 读着的文件、读完的（没读成的写着原因）
+    reading: HashMap<String, Vec<u8>>,
+    pub read: Vec<(String, Result<Vec<u8>, String>)>,
     /// 随下一句发的
     pub files: Vec<Attachment>,
     pub changed: Changed,
@@ -331,6 +383,19 @@ impl Brain {
             returned: None,
             models: Vec::new(),
             default_model: String::new(),
+            modern: false,
+            manage: false,
+            unset: false,
+            waiting: false,
+            model_error: String::new(),
+            offered: Vec::new(),
+            saved: false,
+            changes: Vec::new(),
+            diff: None,
+            alert: false,
+            unseen: HashSet::new(),
+            reading: HashMap::new(),
+            read: Vec::new(),
             files: Vec::new(),
             changed: Changed::No,
             page: PAGE,
@@ -345,6 +410,7 @@ impl Brain {
         self.relist = false;
         self.approvals.clear();
         self.live.clear();
+        self.waiting = false;
         self.missing = false;
         match conn {
             Ok(c) => {
@@ -481,8 +547,10 @@ impl Brain {
 
     pub fn open(&mut self, id: &str) {
         self.conv = Some(Conv::new(id.to_string(), false));
+        self.unseen.remove(id);
         self.hint.clear();
         self.agents.clear();
+        self.look_changes(id);
         self.timeline += 1;
         self.mark(Changed::Reset);
         self.fetch(id);
@@ -514,7 +582,7 @@ impl Brain {
 
     /// 这段会话上选的、分出去的几支
     fn settings(&mut self, id: &str) {
-        if self.models.is_empty() {
+        if !self.modern {
             return; // 还没报、或者不会：报了再要（Req::Models）
         }
         self.request("sessions.prefs", json!({ "id": id }), Req::Prefs { id: id.to_string() });
@@ -525,7 +593,7 @@ impl Brain {
 
     /// 能选、能改了重发、能传文件（那边的 edith 够新）
     pub fn modern(&self) -> bool {
-        !self.models.is_empty()
+        self.modern
     }
 
     /// 打开着的会话用的模型
@@ -666,6 +734,8 @@ impl Brain {
         self.conv = Some(Conv::new(id.clone(), true));
         self.hint.clear();
         self.agents.clear();
+        self.changes.clear();
+        self.diff = None;
         self.timeline += 1;
         self.mark(Changed::Reset);
         self.settings(&id);
@@ -722,6 +792,92 @@ impl Brain {
         self.request("sense", params, Req::Sense { say });
     }
 
+    // ---------------- 模型设置 ----------------
+
+    pub fn look_models(&mut self) {
+        self.request("models.list", json!({ "details": true }), Req::Models);
+    }
+
+    /// 存一个（给了 id 是改）。密钥空着就用那边存着的
+    pub fn save_model(&mut self, id: Option<&str>, url: &str, key: &str, model: &str, title: &str, secret: &str) {
+        let mut params = json!({ "baseURL": url, "model": model, "title": title, "secret": secret });
+        for (name, value) in [("id", id.unwrap_or("")), ("apiKey", key)] {
+            if !value.is_empty() {
+                params[name] = json!(value);
+            }
+        }
+        self.ask_models("models.save", params, Req::SaveModel);
+    }
+
+    pub fn remove_model(&mut self, id: &str) {
+        self.ask_models("models.remove", json!({ "id": id }), Req::SetModel);
+    }
+
+    pub fn default_model(&mut self, id: &str) {
+        self.ask_models("models.default", json!({ "id": id }), Req::SetModel);
+    }
+
+    /// 问这个接口有哪些模型
+    pub fn offered_models(&mut self, url: &str, key: &str) {
+        self.offered.clear();
+        self.ask_models("models.offered", json!({ "baseURL": url, "apiKey": key }), Req::Offered);
+    }
+
+    fn ask_models(&mut self, method: &str, params: Value, req: Req) {
+        self.model_error.clear();
+        self.waiting = self.connected();
+        self.request(method, params, req);
+    }
+
+    // ---------------- 改名、删除、文件改动、读文件 ----------------
+
+    pub fn rename(&mut self, id: &str, title: &str) {
+        self.request("sessions.rename", json!({ "id": id, "title": title }), Req::Rename);
+    }
+
+    /// 删掉一段会话（在干活的那边先停下）
+    pub fn remove(&mut self, id: &str) {
+        self.request("sessions.remove", json!({ "id": id }), Req::Remove { id: id.to_string() });
+    }
+
+    /// 这段会话改过哪些文件
+    fn look_changes(&mut self, id: &str) {
+        self.changes.clear();
+        self.diff = None;
+        self.request("changes.list", json!({ "session": id }), Req::Changes { id: id.to_string() });
+    }
+
+    /// 在这个目录里的写相对的
+    pub fn short<'a>(&self, path: &'a str) -> &'a str {
+        path.strip_prefix(self.workspace.as_str()).and_then(|rest| rest.strip_prefix(['/', '\\'])).unwrap_or(path)
+    }
+
+    pub fn look_diff(&mut self, path: &str) {
+        self.diff = None;
+        if let Some(id) = self.current().map(str::to_string) {
+            self.request("changes.diff", json!({ "session": id, "path": path }), Req::Diff { id, path: path.to_string() });
+        }
+    }
+
+    /// 撤回一个文件的改动；None 是全部
+    pub fn revert(&mut self, path: Option<&str>) {
+        if let Some(id) = self.current().map(str::to_string) {
+            self.request("changes.revert", json!({ "session": id, "path": path }), Req::Revert { id });
+        }
+    }
+
+    /// 读大脑那台的一个文件，读完放进 read
+    pub fn read_file(&mut self, path: &str) {
+        if self.reading.insert(path.to_string(), Vec::new()).is_none() {
+            self.read_on(path);
+        }
+    }
+
+    fn read_on(&mut self, path: &str) {
+        let offset = self.reading.get(path).map_or(0, Vec::len);
+        self.request("files.get", json!({ "path": path, "offset": offset }), Req::File { path: path.to_string() });
+    }
+
     pub fn stop(&mut self) {
         if self.generating() {
             let id = self.current().unwrap().to_string();
@@ -766,9 +922,10 @@ impl Brain {
                         self.ready = true;
                         self.status.clear();
                         self.list();
-                        self.request("models.list", json!({}), Req::Models);
+                        self.look_models();
                         // 断了重连的：打开着的那段重新取
                         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
+                            self.look_changes(&id);
                             self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
                             self.fetch(&id);
                         }
@@ -795,6 +952,8 @@ impl Brain {
                         self.give_back(say);
                     }
                     self.files.retain(|f| f.path.is_some());
+                    self.waiting = false;
+                    self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
                     let was = std::mem::take(&mut self.ready);
                     let code = self.conn.take().and_then(|mut c| c.exit_code());
                     self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
@@ -820,7 +979,8 @@ impl Brain {
                 let b = &p["brain"];
                 self.workspace = b["workspace"].as_str().unwrap_or("").to_string();
                 let dir = self.workspace.rsplit(['/', '\\']).next().unwrap_or("");
-                self.server = format!("{dir} · {} · EDITH {}", b["model"].as_str().unwrap_or(""), b["version"].as_str().unwrap_or(""));
+                let version = format!("EDITH {}", b["version"].as_str().unwrap_or(""));
+                self.server = [dir, b["model"].as_str().unwrap_or(""), &version].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                 // 不报 senses、没有动作：只看事件的界面不进系统提示，连上断开都不影响别的会话的前缀缓存
                 Ok(json!({
                     "protocolVersion": "1", "name": "desktop",
@@ -833,6 +993,7 @@ impl Brain {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
                 self.approvals.push(Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), summary });
+                self.alert = true;
                 return;
             }
             _ => Err((-32601, "没有这个方法")),
@@ -846,7 +1007,24 @@ impl Brain {
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
-            Err(_) if matches!(req, Req::Models | Req::Prefs { .. } | Req::Forks { .. }) => return,
+            Err(_) if matches!(req, Req::Models | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
+            // 各写在自己那页上
+            Err((_, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered) => {
+                self.waiting = false;
+                self.model_error = msg;
+                return;
+            }
+            Err((_, msg)) if matches!(req, Req::Diff { .. } | Req::File { .. }) => {
+                match req {
+                    Req::Diff { id, path } if self.current() == Some(&id) => self.diff = Some((path, Err(msg))),
+                    Req::File { path } => {
+                        self.reading.remove(&path);
+                        self.read.push((path, Err(msg)));
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Err((code, msg)) => {
                 self.status = format!("出错（{code}）：{msg}");
                 match req {
@@ -936,7 +1114,21 @@ impl Brain {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                 let levels = |m: &Value| m["levels"].as_array().into_iter().flatten().map(text).collect();
                 self.default_model = text(&r["default"]);
-                self.models = r["models"].as_array().into_iter().flatten().map(|m| Model { id: text(&m["id"]), title: text(&m["title"]), levels: levels(m) }).collect();
+                let all = r["models"].as_array().map(Vec::as_slice).unwrap_or_default();
+                // 老的 edith 没配模型就起不来，所以空的也是新的
+                self.modern = true;
+                self.manage = all.iter().all(|m| m["fixed"].is_boolean());
+                self.unset = all.is_empty();
+                let model = |m: &Value| Model {
+                    id: text(&m["id"]),
+                    title: text(&m["title"]),
+                    levels: levels(m),
+                    name: text(&m["model"]),
+                    url: text(&m["baseURL"]),
+                    key: m["key"] == true,
+                    fixed: m["fixed"] != false,
+                };
+                self.models = all.iter().map(model).collect();
                 if let Some(id) = self.current().map(str::to_string) {
                     self.settings(&id);
                 }
@@ -970,6 +1162,87 @@ impl Brain {
                 } else {
                     f.path = Some(r["path"].as_str().unwrap_or("").to_string());
                     f.source = None;
+                }
+            }
+            Req::SaveModel => {
+                self.waiting = false;
+                self.saved = true;
+                match r["id"].as_str() {
+                    // 头一个：就是默认的（定好了再要一遍列表）
+                    Some(id) if self.models.is_empty() => self.request("models.default", json!({ "id": id }), Req::SetModel),
+                    _ => self.look_models(),
+                }
+            }
+            Req::SetModel => {
+                self.waiting = false;
+                self.look_models();
+            }
+            Req::Offered => {
+                self.waiting = false;
+                self.offered = r["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(str::to_string).collect();
+            }
+            Req::Rename => self.list(),
+            Req::Remove { id } => {
+                self.summaries.retain(|s| s.id != id);
+                self.unseen.remove(&id);
+                self.approvals.retain(|a| a.session != id);
+                self.live.remove(&id);
+                if self.current() == Some(&id) {
+                    self.conv = None;
+                    self.agents.clear();
+                    self.changes.clear();
+                    self.hint.clear();
+                    self.timeline += 1;
+                    self.mark(Changed::Reset);
+                }
+                self.list();
+            }
+            Req::Changes { id } => {
+                if self.current() == Some(&id) {
+                    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                    let change = |f: &Value| Change {
+                        path: text(&f["path"]),
+                        status: text(&f["status"]),
+                        known: f["known"] == true,
+                        added: f["added"].as_u64().unwrap_or(0),
+                        removed: f["removed"].as_u64().unwrap_or(0),
+                    };
+                    self.changes = r["files"].as_array().into_iter().flatten().map(change).collect();
+                }
+            }
+            Req::Diff { id, path } => {
+                if self.current() == Some(&id) {
+                    self.diff = Some((path, Ok(r)));
+                }
+            }
+            Req::Revert { id } => {
+                let failed: Vec<String> = r["failed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| format!("{}：{}", f["path"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or("")))
+                    .collect();
+                if !failed.is_empty() {
+                    self.status = format!("没撤回成：{}", failed.join("；"));
+                }
+                if self.current() == Some(&id) {
+                    self.look_changes(&id);
+                }
+            }
+            Req::File { path } => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).unwrap_or_default();
+                let Some(all) = self.reading.get_mut(&path) else { return };
+                all.extend(&bytes);
+                let size = r["size"].as_u64().unwrap_or(0) as usize;
+                if size > READ_MAX {
+                    self.reading.remove(&path);
+                    self.read.push((path, Err("太大了".into())));
+                } else if !bytes.is_empty() && all.len() < size {
+                    self.read_on(&path);
+                } else {
+                    let all = self.reading.remove(&path).unwrap();
+                    self.read.push((path, Ok(all)));
                 }
             }
             Req::Sense { .. } => {
@@ -1045,10 +1318,14 @@ impl Brain {
             "done" => {
                 let live = self.live.remove(session);
                 self.list();
+                self.alert = true;
                 if !here {
+                    self.unseen.insert(session.to_string());
                     return;
                 }
                 self.hint.clear();
+                let id = session.to_string();
+                self.request("changes.list", json!({ "session": id }), Req::Changes { id });
                 let conv = self.conv.as_mut().unwrap();
                 if let Some(mut live) = live.filter(|l| l.turn == turn && conv.loaded) {
                     let end = match data["error"].as_str() {
@@ -1588,6 +1865,8 @@ mod tests {
     const EDITH: &str = "/Volumes/My Disk/edith";
 
     struct World {
+        /// 什么模型都没配
+        fresh: bool,
         root: PathBuf,
         model: Child,
         port: String,
@@ -1603,7 +1882,7 @@ mod tests {
             let mut model = Command::new("python3").args(["-u", &format!("{EDITH}/tests/fake/model.py"), "0"]).arg(root.join("requests.jsonl")).stdout(Stdio::piped()).spawn().unwrap();
             let mut port = String::new();
             std::io::BufReader::new(model.stdout.take().unwrap()).read_line(&mut port).unwrap();
-            World { root, model, port: port.trim().to_string() }
+            World { fresh: false, root, model, port: port.trim().to_string() }
         }
 
         fn envs(&self) -> Vec<(String, String)> {
@@ -1617,7 +1896,8 @@ mod tests {
                 ("EDITH_FRIDAY_HUB", "off".into()),
                 ("EDITH_FRIDAY_DIRECTORY", self.root.join("work").to_string_lossy().into_owned()),
             ];
-            envs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+            let set = ["EDITH_BASE_URL", "EDITH_MODEL", "EDITH_API_KEY"];
+            envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).map(|(k, v)| (k.to_string(), v)).collect()
         }
 
         fn conn(&self) -> std::io::Result<Conn> {
@@ -1687,6 +1967,75 @@ mod tests {
         b.open(&id);
         until(&mut [b], "重新打开", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
         assert_eq!(live, stored(b));
+    }
+
+    #[test]
+    #[ignore]
+    fn sets_up_a_model_then_renames_and_removes() {
+        let mut w = World::new("setup");
+        w.fresh = true;
+        let mut b = w.client();
+        until(&mut [&mut b], "报模型", |b| b[0].modern());
+        assert!(b.unset && b.manage && b.models.is_empty());
+        // 没配就发：话还回来，说清缺什么
+        b.send("在吗".into());
+        until(&mut [&mut b], "还回来", |b| b[0].returned.is_some());
+        assert!(b.status.contains("模型"), "{}", b.status);
+        let url = format!("http://127.0.0.1:{}/v1", w.port);
+        b.offered_models(&url, "");
+        until(&mut [&mut b], "问完", |b| !b[0].waiting);
+        assert!(b.model_error.contains("直接填模型名") && b.offered.is_empty(), "{}", b.model_error);
+        b.save_model(None, "127.0.0.1", "", "fake", "", "");
+        until(&mut [&mut b], "存完", |b| !b[0].waiting);
+        assert!(b.model_error.contains("http"), "{}", b.model_error);
+        b.save_model(None, &url, "k", "fake", "假的", "");
+        until(&mut [&mut b], "存好", |b| b[0].saved && b[0].models.len() == 1 && b[0].pending.is_empty());
+        let m = b.models[0].clone();
+        assert_eq!((m.title.as_str(), m.name.as_str(), m.key, m.fixed, b.default_model.as_str()), ("假的", "fake", true, false, m.id.as_str()));
+        say(&mut b, "只聊天");
+        let id = b.current().unwrap().to_string();
+        b.rename(&id, "新名字");
+        until(&mut [&mut b], "改名", |b| b[0].title() == "新名字");
+        b.remove(&id);
+        until(&mut [&mut b], "删掉", |b| idle(b[0]) && b[0].conv.is_none() && b[0].summaries.is_empty());
+        b.remove_model(&m.id);
+        until(&mut [&mut b], "删模型", |b| b[0].models.is_empty() && b[0].unset);
+    }
+
+    #[test]
+    #[ignore]
+    fn shows_changes_takes_them_back_and_reads_pictures() {
+        let w = World::new("changes");
+        let path = w.root.join("work/a.txt");
+        std::fs::write(&path, "一\n二\n").unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "报模型", |b| b[0].modern());
+        b.choose(Pref::Mode, "full");
+        say(&mut b, r#"调用工具 read_file 参数 {"path":"a.txt"}"#);
+        b.alert = false;
+        say(&mut b, &format!("调用工具 write_file 参数 {}", json!({ "path": "a.txt", "content": "一\n三\n四\n" })));
+        until(&mut [&mut b], "看到改动", |b| !b[0].changes.is_empty());
+        assert!(b.alert);
+        let c = b.changes[0].clone();
+        assert!(c.path.ends_with("a.txt") && c.known, "{c:?}");
+        assert_eq!((c.status.as_str(), c.added, c.removed), ("M", 2, 1));
+        b.look_diff(&c.path);
+        until(&mut [&mut b], "差异", |b| b[0].diff.is_some());
+        let d = b.diff.take().unwrap().1.unwrap();
+        assert_eq!((d["old"].as_str(), d["new"].as_str()), (Some("一\n二\n"), Some("一\n三\n四\n")));
+        b.revert(None);
+        until(&mut [&mut b], "撤回", |b| idle(b[0]) && b[0].changes.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "一\n二\n");
+        // 比一块大的文件接着读；没有的说原因
+        let big: Vec<u8> = (0..(1usize << 20) + 77).map(|i| i as u8).collect();
+        std::fs::write(w.root.join("work/big.png"), &big).unwrap();
+        let at = w.root.join("work/big.png").to_string_lossy().into_owned();
+        b.read_file(&at);
+        b.read_file("/没有的.png");
+        until(&mut [&mut b], "读完", |b| b[0].read.len() == 2);
+        for (path, got) in std::mem::take(&mut b.read) {
+            assert_eq!(got.ok(), (path == at).then(|| big.clone()), "{path}");
+        }
     }
 
     #[test]
