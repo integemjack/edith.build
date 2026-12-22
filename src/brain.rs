@@ -350,6 +350,39 @@ struct Live {
     msgs: Vec<Msg>,
     /// 这一轮到现在的每一步（时间线用）
     track: Track,
+    /// 从头看到的，或者前面的补上了
+    whole: bool,
+    /// 到第几件为止是补上的：那之后才来的事件接着画，不然已经在里面了
+    seen: u64,
+    /// 前面的还没补上时来的事件：补的时候接在后面
+    tail: Vec<Value>,
+}
+
+impl Live {
+    fn new(turn: &str) -> Live {
+        Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new() }
+    }
+
+    /// 这一轮里的一件事
+    fn step(&mut self, kind: &str, data: &Value, at: i64) {
+        let text = data["text"].as_str().unwrap_or("");
+        match kind {
+            "turn.started" => {
+                let said = first(&self.turn, text, at);
+                if said.user {
+                    self.track.turn(at, text);
+                }
+                self.msgs.push(said);
+                return;
+            }
+            "input" => {
+                let id = format!("{}-{}", self.turn, self.msgs.len() + 1);
+                self.msgs.push(Msg::said(id, text));
+            }
+            _ => apply(reply_of(self), kind, data),
+        }
+        self.track.event(kind, data, at);
+    }
 }
 
 /// 打开时先取最近的几条存档，往上翻再取这么多（凑到一轮的开头）
@@ -826,7 +859,7 @@ impl Brain {
     /// 取存档：没取过的只要最近的，取过的从手里最前面那条要起（老的 edith 不认，回的是全文）
     fn fetch(&mut self, id: &str) {
         let from = self.conv.as_ref().filter(|c| c.id == id && c.loaded).map_or(0, |c| c.from);
-        let params = if from > 0 { json!({ "id": id, "from": from }) } else { json!({ "id": id, "limit": self.page }) };
+        let params = if from > 0 { json!({ "id": id, "from": from, "live": true }) } else { json!({ "id": id, "limit": self.page, "live": true }) };
         self.request("sessions.get", params, Req::Get { id: id.to_string(), t: Instant::now() });
     }
 
@@ -1619,10 +1652,13 @@ impl Brain {
                 conv.loaded = true;
                 conv.refetch = false;
                 if let Some(turn) = r["working"].as_str() {
-                    conv.refetch = true;
-                    if self.join(&id, turn) {
+                    if self.catch_up(&id, &r["live"]) {
+                        self.list();
+                    } else if self.join(&id, turn) {
                         self.list(); // 交来的那句要从列表里拿
                     }
+                    let whole = self.live.get(&id).is_some_and(|l| l.whole);
+                    self.conv.as_mut().unwrap().refetch = !whole;
                 }
                 self.timeline += 1;
                 self.mark(Changed::All);
@@ -1954,14 +1990,37 @@ impl Brain {
             return false;
         }
         let note = Block::Note("这一轮前面的部分，做完后补上".into());
-        self.live.insert(session.to_string(), Live { turn: turn.to_string(), msgs: vec![Msg::new(format!("{turn}-1"), false, vec![note])], track: Track::default() });
+        self.live.insert(session.to_string(), Live { msgs: vec![Msg::new(format!("{turn}-1"), false, vec![note])], whole: false, ..Live::new(turn) });
+        true
+    }
+
+    /// 半路看到的一轮：大脑记着前面的，照着过一遍，再接上等的时候来的。补上了回 true
+    fn catch_up(&mut self, session: &str, r: &Value) -> bool {
+        let (Some(turn), Some(events)) = (r["turn"].as_str(), r["events"].as_array()) else { return false };
+        let tail = match self.live.get_mut(session) {
+            Some(l) if l.whole || l.turn != turn => return false,
+            Some(l) => std::mem::take(&mut l.tail),
+            None => Vec::new(),
+        };
+        let mut live = Live { seen: r["n"].as_u64().unwrap_or(0), ..Live::new(turn) };
+        for e in events {
+            let (kind, at) = (e["type"].as_str().unwrap_or(""), e["at"].as_i64().unwrap_or(0));
+            live.step(kind, &e["data"], at);
+            if let Some(until) = e["until"].as_i64() {
+                live.track.event(kind, &Value::Null, until); // 一段字写到什么时候
+            }
+        }
+        let seen = live.seen;
+        for p in tail.iter().filter(|p| p["n"].as_u64().is_some_and(|n| n > seen)) {
+            live.step(p["type"].as_str().unwrap_or(""), &p["data"], p["at"].as_i64().unwrap_or(0));
+        }
+        self.live.insert(session.to_string(), live);
         true
     }
 
     fn on_event(&mut self, p: &Value) {
         let (session, turn, kind, data) = (p["session"].as_str().unwrap_or(""), p["turn"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or(""), &p["data"]);
         let here = self.current() == Some(session);
-        let text = || data["text"].as_str().unwrap_or("");
         // 老的大脑事件里没有时间：按收到的时候算
         let at = p["at"].as_i64().unwrap_or_else(|| self.now());
         self.clock = Some((at, Instant::now()));
@@ -1977,12 +2036,9 @@ impl Brain {
         }
         match kind {
             "turn.started" => {
-                let mut track = Track::default();
-                let said = first(turn, text(), at);
-                if said.user {
-                    track.turn(at, text());
-                }
-                self.live.insert(session.to_string(), Live { turn: turn.to_string(), msgs: vec![said], track });
+                let mut live = Live::new(turn);
+                live.step(kind, data, at);
+                self.live.insert(session.to_string(), live);
                 self.list();
             }
             "done" => {
@@ -2049,15 +2105,16 @@ impl Brain {
                     }
                 }
                 let live = self.live.get_mut(session).unwrap();
-                live.track.event(kind, data, at);
-                if kind == "input" {
-                    let id = format!("{turn}-{}", live.msgs.len() + 1);
-                    live.msgs.push(Msg::said(id, text()));
-                    if here {
-                        self.hint.clear();
-                    }
-                } else {
-                    apply(reply_of(live), kind, data);
+                let n = p["n"].as_u64().unwrap_or(0);
+                if n > 0 && n <= live.seen {
+                    return;
+                }
+                live.step(kind, data, at);
+                if !live.whole {
+                    live.tail.push(p.clone());
+                }
+                if kind == "input" && here {
+                    self.hint.clear();
                 }
                 if here {
                     self.mark(Changed::Live);
@@ -2977,6 +3034,33 @@ mod tests {
     }
 
     #[test]
+    fn catches_up_in_order() {
+        let mut b = Brain::new();
+        let event = |n: u64, kind: &str, data: Value| json!({ "session": "s", "turn": "t", "type": kind, "at": 1000 + n, "n": n, "data": data });
+        // 半路来的：先立起来，等前面的
+        b.on_event(&event(5, "text", json!({ "text": "三" })));
+        b.on_event(&event(6, "text", json!({ "text": "四" })));
+        assert!(!b.live["s"].whole);
+        let live = json!({ "turn": "t", "n": 5, "events": [
+            { "type": "turn.started", "at": 1001, "data": { "text": "数数" } },
+            { "type": "thinking", "at": 1002, "data": { "text": "想" } },
+            { "type": "text", "at": 1003, "until": 1005, "data": { "text": "一二三" } },
+        ] });
+        // 别的轮的不算
+        assert!(!b.catch_up("s", &json!({ "turn": "u", "n": 1, "events": [] })));
+        assert!(b.catch_up("s", &live));
+        // 编号小的已经在里面；补上以后不再补第二遍
+        b.on_event(&event(4, "text", json!({ "text": "重" })));
+        b.on_event(&event(7, "text", json!({ "text": "五" })));
+        assert!(!b.catch_up("s", &live));
+        let l = &b.live["s"];
+        assert!(l.whole && l.msgs[0].user && l.msgs[0].id == "t-0" && l.msgs[1].id == "t-2", "{:?}", l.msgs.iter().map(|m| &m.id).collect::<Vec<_>>());
+        assert!(matches!(&l.msgs[1].blocks[..], [Block::Think(a), Block::Text(b)] if a == "想" && b == "一二三四五"));
+        let ms: Vec<_> = l.track.stored().iter().map(|s| (s["type"].as_str().unwrap().to_string(), s["at"].as_i64(), s["ms"].as_i64())).collect();
+        assert_eq!(ms[1], ("text".into(), Some(1003), Some(4)), "{ms:?}");
+    }
+
+    #[test]
     #[ignore]
     fn joins_a_turn_already_running() {
         let w = World::new("join");
@@ -2984,16 +3068,68 @@ mod tests {
         a.choose(Pref::Mode, "plan");
         a.send(r#"调用工具 write_file 参数 {"path":"j.txt","content":"x"}"#.into(), false);
         until(&mut [&mut a], "问", |c| c[0].asking().is_some());
-        // 中途连上来：看得到在干的那句，做完后补全，和一直看着的一样
+        // 中途连上来：前面做了的都看得到，和一直看着的一样；做完了也一样
         let mut b = w.client();
         assert!(b.summaries[0].working);
         let id = b.summaries[0].id.clone();
         b.open(&id);
         until(&mut [&mut b], "在干的那句", |c| c[0].pending.is_empty() && shows(c[0]).len() == 2);
-        assert!(shows(&b)[0].contains("j.txt") && shows(&b)[1].contains("做完后补上"), "{:?}", shows(&b));
+        assert!(shows(&b)[0].contains("j.txt") && !shows(&b)[1].contains("做完后补上"), "{:?}", shows(&b));
+        assert_eq!(shows(&a), shows(&b));
+        let ids = |c: &Brain| c.messages().0.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&a), ids(&b));
+        assert_eq!(a.session().agents[0].steps.len(), b.session().agents[0].steps.len());
         a.answer("allow");
         until(&mut [&mut a, &mut b], "做完", |c| idle(c[0]) && idle(c[1]));
         assert_eq!(stored(&a), stored(&b));
+    }
+
+    /// 字正一块块来的时候反复半路打开：不重不漏
+    #[test]
+    #[ignore]
+    fn joins_while_words_are_coming() {
+        let mut w = World::new("words");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        w.port = listener.local_addr().unwrap().port().to_string();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for mut to in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = to.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                    for i in 0..600 {
+                        let piece = json!({ "choices": [{ "index": 0, "delta": { "content": format!("{i} ") } }] });
+                        if write!(to, "data: {piece}\n\n").is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                    let _ = to.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+                });
+            }
+        });
+        let mut a = w.client();
+        a.send("数数".into(), false);
+        until(&mut [&mut a], "开始数", |c| shows(c[0]).last().is_some_and(|m| m.contains("5 ")));
+        let id = a.current().unwrap().to_string();
+        let mut opened = 0;
+        while !idle(&a) {
+            let mut b = w.client();
+            b.open(&id);
+            for _ in 0..20 {
+                a.poll();
+                b.poll();
+                let Some(live) = b.live.get(&id).filter(|l| l.whole && l.msgs.len() > 1) else {
+                    std::thread::sleep(Duration::from_millis(3));
+                    continue;
+                };
+                let Some(Block::Text(text)) = live.msgs[1].blocks.last() else { panic!("没有字") };
+                let read: Vec<usize> = text.split_whitespace().map(|n| n.parse().unwrap()).collect();
+                assert!(read.iter().enumerate().all(|(i, n)| i == *n), "{text}");
+                opened += 1;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        assert!(opened > 20, "只看了 {opened} 次");
     }
 
     #[test]
