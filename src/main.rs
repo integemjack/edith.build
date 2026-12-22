@@ -1179,29 +1179,52 @@ impl State {
     fn draw_attached(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let mut y = cr[1];
         if !self.brain.files.is_empty() {
-            let files: Vec<(String, f32)> = self.brain.files.iter().map(|f| (f.name.clone(), f.progress())).collect();
+            struct Chip {
+                name: String,
+                done: f32,
+                /// 图：路径、画多大
+                pic: Option<(String, f32, f32)>,
+            }
+            // 传完了的图带一张小的
+            let mut files = Vec::new();
+            for f in &self.brain.files {
+                let pic = f.path.as_ref().filter(|p| brain::is_image(p)).and_then(|path| match self.pictures.look(path, false) {
+                    pictures::Look::Ready(w, h) => {
+                        let s = (56.0 / w).min(44.0 / h);
+                        Some((path.clone(), w * s, h * s))
+                    }
+                    _ => None,
+                });
+                files.push(Chip { name: f.name.clone(), done: f.progress(), pic });
+            }
+            let high = if files.iter().any(|f| f.pic.is_some()) { 52.0 } else { 28.0 };
             // 从下往上排，放不下的换行
             let (mut x, mut rows, mut at) = (cr[0], 0.0, Vec::new());
-            for (name, _) in &files {
-                let w = self.text.label(name, 12.5, false, Some(200.0)).1 + 44.0;
+            for f in &files {
+                let w = self.text.label(&f.name, 12.5, false, Some(200.0)).1 + 44.0 + f.pic.as_ref().map_or(0.0, |p| p.1 + 2.0);
                 if x + w > cr[0] + cr[2] && x > cr[0] {
                     (x, rows) = (cr[0], rows + 1.0);
                 }
                 at.push((x, rows, w));
                 x += w + 6.0;
             }
-            y -= (rows + 1.0) * 34.0;
-            for (i, ((name, done), (x, row, w))) in files.into_iter().zip(at).enumerate() {
-                let r = [x, y + row * 34.0, w, 28.0];
+            y -= (rows + 1.0) * (high + 6.0);
+            for (i, (f, (x, row, w))) in files.into_iter().zip(at).enumerate() {
+                let r = [x, y + row * (high + 6.0), w, high];
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 10.0, NO_CLIP));
-                if done < 1.0 {
-                    quads.push(Quad::new(r[0] + 10.0, r[1] + 24.0, (w - 20.0) * done, 2.0, rgba(look::ACCENT, 1.0), 1.0, NO_CLIP));
+                if f.done < 1.0 {
+                    quads.push(Quad::new(r[0] + 10.0, r[1] + high - 4.0, (w - 20.0) * f.done, 2.0, rgba(look::ACCENT, 1.0), 1.0, NO_CLIP));
                 }
-                let (k, _, lh) = self.text.label(&name, 12.5, false, Some(200.0));
-                self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, if done < 1.0 { look::DIM } else { look::SOFT });
+                let mut left = r[0] + 12.0;
+                if let Some((path, pw, ph)) = f.pic {
+                    self.pictures.push(&path, false, [r[0] + 4.0, r[1] + (high - ph) / 2.0, pw, ph], NO_CLIP, 6.0);
+                    left += pw + 2.0;
+                }
+                let (k, _, lh) = self.text.label(&f.name, 12.5, false, Some(200.0));
+                self.text.push(Src::Label(k), left, r[1] + (high - lh) / 2.0, NO_CLIP, if f.done < 1.0 { look::DIM } else { look::SOFT });
                 let (k, lw, lh) = self.text.label("×", 15.0, false, None);
-                self.text.push(Src::Label(k), r[0] + w - 11.0 - lw, r[1] + (28.0 - lh) / 2.0, NO_CLIP, look::DIM);
-                self.hits.push(([r[0] + w - 28.0, r[1], 28.0, 28.0], Hit::DropFile(i)));
+                self.text.push(Src::Label(k), r[0] + w - 11.0 - lw, r[1] + (high - lh) / 2.0, NO_CLIP, look::DIM);
+                self.hits.push(([r[0] + w - 28.0, r[1], 28.0, high], Hit::DropFile(i)));
             }
         }
         let bar = if self.editing.is_some() {
