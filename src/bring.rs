@@ -51,6 +51,7 @@ fn groups(found: &Value) -> Vec<Group> {
                 "memory" => "记忆",
                 "mcp" => " MCP 服务",
                 "model" => "模型（带密钥）",
+                "key" => "密钥和那台不一样的模型 · 勾上就换成这台的",
                 "command" => "命令",
                 "agent" => "子智能体",
                 _ => "技能",
@@ -65,10 +66,16 @@ fn groups(found: &Value) -> Vec<Group> {
     all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), if kind == "memory" { "条" } else { "个" }), ..g }).collect()
 }
 
+/// 会盖掉那台的（换密钥）：先不勾
+fn changed(found: &Value) -> HashSet<String> {
+    let all = found["items"].as_array().into_iter().flatten().filter(|v| v["kind"] == "key");
+    all.filter_map(|v| v["id"].as_str()).map(str::to_string).collect()
+}
+
 /// 拷完说一句；没成的另外写
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
-    let all = [("model", "个模型"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
+    let all = [("model", "个模型"), ("key", "个模型的新密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
     let did = if carry { "带过去了" } else { "导入了" };
     let all: Vec<String> = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key))).collect();
     let failed = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；");
@@ -171,7 +178,7 @@ impl State {
         let news = (self.brain.bring.take(), self.brain.brought.take());
         let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { .. }));
         if let (Some(v), true) = (news.0, looking) {
-            self.page.as_mut().unwrap().kind = Kind::Bring { carry, found: Some(Bring { groups: groups(&v), carry, ..Bring::default() }) };
+            self.page.as_mut().unwrap().kind = Kind::Bring { carry, found: Some(Bring { groups: groups(&v), off: changed(&v), carry, ..Bring::default() }) };
         }
         if let Some(v) = news.1 {
             let (said, failed) = done(&v, carry);
@@ -246,7 +253,7 @@ impl State {
         let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
         let host = self.place.as_ref().and_then(|p| p.host.clone()).unwrap_or_default();
         let (title, note) = if carry {
-            (format!("从这台电脑带到 {host}"), "拷一份过去，那台已经有的不列、不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务要的程序那台也得有")
+            (format!("从这台电脑带到 {host}"), "拷一份过去，那台已经有的不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务要的程序那台也得有")
         } else {
             ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Claude Code 的技能和命令本来就能用，不用导入")
         };
@@ -263,7 +270,7 @@ impl State {
             return;
         };
         if b.groups.is_empty() {
-            self.words(if carry { "没有要带的：这台有的那台都有了" } else { "没有新的：Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
+            self.words(if carry { "没有要带的：这台有的那台都有了，密钥也一样" } else { "没有新的：Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
         let clip = [area[0], y, area[0] + area[2], bottom];
         let total: f32 = b.groups.iter().enumerate().map(|(i, g)| GROUP + 6.0 + if b.open.contains(&i) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
@@ -339,6 +346,9 @@ mod tests {
         assert_eq!(b.ids().len(), 3);
         assert_eq!(done(&json!({ "memory": 12, "mcp": 0, "skill": 1, "failed": ["x：太大"] }), false), ("导入了 12 条记忆、1 个技能".into(), "x：太大".into()));
         assert_eq!(done(&json!({ "model": 1, "command": 2 }), true).0, "带过去了 1 个模型、2 个命令");
+        assert_eq!(done(&json!({ "key": 1 }), true).0, "带过去了 1 个模型的新密钥");
+        let keys = json!({ "items": [{ "id": "1", "kind": "model" }, { "id": "2", "kind": "key", "name": "深" }] });
+        assert_eq!((changed(&keys), groups(&keys).len()), (HashSet::from(["2".to_string()]), 2));
         assert_eq!(done(&json!({}), true).0, "没有带过去新的");
         let carried = groups(&json!({ "items": [{ "id": "1", "kind": "model", "name": "深", "text": "m · a.com" }, { "id": "2", "kind": "memory", "name": "", "text": "用中文" }] }));
         assert_eq!(carried.iter().map(|g| (g.title.as_str(), g.items[0].1.as_str(), g.items[0].2.as_str())).collect::<Vec<_>>(), [("模型（带密钥）", "深", "m · a.com"), ("记忆", "用中文", "")]);

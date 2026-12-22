@@ -434,7 +434,7 @@ impl State {
         if let Some(host) = host {
             let left = self.buttons(x + w - 14.0, y + 12.0, &[("看看缺什么", look::FILL3, Hit::Carry)], clip, quads);
             self.words(&format!("把这台电脑的带到 {host}"), 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
-            self.words("模型和密钥、记忆、MCP 服务、技能、命令、子智能体；那台已经有的不动", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
+            self.words("模型和密钥（换过的能更新）、记忆、MCP 服务、技能、命令、子智能体；别的已经有的不动", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
             y += row;
         }
         let left = match self.brain.connected() {
