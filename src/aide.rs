@@ -639,37 +639,40 @@ impl State {
         [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
     }
 
+    /// 输入框上面那张卡片：在说话的样子、要你点头的（说着话也看得见）。几行字、几个按钮
     #[allow(clippy::type_complexity)]
     fn aide_card(&self, w: f32) -> Option<(Vec<String>, Vec<(String, u32, Hit)>)> {
         let a = &self.aide;
+        let (mut text, mut all) = (Vec::new(), Vec::new());
         if a.talk.is_some() {
             let (state, heard) = (a.voice["state"].as_str().unwrap_or(""), a.voice["caption"].as_str().unwrap_or(""));
             let heard = format!("{}{heard}", a.voice["pending"].as_str().unwrap_or(""));
-            let line = match state {
+            text.push(match state {
                 _ if !a.talking() => "正在接通…".into(),
                 _ if !heard.is_empty() => format!("在听：{heard}"),
                 "thinking" => "在想…".into(),
                 "speaking" => "在说…（它说的时候听不到你，要打断点「停」）".into(),
                 _ => "在听，直接说就行".into(),
-            };
-            let mut all = vec![("挂断".to_string(), look::RED_BG, Hit::AideTalk)];
+            });
             if matches!(state, "thinking" | "speaking") {
-                all.insert(0, ("停".into(), look::FILL3, Hit::AideStop));
+                all.push(("停".to_string(), look::FILL3, Hit::AideStop));
             }
-            return Some((wrap(&line, 13.5, w - 36.0), all));
+            all.push(("挂断".into(), look::RED_BG, Hit::AideTalk));
         }
-        let e = a.waiting()?;
-        if e.data["approvalEventID"].is_string() {
+        if let Some(e) = a.waiting() {
+            let q = &e.data["question"]["questions"][0];
             if e.data["approval"]["state"] == "resolving" {
-                return Some((vec!["正在转达…".into()], Vec::new()));
+                text.push("正在转达…".into());
+            } else if e.data["approvalEventID"].is_string() {
+                text.push(e.text.clone());
+                all.splice(0..0, [("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))]);
+            } else if q.is_object() {
+                text.push(format!("{}\n{}", e.data["question"]["session"].as_str().unwrap_or(""), q["question"].as_str().unwrap_or("")).trim().to_string());
+                let options = q["options"].as_array().into_iter().flatten().enumerate();
+                all.splice(0..0, options.map(|(i, o)| (o["label"].as_str().unwrap_or("").to_string(), if i == 0 { look::TINT } else { look::FILL3 }, Hit::AideChoose(i))));
             }
-            return Some((wrap(&e.text, 13.5, w - 36.0), vec![("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))]));
         }
-        let q = &e.data["question"]["questions"][0];
-        let options = q["options"].as_array().into_iter().flatten().enumerate();
-        let all = options.map(|(i, o)| (o["label"].as_str().unwrap_or("").to_string(), if i == 0 { look::TINT } else { look::FILL3 }, Hit::AideChoose(i))).collect();
-        let text = format!("{}\n{}", e.data["question"]["session"].as_str().unwrap_or(""), q["question"].as_str().unwrap_or(""));
-        Some((wrap(text.trim(), 13.5, w - 36.0), all))
+        (!text.is_empty()).then(|| (text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0)).collect(), all))
     }
 
     fn aide_card_h(&self, w: f32) -> f32 {
