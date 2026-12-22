@@ -21,6 +21,8 @@ pub enum Changed {
     No,
     /// 只有正在干的这一轮变了
     Live,
+    /// 前面补上了一批
+    Older,
     /// 换了内容：全部对一遍
     All,
     /// 换了会话：清掉重来
@@ -203,9 +205,15 @@ struct Live {
     track: Track,
 }
 
+/// 打开时先取最近的几条存档，往上翻再取这么多（凑到一轮的开头）
+const PAGE: usize = 24;
+
 pub struct Conv {
     pub id: String,
     history: Vec<Msg>,
+    /// 手里的从存档第几条开始；前面的还没取。正在取吗
+    from: usize,
+    fetching: bool,
     /// 打开时那一轮已经在干了：前面的部分没看到，做完重新取一次
     refetch: bool,
     /// 还没在大脑里建（发第一句时才建）
@@ -219,7 +227,7 @@ pub struct Conv {
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), forks: Vec::new() }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), forks: Vec::new() }
     }
 }
 
@@ -241,6 +249,8 @@ pub struct Approval {
 enum Req {
     List,
     Get { id: String, t: Instant },
+    /// 存档里更前面的：第 before 条之前
+    Older { id: String, before: usize },
     Agents { id: String },
     Create { id: String, say: Say },
     Sense { say: Say },
@@ -264,6 +274,8 @@ pub struct Brain {
     /// 握手走完了（之前发的会被拒）
     ready: bool,
     workspace: String,
+    /// 连不上是因为那头没有 edith、跑不起来、太旧：装一个就好
+    pub missing: bool,
     /// 连接的状况、出的错（空的 = 没事）
     pub status: String,
     pub summaries: Vec<Summary>,
@@ -289,6 +301,8 @@ pub struct Brain {
     /// 随下一句发的
     pub files: Vec<Attachment>,
     pub changed: Changed,
+    /// 一次取存档的几条（压测时一次取完）
+    pub page: usize,
     pub reply_ms: f64,
     pub events: usize,
 }
@@ -301,6 +315,7 @@ impl Brain {
             server: String::new(),
             ready: false,
             workspace: String::new(),
+            missing: false,
             status: String::new(),
             summaries: Vec::new(),
             listed: false,
@@ -318,6 +333,7 @@ impl Brain {
             default_model: String::new(),
             files: Vec::new(),
             changed: Changed::No,
+            page: PAGE,
             reply_ms: 0.0,
             events: 0,
         }
@@ -329,12 +345,16 @@ impl Brain {
         self.relist = false;
         self.approvals.clear();
         self.live.clear();
+        self.missing = false;
         match conn {
             Ok(c) => {
                 self.status = format!("正在连 {}…", c.label);
                 self.conn = Some(c);
             }
-            Err(e) => self.status = format!("连不上：{e}"),
+            Err(e) => {
+                self.missing = e.kind() == std::io::ErrorKind::NotFound;
+                self.status = format!("连不上：{e}");
+            }
         }
     }
 
@@ -465,9 +485,31 @@ impl Brain {
         self.agents.clear();
         self.timeline += 1;
         self.mark(Changed::Reset);
-        self.request("sessions.get", json!({ "id": id }), Req::Get { id: id.to_string(), t: Instant::now() });
+        self.fetch(id);
         self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.to_string() });
         self.settings(id);
+    }
+
+    /// 取存档：没取过的只要最近的，取过的从手里最前面那条要起（老的 edith 不认，回的是全文）
+    fn fetch(&mut self, id: &str) {
+        let from = self.conv.as_ref().filter(|c| c.id == id && c.loaded).map_or(0, |c| c.from);
+        let params = if from > 0 { json!({ "id": id, "from": from }) } else { json!({ "id": id, "limit": self.page }) };
+        self.request("sessions.get", params, Req::Get { id: id.to_string(), t: Instant::now() });
+    }
+
+    /// 前面还有没取的
+    pub fn has_older(&self) -> bool {
+        self.conv.as_ref().is_some_and(|c| c.loaded && c.from > 0)
+    }
+
+    /// 往前再取一批；all：全取来（Agent 树要从头画）
+    pub fn load_older(&mut self, all: bool) {
+        let (page, ready) = (self.page, self.connected());
+        let Some(c) = self.conv.as_mut().filter(|c| ready && c.loaded && c.from > 0 && !c.fetching) else { return };
+        c.fetching = true;
+        let (id, before) = (c.id.clone(), c.from);
+        let params = if all { json!({ "id": id, "before": before }) } else { json!({ "id": id, "before": before, "limit": page }) };
+        self.request("sessions.get", params, Req::Older { id, before });
     }
 
     /// 这段会话上选的、分出去的几支
@@ -615,7 +657,7 @@ impl Brain {
     }
 
     fn reload(&mut self, id: &str) {
-        self.request("sessions.get", json!({ "id": id }), Req::Get { id: id.to_string(), t: Instant::now() });
+        self.fetch(id);
         self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.to_string() });
     }
 
@@ -728,7 +770,7 @@ impl Brain {
                         // 断了重连的：打开着的那段重新取
                         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
                             self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
-                            self.request("sessions.get", json!({ "id": id }), Req::Get { id, t: Instant::now() });
+                            self.fetch(&id);
                         }
                     }
                     "event" => {
@@ -754,7 +796,8 @@ impl Brain {
                     }
                     self.files.retain(|f| f.path.is_some());
                     let was = std::mem::take(&mut self.ready);
-                    self.conn = None;
+                    let code = self.conn.take().and_then(|mut c| c.exit_code());
+                    self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
                     self.server.clear();
                     self.approvals.clear();
                     let why = why.trim_start_matches("edith：");
@@ -810,6 +853,8 @@ impl Brain {
                     Req::List => self.listing = false,
                     Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
                     Req::Put { file, .. } => self.files.retain(|f| f.id != file),
+                    // 取不来的不再自己一直取；重新打开、重连时再说
+                    Req::Older { .. } => {}
                     _ => {}
                 }
                 return;
@@ -840,7 +885,15 @@ impl Brain {
             Req::Get { id, t } => {
                 let Some(conv) = self.conv.as_mut().filter(|c| c.id == id) else { return };
                 self.reply_ms = t.elapsed().as_secs_f64() * 1000.0;
-                conv.history = history(r["history"].as_array().map(Vec::as_slice).unwrap_or_default());
+                let items = r["history"].as_array().map(Vec::as_slice).unwrap_or_default();
+                conv.from = r["from"].as_u64().unwrap_or(0) as usize;
+                conv.fetching = false;
+                if items.is_empty() && conv.from > 0 {
+                    // 存档比手里的短了（别处截过、换过）：从最近的重新取
+                    conv.from = 0;
+                    return self.fetch(&id);
+                }
+                conv.history = history(items, conv.from);
                 conv.loaded = true;
                 conv.refetch = false;
                 if let Some(turn) = r["working"].as_str() {
@@ -851,6 +904,17 @@ impl Brain {
                 }
                 self.timeline += 1;
                 self.mark(Changed::All);
+            }
+            Req::Older { id, before } => {
+                // 等的时候整个重新取过的：这份对不上了
+                let Some(conv) = self.conv.as_mut().filter(|c| c.id == id && c.from == before && c.fetching) else { return };
+                conv.fetching = false;
+                conv.from = r["from"].as_u64().unwrap_or(0) as usize;
+                let mut older = history(r["history"].as_array().map(Vec::as_slice).unwrap_or_default(), conv.from);
+                older.append(&mut conv.history);
+                conv.history = older;
+                self.timeline += 1;
+                self.mark(Changed::Older);
             }
             Req::Agents { id } => {
                 if self.current() == Some(id.as_str()) {
@@ -1006,7 +1070,7 @@ impl Brain {
                 }
                 // 前面没看全的、历史还没到手的：这会儿存好了，取一次
                 if conv.refetch || !conv.loaded {
-                    self.request("sessions.get", json!({ "id": session }), Req::Get { id: session.to_string(), t: Instant::now() });
+                    self.fetch(session);
                 }
                 self.mark(Changed::All);
             }
@@ -1174,12 +1238,12 @@ pub fn brief(a: &Value) -> String {
     if short.len() < v.len() { format!("{short}…") } else { short }
 }
 
-/// 存档的历史（发给模型的格式）→ 消息：一轮里的回答和工具合成一条
-pub fn history(items: &[Value]) -> Vec<Msg> {
+/// 存档的历史（发给模型的格式）→ 消息：一轮里的回答和工具合成一条。base：items 是从存档第几条开始的
+pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::new();
-    fn reply(out: &mut Vec<Msg>, i: usize) -> &mut Msg {
+    fn reply(out: &mut Vec<Msg>, at: usize) -> &mut Msg {
         if out.last().is_none_or(|m| m.user) {
-            out.push(Msg::new(format!("h{i}"), false, Vec::new()));
+            out.push(Msg::new(format!("h{at}"), false, Vec::new()));
         }
         out.last_mut().unwrap()
     }
@@ -1188,14 +1252,14 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
             "user" => {
                 let text = content(item);
                 if let Some(note) = aside(&text) {
-                    reply(&mut out, i).blocks.push(Block::Note(note));
+                    reply(&mut out, base + i).blocks.push(Block::Note(note));
                 } else {
                     let at = item["x_edith_at"].as_i64().unwrap_or(0);
-                    out.push(Msg { at, index: Some(i), ..Msg::said(format!("h{i}"), &shown(&text)) });
+                    out.push(Msg { at, index: Some(base + i), ..Msg::said(format!("h{}", base + i), &shown(&text)) });
                 }
             }
             "assistant" => {
-                let m = reply(&mut out, i);
+                let m = reply(&mut out, base + i);
                 let thought = item["reasoning_content"].as_str().unwrap_or("").trim();
                 if !thought.is_empty() {
                     m.blocks.push(Block::Think(thought.to_string()));
@@ -1243,7 +1307,7 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
                         }
                     }
                 }
-                Some("end") => reply(&mut out, i).blocks.push(Block::Note(match step["error"].as_str() {
+                Some("end") => reply(&mut out, base + i).blocks.push(Block::Note(match step["error"].as_str() {
                     Some(error) => format!("出错：{error}"),
                     None => "已停下".into(),
                 })),
@@ -1253,7 +1317,7 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
             if step["type"] != "tool" {
                 step["label"] = json!(words.find(|w| step["type"] == w.0).map(|w| w.1).unwrap_or_default());
             }
-            reply(&mut out, i).steps.push(step);
+            reply(&mut out, base + i).steps.push(step);
         }
     }
     out
@@ -1514,7 +1578,7 @@ mod tests {
             json!({ "role": "user", "content": "（Friday 交付检查：……）" }),
             json!({ "role": "assistant", "content": "好了\n" }),
         ];
-        let got: Vec<_> = history(&items).iter().map(|m| (m.user, lines(m, &[]))).collect();
+        let got: Vec<_> = history(&items, 0).iter().map(|m| (m.user, lines(m, &[]))).collect();
         let want = vec!["思考 · 2 字", "read_file a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
         assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect())]);
     }
@@ -1636,6 +1700,50 @@ mod tests {
         say(&mut b, r#"调用工具 list_directory 参数 {"path":"."}"#);
         same_after_reopen(&mut b);
         assert!(b.status.is_empty(), "{}", b.status);
+    }
+
+    /// 一批一批往前取，取完和一次取全的一样；切分支、断了重连都还接得上
+    #[test]
+    #[ignore]
+    fn pages_a_long_conversation() {
+        let w = World::new("page");
+        let mut b = w.client();
+        for i in 0..5 {
+            say(&mut b, &if i == 2 { r#"调用工具 list_directory 参数 {"path":"."}"#.to_string() } else { format!("只聊天 {i}") });
+        }
+        let ids = |b: &Brain| b.messages().0.iter().map(|m| (m.id.clone(), m.index)).collect::<Vec<_>>();
+        let id = b.current().unwrap().to_string();
+        b.open(&id);
+        until(&mut [&mut b], "全取来", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
+        let (all, all_ids) = (stored(&b), ids(&b));
+        assert!(!b.has_older() && all.len() == 10, "{all:?}");
+
+        b.page = 1;
+        b.open(&id);
+        until(&mut [&mut b], "最近的", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
+        assert_eq!(stored(&b), all[8..]);
+        assert!(b.has_older());
+        b.load_older(false);
+        b.load_older(false); // 正在取：不重复要
+        until(&mut [&mut b], "再往前", |b| idle(b[0]));
+        assert_eq!(stored(&b), all[6..]);
+
+        // 新的一轮、在取来的那句上改了重发：前面没取的不受影响
+        say(&mut b, "只聊天 5");
+        assert_eq!(stored(&b).len(), 6);
+        let at = all_ids[8].1.unwrap();
+        assert!(b.resend(at, "只聊天 改".into()));
+        until(&mut [&mut b], "改完", |b| idle(b[0]) && stored(b[0]).len() == 4);
+        b.settings(&id);
+        until(&mut [&mut b], "看得到分支", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().forks.len() == 1);
+        b.switch(at, -1);
+        until(&mut [&mut b], "切回来", |b| idle(b[0]) && stored(b[0]).len() == 6);
+        assert_eq!(stored(&b)[..4], all[6..]);
+
+        b.load_older(true);
+        until(&mut [&mut b], "全取来", |b| idle(b[0]));
+        assert!(!b.has_older());
+        assert_eq!((&stored(&b)[..10], &ids(&b)[..10]), (&all[..], &all_ids[..]));
     }
 
     #[test]

@@ -181,6 +181,41 @@ impl Chat {
         self.rebuild_tail(mi, 0, live);
     }
 
+    /// 前面补上几条：看着的地方、选中的都不动
+    pub fn prepend_messages(&mut self, views: Vec<MsgView>) {
+        let mut head = Chat { next_key: self.next_key, width: self.width, ..Chat::new() };
+        for v in views {
+            head.push_message(v, false);
+        }
+        self.next_key = head.next_key;
+        let n = head.segs.len();
+        self.segs.splice(0..0, head.segs);
+        for m in &mut self.msgs {
+            m.seg0 += n;
+        }
+        self.bubbles.iter_mut().for_each(|b| b.0 += head.msgs.len());
+        self.msgs.splice(0..0, head.msgs);
+        self.anchor += n;
+        self.shown.iter_mut().for_each(|s| s.0 += n);
+        if let Some((a, b)) = &mut self.sel {
+            a.seg += n;
+            b.seg += n;
+        }
+        self.idx_dirty = true;
+    }
+
+    /// 看着的地方上面还有不到这么高（没排过的按估的算）
+    pub fn near_top(&self, height: f32) -> bool {
+        let mut above = self.off;
+        for i in (0..self.anchor.min(self.segs.len())).rev() {
+            if above > height {
+                return false;
+            }
+            above += self.h(i);
+        }
+        above <= height
+    }
+
     /// 换上一条消息的新内容；只重建和旧内容不一样的那行往后
     pub fn update_message(&mut self, mi: usize, v: MsgView, live: bool) {
         let old = &self.msgs[mi].lines;
@@ -861,4 +896,32 @@ pub fn mark_dirty(b: &mut cosmic_text::Buffer) {
     t.vertical += 1.0;
     b.set_scroll(t);
     b.set_scroll(s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepending_keeps_the_place() {
+        let view = |i: usize| MsgView { id: format!("h{i}"), user: i % 2 == 0, lines: (0..200).map(|n| Line::Body(format!("第 {i} 条第 {n} 行，凑些字让它分成几段"))).collect() };
+        let mut whole = Chat::new();
+        (0..8).for_each(|i| whole.push_message(view(i), false));
+        let mut chat = Chat::new();
+        (4..8).for_each(|i| chat.push_message(view(i), false));
+        chat.at_bottom = false;
+        (chat.anchor, chat.off) = (3, 17.0);
+        assert!(!chat.near_top(10.0));
+        let (key, below) = (chat.segs[3].key, chat.progress().1);
+        chat.prepend_messages((0..4).map(view).collect());
+        assert_eq!((chat.segs[chat.anchor].key, chat.off), (key, 17.0));
+        assert!(chat.progress().1 > below * 1.5);
+        let shape = |c: &Chat| c.msgs.iter().map(|m| (m.id.clone(), m.seg0, m.nseg)).collect::<Vec<_>>();
+        assert_eq!(shape(&chat), shape(&whole));
+        let keys: std::collections::HashSet<_> = chat.segs.iter().map(|s| s.key).collect();
+        assert_eq!(keys.len(), chat.segs.len(), "编号不能重");
+        // 之后还能照常改最后一条
+        chat.update_message(7, MsgView { lines: vec![Line::Body("换了".into())], ..view(7) }, true);
+        assert_eq!(chat.msgs[7].nseg, 1);
+    }
 }

@@ -5,6 +5,8 @@
 //! 第 2 步：Markdown（doc.rs）、展开工具和思考、选字复制、真的 Agent 树（timeline.rs → agents.rs）、界面里选目录和机器（places.rs）。
 //! 不动时不重画；--bench 跑脚本量帧耗时，--shot 截图。
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod agents;
 mod brain;
 mod chat;
@@ -12,12 +14,15 @@ mod code;
 mod composer;
 mod doc;
 mod gfx;
+mod install;
+mod net;
 mod places;
 mod proto;
 mod scene3d;
 mod shaper;
 mod text;
 mod timeline;
+mod update;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -58,6 +63,11 @@ enum UserEvent {
     Picked(String),
     /// 选好了要附上的文件
     Files(Vec<PathBuf>),
+    /// 装 edith 到哪一步了、装完了：给哪台装的（空的是本机）、装好的版本
+    Setup(String),
+    Installed(Option<String>, install::Want, Result<Option<String>, String>),
+    /// 客户端的新版本准备好了
+    Update(update::Ready),
 }
 
 #[derive(Clone, Default)]
@@ -222,6 +232,7 @@ enum Hit {
     CopyMsg(usize),
     Fork(usize, isize),
     CancelEdit,
+    Update,
 }
 
 /// 弹着的菜单
@@ -328,12 +339,30 @@ struct State {
     over_msg: Option<usize>,
     /// 正拖着文件在窗口上
     dropping: bool,
+    /// 正在给那头装 edith：到哪一步了
+    setup: Option<String>,
+    /// 这次开着时哪几台装过、看过有没有更新的
+    installed: HashSet<(Option<String>, install::Want)>,
+    /// 客户端的新版本：点了就换上重开，没点就退出时换
+    update: Option<update::Ready>,
+    relaunch: bool,
 }
 
 struct App {
     o: Opts,
     proxy: EventLoopProxy<UserEvent>,
     st: Option<State>,
+}
+
+/// 窗口的图标（Windows、Linux 的任务栏用；macOS 用 .app 里的）
+fn icon() -> Option<winit::window::Icon> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/icon-256.png")[..])).read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    winit::window::Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
 /// 给远程 shell 的一个词；开头的 ~/ 留给它展开
@@ -352,16 +381,29 @@ fn command_of(o: &Opts, place: &Place) -> (String, Vec<String>, Vec<(String, Str
         Some(host) => {
             let edith = quoted(o.edith.as_deref().unwrap_or("~/.edith/bin/edith"));
             let home = o.home.as_deref().map(|h| format!("EDITH_HOME={} ", quoted(h))).unwrap_or_default();
-            // -- 之后才是主机：名字以 - 开头的不会被当成 ssh 的选项
-            let args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &format!("{home}exec {edith} --stdio attach {}", quoted(&place.dir))];
-            ("ssh".into(), args.map(str::to_string).to_vec(), Vec::new())
+            let (ssh, args) = install::ssh(host, &format!("{home}exec {edith} --stdio attach {}", quoted(&place.dir)));
+            (ssh, args, Vec::new())
         }
         None => {
-            let installed = std::env::home_dir().unwrap_or_default().join(".edith/bin").join(if cfg!(windows) { "edith.exe" } else { "edith" });
-            let edith = o.edith.clone().unwrap_or_else(|| if installed.is_file() { installed.to_string_lossy().into() } else { "edith".into() });
-            (edith, vec!["--stdio".into(), "attach".into(), place.dir.clone()], o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
+            let edith = o.edith.clone().unwrap_or_else(|| install::local().map_or("edith".into(), |p| p.to_string_lossy().into_owned()));
+            let args = vec!["--stdio".into(), "attach".into(), place.dir.clone()];
+            let (edith, args) = with_login_path(edith, args);
+            (edith, args, o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
         }
     }
+}
+
+/// 从访达、桌面图标打开的没有终端里的 PATH，大脑跑命令会找不到 brew、cargo 之类装的：先问登录 shell 要来。
+/// 在子进程里问，不挡界面；shell 的启动脚本打的别的东西不会混进协议
+fn with_login_path(program: String, args: Vec<String>) -> (String, Vec<String>) {
+    if !cfg!(unix) || std::env::var_os("TERM").is_some() {
+        return (program, args);
+    }
+    const SCRIPT: &str = r#"p="$(DISABLE_AUTO_UPDATE=true "${SHELL:-/bin/sh}" -ilc 'printf "\nEDITH-PATH %s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^EDITH-PATH //p' | tail -n 1)"
+[ -n "$p" ] && PATH="$p" && export PATH
+exec "$0" "$@""#;
+    let all = ["-c".to_string(), SCRIPT.to_string(), program].into_iter().chain(args);
+    ("/bin/sh".into(), all.collect())
 }
 
 /// 本机的目录：~ 展开、相对的补全
@@ -379,15 +421,15 @@ fn local(dir: &str) -> Place {
 fn reveal(path: &str) {
     let path = std::path::Path::new(path);
     let mut command = if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
+        let mut c = net::command("open");
         c.arg("-R").arg(path);
         c
     } else if cfg!(windows) {
-        let mut c = std::process::Command::new("explorer");
+        let mut c = net::command("explorer");
         c.arg(format!("/select,{}", path.display()));
         c
     } else {
-        let mut c = std::process::Command::new("xdg-open");
+        let mut c = net::command("xdg-open");
         c.arg(path.parent().unwrap_or(path));
         c
     };
@@ -408,7 +450,7 @@ fn open_url(url: &str) {
     } else {
         ("xdg-open", &[])
     };
-    if let Err(e) = std::process::Command::new(program).args(args).arg(url).spawn() {
+    if let Err(e) = net::command(program).args(args).arg(url).spawn() {
         eprintln!("打不开 {url}：{e}");
     }
 }
@@ -454,9 +496,60 @@ impl State {
             let _ = p.send_event(UserEvent::Wake);
         };
         let Some(place) = &self.place else { return };
+        if place.host.is_none() && o.edith.is_none() {
+            install::seed();
+        }
         let (program, args, envs) = command_of(o, place);
         let label = place.host.clone().unwrap_or_else(|| "本机".into());
+        if matches!(o.bench.as_deref(), Some("scroll" | "scrollslow" | "jump" | "resize")) {
+            self.brain.page = usize::MAX; // 量的是整段会话
+        }
         self.brain.attach(Conn::spawn(&program, &args, &envs, label, wake));
+        self.install_if_missing(o, proxy);
+    }
+
+    /// 那头没有能用的 edith：装一个再连。命令行点名了用哪个的不替它装；装过还不行的不再装
+    fn install_if_missing(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+        let Some(place) = self.place.as_ref().filter(|_| self.brain.missing && o.edith.is_none()) else { return };
+        if self.setup.is_none() && self.installed.insert((place.host.clone(), install::Want::Install)) {
+            self.setup = Some("正在看那边有没有 edith…".into());
+            self.install(place.host.clone(), install::Want::Install, proxy);
+        }
+    }
+
+    fn install(&self, host: Option<String>, want: install::Want, proxy: &EventLoopProxy<UserEvent>) {
+        let (p, cache) = (proxy.clone(), self.places.dir().join("packages"));
+        std::thread::spawn(move || {
+            let say = |text| {
+                if want == install::Want::Install {
+                    let _ = p.send_event(UserEvent::Setup(text));
+                }
+            };
+            let done = install::ensure(host.as_deref(), want, &cache, &say);
+            let _ = p.send_event(UserEvent::Installed(host, want, done));
+        });
+    }
+
+    fn installed(&mut self, host: Option<String>, want: install::Want, done: Result<Option<String>, String>, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+        let here = self.place.as_ref().is_some_and(|p| p.host == host);
+        if want == install::Want::Install {
+            if !here {
+                return; // 等的时候换到别处去了
+            }
+            self.setup = None;
+            match done {
+                _ if self.brain.has_conn() => {}
+                Ok(_) => self.connect(o, proxy),
+                Err(e) => self.brain.status = e,
+            }
+            return;
+        }
+        match done {
+            // 正在跑的那个手上没活时自己退，退了就重连，起的是新的
+            Ok(Some(tag)) if here => self.say(format!("edith 升级到 {tag} 了，等它闲下来换上")),
+            Ok(_) => {}
+            Err(e) => eprintln!("升级 {} 的 edith 没成功：{e}", host.as_deref().unwrap_or("本机")),
+        }
     }
 
     /// 换到另一个目录：断开这边的，从头来
@@ -465,7 +558,7 @@ impl State {
         self.chat.clear();
         self.open.clear();
         self.composer.take();
-        (self.menu, self.editing) = (None, None);
+        (self.menu, self.editing, self.setup) = (None, None, None);
         (self.retries, self.picked, self.autos, self.picker, self.side_scroll) = (0, false, false, None, 0.0);
         self.place = Some(place);
         self.connect(o, proxy);
@@ -579,10 +672,17 @@ impl State {
         // 用着用着断了（断网、大脑换了新版本）：自己重连，越隔越久；一开始就连不上的不重试，点状态那行再连
         if self.brain.poll() && (was || (1..8).contains(&self.retries)) {
             self.retry_later(proxy);
+        } else if self.brain.missing {
+            self.install_if_missing(o, proxy);
         } else if self.brain.connected() {
             self.retries = 0;
             if !was && let Some(place) = &self.place {
                 self.places.opened(place);
+                // 每台一次：有更新的 edith 就装上（开发时编的客户端不替人升级，除非给了包）
+                let ours = option_env!("EDITH_DESKTOP_TAG").is_some() || std::env::var_os("EDITH_PACKAGES").is_some();
+                if ours && o.edith.is_none() && self.installed.insert((place.host.clone(), install::Want::Upgrade)) {
+                    self.install(place.host.clone(), install::Want::Upgrade, proxy);
+                }
             }
         }
         // 没发成的放回输入框；已经又写了别的就接在前面
@@ -642,13 +742,18 @@ impl State {
         let live = self.brain.generating();
         let (msgs, from) = self.brain.messages();
         let rows = self.brain.rows();
+        // 前面补上的一批：画着的不动
+        let older = self.chat.msg_ids().first().and_then(|id| msgs.iter().position(|m| m.id == *id)).unwrap_or(0);
+        if older > 0 {
+            self.chat.prepend_messages((0..older).map(|i| brain::view(msgs[i], &rows[i], &self.open)).collect());
+        }
         let same = self.chat.msg_ids().iter().zip(&msgs).take_while(|(a, m)| **a == m.id).count();
         self.chat.truncate_messages(same);
         for (i, m) in msgs.iter().enumerate() {
             let writing = live && i + 1 == msgs.len();
             if i >= same {
                 self.chat.push_message(brain::view(m, &rows[i], &self.open), writing);
-            } else if i >= from || changed != Changed::Live || i + 1 == msgs.len() || !rows[i].is_empty() {
+            } else if i >= from || changed > Changed::Older || i + 1 == msgs.len() || !rows[i].is_empty() {
                 self.chat.update_message(i, brain::view(m, &rows[i], &self.open), writing);
             }
         }
@@ -981,6 +1086,14 @@ impl State {
                 let fr = (f as f32 * 0.618_034) % 1.0;
                 self.chat.scroll_to_fraction(fr);
             }
+            // 从最下面一直往上翻，前面的边翻边取
+            "page" => {
+                if f == 0 {
+                    self.chat.at_bottom = true;
+                } else {
+                    self.chat.scroll_by(-self.chat_rect[3] * 0.33);
+                }
+            }
             "stream" if f == 0 => {
                 let t = o.send.clone().unwrap_or_else(|| "长：把这一篇从头再讲一遍".into());
                 self.send(t);
@@ -1212,7 +1325,7 @@ impl State {
         self.hits.push((r, Hit::New));
         // 列表
         let top = HEADER_H + 4.0;
-        let bottom = h - 36.0;
+        let bottom = h - if self.update.is_some() { 84.0 } else { 36.0 };
         let list = [0.0, top, SIDEBAR_W, bottom];
         let max_scroll = (self.brain.summaries.len() as f32 * ROW_H - (bottom - top)).max(0.0);
         self.side_scroll = self.side_scroll.clamp(0.0, max_scroll);
@@ -1239,9 +1352,17 @@ impl State {
             }
             self.hits.push(([8.0, y, SIDEBAR_W - 16.0, ROW_H], Hit::Row(i)));
         }
-        // 底部：连接状态
+        // 底部：新版本、连接状态
+        if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
+            let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
+            let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2F4A6B, 1.0), 10.0, clip));
+            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, 0xE9F2FF);
+            self.hits.push((r, Hit::Update));
+        }
         let line = match &self.place {
             None => "还没打开目录".into(),
+            _ if self.setup.is_some() => self.setup.clone().unwrap(),
             _ if !self.brain.status.is_empty() => self.brain.status.clone(),
             Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
             _ => format!("● {}", self.brain.server),
@@ -1249,7 +1370,7 @@ impl State {
         let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 28.0));
         quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(0x2C2F35, 1.0), 0.0, clip));
         let color = if self.brain.connected() && self.brain.status.is_empty() { 0x7FB98A } else { 0xD9A35B };
-        if !self.brain.has_conn() && self.place.is_some() {
+        if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
             self.hits.push(([0.0, h - 36.0, SIDEBAR_W, 36.0], Hit::Connect));
         }
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
@@ -1361,6 +1482,17 @@ impl State {
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             self.draw_message_actions(list);
         }
+        // 快翻到头了、Agent 树要从头画：把前面的取来
+        if self.brain.has_older() {
+            let all = self.panel.shown && self.panel.real;
+            if all || self.chat.near_top(list[3] * 2.0) {
+                self.brain.load_older(all);
+            }
+            if !picking && self.chat.near_top(0.0) {
+                let (k, lw, _) = self.text.label("正在读前面的…", 12.0, false, None);
+                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, HEADER_H + 4.0, NO_CLIP, 0x8D9098);
+            }
+        }
         self.chat.stats.wait_ms = waited;
         self.chat.prefetch(&placed, &mut self.text.fs, &self.shaper);
         if self.chat.stats.waiting > 0 && self.bench_ready {
@@ -1381,7 +1513,7 @@ impl State {
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
         if !picking && self.brain.conv.is_none() && !self.brain.has_conn() {
-            let text = format!("{}\n\n点左下角那行重新连", self.brain.status);
+            let text = self.setup.clone().unwrap_or_else(|| format!("{}\n\n点左下角那行重新连", self.brain.status));
             for (i, line) in wrap(&text, 14.0, (cw - 80.0).min(620.0)).iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, 0xD9A35B);
@@ -1856,7 +1988,9 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let t0 = Instant::now();
-        let attrs = Window::default_attributes().with_title("EDITH").with_inner_size(LogicalSize::new(self.o.width, self.o.height));
+        let attrs = Window::default_attributes().with_title("EDITH").with_inner_size(LogicalSize::new(self.o.width, self.o.height)).with_window_icon(icon());
+        #[cfg(target_os = "linux")]
+        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
         let window = Arc::new(el.create_window(attrs).expect("window"));
         window.set_ime_allowed(true);
         let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
@@ -1932,11 +2066,19 @@ impl ApplicationHandler<UserEvent> for App {
             editing: None,
             over_msg: None,
             dropping: false,
+            setup: None,
+            installed: HashSet::new(),
+            update: None,
+            relaunch: false,
         };
         if st.place.is_none() {
             st.pick_place();
         }
         st.connect(&self.o, &self.proxy);
+        let p = self.proxy.clone();
+        update::watch(st.places.dir().join("packages"), move |ready| {
+            let _ = p.send_event(UserEvent::Update(ready));
+        });
         eprintln!("启动到第一帧前：{:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
         st.window.request_redraw();
         self.st = Some(st);
@@ -1948,6 +2090,9 @@ impl ApplicationHandler<UserEvent> for App {
             match ev {
                 UserEvent::Reconnect if !st.brain.has_conn() => st.connect(&o, &self.proxy),
                 UserEvent::Files(files) => st.attach(files),
+                UserEvent::Update(ready) => st.update = Some(ready),
+                UserEvent::Setup(text) if st.setup.is_some() => st.setup = Some(text),
+                UserEvent::Installed(host, want, done) => st.installed(host, want, done, &o, &self.proxy),
                 UserEvent::Picked(dir) => st.go_to(local(&dir), &o, &self.proxy),
                 _ => {}
             }
@@ -2077,6 +2222,11 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                         match hit {
+                            Some(Hit::Update) => {
+                                st.relaunch = true;
+                                el.exit();
+                                return;
+                            }
                             Some(Hit::Attach) => st.pick_files(&self.proxy),
                             Some(Hit::Menu(pref)) => {
                                 let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
@@ -2153,7 +2303,12 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::Answer(decision)) => st.brain.answer(decision),
-                            Some(Hit::Connect) => st.connect(&o, &self.proxy),
+                            Some(Hit::Connect) => {
+                                // 上次没装成的，再点就再试
+                                let host = st.place.as_ref().and_then(|p| p.host.clone());
+                                st.installed.remove(&(host, install::Want::Install));
+                                st.connect(&o, &self.proxy);
+                            }
                             Some(Hit::Row(i)) => {
                                 st.picker = None;
                                 if let Some(id) = st.brain.summaries.get(i).map(|s| s.id.clone()) {
@@ -2345,6 +2500,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// 要退了：有准备好的新版本就换上
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        let Some(st) = self.st.as_mut() else { return };
+        let Some(ready) = st.update.take() else { return };
+        if let Err(e) = ready.apply() {
+            eprintln!("更新没成功：{e}");
+        }
+        if st.relaunch {
+            ready.relaunch();
+        }
+    }
+
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. })
             && let Some(st) = self.st.as_mut()
@@ -2360,6 +2527,10 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 fn main() {
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        println!("{}", update::TAG.unwrap_or("dev"));
+        return;
+    }
     let o = opts();
     let el = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     el.set_control_flow(ControlFlow::Wait);

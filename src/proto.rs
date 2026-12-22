@@ -3,7 +3,7 @@
 //! 读在后台线程（解析好的 JSON 经通道交给主线程、顺便叫醒事件循环），写在主线程（请求都很小）。
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ pub struct Conn {
 impl Conn {
     /// 起子进程连上。`wake` 在读到每条消息后调（让事件循环醒来处理）
     pub fn spawn(program: &str, args: &[String], envs: &[(String, String)], label: String, wake: impl Fn() + Send + 'static) -> std::io::Result<Conn> {
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::net::command(program);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in envs {
             cmd.env(k, v);
@@ -112,6 +112,17 @@ impl Conn {
             }
         })?;
         Ok(Conn { stdin, child, next: 1, rx, bytes_in, label })
+    }
+
+    /// 断开之后：那头是怎么退的（126 / 127 是 shell 说没有这个程序、跑不起来）
+    pub fn exit_code(&mut self) -> Option<i32> {
+        for _ in 0..20 {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
     }
 
     /// 发一个请求，返回 id（回复按 id 对）

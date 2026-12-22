@@ -54,6 +54,11 @@ impl Places {
         Places { file, recent }
     }
 
+    /// 配置放哪（下载的包也放这）
+    pub fn dir(&self) -> PathBuf {
+        self.file.parent().map(PathBuf::from).unwrap_or_default()
+    }
+
     /// 连上了：挪到最前面，最多记 20 个
     pub fn opened(&mut self, place: &Place) {
         if self.recent.first() == Some(place) {

@@ -1,0 +1,231 @@
+//! 下载、核对、解包：都交给系统自带的 curl 和 tar（macOS、Windows 10 起、常见的 Linux 都有），程序里不带 TLS。
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+/// 起子程序；Windows 上不弹黑窗口
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+/// Windows 上 PATH 里可能先碰到 Git 带的 tar（不认 zip）：点名用系统的
+fn system(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+        return root.join("System32").join(format!("{name}.exe"));
+    }
+    name.into()
+}
+
+/// 系统里设的 HTTPS 代理：curl 只认环境变量，从访达 / 开始菜单打开时没有
+fn proxy() -> Option<String> {
+    if ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"].iter().any(|k| std::env::var_os(k).is_some()) {
+        return None;
+    }
+    let run = |program: &str, args: &[&str]| {
+        let out = command(program).args(args).stdin(Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if cfg!(target_os = "macos") {
+        mac_proxy(&run("scutil", &["--proxy"])?)
+    } else if cfg!(windows) {
+        windows_proxy(&run("reg", &["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"])?)
+    } else {
+        None
+    }
+}
+
+fn mac_proxy(text: &str) -> Option<String> {
+    let get = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim().strip_prefix(": ").map(str::to_string));
+    if get("HTTPSEnable")? != "1" {
+        return None;
+    }
+    Some(format!("http://{}:{}", get("HTTPSProxy")?, get("HTTPSPort")?))
+}
+
+fn windows_proxy(text: &str) -> Option<String> {
+    let get = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).filter(|r| r.starts_with(' '))?.split_whitespace().nth(1).map(str::to_string));
+    if get("ProxyEnable")? != "0x1" {
+        return None;
+    }
+    // 「主机:端口」，或者「http=…;https=…」
+    let server = get("ProxyServer")?;
+    let one = ["https=", "http="].iter().find_map(|k| server.split(';').find_map(|p| p.strip_prefix(k))).unwrap_or(&server);
+    Some(if one.contains("://") { one.to_string() } else { format!("http://{one}") })
+}
+
+fn curl(url: &str) -> Command {
+    let mut c = command(system("curl"));
+    c.args(["-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "200", "--speed-time", "60"]);
+    if let Some(p) = proxy() {
+        c.args(["--proxy", &p]);
+    }
+    c.args(["--", url]).stdin(Stdio::null()).stderr(Stdio::piped());
+    c
+}
+
+fn failed(out: &std::process::Output) -> String {
+    let said = String::from_utf8_lossy(&out.stderr);
+    said.trim().lines().last().unwrap_or("没说原因").trim_start_matches("curl: ").to_string()
+}
+
+/// 小文件：读成字
+pub fn text(url: &str) -> Result<String, String> {
+    let out = curl(url).output().map_err(|e| format!("跑不了 curl：{e}"))?;
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(failed(&out)) }
+}
+
+/// 下载到 file，核对 SHA-256；以前下过、对得上的不再下。progress 收到下了多少字节
+pub fn download(url: &str, file: &Path, sha256: &str, progress: impl Fn(u64)) -> Result<(), String> {
+    if matches(file, sha256) {
+        return Ok(());
+    }
+    let dir = file.parent().ok_or("下载到哪没说清")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+    let part = file.with_extension(format!("part-{}", std::process::id()));
+    let mut child = curl(url).stdout(std::fs::File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?).spawn().map_err(|e| format!("跑不了 curl：{e}"))?;
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        progress(std::fs::metadata(&part).map_or(0, |m| m.len()));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let result = if !out.status.success() {
+        Err(failed(&out))
+    } else if !matches(&part, sha256) {
+        Err("下载的包校验不对（SHA-256），没有用它".into())
+    } else {
+        std::fs::rename(&part, file).map_err(|e| e.to_string())
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+pub fn matches(file: &Path, sha256: &str) -> bool {
+    let hash = || -> std::io::Result<String> {
+        let mut h = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(file)?, &mut h)?;
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    };
+    hash().is_ok_and(|h| h.eq_ignore_ascii_case(sha256))
+}
+
+/// tar.gz / zip 解到 into（要先建好）
+pub fn extract(archive: &Path, into: &Path) -> Result<(), String> {
+    let out = command(system("tar")).arg("-xf").arg(archive).arg("-C").arg(into).output().map_err(|e| format!("跑不了 tar：{e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("解不开 {}：{}", archive.display(), String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
+/// 发布里的一个包
+#[derive(Clone, PartialEq, Debug)]
+pub struct Package {
+    /// 发布标签：v0.1.62
+    pub tag: String,
+    pub file: String,
+    pub sha256: String,
+}
+
+/// SHA256SUMS 里 `<name>-<标签>-<平台>.<ext>` 那一个
+pub fn pick(sums: &str, name: &str, platform: &str) -> Option<Package> {
+    sums.lines().find_map(|line| {
+        let (sha, file) = line.trim().split_once(char::is_whitespace)?;
+        let file = file.trim_start().trim_start_matches('*');
+        let rest = file.strip_prefix(name)?.strip_prefix('-')?;
+        let stem = rest.strip_suffix(".tar.gz").or_else(|| rest.strip_suffix(".zip"))?;
+        let tag = stem.strip_suffix(platform)?.strip_suffix('-')?;
+        (is_tag(tag) && sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| Package { tag: tag.into(), file: file.into(), sha256: sha.to_lowercase() })
+    })
+}
+
+fn numbers(tag: &str) -> Option<Vec<u64>> {
+    tag.strip_prefix('v')?.split('.').map(|n| n.parse().ok()).collect()
+}
+
+pub fn is_tag(tag: &str) -> bool {
+    numbers(tag).is_some()
+}
+
+/// have 比 want 旧；have 不是标签（没记、开发版）也算旧
+pub fn older(have: &str, want: &str) -> bool {
+    match (numbers(have), numbers(want)) {
+        (Some(a), Some(b)) => a < b,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// `uname -s -m` 说的 → 发布包的平台名；没有给它的包就是 None
+pub fn platform(system: &str, machine: &str) -> Option<String> {
+    let os = match system.to_lowercase().as_str() {
+        "linux" => "linux",
+        "darwin" | "macos" => "macos",
+        "windows" => "windows",
+        _ => return None,
+    };
+    let arch = match machine.to_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => "x64",
+        "aarch64" | "arm64" => "arm64",
+        "x86" | "i386" | "i486" | "i586" | "i686" if os != "macos" => "x86",
+        "loongarch64" if os == "linux" => "loong64",
+        m @ ("riscv64" | "ppc64le" | "s390x") if os == "linux" => return Some(format!("linux-{m}")),
+        m if os == "linux" && m.starts_with("armv7") => "armv7",
+        m if os == "linux" && m.starts_with("armv6") => "armv6",
+        _ => return None,
+    };
+    Some(format!("{os}-{arch}"))
+}
+
+/// 这台机器的
+pub fn here() -> Option<String> {
+    platform(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_package_for_a_platform() {
+        let sha = "ab".repeat(32);
+        let sums = format!("{sha}  edith-v0.1.62-linux-arm64.tar.gz\n{sha} *edith-v0.1.62-windows-x64.zip\n{sha}  edith-friday-v0.9-linux-x64.tar.gz\nxx  edith-v0.1.62-linux-x64.tar.gz\n");
+        assert_eq!(pick(&sums, "edith", "linux-arm64"), Some(Package { tag: "v0.1.62".into(), file: "edith-v0.1.62-linux-arm64.tar.gz".into(), sha256: sha.clone() }));
+        assert_eq!(pick(&sums, "edith", "windows-x64").unwrap().file, "edith-v0.1.62-windows-x64.zip");
+        assert_eq!(pick(&sums, "edith", "linux-x64"), None, "校验和不像样的不要，别的程序的也不要");
+    }
+
+    #[test]
+    fn compares_tags() {
+        assert!(older("v0.1.9", "v0.1.62") && !older("v0.1.62", "v0.1.62") && !older("v0.2.0", "v0.1.62"));
+        assert!(older("", "v0.1.1") && older("unknown", "v0.1.1") && !older("v0.1.1", "nightly"));
+    }
+
+    #[test]
+    fn knows_platforms() {
+        let p = |s, m| platform(s, m).unwrap_or_default();
+        assert_eq!([p("Linux", "x86_64"), p("Darwin", "arm64"), p("Linux", "armv7l"), p("linux", "riscv64"), p("Windows", "AMD64")], ["linux-x64", "macos-arm64", "linux-armv7", "linux-riscv64", "windows-x64"]);
+        assert_eq!([p("FreeBSD", "amd64"), p("Darwin", "i386"), p("Linux", "mips")], ["", "", ""]);
+        assert!(here().is_some());
+    }
+
+    #[test]
+    fn reads_system_proxies() {
+        let mac = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}";
+        assert_eq!(mac_proxy(mac).as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(mac_proxy("HTTPSEnable : 0\nHTTPSPort : 1\nHTTPSProxy : x"), None);
+        let win = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=a:1;https=b:2\r\n";
+        assert_eq!(windows_proxy(win).as_deref(), Some("http://b:2"));
+        assert_eq!(windows_proxy(&win.replace("http=a:1;https=b:2", "127.0.0.1:7890")).as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(windows_proxy(&win.replace("0x1", "0x0")), None);
+    }
+}

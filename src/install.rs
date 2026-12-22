@@ -1,0 +1,289 @@
+//! 在本机、远程机器上装好和升级 edith（大脑）。都装在那台的 `~/.edith/bin/edith`，版本记在旁边的 `.versions`——
+//! 和 Friday 客户端装的是同一个地方、同一种记法，两边谁先装都行。
+//! 远程的包也下到这台来核对，再经 ssh 的标准输入送过去：那台不用能上 GitHub，也不用有 curl。
+//! 换掉正在跑的大脑的程序文件没关系：它自己看得出来，手上没活时退出，界面重连时起的就是新的。
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use crate::net::{self, Package};
+
+const RELEASES: &str = "https://github.com/integemjack/edith/releases";
+const EXE: &str = if cfg!(windows) { "edith.exe" } else { "edith" };
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Want {
+    /// 没有、跑不起来、太旧接不上：装最新的
+    Install,
+    /// 有更新的才装
+    Upgrade,
+}
+
+fn bin() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join(".edith/bin")
+}
+
+/// 本机装好的 edith
+pub fn local() -> Option<PathBuf> {
+    Some(bin().join(EXE)).filter(|p| p.is_file())
+}
+
+fn recorded(versions: &str) -> String {
+    versions.lines().find_map(|l| l.strip_prefix("edith ")).unwrap_or("").trim().to_string()
+}
+
+fn local_version() -> String {
+    recorded(&std::fs::read_to_string(bin().join(".versions")).unwrap_or_default())
+}
+
+/// 安装包里带着一份 edith（和它的发布标签）：本机没有、或者更旧时放过去，头一次打开不用联网
+pub fn seed() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| Some(p.canonicalize().ok()?.parent()?.to_path_buf())) else { return };
+    let tag = [dir.join("edith.version"), dir.join("../Resources/edith.version")].iter().find_map(|p| std::fs::read_to_string(p).ok());
+    let (carried, Some(tag)) = (dir.join(EXE), tag) else { return };
+    // 装着但没记版本的（自己编的）不动
+    let fresh = match local() {
+        None => true,
+        Some(_) => net::is_tag(&local_version()) && net::older(&local_version(), tag.trim()),
+    };
+    if fresh && carried.is_file() && let Err(e) = place(&carried, tag.trim()) {
+        eprintln!("放不好自带的 edith：{e}");
+    }
+}
+
+/// 拷到 ~/.edith/bin：先放旁边、试跑过再换上
+fn place(program: &Path, tag: &str) -> Result<(), String> {
+    let dir = bin();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+    let (new, to) = (dir.join(format!(".new-{}-{EXE}", std::process::id())), dir.join(EXE));
+    let done = (|| {
+        std::fs::copy(program, &new).map_err(|e| format!("写不了 {}：{e}", new.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755));
+        }
+        let run = net::command(&new).arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("edith 跑不起来：{e}"))?;
+        if !run.status.success() {
+            return Err(format!("edith 跑不起来：{}", String::from_utf8_lossy(&run.stderr).trim()));
+        }
+        if cfg!(windows) && to.exists() {
+            // 正在跑的不能盖，能改名；上次留下的这次删
+            for old in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("edith.exe.old-")) {
+                let _ = std::fs::remove_file(old.path());
+            }
+            std::fs::rename(&to, dir.join(format!("edith.exe.old-{}", std::process::id()))).map_err(|e| format!("换不下旧的：{e}"))?;
+        }
+        std::fs::rename(&new, &to).map_err(|e| format!("换不上 {}：{e}", to.display()))
+    })();
+    let _ = std::fs::remove_file(&new);
+    done?;
+    let file = dir.join(".versions");
+    let others: String = std::fs::read_to_string(&file).unwrap_or_default().lines().filter(|l| !l.starts_with("edith ")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(&file, format!("{others}edith {tag}\n")).map_err(|e| format!("记不下版本：{e}"))
+}
+
+/// 从那台机器的输出里找我们打的那几行：（系统, 架构, 装着的版本——没有是空的、跑不起来是 broken）、装好的版本、没成的原因
+#[derive(Default, Debug, PartialEq)]
+struct Said {
+    system: String,
+    machine: String,
+    have: String,
+    installed: String,
+    failed: String,
+}
+
+fn heard(output: &str) -> Said {
+    let mut said = Said::default();
+    // 登录脚本可能先说别的：从标记后面算
+    for line in output.lines().filter_map(|l| l.split_once("EDITH-SETUP ").map(|p| p.1.trim())) {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "uname" => (said.system, said.machine) = rest.split_once(' ').map(|(a, b)| (a.into(), b.into())).unwrap_or_default(),
+            "have" => said.have = rest.into(),
+            "installed" => said.installed = rest.into(),
+            "fail" => said.failed = rest.into(),
+            _ => {}
+        }
+    }
+    said
+}
+
+// 送过去的脚本整个放在单引号里：里面不能有单引号
+const INSPECT: &str = r#"d="$HOME/.edith/bin"; echo "EDITH-SETUP uname $(uname -s) $(uname -m)"
+if [ -e "$d/edith" ]; then
+  if "$d/edith" --version >/dev/null 2>&1; then echo "EDITH-SETUP have $(sed -n "s/^edith //p" "$d/.versions" 2>/dev/null | head -n 1 | grep . || echo unknown)"; else echo "EDITH-SETUP have broken"; fi
+fi
+exit 0"#;
+
+const DEPLOY: &str = r#"d="$HOME/.edith/bin"; s="$d/.stage-edith-$$"
+fail() { rm -rf "$s"; echo "EDITH-SETUP fail $1"; exit 1; }
+mkdir -p "$s" || fail "建不了 ~/.edith/bin"
+tar -xzf - -C "$s" || fail "解不开包（要有 tar 和 gzip）"
+f="$(find "$s" -type f -name edith | head -n 1)"; [ -n "$f" ] || fail "包里没有 edith"
+chmod +x "$f"
+o="$("$f" --version 2>&1)" || fail "在那台上跑不起来：$(printf %s "$o" | tr -s "\n" " " | head -c 400)"
+mv -f "$f" "$d/edith" || fail "放不进 ~/.edith/bin"
+rm -rf "$s"
+t="$d/.versions"; { grep -v "^edith " "$t" 2>/dev/null; echo "edith @TAG@"; } > "$t.tmp" && mv -f "$t.tmp" "$t"
+echo "EDITH-SETUP installed @TAG@"
+exit 0"#;
+
+/// 连远程用的 ssh（测试时换成假的）和它的参数；script 是交给那台登录 shell 的一整句
+pub fn ssh(host: &str, script: &str) -> (String, Vec<String>) {
+    // -- 之后才是主机：名字以 - 开头的不会被当成 ssh 的选项
+    let args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, script];
+    (std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into()), args.map(str::to_string).to_vec())
+}
+
+fn there(host: &str, script: &str, input: Option<&Path>) -> Result<Said, String> {
+    let (program, args) = ssh(host, &format!("sh -c '{script}'"));
+    let stdin = match input {
+        Some(file) => Stdio::from(std::fs::File::open(file).map_err(|e| e.to_string())?),
+        None => Stdio::null(),
+    };
+    let out = net::command(program).args(args).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
+    let said = heard(&String::from_utf8_lossy(&out.stdout));
+    if said == Said::default() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("在 {host} 上跑不了安装脚本：{}", why.trim().lines().last().unwrap_or("什么都没说（Windows 机器还不支持）")));
+    }
+    Ok(said)
+}
+
+/// 最新的包：（本机上的文件, 标签）。EDITH_PACKAGES 指着一个目录时用那里的（文件名和发布的一样，测试、不能上网时用）
+fn latest(platform: &str) -> Result<(Package, Option<PathBuf>), String> {
+    if let Some(dir) = std::env::var_os("EDITH_PACKAGES").map(PathBuf::from) {
+        let names = std::fs::read_dir(&dir).map_err(|e| format!("读不了 {}：{e}", dir.display()))?.flatten();
+        let listed: String = names.map(|f| format!("{}  {}\n", "0".repeat(64), f.file_name().to_string_lossy())).collect();
+        let mut found: Vec<Package> = listed.lines().filter_map(|l| net::pick(l, "edith", platform)).collect();
+        found.sort_by(|a, b| if net::older(&a.tag, &b.tag) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+        let package = found.pop().ok_or_else(|| format!("{} 里没有 {platform} 的 edith", dir.display()))?;
+        let file = dir.join(&package.file);
+        return Ok((package, Some(file)));
+    }
+    let sums = net::text(&format!("{RELEASES}/latest/download/SHA256SUMS")).map_err(|e| format!("读不到 edith 的发布信息：{e}"))?;
+    Ok((net::pick(&sums, "edith", platform).ok_or_else(|| format!("最新的 edith 发布里没有 {platform} 的包"))?, None))
+}
+
+/// 装上 / 升级，回装好的标签（不用装的回 None）。host 空的是本机。cache：下载的包放哪
+pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)) -> Result<Option<String>, String> {
+    let name = host.unwrap_or("本机");
+    let (platform, have) = match host {
+        None => (net::here(), if local().is_some() { local_version() } else { String::new() }),
+        Some(host) => {
+            let said = there(host, INSPECT, None)?;
+            (net::platform(&said.system, &said.machine), said.have)
+        }
+    };
+    let platform = platform.ok_or_else(|| format!("还没有给 {name} 这种机器的 edith"))?;
+    // 没记版本的是自己编的、自己放的：接得上就不动它
+    if want == Want::Upgrade && !net::is_tag(&have) {
+        return Ok(None);
+    }
+    if want == Want::Install {
+        say(format!("{name} 上还没有能用的 edith，正在准备安装…"));
+    }
+    let (package, file) = latest(&platform)?;
+    if want == Want::Upgrade && !net::older(&have, &package.tag) {
+        return Ok(None);
+    }
+    let file = match file {
+        Some(file) => file,
+        None => {
+            let file = cache.join(&package.file);
+            let url = format!("{RELEASES}/download/{}/{}", package.tag, package.file);
+            net::download(&url, &file, &package.sha256, |n| say(format!("正在下载 edith {}（{:.1} MB）…", package.tag, n as f64 / 1048576.0))).map_err(|e| format!("下载 edith 没成功：{e}"))?;
+            file
+        }
+    };
+    say(format!("正在把 edith {} 装到 {name}…", package.tag));
+    match host {
+        None => {
+            let stage = cache.join(format!("stage-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&stage);
+            std::fs::create_dir_all(&stage).map_err(|e| format!("建不了 {}：{e}", stage.display()))?;
+            // 包里只有一层目录：<包名>/edith
+            let done = net::extract(&file, &stage).and_then(|_| {
+                let inner = std::fs::read_dir(&stage).into_iter().flatten().flatten().map(|e| e.path().join(EXE));
+                let program = inner.chain([stage.join(EXE)]).find(|p| p.is_file()).ok_or("包里没有 edith")?;
+                place(&program, &package.tag)
+            });
+            let _ = std::fs::remove_dir_all(&stage);
+            done?;
+        }
+        Some(host) => {
+            let said = there(host, &DEPLOY.replace("@TAG@", &package.tag), Some(&file))?;
+            if said.installed != package.tag {
+                return Err(format!("在 {host} 上装 edith 没成功：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
+            }
+        }
+    }
+    Ok(Some(package.tag))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hears_through_login_noise() {
+        let said = heard("欢迎登录\nx EDITH-SETUP uname Linux x86_64\r\nEDITH-SETUP have unknown\n");
+        assert_eq!(said, Said { system: "Linux".into(), machine: "x86_64".into(), have: "unknown".into(), ..Default::default() });
+        assert_eq!(heard("EDITH-SETUP fail 解不开包（要有 tar 和 gzip）").failed, "解不开包（要有 tar 和 gzip）");
+        assert_eq!(heard("bash: uname: 没有"), Said::default());
+        assert!(!INSPECT.contains('\'') && !DEPLOY.contains('\''));
+    }
+
+    #[test]
+    fn reads_versions() {
+        assert_eq!(recorded("edith-friday v0.12.0\nedith v0.1.62\n"), "v0.1.62");
+        assert_eq!(recorded(""), "");
+    }
+
+    /// 假的 ssh：在这台上换一个家目录跑那句话。装、升级、不用升级、装不上的都走一遍
+    #[test]
+    #[cfg(unix)]
+    fn installs_and_upgrades_over_ssh() {
+        let root = std::env::temp_dir().join(format!("edith-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, packages) = (root.join("远程 家"), root.join("包"));
+        std::fs::create_dir_all(&packages).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let fake = root.join("ssh");
+        std::fs::write(&fake, format!("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\necho 欢迎登录\nHOME='{}' exec sh -c \"$3\"\n", home.display())).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+        let pack = |tag: &str, body: &str| {
+            let name = format!("edith-{tag}-{}", net::here().unwrap());
+            std::fs::create_dir_all(root.join(&name)).unwrap();
+            std::fs::write(root.join(&name).join("edith"), body).unwrap();
+            let done = std::process::Command::new("tar").arg("-czf").arg(packages.join(format!("{name}.tar.gz"))).arg("-C").arg(&root).arg(&name).status().unwrap();
+            assert!(done.success());
+        };
+        unsafe {
+            std::env::set_var("EDITH_SSH", &fake);
+            std::env::set_var("EDITH_PACKAGES", &packages);
+        }
+        let ensure = |want| ensure(Some("那台"), want, &root, &|_| {});
+        let versions = || std::fs::read_to_string(home.join(".edith/bin/.versions")).unwrap_or_default();
+        pack("v0.1.9", "#!/bin/sh\necho edith 9\n");
+        assert_eq!(ensure(Want::Upgrade), Ok(None), "没装的不算升级");
+        assert_eq!(ensure(Want::Install), Ok(Some("v0.1.9".into())));
+        std::fs::write(home.join(".edith/bin/.versions"), "edith-friday v0.12.0\nedith v0.1.9\n").unwrap();
+        assert_eq!(ensure(Want::Upgrade), Ok(None));
+        pack("v0.1.10", "#!/bin/sh\necho edith 10\n");
+        assert_eq!(ensure(Want::Upgrade), Ok(Some("v0.1.10".into())));
+        assert_eq!(versions(), "edith-friday v0.12.0\nedith v0.1.10\n");
+        // 跑不起来的不换上，旧的留着，也不留半截
+        pack("v0.1.11", "#!/bin/sh\necho 缺库 >&2\nexit 1\n");
+        let error = ensure(Want::Upgrade).unwrap_err();
+        assert!(error.contains("缺库"), "{error}");
+        assert!(std::fs::read_to_string(home.join(".edith/bin/edith")).unwrap().contains("edith 10"));
+        let left: Vec<_> = std::fs::read_dir(home.join(".edith/bin")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).filter(|n| n.contains("stage")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        // 自己编的（没记版本）不动
+        std::fs::write(home.join(".edith/bin/.versions"), "").unwrap();
+        assert_eq!(ensure(Want::Upgrade), Ok(None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

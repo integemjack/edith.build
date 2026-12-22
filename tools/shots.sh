@@ -7,7 +7,7 @@ while (( $# )); do
   name=$1; shift; args=()
   while (( $# )) && [[ $1 != -- ]]; do args+=("$1"); shift; done
   (( $# )) && shift
-  target/release/edith-spike data/work $base $args --shot out/$name.png > out/$name.log 2>&1 && sips -Z 1300 out/$name.png --out out/s_$name.png > /dev/null &
+  target/release/edith-desktop data/work $base $args --shot out/$name.png > out/$name.log 2>&1 && sips -Z 1300 out/$name.png --out out/s_$name.png > /dev/null &
   pids+=($!)
   sleep 0.3
 done

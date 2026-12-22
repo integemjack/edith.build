@@ -1,0 +1,140 @@
+# 每次推送编、测各平台；main 上的打包发布，装着的客户端会自己更新到它。
+# 版本号 v<Cargo.toml 前两位>.<第几次跑>。macOS 要签名公证（没配证书就不发布）：
+#   secrets：MACOS_CERTIFICATE_P12（base64）、MACOS_CERTIFICATE_PASSWORD、NOTARY_KEY_ID、NOTARY_ISSUER_ID、NOTARY_KEY_P8
+#   vars：CODE_SIGN_IDENTITY（Developer ID Application: …）
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.key }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { key: macos-x64, os: macos-15, target: x86_64-apple-darwin }
+          - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { key: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { key: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
+          echo "tag=v${base}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Rust target
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ matrix.key }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.key }}-
+
+      - name: Test
+        shell: bash
+        run: cargo test --locked --release
+
+      - name: Signing certificate (macOS)
+        id: signing
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/main'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          CODE_SIGN_IDENTITY: ${{ vars.CODE_SIGN_IDENTITY }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE_P12" ] || [ -z "$CODE_SIGN_IDENTITY" ]; then
+            echo "::error::没有配置 Developer ID 证书，macOS 包不签名公证就不发布"; exit 1
+          fi
+          CERT="$RUNNER_TEMP/cert.p12"; KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"; PASSWORD="$(uuidgen)"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT"
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$CERT"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          echo "keychain=$KEYCHAIN" >> "$GITHUB_OUTPUT"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        env:
+          CODE_SIGN_IDENTITY: ${{ github.ref == 'refs/heads/main' && vars.CODE_SIGN_IDENTITY || '' }}
+          NOTARIZE: ${{ github.ref == 'refs/heads/main' && 'tools/notarize.sh' || '' }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: tools/package.sh ${{ steps.version.outputs.tag }} ${{ matrix.target }}
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tools/package.sh ${{ steps.version.outputs.tag }} ${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tools/package.ps1 ${{ steps.version.outputs.tag }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.key }}
+          path: dist/EDITH-*
+          if-no-files-found: error
+
+      - name: Remove keychain
+        if: always() && steps.signing.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.signing.outputs.keychain }}" || true
+
+  release:
+    name: Release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
+          tag="v${base}.${{ github.run_number }}"
+          (cd dist && sha256sum * > SHA256SUMS)
+          notes="$(git log -1 --format=%s)
+
+          - macOS（12 起）：.dmg 拖到「应用程序」；.zip 是自动更新用的
+          - Windows x64：解开就能用
+          - Linux（glibc ≥ 2.35）：解开跑 ./install.sh，应用菜单里就有"
+          gh release create "$tag" dist/* --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "EDITH 桌面端 ${tag}" --notes "$notes"
+          # 只留最新的一个 Release（标签留着）
+          gh release list --repo "${{ github.repository }}" --limit 100 --json tagName -q '.[].tagName' \
+            | { grep -vx "$tag" || true; } | while read -r old; do gh release delete "$old" --repo "${{ github.repository }}" -y; done
