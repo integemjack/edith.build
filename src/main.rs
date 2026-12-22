@@ -29,6 +29,7 @@ mod quiz;
 mod scene3d;
 mod settings;
 mod signin;
+mod term;
 mod shaper;
 mod text;
 mod timeline;
@@ -291,6 +292,9 @@ enum Hit {
     AddServer,
     CheckServer(usize),
     SignIn(usize),
+    /// 终端：开 / 收、退了的重开
+    Terminal,
+    Reopen,
     SwitchServer(usize),
     RemoveServer(usize),
     Skill(usize),
@@ -327,6 +331,10 @@ enum Hold {
     Chat(Option<Target>),
     Composer,
     Field(usize),
+    /// 终端里选字、拖上边线、鼠标归里面的程序
+    Terminal,
+    TerminalEdge,
+    TerminalMouse(u8),
 }
 
 /// 打开一段会话的计时（--bench open）
@@ -363,6 +371,8 @@ struct State {
     shaper: Shaper,
     chat: Chat,
     composer: Composer,
+    terms: term::Terminals,
+    proxy: EventLoopProxy<UserEvent>,
     panel: Panel,
     mods: ModifiersState,
     mouse: (f32, f32),
@@ -1199,6 +1209,11 @@ impl State {
     }
 
     fn update_ime_area(&self) {
+        if self.in_terminal() {
+            let [x, y] = self.terminal_cursor();
+            self.window.set_ime_cursor_area(LogicalPosition::new(x as f64, y as f64), LogicalSize::new(2.0, 18.0));
+            return;
+        }
         let field = self.focus_id();
         let (r, c, pad) = match field.and_then(|i| self.field_at(i).map(|c| (i, c))) {
             Some((i, c)) => (self.hits.iter().find(|h| h.1 == Hit::Field(i)).map_or([0.0; 4], |h| h.0), c, (10.0, 6.0)),
@@ -1485,6 +1500,9 @@ impl State {
             self.bench_frames += 1;
         }
         let cx = SIDEBAR_W;
+        // 下面开着终端：对话让出来
+        let full = h;
+        let h = h - self.terminal_height(h);
         self.chat_rect = [cx, 0.0, cw, h];
         self.text.begin();
         self.pictures.begin(&self.gpu.device, &self.gpu.queue);
@@ -1493,7 +1511,7 @@ impl State {
         self.hits.clear();
 
         // ---- 左：会话列表 ----
-        self.draw_sidebar(h, &mut under);
+        self.draw_sidebar(full, &mut under);
 
         // ---- 中：对话 ----
         let title = self.brain.title();
@@ -1517,6 +1535,13 @@ impl State {
             right -= lw + 22.0;
             let bg = if self.page.as_ref().is_some_and(Page::is_changes) { look::FILL3 } else { look::FILL2 };
             self.button(right, 9.0, &label, bg, look::SOFT, Hit::Changes, &mut under);
+            right -= 8.0;
+        }
+        if self.place.is_some() {
+            let (_, lw, _) = self.text.label("终端", 13.0, false, None);
+            right -= lw + 22.0;
+            let bg = if self.terms.shown { look::FILL3 } else { look::FILL2 };
+            self.button(right, 9.0, "终端", bg, look::SOFT, Hit::Terminal, &mut under);
             right -= 8.0;
         }
         if self.brain.generating() {
@@ -1619,7 +1644,7 @@ impl State {
         if !picking {
             under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
-            let typing = self.focus_id().is_none();
+            let typing = self.focus_id().is_none() && !self.in_terminal();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true => "点上面的选项，或者在这里写你的回答",
                 false if self.brain.generating() && cfg!(target_os = "macos") => "补充一句…  Enter 这就告诉它，⌘Enter 排到这一轮后面",
@@ -1655,6 +1680,9 @@ impl State {
                 self.toast = None;
             }
         }
+
+        self.draw_terminal([cx, h, cw, full - h], &mut under);
+        let h = full;
 
         // ---- 右：Agent 树（打开着的会话，或者 --replay 的回放） ----
         let time = self.started.elapsed().as_secs_f32();
@@ -2020,8 +2048,10 @@ impl State {
             self.cursor
         } else {
             match self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
+                _ if self.on_terminal_edge(x, y) => CursorIcon::RowResize,
                 Some(Hit::Composer | Hit::Field(_)) => CursorIcon::Text,
                 Some(_) => CursorIcon::Pointer,
+                None if inside(self.terms.rect, x, y) => CursorIcon::Text,
                 None if self.page.is_some() || x < SIDEBAR_W || x > self.chat_rect[0] + self.chat_rect[2] || y < HEADER_H => CursorIcon::Default,
                 None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
                 None => CursorIcon::Text,
@@ -2039,6 +2069,10 @@ impl State {
                     self.hold = Hold::Chat(None);
                 }
                 self.drag_to(x, y);
+                true
+            }
+            Hold::Terminal | Hold::TerminalEdge | Hold::TerminalMouse(_) => {
+                self.drag_terminal(x, y);
                 true
             }
             hold => {
@@ -2072,6 +2106,7 @@ impl State {
 
     /// 松开：没拖动的点击在这里算
     fn release(&mut self) {
+        self.release_terminal();
         let Hold::Chat(Some(target)) = std::mem::replace(&mut self.hold, Hold::None) else { return };
         self.chat.sel = None;
         match target {
@@ -2168,6 +2203,8 @@ impl ApplicationHandler<UserEvent> for App {
             shaper,
             chat: Chat::new(),
             composer,
+            terms: Default::default(),
+            proxy: self.proxy.clone(),
             panel,
             mods: ModifiersState::empty(),
             mouse: (0.0, 0.0),
@@ -2299,7 +2336,9 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if text == "\\g" {
                         st.chat.seek(1);
                     } else if text == "\\n" {
-                        if st.word_key(NamedKey::Enter) {
+                        if st.in_terminal() {
+                            st.terminal().map(|t| t.write("\r"));
+                        } else if st.word_key(NamedKey::Enter) {
                         } else if st.focus_id().is_some() {
                             let _ = st.enter();
                         } else {
@@ -2385,6 +2424,7 @@ impl ApplicationHandler<UserEvent> for App {
                     st.words.wheel(dy);
                 } else if mx < SIDEBAR_W {
                     st.side_scroll -= dy;
+                } else if st.wheel_terminal(mx, my, dy) {
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
                     match st.page.as_mut() {
                         Some(p) => p.scroll -= dy,
@@ -2415,6 +2455,10 @@ impl ApplicationHandler<UserEvent> for App {
                             st.window.request_redraw();
                             return;
                         }
+                        if st.press_terminal(mx, my, button) && hit.is_none() {
+                            st.window.request_redraw();
+                            return;
+                        }
                         if st.press_page(hit) {
                             st.window.request_redraw();
                             return;
@@ -2437,6 +2481,11 @@ impl ApplicationHandler<UserEvent> for App {
                                     st.brain.files.remove(i);
                                 }
                             }
+                            Some(Hit::Terminal) => {
+                                st.terms.focused = st.terms.shown;
+                                st.toggle_terminal();
+                            }
+                            Some(Hit::Reopen) => st.open_terminal(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
                             Some(Hit::Edit(at)) => st.edit(at),
                             Some(Hit::Retry(at)) => {
@@ -2565,7 +2614,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("ime {ime:?}");
                 }
+                let term = if st.in_terminal() { st.terminal() } else { None };
                 match ime {
+                    Ime::Preedit(s, _) if term.is_some() => term.unwrap().preedit = s,
+                    Ime::Commit(s) if term.is_some() => {
+                        let t = term.unwrap();
+                        t.preedit.clear();
+                        t.write(s);
+                    }
                     Ime::Preedit(s, r) => st.field().set_preedit(s, r),
                     Ime::Commit(s) => {
                         st.field().set_preedit(String::new(), None);
@@ -2582,6 +2638,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("key {:?} text={:?}", event.logical_key, event.text);
+                }
+                // ⌘J / Ctrl+` 开终端、进去、收起
+                let backtick = st.mods.control_key() && matches!(&event.logical_key, Key::Character(c) if c == "`");
+                if backtick || (st.mods.super_key() && matches!(&event.logical_key, Key::Character(c) if c == "j")) {
+                    st.toggle_terminal();
+                    st.window.request_redraw();
+                    return;
+                }
+                if st.in_terminal() && st.menu.is_none() && st.viewing.is_none() && st.terminal_key(&event) {
+                    st.window.request_redraw();
+                    return;
                 }
                 let (cmd, shift, alt) = (st.mods.super_key() || st.mods.control_key(), st.mods.shift_key(), st.mods.alt_key());
                 let picking = st.page.is_some() || st.focus_id().is_some();

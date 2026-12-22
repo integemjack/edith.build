@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+alacritty_terminal = "0.26"
 arboard = "3.7.0"
 base64 = "0.23"
 bytemuck = { version = "1.25.2", features = ["derive"] }

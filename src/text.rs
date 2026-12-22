@@ -2,6 +2,7 @@
 //! 最后一次 prepare。短标签按内容缓存。
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, ContentType, CustomGlyph, Family, FontSystem, Metrics, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, Shaping, SwashCache, TextArea,
@@ -10,8 +11,19 @@ use glyphon::{
 
 use crate::math;
 
-pub const SANS: &str = "PingFang SC";
-pub const MONO: &str = "Menlo";
+/// 正文、等宽的字体：各系统自带的里头一个有的
+const SANS: [&str; 8] = ["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"];
+const MONO: [&str; 7] = ["Menlo", "Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"];
+static PICKED: OnceLock<&'static str> = OnceLock::new();
+
+fn first(db: &cosmic_text::fontdb::Database, names: &[&'static str]) -> Option<&'static str> {
+    names.iter().find(|n| db.faces().any(|f| f.families.iter().any(|(name, _)| name == **n))).copied()
+}
+
+/// 等宽字体的名字
+pub fn mono_name() -> &'static str {
+    PICKED.get().copied().unwrap_or(MONO[0])
+}
 
 /// 这一帧要画的一段文字从哪来
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -59,8 +71,11 @@ impl TextSys {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> TextSys {
         let t = std::time::Instant::now();
         let mut fs = FontSystem::new();
-        fs.db_mut().set_sans_serif_family(SANS);
-        fs.db_mut().set_monospace_family(MONO);
+        if let Some(name) = first(fs.db(), &SANS) {
+            fs.db_mut().set_sans_serif_family(name);
+        }
+        let mono = *PICKED.get_or_init(|| first(fs.db(), &MONO).unwrap_or(MONO[0]));
+        fs.db_mut().set_monospace_family(mono);
         eprintln!("字体库：{} 个字体，{:.0} ms", fs.db().len(), t.elapsed().as_secs_f64() * 1000.0);
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
@@ -87,14 +102,18 @@ impl TextSys {
 
     /// 等宽的一行
     pub fn mono(&mut self, text: &str, size: f32) -> (u64, f32, f32) {
+        self.mono_in(text, size, false)
+    }
+
+    pub fn mono_in(&mut self, text: &str, size: f32, bold: bool) -> (u64, f32, f32) {
         // 按名字：Family::Monospace 遇到要换字体的汉字，宽度会算成无穷大，画不出来
-        self.label_in(Family::Name(MONO), text, size, false, None)
+        self.label_in(Family::Name(mono_name()), text, size, bold, None)
     }
 
     fn label_in(&mut self, family: Family<'static>, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family == Family::Name(MONO)).hash(&mut h);
+        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family == Family::Name(mono_name())).hash(&mut h);
         let key = h.finish();
         let frame = self.frame;
         if let Some(l) = self.labels.get_mut(&key) {

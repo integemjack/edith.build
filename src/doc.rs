@@ -506,7 +506,7 @@ fn sans(size: f32, line: f32, color: u32) -> Attrs<'static> {
 }
 
 fn mono(size: f32, line: f32, color: u32) -> Attrs<'static> {
-    Attrs::new().family(Family::Name(crate::text::MONO)).metrics(Metrics::new(size, line)).color(rgb(color))
+    Attrs::new().family(Family::Name(crate::text::mono_name())).metrics(Metrics::new(size, line)).color(rgb(color))
 }
 
 fn color_of(tok: Tok) -> u32 {
@@ -560,7 +560,7 @@ fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>, maths: &mut
             s = s.style(FontStyle::Italic);
         }
         if m.code {
-            s = s.family(Family::Name(crate::text::MONO)).metrics(Metrics::new(size.font_size * 0.88, size.line_height)).color(rgb(look::SOFT));
+            s = s.family(Family::Name(crate::text::mono_name())).metrics(Metrics::new(size.font_size * 0.88, size.line_height)).color(rgb(look::SOFT));
             meta |= META_CODE;
         }
         if m.strike {

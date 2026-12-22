@@ -1,0 +1,800 @@
+//! 终端：在对话下面开一条，本机是用户自己的 shell，远程是 ssh 过去的登录 shell。解析、滚动、选字用 alacritty_terminal，这里管画、按键、鼠标。
+//! 是人自己用的，和大脑没关系：它跑命令有自己的工具。一个地方一个，换走了还开着，切回来接着用；窗口关了一起结束。
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+#[cfg(test)]
+use alacritty_terminal::index::Line;
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
+use alacritty_terminal::tty::{self, Options, Shell};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use winit::event::{ElementState, KeyEvent, MouseButton};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+use crate::gfx::{Quad, rgba};
+use crate::look;
+use crate::places::Place;
+use crate::text::{Src, TextSys};
+use crate::{HEADER_H, Hit, Hold, NO_CLIP, State, inside};
+
+const FONT: f32 = 13.0;
+const CELL_H: f32 = 18.0;
+/// 上面那条（名字、关掉）
+const BAR: f32 = 30.0;
+const PAD: f32 = 14.0;
+
+/// 终端那边来的事：攒着，画之前处理
+#[derive(Clone)]
+struct Ears {
+    said: Arc<Mutex<Vec<Event>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    back: Arc<OnceLock<EventLoopSender>>,
+}
+
+impl EventListener for Ears {
+    fn send_event(&self, event: Event) {
+        match event {
+            // 问终端的话当场回，不等画面
+            Event::PtyWrite(text) => return self.reply(text),
+            Event::ColorRequest(i, form) => {
+                let role = match i {
+                    256 => look::INK,
+                    257 => look::BG,
+                    _ => return,
+                };
+                let c = look::hex(role);
+                return self.reply(form(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }));
+            }
+            Event::Title(_) | Event::ResetTitle | Event::Exit | Event::ChildExit(_) => self.said.lock().unwrap().push(event),
+            Event::Wakeup => {}
+            // 里面的程序不许动剪贴板
+            _ => return,
+        }
+        (self.wake)();
+    }
+}
+
+impl Ears {
+    fn reply(&self, text: String) {
+        if let Some(tx) = self.back.get() {
+            let _ = tx.send(Msg::Input(Cow::Owned(text.into_bytes())));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub struct Terminal {
+    term: Arc<FairMutex<Term<Ears>>>,
+    ears: Ears,
+    tx: EventLoopSender,
+    size: Size,
+    title: String,
+    /// 里面的 shell 退了
+    pub ended: bool,
+    /// 输入法正在组的字
+    pub preedit: String,
+    wheel: f32,
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Shutdown);
+    }
+}
+
+/// 起什么：本机是默认的登录 shell；远程 ssh -t 过去（要密码就在这里打，所以不加 BatchMode）
+fn shell_for(place: &Place) -> (Option<Shell>, Option<std::path::PathBuf>) {
+    match &place.host {
+        Some(host) => {
+            let ssh = std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into());
+            let there = format!("cd {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
+            let args = ["-t", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &there];
+            (Some(Shell::new(ssh, args.map(str::to_string).to_vec())), None)
+        }
+        None => {
+            let given = std::env::var("EDITH_SHELL").ok().map(|s| Shell::new(s, Vec::new()));
+            let dir = std::path::PathBuf::from(&place.dir);
+            (given, dir.is_dir().then_some(dir))
+        }
+    }
+}
+
+impl Terminal {
+    pub fn open(place: &Place, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Terminal> {
+        let size = Size { cols: 80, rows: 12 };
+        let ears = Ears { said: Default::default(), wake: Arc::new(wake), back: Default::default() };
+        let (shell, working_directory) = shell_for(place);
+        let mut env = HashMap::from([("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "EDITH")].map(|(k, v)| (k.to_string(), v.to_string())));
+        // 从访达打开的没有语言设置：shell 会把汉字当一个个字节
+        if cfg!(unix) && ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|k| std::env::var_os(k).is_none_or(|v| v.is_empty())) {
+            env.insert("LC_CTYPE".into(), if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }.into());
+        }
+        let options = Options { shell, working_directory, env, ..Default::default() };
+        let pty = tty::new(&options, window(size), 0)?;
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
+        let run = EventLoop::new(term.clone(), ears.clone(), pty, false, false)?;
+        let tx = run.channel();
+        let _ = ears.back.set(tx.clone());
+        run.spawn();
+        Ok(Terminal { term, ears, tx, size, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 })
+    }
+
+    fn poll(&mut self) {
+        for event in std::mem::take(&mut *self.ears.said.lock().unwrap()) {
+            match event {
+                Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(80).collect(),
+                Event::ResetTitle => self.title.clear(),
+                _ => self.ended = true,
+            }
+        }
+    }
+
+    fn resize(&mut self, cols: usize, rows: usize) {
+        let size = Size { cols: cols.clamp(10, 500), rows: rows.clamp(2, 200) };
+        if size != self.size {
+            self.size = size;
+            self.term.lock().resize(size);
+            let _ = self.tx.send(Msg::Resize(window(size)));
+        }
+    }
+
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let mut term = self.term.lock();
+        term.scroll_display(Scroll::Bottom);
+        term.selection = None;
+        drop(term);
+        let _ = self.tx.send(Msg::Input(Cow::Owned(bytes.into())));
+    }
+
+    pub fn paste(&self, text: &str) {
+        // 粘贴的内容里不许有转义：不然能假装粘贴结束，后面的当命令跑
+        let clean: String = text.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+        if self.mode().contains(TermMode::BRACKETED_PASTE) {
+            self.write(format!("\x1b[200~{clean}\x1b[201~"));
+        } else {
+            self.write(clean.replace('\n', "\r"));
+        }
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    pub fn selected(&self) -> Option<String> {
+        self.term.lock().selection_to_string().filter(|t| !t.is_empty())
+    }
+
+    /// 从上到下看得见的字（测试用）
+    #[cfg(test)]
+    fn screen(&self) -> String {
+        let term = self.term.lock();
+        term.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(self.size.rows as i32 - 1), Column(self.size.cols - 1)))
+    }
+
+    /// 画一格格：同样颜色的连着的英文字母一起画，汉字之类一个个对齐
+    fn draw(&self, at: [f32; 4], cw: f32, focused: bool, text: &mut TextSys, quads: &mut Vec<Quad>) -> [f32; 2] {
+        let clip = [at[0] - 2.0, at[1], at[0] + at[2] + 2.0, at[1] + at[3]];
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let (offset, selection, cursor) = (content.display_offset as i32, content.selection, content.cursor);
+        let spot = [at[0] + cursor.point.column.0 as f32 * cw, at[1] + (cursor.point.line.0 + offset) as f32 * CELL_H];
+        let block = focused && self.preedit.is_empty() && content.mode.contains(TermMode::SHOW_CURSOR) && !self.ended;
+        let mut run: (String, f32, f32, u32, bool) = Default::default();
+        let mut next = -1.0f32;
+        let mut flush = |run: &mut (String, f32, f32, u32, bool)| {
+            let words = run.0.trim_end();
+            if !words.is_empty() {
+                let (k, _, lh) = text.mono_in(words, FONT, run.4);
+                text.push(Src::Label(k), run.1, run.2 + (CELL_H - lh) / 2.0, clip, run.3);
+            }
+            run.0.clear();
+        };
+        for cell in content.display_iter {
+            let (point, flags) = (cell.point, cell.flags);
+            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let (x, y) = (at[0] + point.column.0 as f32 * cw, at[1] + (point.line.0 + offset) as f32 * CELL_H);
+            let wide = if flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
+            let (mut fg, mut bg) = (paint(cell.fg, flags), (cell.bg != Color::Named(NamedColor::Background)).then(|| paint(cell.bg, Flags::empty())));
+            if flags.contains(Flags::INVERSE) {
+                (fg, bg) = (bg.unwrap_or(look::BG), Some(fg));
+            }
+            if selection.is_some_and(|s| s.contains_cell(&cell, cursor.point, cursor.shape)) {
+                bg = Some(look::SELECT);
+            }
+            if block && point == cursor.point {
+                (fg, bg) = (look::BG, Some(look::ACCENT));
+            }
+            if let Some(bg) = bg {
+                quads.push(Quad::new(x, y, cw * wide, CELL_H, rgba(bg, 1.0), 0.0, clip));
+            }
+            for (on, dy) in [(flags.intersects(Flags::ALL_UNDERLINES), CELL_H - 3.0), (flags.contains(Flags::STRIKEOUT), CELL_H * 0.52)] {
+                if on {
+                    quads.push(Quad::new(x, y + dy, cw * wide, 1.0, rgba(fg, 1.0), 0.0, clip));
+                }
+            }
+            let c = if flags.contains(Flags::HIDDEN) || cell.c == '\t' { ' ' } else { cell.c };
+            let bold = flags.contains(Flags::BOLD);
+            let joins = c.is_ascii() && !run.0.is_empty() && x == next && (y, fg, bold) == (run.2, run.3, run.4);
+            if !joins {
+                flush(&mut run);
+            }
+            if run.0.is_empty() && c == ' ' {
+                continue;
+            }
+            if run.0.is_empty() {
+                (run.1, run.2, run.3, run.4) = (x, y, fg, bold);
+            }
+            run.0.push(c);
+            next = at[0] + (point.column.0 + 1) as f32 * cw;
+            if !c.is_ascii() {
+                flush(&mut run);
+            }
+        }
+        flush(&mut run);
+        if !block && self.preedit.is_empty() && offset == 0 && !self.ended {
+            for r in [[spot[0], spot[1], cw, 1.0], [spot[0], spot[1] + CELL_H - 1.0, cw, 1.0], [spot[0], spot[1], 1.0, CELL_H], [spot[0] + cw - 1.0, spot[1], 1.0, CELL_H]] {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::DIM, 1.0), 0.0, clip));
+            }
+        }
+        if !self.preedit.is_empty() {
+            let (k, lw, lh) = text.mono_in(&self.preedit, FONT, false);
+            quads.push(Quad::new(spot[0], spot[1], lw, CELL_H, rgba(look::FILL3, 1.0), 0.0, clip));
+            quads.push(Quad::new(spot[0], spot[1] + CELL_H - 2.0, lw, 1.0, rgba(look::ACCENT, 1.0), 0.0, clip));
+            text.push(Src::Label(k), spot[0], spot[1] + (CELL_H - lh) / 2.0, clip, look::INK);
+        }
+        spot
+    }
+
+    /// 屏上的一点是哪一格、偏左还是偏右
+    fn cell(&self, at: [f32; 4], cw: f32, x: f32, y: f32) -> (Point, Side, usize) {
+        let term = self.term.lock();
+        let fx = ((x - at[0]) / cw).max(0.0);
+        let col = (fx as usize).min(self.size.cols - 1);
+        let row = (((y - at[1]) / CELL_H).max(0.0) as usize).min(self.size.rows - 1);
+        let side = if fx.fract() < 0.5 && fx < self.size.cols as f32 { Side::Left } else { Side::Right };
+        (viewport_to_point(term.grid().display_offset(), Point::new(row, Column(col))), side, row)
+    }
+
+    /// 告诉里面的程序鼠标动作（它要的话）；button：0 左、1 中、2 右、64 / 65 滚轮，拖着加 32
+    fn report(&self, button: u8, down: bool, col: usize, row: usize) -> bool {
+        let mode = self.mode();
+        if !mode.intersects(TermMode::MOUSE_MODE) || !mode.contains(TermMode::SGR_MOUSE) || self.ended {
+            return false;
+        }
+        if button & 32 == 0 || mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+            let end = if down { 'M' } else { 'm' };
+            let _ = self.tx.send(Msg::Input(Cow::Owned(format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes())));
+        }
+        true
+    }
+
+    /// 光标那一格所在的网址
+    fn link(&self, p: Point) -> Option<String> {
+        let term = self.term.lock();
+        let row = &term.grid()[p.line];
+        let line: Vec<char> = (0..self.size.cols).map(|c| row[Column(c)].c).collect();
+        let edge = |c: &char| c.is_whitespace() || !c.is_ascii() || "<>\"'`|".contains(*c);
+        let from = line[..p.column.0].iter().rposition(edge).map_or(0, |i| i + 1);
+        let to = line[p.column.0..].iter().position(edge).map_or(line.len(), |i| p.column.0 + i);
+        let word: String = line.get(from..to)?.iter().collect();
+        let at = word.find("https://").or(word.find("http://"))?;
+        Some(word[at..].trim_end_matches(['.', ',', ';', ':', ')', ']']).to_string())
+    }
+}
+
+fn window(s: Size) -> WindowSize {
+    WindowSize { num_lines: s.rows as u16, num_cols: s.cols as u16, cell_width: 8, cell_height: CELL_H as u16 }
+}
+
+/// 终端里的颜色 → 界面的：16 种基本色跟着配色走，别的照它给的
+fn paint(c: Color, flags: Flags) -> u32 {
+    let basic = |i: u8| match i % 8 {
+        0 if i == 0 => look::FILL3,
+        0 => look::FAINT,
+        1 => look::RED,
+        2 => look::GREEN,
+        3 => look::AMBER,
+        4 => look::BLUE,
+        5 => look::VIOLET,
+        6 => look::CYAN,
+        _ if i == 7 => look::SOFT,
+        _ => look::INK,
+    };
+    let dim = flags.contains(Flags::DIM);
+    match c {
+        Color::Named(NamedColor::Background) => look::BG,
+        Color::Named(n) if (n as usize) < 16 && !dim => basic(n as u8),
+        Color::Named(_) if dim => look::DIM,
+        Color::Named(_) => look::INK,
+        Color::Indexed(i) if i < 16 => basic(i),
+        Color::Indexed(i) if i >= 232 => (8 + (i as u32 - 232) * 10) * 0x010101,
+        Color::Indexed(i) => {
+            let i = i as u32 - 16;
+            let step = |v: u32| if v == 0 { 0 } else { 55 + v * 40 };
+            step(i / 36) << 16 | step(i / 6 % 6) << 8 | step(i % 6)
+        }
+        Color::Spec(c) => (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32,
+    }
+}
+
+/// 按键 → 终端认的字节；None 是不归终端管的
+fn bytes_of(key: &Key, text: Option<&str>, mods: ModifiersState, mode: TermMode) -> Option<Vec<u8>> {
+    let (shift, alt, ctrl) = (mods.shift_key(), mods.alt_key(), mods.control_key());
+    let code = 1 + shift as u8 + alt as u8 * 2 + ctrl as u8 * 4;
+    let letter = |c: char| match code {
+        1 if mode.contains(TermMode::APP_CURSOR) => format!("\x1bO{c}"),
+        1 => format!("\x1b[{c}"),
+        _ => format!("\x1b[1;{code}{c}"),
+    };
+    let tilde = |n: u8| if code == 1 { format!("\x1b[{n}~") } else { format!("\x1b[{n};{code}~") };
+    let out = match key {
+        Key::Named(k) => match k {
+            NamedKey::Enter if alt => "\x1b\r".into(),
+            NamedKey::Enter => "\r".into(),
+            NamedKey::Tab if shift => "\x1b[Z".into(),
+            NamedKey::Tab => "\t".into(),
+            NamedKey::Escape => "\x1b".into(),
+            NamedKey::Space if ctrl => "\0".into(),
+            NamedKey::Space => " ".into(),
+            NamedKey::Backspace if alt => "\x1b\x7f".into(),
+            NamedKey::Backspace if ctrl => "\x08".into(),
+            NamedKey::Backspace => "\x7f".into(),
+            // ⌥← / ⌥→ 按词走：shell 都认 ESC b / f
+            NamedKey::ArrowLeft if alt && code == 3 => "\x1bb".into(),
+            NamedKey::ArrowRight if alt && code == 3 => "\x1bf".into(),
+            NamedKey::ArrowUp => letter('A'),
+            NamedKey::ArrowDown => letter('B'),
+            NamedKey::ArrowRight => letter('C'),
+            NamedKey::ArrowLeft => letter('D'),
+            NamedKey::Home => letter('H'),
+            NamedKey::End => letter('F'),
+            NamedKey::Insert => tilde(2),
+            NamedKey::Delete => tilde(3),
+            NamedKey::PageUp => tilde(5),
+            NamedKey::PageDown => tilde(6),
+            NamedKey::F1 | NamedKey::F2 | NamedKey::F3 | NamedKey::F4 => {
+                let c = match k {
+                    NamedKey::F1 => 'P',
+                    NamedKey::F2 => 'Q',
+                    NamedKey::F3 => 'R',
+                    _ => 'S',
+                };
+                if code == 1 { format!("\x1bO{c}") } else { format!("\x1b[1;{code}{c}") }
+            }
+            NamedKey::F5 => tilde(15),
+            NamedKey::F6 => tilde(17),
+            NamedKey::F7 => tilde(18),
+            NamedKey::F8 => tilde(19),
+            NamedKey::F9 => tilde(20),
+            NamedKey::F10 => tilde(21),
+            NamedKey::F11 => tilde(23),
+            NamedKey::F12 => tilde(24),
+            _ => return None,
+        },
+        Key::Character(c) if ctrl => {
+            let c = c.chars().next()?.to_ascii_lowercase();
+            let b = match c {
+                'a'..='z' => c as u8 - b'a' + 1,
+                '@' | '2' => 0,
+                '[' | '3' => 27,
+                '\\' | '4' => 28,
+                ']' | '5' => 29,
+                '^' | '6' => 30,
+                '_' | '-' | '/' | '7' => 31,
+                _ => return None,
+            };
+            return Some(if alt { vec![27, b] } else { vec![b] });
+        }
+        _ => {
+            let t = text.filter(|t| !t.chars().any(char::is_control))?;
+            // macOS 上 ⌥ 是打特殊字符的
+            if alt && !cfg!(target_os = "macos") { format!("\x1b{t}") } else { t.to_string() }
+        }
+    };
+    Some(out.into_bytes())
+}
+
+/// 窗口里的终端们
+#[derive(Default)]
+pub struct Terminals {
+    all: Vec<(Place, Terminal)>,
+    pub shown: bool,
+    pub focused: bool,
+    /// 多高（拖上边改）
+    height: f32,
+    /// 这一帧画在哪
+    pub rect: [f32; 4],
+    body: [f32; 4],
+    cw: f32,
+    cursor: [f32; 2],
+    since: Option<Instant>,
+}
+
+impl State {
+    pub fn terminal(&mut self) -> Option<&mut Terminal> {
+        let place = self.place.as_ref()?;
+        self.terms.all.iter_mut().find(|(p, _)| p == place).map(|(_, t)| t)
+    }
+
+    /// 键盘归终端吗
+    pub fn in_terminal(&self) -> bool {
+        self.terms.shown && self.terms.focused
+    }
+
+    pub fn toggle_terminal(&mut self) {
+        // 开着但没在里面打字：先进去
+        if self.terms.shown && !self.terms.focused {
+            self.terms.focused = true;
+            return;
+        }
+        self.terms.shown = !self.terms.shown && self.place.is_some();
+        self.terms.focused = self.terms.shown;
+        if self.terms.shown && self.terminal().is_none_or(|t| t.ended) {
+            self.open_terminal();
+        }
+    }
+
+    /// 起一个（退了的换掉）
+    pub fn open_terminal(&mut self) {
+        let Some(place) = self.place.clone() else { return };
+        self.terms.all.retain(|(p, _)| *p != place);
+        let proxy = self.proxy.clone();
+        match Terminal::open(&place, move || drop(proxy.send_event(crate::UserEvent::Wake))) {
+            Ok(t) => {
+                self.terms.all.push((place, t));
+                self.terms.since = Some(Instant::now());
+                self.terms.focused = true;
+            }
+            Err(e) => {
+                self.terms.shown = false;
+                self.toast = Some((format!("开不了终端：{e}"), Instant::now() + crate::Duration::from_secs(4)));
+            }
+        }
+    }
+
+    /// 占下面多高；换了地方、还没开过的现开
+    pub fn terminal_height(&mut self, h: f32) -> f32 {
+        for (_, t) in &mut self.terms.all {
+            t.poll();
+        }
+        if !self.terms.shown {
+            return 0.0;
+        }
+        if self.place.is_some() && self.terminal().is_none() {
+            let focused = self.terms.focused;
+            self.open_terminal();
+            self.terms.focused &= focused;
+        }
+        // shell 自己退的（打了 exit）：收起来。刚起来就退的留着，让人看见为什么
+        let young = self.terms.since.is_some_and(|t| t.elapsed().as_secs() < 3);
+        if self.terminal().is_some_and(|t| t.ended) && !young {
+            let place = self.place.clone();
+            self.terms.all.retain(|(p, _)| Some(p) != place.as_ref());
+            (self.terms.shown, self.terms.focused) = (false, false);
+            return 0.0;
+        }
+        let want = if self.terms.height > 0.0 { self.terms.height } else { 300.0 };
+        want.min(h - HEADER_H - 200.0).max(120.0).round()
+    }
+
+    pub fn draw_terminal(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
+        self.terms.rect = if self.terms.shown { r } else { [0.0; 4] };
+        if !self.terms.shown {
+            return;
+        }
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::BG, 1.0), 0.0, NO_CLIP));
+        quads.push(Quad::new(r[0], r[1], r[2], 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+        let (name, ended) = match self.terminal() {
+            Some(t) => (t.title.clone(), t.ended),
+            None => (String::new(), true),
+        };
+        let place = self.place.as_ref().map(Place::detail).unwrap_or_default();
+        let name = if ended { format!("终端退了 · {place}") } else if name.is_empty() { format!("终端 · {place}") } else { name };
+        let (k, _, lh) = self.text.label(&name, 12.0, false, Some(r[2] - 160.0));
+        self.text.push(Src::Label(k), r[0] + PAD, r[1] + (BAR - lh) / 2.0, NO_CLIP, look::DIM);
+        let mut x = r[0] + r[2] - 10.0;
+        for (label, hit, on) in [("收起", Hit::Terminal, true), ("重开", Hit::Reopen, ended)] {
+            if on {
+                let (k, lw, lh) = self.text.label(label, 12.0, false, None);
+                x -= lw + 16.0;
+                self.text.push(Src::Label(k), x + 8.0, r[1] + (BAR - lh) / 2.0, NO_CLIP, look::SOFT);
+                self.hits.push(([x, r[1] + 3.0, lw + 16.0, BAR - 5.0], hit));
+            }
+        }
+        if self.terms.cw == 0.0 {
+            self.terms.cw = self.text.mono_in(&"M".repeat(100), FONT, false).1 / 100.0;
+        }
+        let cw = self.terms.cw;
+        let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 6.0];
+        self.terms.body = body;
+        let focused = self.terms.focused && self.focused && self.page.is_none();
+        let place = self.place.clone();
+        if let Some((_, t)) = self.terms.all.iter_mut().find(|(p, _)| Some(p) == place.as_ref()) {
+            t.resize((body[2] / cw) as usize, (body[3] / CELL_H) as usize);
+            self.terms.cursor = t.draw(body, cw, focused, &mut self.text, quads);
+        }
+    }
+
+    pub fn terminal_cursor(&self) -> [f32; 2] {
+        self.terms.cursor
+    }
+
+    /// 上边那条线附近：能拖
+    pub fn on_terminal_edge(&self, x: f32, y: f32) -> bool {
+        let r = self.terms.rect;
+        self.terms.shown && x >= r[0] && x <= r[0] + r[2] && (y - r[1]).abs() < 4.0
+    }
+
+    /// 按在终端里（或上边线上）了回 true
+    pub fn press_terminal(&mut self, x: f32, y: f32, button: MouseButton) -> bool {
+        if self.on_terminal_edge(x, y) {
+            self.hold = Hold::TerminalEdge;
+            return true;
+        }
+        let r = self.terms.rect;
+        self.terms.focused = self.terms.shown && inside(r, x, y);
+        if !self.terms.focused || y < r[1] + BAR {
+            return false;
+        }
+        let clicks = self.clicked(x, y);
+        let (body, cw, mods) = (self.terms.body, self.terms.cw, self.mods);
+        let Some(t) = self.terminal() else { return true };
+        let (p, side, row) = t.cell(body, cw, x, y);
+        if (mods.super_key() || mods.control_key())
+            && let Some(url) = t.link(p)
+        {
+            crate::open_url(&url);
+            return true;
+        }
+        let code = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return true,
+        };
+        if !mods.shift_key() && t.report(code, true, p.column.0, row) {
+            self.hold = Hold::TerminalMouse(code);
+            return true;
+        }
+        if button == MouseButton::Left {
+            let kind = [SelectionType::Simple, SelectionType::Semantic, SelectionType::Lines][clicks as usize - 1];
+            let mut term = t.term.lock();
+            match term.selection.as_mut().filter(|_| mods.shift_key()) {
+                Some(s) => s.update(p, side),
+                None => term.selection = Some(Selection::new(kind, p, side)),
+            }
+            drop(term);
+            self.hold = Hold::Terminal;
+        }
+        true
+    }
+
+    /// 按着拖
+    pub fn drag_terminal(&mut self, x: f32, y: f32) {
+        let (body, cw) = (self.terms.body, self.terms.cw);
+        match self.hold {
+            Hold::TerminalEdge => self.terms.height = (self.logical().1 - y).max(120.0),
+            Hold::Terminal => {
+                let Some(t) = self.terminal() else { return };
+                // 拖出上下边：跟着滚
+                if y < body[1] || y > body[1] + body[3] {
+                    t.term.lock().scroll_display(Scroll::Delta(if y < body[1] { 1 } else { -1 }));
+                }
+                let (p, side, _) = t.cell(body, cw, x, y);
+                if let Some(s) = t.term.lock().selection.as_mut() {
+                    s.update(p, side);
+                }
+            }
+            Hold::TerminalMouse(code) => {
+                let Some(t) = self.terminal() else { return };
+                let (p, _, row) = t.cell(body, cw, x, y);
+                t.report(code | 32, true, p.column.0, row);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn release_terminal(&mut self) {
+        let (body, cw, (x, y)) = (self.terms.body, self.terms.cw, self.mouse);
+        if let Hold::TerminalMouse(code) = self.hold
+            && let Some(t) = self.terminal()
+        {
+            let (p, _, row) = t.cell(body, cw, x, y);
+            t.report(code, false, p.column.0, row);
+        }
+    }
+
+    /// 滚轮；不在终端上回 false
+    pub fn wheel_terminal(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if !self.terms.shown || !inside(self.terms.rect, x, y) {
+            return false;
+        }
+        let (body, cw) = (self.terms.body, self.terms.cw);
+        let Some(t) = self.terminal() else { return true };
+        t.wheel += dy / CELL_H;
+        let lines = t.wheel.trunc() as i32;
+        t.wheel -= lines as f32;
+        if lines == 0 {
+            return true;
+        }
+        let (p, _, row) = t.cell(body, cw, x, y);
+        let mode = t.mode();
+        let button = if lines > 0 { 64 } else { 65 };
+        if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
+            for _ in 0..lines.abs() {
+                t.report(button, true, p.column.0, row);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            // less、man 这类：滚轮当上下键
+            let one = if mode.contains(TermMode::APP_CURSOR) { "\x1bO" } else { "\x1b[" };
+            let _ = t.tx.send(Msg::Input(Cow::Owned(format!("{one}{}", if lines > 0 { 'A' } else { 'B' }).repeat(lines.unsigned_abs() as usize).into_bytes())));
+        } else {
+            t.term.lock().scroll_display(Scroll::Delta(lines));
+        }
+        true
+    }
+
+    /// 在终端里按的键；回 false 是界面的快捷键（⌘N 之类）
+    pub fn terminal_key(&mut self, event: &KeyEvent) -> bool {
+        if event.state != ElementState::Pressed {
+            return true;
+        }
+        let mods = self.mods;
+        // 界面的快捷键：mac 上是 ⌘，别的系统 Ctrl 归终端，加上 Shift 才是界面的
+        let ours = if cfg!(target_os = "macos") { mods.super_key() } else { mods.control_key() && mods.shift_key() };
+        if ours {
+            return match &event.logical_key {
+                Key::Character(c) => match c.to_lowercase().as_str() {
+                    "c" => {
+                        if let Some(text) = self.terminal().and_then(|t| t.selected()) {
+                            self.copy(text);
+                        }
+                        true
+                    }
+                    "v" => {
+                        if let (Ok(text), Some(t)) = (arboard::Clipboard::new().and_then(|mut b| b.get_text()), self.terminal()) {
+                            t.paste(&text);
+                        }
+                        true
+                    }
+                    "k" => {
+                        if let Some(t) = self.terminal() {
+                            t.term.lock().grid_mut().clear_history();
+                            t.write([12]);
+                        }
+                        true
+                    }
+                    "a" | "x" | "z" => true,
+                    _ => false,
+                },
+                Key::Named(NamedKey::Backspace) => {
+                    self.terminal().map(|t| t.write([21]));
+                    true
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.terminal().map(|t| t.write([1]));
+                    true
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.terminal().map(|t| t.write([5]));
+                    true
+                }
+                _ => true,
+            };
+        }
+        let page = match event.logical_key {
+            Key::Named(NamedKey::PageUp) => Some(Scroll::PageUp),
+            Key::Named(NamedKey::PageDown) => Some(Scroll::PageDown),
+            _ => None,
+        };
+        let Some(t) = self.terminal() else { return true };
+        if let Some(page) = page.filter(|_| mods.shift_key()) {
+            t.term.lock().scroll_display(page);
+            return true;
+        }
+        if t.ended && event.logical_key == Key::Named(NamedKey::Enter) {
+            self.open_terminal();
+            return true;
+        }
+        if let Some(bytes) = bytes_of(&event.logical_key, event.text.as_deref(), mods, t.mode()) {
+            t.write(bytes);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_become_what_shells_expect() {
+        let (none, app) = (ModifiersState::empty(), TermMode::APP_CURSOR);
+        let named = |k, m, mode| String::from_utf8(bytes_of(&Key::Named(k), None, m, mode).unwrap()).unwrap();
+        assert_eq!(named(NamedKey::ArrowUp, none, TermMode::NONE), "\x1b[A");
+        assert_eq!(named(NamedKey::ArrowUp, none, app), "\x1bOA");
+        assert_eq!(named(NamedKey::ArrowUp, ModifiersState::CONTROL, app), "\x1b[1;5A");
+        assert_eq!(named(NamedKey::ArrowLeft, ModifiersState::ALT, app), "\x1bb");
+        assert_eq!(named(NamedKey::Tab, ModifiersState::SHIFT, app), "\x1b[Z");
+        assert_eq!(named(NamedKey::Delete, none, app), "\x1b[3~");
+        let typed = |c: &str, m| bytes_of(&Key::Character(c.into()), Some(c), m, app);
+        assert_eq!(typed("c", ModifiersState::CONTROL), Some(vec![3]));
+        assert_eq!(typed("好", none), Some("好".into()));
+        assert_eq!(paint(Color::Indexed(196), Flags::empty()), 0xff0000);
+        assert_eq!(paint(Color::Indexed(232), Flags::empty()), 0x080808);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_runs_here_and_over_ssh() {
+        let root = std::env::temp_dir().join(format!("edith-term-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a b")).unwrap();
+        let ssh = root.join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\necho \"到了 $2\"\nSHELL=/bin/sh exec sh -c \"$3\"\n").unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&ssh).status().unwrap();
+        unsafe {
+            std::env::set_var("EDITH_SHELL", "/bin/sh");
+            std::env::set_var("EDITH_SSH", &ssh);
+        }
+        let dir = root.join("a b").to_string_lossy().into_owned();
+        for host in [None, Some("那台".to_string())] {
+            let place = Place { host: host.clone(), dir: dir.clone() };
+            let mut t = Terminal::open(&place, || {}).unwrap();
+            t.resize(60, 10);
+            let see = |t: &Terminal, what: &str| {
+                let deadline = Instant::now() + crate::Duration::from_secs(10);
+                while !t.screen().contains(what) {
+                    assert!(Instant::now() < deadline, "没等到「{what}」：{}", t.screen());
+                    std::thread::sleep(crate::Duration::from_millis(20));
+                }
+            };
+            t.paste("printf '\\033[31m红\\033[0m %s\\n' \"$(basename \"$PWD\")\" http://a.b/c.\n");
+            t.write("\r");
+            see(&t, "红 a b");
+            see(&t, "红 http://a.b/c.");
+            if host.is_some() {
+                see(&t, "到了 那台");
+            }
+            t.write("stty size; exit\r");
+            see(&t, "10 60");
+            let row = (0..10).find(|r| t.link(Point::new(Line(*r), Column(8))).as_deref() == Some("http://a.b/c")).expect("没认出网址");
+            assert_eq!(t.link(Point::new(Line(row), Column(0))), None);
+            let deadline = Instant::now() + crate::Duration::from_secs(10);
+            while !t.ended && Instant::now() < deadline {
+                t.poll();
+                std::thread::sleep(crate::Duration::from_millis(20));
+            }
+            assert!(t.ended, "退了没认出来");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
