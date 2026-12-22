@@ -57,6 +57,8 @@ pub struct Hunt {
     found: Option<Vec<Value>>,
     open: Option<usize>,
     tiers: Option<Vec<Value>>,
+    /// 点开的那个多半跑不了：为什么
+    wrong: String,
 }
 
 const TIER: f32 = 36.0;
@@ -75,11 +77,17 @@ impl Hunt {
                 (self.found, self.open) = (Some(vec![v.clone()]), Some(0));
             }
             self.tiers = Some(files.clone());
+            self.wrong = v["cannotRun"].as_str().unwrap_or("").into();
         }
     }
 
+    /// 几档上面多一行说跑不了
+    fn warns(&self) -> bool {
+        !self.wrong.is_empty() && self.tiers.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
     fn height(&self) -> f32 {
-        let tiers = self.open.map_or(0, |_| self.tiers.as_ref().map_or(1, |t| t.len().max(1)));
+        let tiers = self.open.map_or(0, |_| self.tiers.as_ref().map_or(1, |t| t.len().max(1) + self.warns() as usize));
         self.found.as_ref().map_or(0, Vec::len) as f32 * ROW + tiers as f32 * TIER
     }
 }
@@ -89,21 +97,40 @@ fn times(n: u64) -> String {
     if n >= 10_000 { format!("下过 {} 万次", n / 10_000) } else { format!("下过 {n} 次") }
 }
 
-/// 一档：第二段字、要不要标黄
-fn tier(t: &Value, memory: u64, gpus: bool) -> (String, bool) {
-    let bytes = t["sizeBytes"].as_u64().unwrap_or(0);
-    let big = memory > 0 && !gpus && bytes > memory;
-    let mut line = size(bytes);
-    if big {
-        line += &format!(" · 比那台的内存（{}）大，会很慢", size(memory));
-    } else if t["suggested"] == true {
-        line += " · 一般选这档";
+/// 那台放不放得下：内存、显存各多大（字节，没说的是 0）
+#[derive(Clone, Copy)]
+struct Room(u64, u64);
+
+impl Room {
+    fn of(machine: &Value) -> Room {
+        let gpus = list(machine, "gpus").iter().filter_map(|g| g["memory"].as_u64()).sum();
+        Room(machine["memory"].as_u64().unwrap_or(0), gpus)
     }
-    (line, big)
+
+    /// 放不下、快占满了怎么说。系统和别的程序也要用内存，算七成（和 Friday 一样）
+    fn tight(self, bytes: u64) -> Option<String> {
+        let Room(memory, gpus) = self;
+        let all = format!("{}（{}）", if gpus > 0 { "内存加显存" } else { "内存" }, size(memory + gpus));
+        match () {
+            _ if memory == 0 => None,
+            _ if bytes > memory + gpus => Some(format!("比那台的{all}大，会很慢")),
+            _ if bytes > memory / 10 * 7 + gpus => Some(format!("快占满那台的{all}，可能很慢")),
+            _ => None,
+        }
+    }
+}
+
+/// 一档：第二段字、要不要标黄
+fn tier(t: &Value, room: Room) -> (String, bool) {
+    let bytes = t["sizeBytes"].as_u64().unwrap_or(0);
+    let tight = room.tight(bytes);
+    let big = tight.is_some();
+    let more = tight.or_else(|| (t["suggested"] == true).then(|| "一般选这档".into()));
+    (more.map_or(size(bytes), |m| format!("{} · {m}", size(bytes))), big)
 }
 
 /// 下好的一个：小标记、第二行、要不要标红、能怎么用（按钮上的字）
-fn about(m: &Value, memory: u64, gpus: bool) -> (&'static str, String, bool, &'static str) {
+fn about(m: &Value, room: Room) -> (&'static str, String, bool, &'static str) {
     let s = |key: &str| m[key].as_str().unwrap_or("");
     let bytes = m["sizeBytes"].as_u64().unwrap_or(0);
     let (tag, make) = match s("kind") {
@@ -113,12 +140,12 @@ fn about(m: &Value, memory: u64, gpus: bool) -> (&'static str, String, bool, &'s
         _ if m["hasVision"] == true => ("能看图", "设为默认"),
         _ => ("", "设为默认"),
     };
-    let big = memory > 0 && !gpus && bytes > memory;
+    // 跑不了的不用再说大小合不合适
+    let wrong = Some(s("cannotRun").to_string()).filter(|w| !w.is_empty()).or_else(|| room.tight(bytes));
+    let big = wrong.is_some();
     let from = s("id").split(':').next().unwrap_or("");
     let mut all = vec![size(bytes), from.to_string(), if s("source") == "huggingFace" { "Hugging Face" } else { "魔搭" }.into()];
-    if big {
-        all.insert(0, format!("比那台的内存（{}）大，会很慢", size(memory)));
-    }
+    all.splice(0..0, wrong);
     all.retain(|p| !p.is_empty());
     (tag, all.join(" · "), big, make)
 }
@@ -411,11 +438,10 @@ impl State {
             }
             y += ROW;
         }
-        let memory = self.aide.stock["machine"]["memory"].as_u64().unwrap_or(0);
-        let gpus = self.aide.stock["machine"]["gpus"].as_array().is_some_and(|g| !g.is_empty());
+        let room = Room::of(&self.aide.stock["machine"]);
         for (i, m) in local.iter().enumerate() {
             if shown(y) {
-                let (tag, line, big, make) = about(m, memory, gpus);
+                let (tag, line, big, make) = about(m, room);
                 let sure = confirm == Some(LOCAL + i);
                 let mut all = vec![(make, look::FILL3, Hit::UseLocal(i)), ("删掉…", look::FILL3, Hit::Confirm(LOCAL + i))];
                 all.retain(|b| !b.0.is_empty());
@@ -540,8 +566,7 @@ impl State {
         if found.is_empty() && self.brain.page_error.is_empty() {
             self.words(if h.found.is_none() { "正在找…" } else { "没有叫这个的，换个词试试" }, 13.0, false, x, top, w, clip, look::FAINT);
         }
-        let memory = self.aide.stock["machine"]["memory"].as_u64().unwrap_or(0);
-        let gpus = self.aide.stock["machine"]["gpus"].as_array().is_some_and(|g| !g.is_empty());
+        let room = Room::of(&self.aide.stock["machine"]);
         let has = |list: &[Value], id: &str| list.iter().any(|m| m["id"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(id)));
         let (local, going) = (self.local_list("local"), self.local_list("downloads"));
         let mut ry = top - self.scrolled(top, bottom, h.height() + 12.0);
@@ -569,6 +594,10 @@ impl State {
                 self.words(if h.tiers.is_none() { "正在看有哪几档…" } else { "里面没有 GGUF 模型文件" }, 12.5, false, x + 34.0, ry + 8.0, w - 48.0, clip, look::FAINT);
                 ry += TIER;
             }
+            if h.warns() {
+                self.words(&h.wrong, 12.5, false, x + 34.0, ry + 8.0, w - 48.0, clip, look::AMBER);
+                ry += TIER;
+            }
             for (k, t) in tiers.iter().enumerate() {
                 if ry + TIER > top && ry < bottom {
                     let id = whole(m, t);
@@ -577,9 +606,9 @@ impl State {
                         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
                     }
                     let state = if has(&local, &id) { "已经下了" } else if has(&going, &id) { "正在下" } else { "" };
-                    let (line, big) = tier(t, memory, gpus);
+                    let (line, big) = tier(t, room);
                     let left = if state.is_empty() {
-                        self.buttons(x + w - 4.0, ry + 4.0, &[("下载", if t["suggested"] == true && !big { look::TINT } else { look::FILL3 }, Hit::HuntGet(k))], clip, quads)
+                        self.buttons(x + w - 4.0, ry + 4.0, &[("下载", if t["suggested"] == true && !big && !h.warns() { look::TINT } else { look::FILL3 }, Hit::HuntGet(k))], clip, quads)
                     } else {
                         self.text_right(state, x + w - 14.0, ry + 9.0, clip, look::DIM);
                         x + w - 80.0
@@ -636,19 +665,30 @@ mod tests {
         let mut h = Hunt::default();
         h.told(&json!({ "source": "modelScope", "id": "a/b", "files": [{ "quant": "Q8_0" }] }));
         let m = h.found.as_ref().unwrap()[0].clone();
-        assert_eq!((h.source, h.open, whole(&m, &h.tiers.unwrap()[0])), ("modelScope", Some(0), "a/b:Q8_0".into()));
+        assert_eq!((h.source, h.open, whole(&m, &h.tiers.as_ref().unwrap()[0])), ("modelScope", Some(0), "a/b:Q8_0".into()));
         assert_eq!(whole(&m, &json!({ "quant": "" })), "a/b");
         let t = json!({ "sizeBytes": 5_u64 << 30, "suggested": true });
-        assert_eq!(tier(&t, 16 << 30, false), ("5.0 GB · 一般选这档".into(), false));
-        assert!(tier(&t, 4 << 30, false).1 && !tier(&t, 4 << 30, true).1);
+        assert_eq!(tier(&t, Room(16 << 30, 0)), ("5.0 GB · 一般选这档".into(), false));
+        // 比内存大、快占满、有显卡分担
+        assert_eq!(tier(&t, Room(4 << 30, 0)), ("5.0 GB · 比那台的内存（4.0 GB）大，会很慢".into(), true));
+        assert_eq!(tier(&t, Room(6 << 30, 0)), ("5.0 GB · 快占满那台的内存（6.0 GB），可能很慢".into(), true));
+        assert!(!tier(&t, Room(4 << 30, 8 << 30)).1 && tier(&t, Room(1 << 30, 2 << 30)).0.contains("内存加显存（3.0 GB）"));
+        assert!(!tier(&t, Room::of(&Value::Null)).1);
+        // 多半跑不了的多一行
+        let tall = h.height();
+        h.told(&json!({ "id": "a/b", "files": [{ "quant": "Q8_0" }], "cannotRun": "不认识" }));
+        assert_eq!(h.height(), tall + TIER);
         assert_eq!((times(9999), times(484_881)), ("下过 9999 次".into(), "下过 48 万次".into()));
     }
 
     #[test]
     fn says_how_things_are() {
         let m = json!({ "id": "a/b:Q4", "source": "modelScope", "sizeBytes": 5_u64 << 30, "kind": "text", "hasVision": true });
-        assert_eq!(about(&m, 16 << 30, false), ("能看图", "5.0 GB · a/b · 魔搭".into(), false, "设为默认"));
-        assert!(about(&m, 4 << 30, false).2 && !about(&m, 4 << 30, true).2);
+        assert_eq!(about(&m, Room(16 << 30, 0)), ("能看图", "5.0 GB · a/b · 魔搭".into(), false, "设为默认"));
+        assert!(about(&m, Room(4 << 30, 0)).2 && !about(&m, Room(4 << 30, 8 << 30)).2);
+        let mut odd = m.clone();
+        odd["cannotRun"] = json!("不认识（x）");
+        assert_eq!(about(&odd, Room(4 << 30, 0)).1, "不认识（x） · 5.0 GB · a/b · 魔搭");
         assert_eq!(going(&json!({ "running": true, "completed": 1048576, "total": 4194304 })).0, "25% · 1 MB / 4 MB");
         assert_eq!(going(&json!({ "running": false, "error": "没有这一档" })), ("没下成：没有这一档".into(), true));
         let order = powers(&json!([{ "id": "devices" }, { "id": "x", "detail": "d" }, { "id": "llm", "detail": "很长" }]));

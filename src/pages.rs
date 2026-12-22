@@ -934,11 +934,11 @@ impl State {
         y += 4.0;
         let bx = x + label_w;
         let r = self.button(bx, y, "保存", look::TINT, look::INK, Hit::SaveModel, quads);
-        if !self.brain.models.is_empty() {
-            self.button(bx + r[2] + 8.0, y, "取消", look::FILL2, look::SOFT, Hit::BackToModels, quads);
-        }
+        // 一个都没有时一打开就是这张表：本地模型在列表那页
+        let back = if self.brain.models.is_empty() { "用本地模型" } else { "取消" };
+        let b = self.button(bx + r[2] + 8.0, y, back, look::FILL2, look::SOFT, Hit::BackToModels, quads);
         if self.brain.waiting {
-            self.words("正在问…", 12.5, false, bx + 140.0, y + 6.0, 200.0, NO_CLIP, look::DIM);
+            self.words("正在问…", 12.5, false, b[0] + b[2] + 12.0, y + 6.0, 200.0, NO_CLIP, look::DIM);
         }
         y = self.draw_page_error(bx, y + 38.0, w - label_w);
         // 接口报的：按填了的字筛，填的正好是其中一个就全列着
