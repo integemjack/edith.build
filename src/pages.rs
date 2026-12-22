@@ -17,12 +17,12 @@ const RENAME: usize = 101;
 /// 问「全部撤回」时 confirm 里写的
 const ALL: usize = usize::MAX;
 
-const BLUE: u32 = 0x3A5F8A;
-const GRAY: u32 = 0x2A2D33;
+pub const BLUE: u32 = 0x3A5F8A;
+pub const GRAY: u32 = 0x2A2D33;
 const RED: u32 = 0x7A3A34;
-const INK: u32 = 0xF2EFE8;
-const SOFT: u32 = 0xCFCCC5;
-const DIM: u32 = 0x8D9098;
+pub const INK: u32 = 0xF2EFE8;
+pub const SOFT: u32 = 0xCFCCC5;
+pub const DIM: u32 = 0x8D9098;
 const FAINT: u32 = 0x7A7E86;
 const WARN: u32 = 0xE59A90;
 
@@ -193,7 +193,7 @@ impl State {
             return None;
         }
         if self.side.searching {
-            let first = self.found().first().map(|i| self.brain.summaries[*i].id.clone());
+            let first = self.found().first().map(|hit| self.brain.summaries[hit.0].id.clone());
             self.side.leave();
             if let Some(id) = first {
                 self.page = None;
@@ -238,7 +238,7 @@ impl State {
     pub fn press_page(&mut self, hit: Option<Hit>) -> bool {
         if self.viewing.is_some() {
             if hit == Some(Hit::RevealView) {
-                let path = self.viewing.clone().unwrap();
+                let path = self.brain.full(self.viewing.as_deref().unwrap());
                 self.show_file(path);
             }
             self.viewing = None;
@@ -462,7 +462,7 @@ impl State {
     }
 
     /// 从 right 往左排几个按钮，返回最左边
-    fn buttons(&mut self, right: f32, y: f32, all: &[(&str, u32, Hit)], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+    pub fn buttons(&mut self, right: f32, y: f32, all: &[(&str, u32, Hit)], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let mut x = right;
         for (label, bg, hit) in all.iter().rev() {
             x -= self.text.label(label, 13.0, false, None).1 + 22.0;
@@ -473,7 +473,7 @@ impl State {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn words(&mut self, t: &str, size: f32, bold: bool, x: f32, y: f32, w: f32, clip: [f32; 4], color: u32) -> f32 {
+    pub fn words(&mut self, t: &str, size: f32, bold: bool, x: f32, y: f32, w: f32, clip: [f32; 4], color: u32) -> f32 {
         let (k, lw, _) = self.text.label(t, size, bold, Some(w));
         self.text.push(Src::Label(k), x, y, clip, color);
         lw
@@ -864,30 +864,40 @@ impl State {
 
     // ---------------- 会话列表 ----------------
 
-    /// 搜到的（没在搜就是全部）：在会话列表里的第几个
-    fn found(&self) -> Vec<usize> {
+    /// 搜到的（没在搜就是全部）：在会话列表里的第几个；名字对不上、内容里有的排在后面，带着那一段
+    fn found(&mut self) -> Vec<(usize, Option<String>)> {
         let q = self.side.search.text.trim().to_lowercase();
+        self.brain.look_inside(&q);
         let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || s.dir.to_lowercase().contains(w));
-        self.brain.summaries.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, _)| i).collect()
+        let all = &self.brain.summaries;
+        let mut out: Vec<_> = all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, _)| (i, None)).collect();
+        if !q.is_empty() {
+            for (id, text) in &self.brain.inside {
+                if let Some(i) = all.iter().position(|s| s.id == *id && !hit(s)) {
+                    out.push((i, Some(text.clone())));
+                }
+            }
+        }
+        out
     }
 
     pub fn draw_conversations(&mut self, bottom: f32, quads: &mut Vec<Quad>) {
         if self.place.is_none() {
             return;
         }
-        self.draw_field(SEARCH, [8.0, HEADER_H, SIDEBAR_W - 17.0, 30.0], "搜会话的名字", NO_CLIP, quads);
+        self.draw_field(SEARCH, [8.0, HEADER_H, SIDEBAR_W - 17.0, 30.0], "搜会话", NO_CLIP, quads);
         let top = HEADER_H + 36.0;
         let list = [0.0, top, SIDEBAR_W, bottom];
         let found = self.found();
         if found.is_empty() && !self.side.search.text.trim().is_empty() {
-            self.words("没有搜到", 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, FAINT);
+            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, FAINT);
         }
         self.side_scroll = self.side_scroll.clamp(0.0, (found.len() as f32 * ROW_H - (bottom - top)).max(0.0));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let first = (self.side_scroll / ROW_H).floor() as usize;
         let rows = ((bottom - top) / ROW_H).ceil() as usize + 1;
-        for (n, &i) in found.iter().enumerate().skip(first).take(rows) {
-            let y = top + n as f32 * ROW_H - self.side_scroll;
+        for (n, (i, inside_text)) in found.iter().enumerate().skip(first).take(rows) {
+            let (i, y) = (*i, top + n as f32 * ROW_H - self.side_scroll);
             let s = self.brain.summaries[i].clone();
             let sel = self.brain.current() == Some(s.id.as_str());
             let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
@@ -897,7 +907,7 @@ impl State {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if sel { 0x2A2E35 } else { 0x22252A }, 1.0), 10.0, list));
             }
             self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
-            let asks = self.brain.approvals.iter().any(|a| a.session == s.id);
+            let asks = self.brain.approvals.iter().any(|a| a.session == s.id) || self.brain.questions.iter().any(|q| q.session == s.id);
             let busy = asks || self.brain.busy(&s.id);
             let dot = match () {
                 _ if asks => Some(0xE0A050),
@@ -936,6 +946,7 @@ impl State {
             }
             let sub = match () {
                 _ if asked => "删掉不能恢复".to_string(),
+                _ if inside_text.is_some() => inside_text.clone().unwrap_or_default(),
                 _ if s.dir.is_empty() => brain::ago(s.updated, now),
                 _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
             };

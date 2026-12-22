@@ -22,6 +22,7 @@ mod pages;
 mod pictures;
 mod places;
 mod proto;
+mod quiz;
 mod scene3d;
 mod shaper;
 mod text;
@@ -267,6 +268,11 @@ enum Hit {
     File(usize),
     Revert(usize),
     RevertAll,
+    /// 智能体问的题：选第几个、多选选好了、跳过、上一题
+    Choose(usize),
+    Chosen,
+    SkipAsk,
+    BackAsk,
     /// 放大看的图：关掉、在访达里看
     CloseView,
     RevealView,
@@ -356,6 +362,7 @@ struct State {
     /// 页上没有输入框时打的字落在这里，不要
     sink: Composer,
     pictures: Pictures,
+    quiz: quiz::Quiz,
     /// 放大看着哪张图
     viewing: Option<String>,
     focused: bool,
@@ -797,6 +804,14 @@ impl State {
 
     /// 发一句；没连上、附件没传完就不收，话留在输入框里
     fn send(&mut self, text: String) {
+        // 正在问你：打的字是这一题的回答（带着附件的、改以前的话照常发）
+        if self.brain.questioned().is_some() && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
+            if !text.trim().is_empty() {
+                self.composer.take();
+                self.answer_ask(text.trim().to_string());
+            }
+            return;
+        }
         let sent = match self.editing.as_ref().map(|e| e.0) {
             Some(at) => self.brain.resend(at, text),
             None => self.brain.send(text),
@@ -1148,6 +1163,9 @@ impl State {
     /// 输入框上面：等批准的事（说明 + 三个按钮）、补充交过去了的提示。返回它们的上沿
     fn draw_above(&mut self, cr: [f32; 4], under: &mut Vec<Quad>) -> f32 {
         let Some(a) = self.brain.asking() else {
+            if let Some(y) = self.draw_quiz(cr, under) {
+                return y;
+            }
             if self.brain.hint.is_empty() {
                 return cr[1];
             }
@@ -1483,7 +1501,11 @@ impl State {
             under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(0x24272C, 1.0), 16.0, NO_CLIP));
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none();
-            self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行", typing);
+            let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
+                true => "点上面的选项，或者在这里写你的回答",
+                false => "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行",
+            };
+            self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
             self.hits.push((cr, Hit::Composer));
             self.draw_options(cr, &mut under);
             self.text.top = true;
@@ -1916,7 +1938,7 @@ impl State {
         self.chat.sel = None;
         match target {
             Target::Toggle(key) if key.starts_with(doc::FILE) => {
-                let path = key[doc::FILE.len()..].to_string();
+                let path = self.brain.full(&key[doc::FILE.len()..]);
                 self.show_file(path);
             }
             Target::Toggle(key) => {
@@ -2026,6 +2048,7 @@ impl ApplicationHandler<UserEvent> for App {
             sink,
             pictures,
             viewing: None,
+            quiz: quiz::Quiz::default(),
             focused: true,
             asked_model: false,
             autos: true,
@@ -2109,7 +2132,12 @@ impl ApplicationHandler<UserEvent> for App {
                     let text = self.o.typing.remove(i).1;
                     st.window.request_redraw();
                     if text == "\\n" {
-                        let _ = st.enter();
+                        if st.focus_id().is_some() {
+                            let _ = st.enter();
+                        } else {
+                            let text = st.composer.text.clone();
+                            st.send(text);
+                        }
                     } else {
                         self.window_event(el, id, WindowEvent::Ime(Ime::Commit(text)));
                     }
@@ -2290,6 +2318,7 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::Answer(decision)) => st.brain.answer(decision),
+                            Some(hit @ (Hit::Choose(_) | Hit::Chosen | Hit::SkipAsk | Hit::BackAsk)) => st.press_quiz(hit),
                             Some(Hit::Connect) => {
                                 // 上次没装成的，再点就再试
                                 let host = st.place.as_ref().and_then(|p| p.host.clone());

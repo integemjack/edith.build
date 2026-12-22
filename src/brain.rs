@@ -266,8 +266,26 @@ pub struct Approval {
     pub summary: String,
 }
 
+/// 智能体问的一题：问什么、选项（名字、一行说明）、能不能多选、推荐第几个
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub text: String,
+    pub options: Vec<(String, String)>,
+    pub multiple: bool,
+    pub recommended: Option<usize>,
+}
+
+pub struct Question {
+    request: Value,
+    pub session: String,
+    pub call: String,
+    pub asks: Vec<Ask>,
+}
+
 enum Req {
     List,
+    /// 按内容找会话
+    Search { query: String },
     Get { id: String, t: Instant },
     /// 存档里更前面的：第 before 条之前
     Older { id: String, before: usize },
@@ -317,6 +335,10 @@ pub struct Brain {
     live: HashMap<String, Live>,
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
+    pub questions: Vec<Question>,
+    /// 内容里有要找的词的会话（id、那一段）；问的是什么、问到了没有
+    pub inside: Vec<(String, String)>,
+    looked: (String, bool),
     /// 打开着的会话派出去的子智能体
     pub agents: Vec<Rec>,
     /// 时间线变过几次（画的那边按它决定要不要重算）
@@ -376,6 +398,9 @@ impl Brain {
             live: HashMap::new(),
             conv: None,
             approvals: Vec::new(),
+            questions: Vec::new(),
+            inside: Vec::new(),
+            looked: (String::new(), true),
             agents: Vec::new(),
             timeline: 0,
             clock: None,
@@ -409,6 +434,8 @@ impl Brain {
         self.listing = false;
         self.relist = false;
         self.approvals.clear();
+        self.questions.clear();
+        self.looked = (String::new(), true);
         self.live.clear();
         self.waiting = false;
         self.missing = false;
@@ -458,6 +485,12 @@ impl Brain {
     pub fn asking(&self) -> Option<&Approval> {
         let id = self.current()?;
         self.approvals.iter().find(|a| a.session == id)
+    }
+
+    /// 打开着的会话里等着回答的题
+    pub fn questioned(&self) -> Option<&Question> {
+        let id = self.current()?;
+        self.questions.iter().find(|q| q.session == id)
     }
 
     /// 要显示的消息：存档的 + 正在干的；第二个数是从第几条起是正在干的
@@ -875,7 +908,7 @@ impl Brain {
 
     fn read_on(&mut self, path: &str) {
         let offset = self.reading.get(path).map_or(0, Vec::len);
-        self.request("files.get", json!({ "path": path, "offset": offset }), Req::File { path: path.to_string() });
+        self.request("files.get", json!({ "path": self.full(path), "offset": offset }), Req::File { path: path.to_string() });
     }
 
     pub fn stop(&mut self) {
@@ -897,6 +930,38 @@ impl Brain {
         if let Some(c) = self.conn.as_mut() {
             c.reply(a.request, Ok(json!({ "decision": decision })));
         }
+    }
+
+    /// 答打开着的会话里问的：每题一条，空的是没选
+    pub fn reply_question(&mut self, answers: Vec<String>) {
+        let Some(id) = self.current().map(str::to_string) else { return };
+        let Some(i) = self.questions.iter().position(|q| q.session == id) else { return };
+        let q = self.questions.remove(i);
+        if let Some(c) = self.conn.as_mut() {
+            c.reply(q.request, Ok(json!({ "answers": answers })));
+        }
+    }
+
+    /// 按内容找会话；上一次的还没回来就先等着（回来了词变了再问）
+    pub fn look_inside(&mut self, query: &str) {
+        if self.looked.0 == query || !self.looked.1 || !self.connected() {
+            return;
+        }
+        self.looked = (query.to_string(), query.is_empty());
+        self.inside.retain(|_| !query.is_empty());
+        if !query.is_empty() {
+            self.request("sessions.search", json!({ "query": query }), Req::Search { query: query.to_string() });
+        }
+    }
+
+    pub fn looking(&self) -> bool {
+        !self.looked.1
+    }
+
+    /// 在大脑那台上的全路径（回答里的图多半写相对的）
+    pub fn full(&self, path: &str) -> String {
+        let absolute = path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':');
+        if absolute { path.to_string() } else { format!("{}/{}", self.workspace.trim_end_matches(['/', '\\']), path.trim_start_matches("./")) }
     }
 
     // ---------------- 大脑说的 ----------------
@@ -939,6 +1004,7 @@ impl Brain {
                         let (session, call, agent) = (text("session"), text("call"), params["agent"].as_str().map(str::to_string));
                         self.approvals.retain(|a| !(a.session == session && a.call == call && a.agent == agent));
                     }
+                    "question.cancel" => self.questions.retain(|q| params["session"] != q.session.as_str() || params["call"] != q.call.as_str()),
                     _ => {} // shutdown：大脑要退了，接着就断
                 },
                 Incoming::Closed(why) => {
@@ -959,6 +1025,7 @@ impl Brain {
                     self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
                     self.server.clear();
                     self.approvals.clear();
+                    self.questions.clear();
                     let why = why.trim_start_matches("edith：");
                     self.status = match (was, why.is_empty()) {
                         (true, _) => "断开了，正在重连…".into(),
@@ -985,7 +1052,7 @@ impl Brain {
                 Ok(json!({
                     "protocolVersion": "1", "name": "desktop",
                     "capability": { "title": "EDITH 桌面端", "version": env!("CARGO_PKG_VERSION") },
-                    "senses": [], "actions": [], "receives": ["*"], "sessions": "all", "approves": true,
+                    "senses": [], "actions": [], "receives": ["*"], "sessions": "all", "approves": true, "asks": true,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -993,6 +1060,12 @@ impl Brain {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
                 self.approvals.push(Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), summary });
+                self.alert = true;
+                return;
+            }
+            "question" => {
+                let (session, call) = (text("session"), text("call"));
+                self.questions.push(Question { request: id, session, call, asks: asks(&p["questions"]) });
                 self.alert = true;
                 return;
             }
@@ -1008,6 +1081,10 @@ impl Brain {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
             Err(_) if matches!(req, Req::Models | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
+            Err(_) if matches!(req, Req::Search { .. }) => {
+                self.looked.1 = true;
+                return;
+            }
             // 各写在自己那页上
             Err((_, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered) => {
                 self.waiting = false;
@@ -1177,6 +1254,13 @@ impl Brain {
                 self.waiting = false;
                 self.look_models();
             }
+            Req::Search { query } => {
+                self.looked.1 = true;
+                if self.looked.0 == query {
+                    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                    self.inside = r.as_array().into_iter().flatten().map(|h| (text(&h["id"]), text(&h["text"]))).collect();
+                }
+            }
             Req::Offered => {
                 self.waiting = false;
                 self.offered = r["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(str::to_string).collect();
@@ -1186,6 +1270,7 @@ impl Brain {
                 self.summaries.retain(|s| s.id != id);
                 self.unseen.remove(&id);
                 self.approvals.retain(|a| a.session != id);
+                self.questions.retain(|q| q.session != id);
                 self.live.remove(&id);
                 if self.current() == Some(&id) {
                     self.conv = None;
@@ -1507,9 +1592,44 @@ fn result_status(text: &str) -> Option<&'static str> {
     ["没有权限", "没做：", "不许：", "出错", "失败"].iter().any(|start| text.starts_with(start)).then_some("失败")
 }
 
+/// 智能体问的几题
+fn asks(v: &Value) -> Vec<Ask> {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let one = |q: &Value| Ask {
+        text: text(&q["question"]),
+        options: q["options"].as_array().into_iter().flatten().map(|o| (text(&o["label"]), text(&o["detail"]))).collect(),
+        multiple: q["multiple"] == true,
+        recommended: q["recommended"].as_u64().map(|at| at as usize),
+    };
+    v.as_array().into_iter().flatten().map(one).collect()
+}
+
+/// 问你的那行：问了什么 → 怎么答的（从结果里取）
+fn asked(t: &Tool) -> String {
+    let answers: Vec<&str> =
+        t.result.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).filter_map(|l| Some(l.split_once(" → ")?.1)).collect();
+    let more = t.arguments["questions"].as_array().map_or(0, Vec::len);
+    let more = if more > 1 { format!("（{more} 题）") } else { String::new() };
+    match () {
+        _ if !answers.is_empty() => format!("问你 {}{more} → {}", t.brief, answers.join("；")),
+        _ if t.result.contains("跳过了") => format!("问你 {}{more} → 跳过了", t.brief),
+        _ if t.status == "在跑" => format!("问你 {}{more} · 等你回答", t.brief),
+        _ => format!("问你 {}{more} · {}", t.brief, t.status),
+    }
+}
+
+/// 单独一行的图：`![说明](路径)`，是大脑那台上的文件才算（网上的不自动去取）
+fn picture(line: &str) -> Option<Line> {
+    let (alt, rest) = line.trim().strip_prefix("![")?.split_once("](")?;
+    let target = rest.strip_suffix(')')?;
+    let target = target.split_once(" \"").map_or(target, |t| t.0).trim().trim_start_matches('<').trim_end_matches('>');
+    let path = target.strip_prefix("file://").unwrap_or(target).replace("%20", " ");
+    (!path.contains("://") && !path.contains("](") && is_image(&path)).then(|| Line::Picture { path, alt: alt.to_string() })
+}
+
 /// 工具参数里最说明问题的一项
 pub fn brief(a: &Value) -> String {
-    let v = ["path", "file_path", "command", "query", "pattern", "url", "name", "task"].iter().find_map(|k| a[*k].as_str()).unwrap_or("");
+    let v = ["path", "file_path", "command", "query", "pattern", "url", "name", "task"].iter().find_map(|k| a[*k].as_str()).or_else(|| a["questions"][0]["question"].as_str()).unwrap_or("");
     let line = v.lines().next().unwrap_or("");
     let short: String = line.chars().take(80).collect();
     if short.len() < v.len() { format!("{short}…") } else { short }
@@ -1690,7 +1810,11 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
                     continue;
                 }
                 gap(&mut lines);
-                lines.extend(t.split('\n').map(|l| Line::Body(l.to_string())));
+                let mut fenced = false;
+                lines.extend(t.split('\n').map(|l| {
+                    fenced ^= l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
+                    picture(l).filter(|_| !fenced).unwrap_or_else(|| Line::Body(l.to_string()))
+                }));
             }
             Block::Think(t) => {
                 let key = format!("{}#{n}", m.id);
@@ -1727,7 +1851,8 @@ fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
     let on = open.contains(&t.id);
     let brief = if t.brief.is_empty() { String::new() } else { format!(" {}", t.brief) };
     let changed = t.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default();
-    lines.push(Line::Head { key: t.id.clone(), text: format!("{}{brief} · {}{changed}", t.name, t.status), open: on, think: false });
+    let text = if t.name == "ask_user" { asked(t) } else { format!("{}{brief} · {}{changed}", t.name, t.status) };
+    lines.push(Line::Head { key: t.id.clone(), text, open: on, think: false });
     if on {
         opened(lines, t);
     }
@@ -1827,6 +1952,7 @@ mod tests {
 
     fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
         let text = |l: Line| match l {
+            Line::Picture { path, .. } => path,
             Line::Body(t) | Line::Plain(t) | Line::Note(t) | Line::File(t) => t,
             Line::Head { text, .. } | Line::Detail { text, .. } => text,
         };
@@ -2093,6 +2219,48 @@ mod tests {
         until(&mut [&mut b], "全取来", |b| idle(b[0]));
         assert!(!b.has_older());
         assert_eq!((&stored(&b)[..10], &ids(&b)[..10]), (&all[..], &all_ids[..]));
+    }
+
+    #[test]
+    fn pictures_in_answers_and_asked_rows() {
+        assert_eq!(picture("  ![图 一](<out/a b.png>)"), Some(Line::Picture { path: "out/a b.png".into(), alt: "图 一".into() }));
+        assert_eq!(picture("![x](file:///w/a%20b.jpg \"题\")"), Some(Line::Picture { path: "/w/a b.jpg".into(), alt: "x".into() }));
+        for other in ["![x](https://a.com/x.png)", "看 ![x](a.png)", "![x](a.txt)", "![x](a.png", "![a](a.png) ![b](b.png)"] {
+            assert_eq!(picture(other), None, "{other}");
+        }
+        let mut t = Tool { name: "ask_user".into(), brief: "哪种".into(), status: "在跑", ..Tool::default() };
+        assert_eq!(asked(&t), "问你 哪种 · 等你回答");
+        (t.status, t.result) = ("完成", "用户的回答：\n1. 哪种 → 卡片\n2. 平台 → Mac、Win\n照这个接着做，不用再确认。".into());
+        assert_eq!(asked(&t), "问你 哪种 → 卡片；Mac、Win");
+    }
+
+    #[test]
+    #[ignore]
+    fn answers_questions_with_two_windows_and_finds_the_words() {
+        let w = World::new("ask");
+        let (mut a, mut b) = (w.client(), w.client());
+        let ask = r#"调用工具 ask_user 参数 {"questions":[{"question":"哪种样式","options":["卡片",{"label":"列表","detail":"省地方"}],"recommended":2},{"question":"平台","options":["Mac","Win"],"multiple":true}]}"#;
+        a.send(ask.into());
+        until(&mut [&mut a, &mut b], "两边都问", |c| c[0].questioned().is_some() && c[1].questions.len() == 1);
+        let q = a.questioned().unwrap();
+        assert_eq!((q.asks.len(), q.asks[0].recommended, q.asks[0].options[1].1.as_str(), q.asks[1].multiple), (2, Some(1), "省地方", true));
+        assert!(std::mem::take(&mut a.alert), "要提醒");
+        a.reply_question(vec!["瀑布流".into(), "Mac、Win".into()]);
+        until(&mut [&mut a, &mut b], "做完", |c| idle(c[0]) && c[1].questions.is_empty());
+        assert!(shows(&a).iter().any(|m| m.contains("→ （用户自己写的）瀑布流；Mac、Win")), "{:?}", shows(&a));
+        // 等着时停下：两边都收掉
+        a.send(ask.into());
+        until(&mut [&mut a, &mut b], "又问", |c| c[0].questioned().is_some() && c[1].questions.len() == 1);
+        a.stop();
+        until(&mut [&mut a, &mut b], "停下", |c| idle(c[0]) && c[0].questions.is_empty() && c[1].questions.is_empty());
+        // 名字里没有的词，内容里找得到
+        let id = a.current().unwrap().to_string();
+        a.look_inside("瀑布流");
+        until(&mut [&mut a], "找到", |c| !c[0].looking());
+        assert_eq!(a.inside.first().map(|h| h.0.as_str()), Some(id.as_str()), "{:?}", a.inside);
+        a.look_inside("没有这种词");
+        until(&mut [&mut a], "找完", |c| !c[0].looking());
+        assert!(a.inside.is_empty());
     }
 
     #[test]

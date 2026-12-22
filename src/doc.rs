@@ -53,6 +53,8 @@ pub enum Line {
     Note(String),
     /// 用户的话带的附件（路径）
     File(String),
+    /// 回答里单独一行的图（大脑那台上的路径、说明）
+    Picture { path: String, alt: String },
 }
 
 /// 附件那行的键（Piece::action）
@@ -729,6 +731,12 @@ impl<'a> Builder<'a> {
                 let d = self.start(kind, 0.0, 0);
                 d.action = Some(format!("{FILE}{path}"));
                 d.lines.push((format!("附件 · {name}"), AttrsList::new(&base), None));
+                Ctx::None
+            }
+            Line::Picture { path, alt } => {
+                let d = self.start(Kind::Picture(path.clone()), 4.0, 0);
+                d.action = Some(format!("{FILE}{path}"));
+                d.lines.push((alt.clone(), AttrsList::new(&sans(SMALL, SMALL_LINE, DIM)), None));
                 Ctx::None
             }
             Line::Detail { text, tone } => {
