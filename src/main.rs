@@ -75,6 +75,9 @@ use shaper::Shaper;
 use text::{Src, TextSys};
 
 const SIDEBAR_W: f32 = 256.0;
+/// 几种权限：怎么记、叫什么、什么意思
+const MODES: [(&str, &str, &str); 3] =
+    [("auto", "自动", "都自动执行，删除类的先问"), ("plan", "计划", "先给计划，确认后再做；会改动系统的都问"), ("full", "完全", "包括删除都自动执行，不再问")];
 const ROW_H: f32 = 54.0;
 /// 按着 ⌘ 多久才显示数字（随手按 ⌘C 不闪）
 const HOLD: Duration = Duration::from_millis(400);
@@ -331,6 +334,8 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    /// 默认权限选第几种
+    Usual(usize),
     CloseFind,
     /// 设置：打开（停在上次那页）、弹窗自己（挡住后面的）、换配色；换到哪页、存、不存了；MCP 服务：加、连一下、开关、删；看技能的文件、开关工具
     OpenSettings,
@@ -1056,12 +1061,9 @@ impl State {
         let model = self.brain.model();
         let (list, now) = match pref {
             Pref::Mode => (
-                fixed(&[
-                    ("auto", "自动", "都自动执行，删除类的先问"),
-                    ("plan", "计划", "先给计划，确认后再做；会改动系统的都问"),
-                    ("full", "完全", "包括删除都自动执行，不再问"),
-                ]),
-                prefs.mode,
+                fixed(&MODES),
+                // 没打开会话、还没报来：说了话会按默认的
+                if prefs.mode.is_empty() { self.brain.usual.clone() } else { prefs.mode },
             ),
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {

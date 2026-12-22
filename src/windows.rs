@@ -123,6 +123,10 @@ impl App {
     /// 每批事件之后：该关的关、该开的开，几个窗口共同的对上
     pub fn settle(&mut self, el: &ActiveEventLoop) {
         for i in 0..self.windows.len() {
+            if std::mem::take(&mut self.windows[i].brain.eased) {
+                let place = self.windows[i].place.clone();
+                self.windows.iter_mut().enumerate().filter(|(j, s)| *j != i && s.place == place).for_each(|(_, s)| s.brain.reask());
+            }
             for id in std::mem::take(&mut self.windows[i].brain.removed) {
                 let place = self.windows[i].place.clone();
                 for (_, st) in self.windows.iter_mut().enumerate().filter(|(j, s)| *j != i && s.place == place) {

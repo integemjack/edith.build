@@ -430,6 +430,8 @@ enum Req {
     Tools,
     /// 子智能体和命令：列表、要改的一个、存好 / 删掉了
     Defs,
+    /// 默认权限；是不是刚改的
+    Usual { new: bool },
     Def,
     SaveDef { gone: bool },
     Memos { query: String },
@@ -508,6 +510,10 @@ pub struct Brain {
     pub servers: Vec<Server>,
     pub skills: Vec<Skill>,
     pub defs: Vec<Def>,
+    /// 会话上没选过权限的按哪个（空的：还没报，或者那台旧了不会）
+    pub usual: String,
+    /// 刚改了它：别的窗口也重新问
+    pub eased: bool,
     /// 要改的那个读回来了
     pub def: Option<Value>,
     pub tools: Vec<ToolItem>,
@@ -594,6 +600,8 @@ impl Brain {
             servers: Vec::new(),
             skills: Vec::new(),
             defs: Vec::new(),
+            usual: String::new(),
+            eased: false,
             def: None,
             tools: Vec::new(),
             checked: HashMap::new(),
@@ -1134,6 +1142,21 @@ impl Brain {
         self.request("defs.list", json!({}), Req::Defs);
     }
 
+    pub fn look_usual(&mut self) {
+        self.request("modes.default", json!({}), Req::Usual { new: false });
+    }
+
+    pub fn set_usual(&mut self, mode: &str) {
+        self.ask_models("modes.default", json!({ "mode": mode }), Req::Usual { new: true });
+    }
+
+    /// 打开着的这段没选过权限的话，跟着新的默认走
+    pub fn reask(&mut self) {
+        if let Some(id) = self.current().map(str::to_string) {
+            self.settings(&id);
+        }
+    }
+
     pub fn read_def(&mut self, agent: bool, name: &str) {
         self.ask_models("defs.get", json!({ "kind": kind(agent), "name": name }), Req::Def);
     }
@@ -1491,12 +1514,13 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Tools | Req::Defs | Req::Def | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
                 self.page_error = if code == -32601 { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
                 return;
             }
+            Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
             Err((_, msg)) if matches!(req, Req::Check { .. } | Req::Tell { .. } | Req::Login { .. } | Req::LoggedIn { .. }) => {
                 if matches!(req, Req::Login { .. }) {
                     self.signing = None;
@@ -1625,9 +1649,8 @@ impl Brain {
                     fixed: m["fixed"] != false,
                 };
                 self.models = all.iter().map(model).collect();
-                if let Some(id) = self.current().map(str::to_string) {
-                    self.settings(&id);
-                }
+                self.reask();
+                self.look_usual();
             }
             Req::Prefs { id } => {
                 let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
@@ -1751,6 +1774,14 @@ impl Brain {
                     all.map(move |d| Def { agent, name: text(&d["name"]), about: text(&d["description"]), source: text(&d["source"]), file: text(&d["file"]), fixed: d["fixed"] == true })
                 };
                 self.defs = read(true).chain(read(false)).collect();
+            }
+            Req::Usual { new } => {
+                self.usual = r["mode"].as_str().unwrap_or("").to_string();
+                if new {
+                    self.waiting = false;
+                    self.eased = true;
+                    self.reask();
+                }
             }
             Req::Def => {
                 self.waiting = false;
@@ -3343,6 +3374,14 @@ mod tests {
         assert!(browser.wait().unwrap().success() && std::fs::read_to_string(w.root.join("page")).unwrap().contains("登录好了"));
         assert!(matches!(&b.checked["s"], Some(Ok(1))), "{:?}", b.checked["s"]);
         let _ = server.kill();
+
+        // 默认权限：没选过的跟着变
+        b.new_conversation();
+        until(&mut [&mut b], "新对话", |b| b[0].pending.is_empty());
+        assert_eq!((b.usual.as_str(), b.conv.as_ref().unwrap().prefs.mode.as_str()), ("auto", "auto"));
+        b.set_usual("plan");
+        until(&mut [&mut b], "改默认权限", |b| b[0].pending.is_empty());
+        assert_eq!((b.usual.as_str(), b.conv.as_ref().unwrap().prefs.mode.as_str()), ("plan", "plan"));
 
         // 子智能体、命令：加、改名、删；名字撞了说清楚
         b.save_def(true, "", ["reviewer", "改完代码看一遍", "Read, Grep", "你只看\n不改"]);

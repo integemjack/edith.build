@@ -10,7 +10,7 @@ use crate::look;
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::text::Src;
-use crate::{chat, inside, wrap, Hit, State};
+use crate::{chat, inside, wrap, Hit, MODES, State};
 
 /// 补一句的输入框（和 find.rs 的接着编号）
 pub const TELL: usize = 103;
@@ -84,6 +84,7 @@ impl State {
         self.brain.page_error.clear();
         self.brain.def = None;
         self.brain.look_defs();
+        self.brain.look_usual();
         self.retry_aide();
         self.sheet(Page::new(Kind::Agents));
     }
@@ -193,6 +194,7 @@ impl State {
                 self.places.keep_scheme(&self.scheme);
                 self.dress();
             }
+            Hit::Usual(i) => self.brain.set_usual(MODES[i].0),
             Hit::AddServer => self.add_server(),
             Hit::SavePage => self.save_page(),
             Hit::BackToList => self.back_to_list(),
@@ -370,7 +372,7 @@ impl State {
         y += row;
 
         self.words("配色", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
-        self.text_right("深浅跟着系统", x + w, y + 15.0, look::FAINT);
+        self.text_right("深浅跟着系统", x + w, y + 15.0, clip, look::FAINT);
         y += part;
         self.card([x, y, w, row * 3.0], row, clip, quads);
         for (i, scheme) in look::SCHEMES.iter().enumerate() {
@@ -484,7 +486,7 @@ impl State {
     }
 
     pub fn draw_agents(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "", "一个 .md 文件一个，存在大脑那台机器上，Claude Code 的也认；下一句话起生效", quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", "都存在大脑那台机器上，下一句话起生效。子智能体、命令一个 .md 文件一个，Claude Code 的也认", quads);
         let top = self.draw_page_error(x, y, w);
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
@@ -492,10 +494,20 @@ impl State {
         let part = 46.0;
         let agents = defs.iter().filter(|d| d.agent).count();
         let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
+        let usual = MODES.iter().position(|m| m.0 == self.brain.usual);
         // 定时任务要助手那头的本事（那台的 edith 旧了、管不了设置的就不列）
         let loops = self.loop_count();
-        let mut ry = top - self.scrolled(top, bottom, part * 3.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + 20.0);
+        let mut ry = top - self.scrolled(top, bottom, part * 3.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + 20.0 + if usual.is_some() { part + ROW } else { 0.0 });
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        if let Some(now) = usual {
+            self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.text_right("以前没选过权限的会话也跟着变", x + w, ry + 15.0, clip, look::FAINT);
+            ry += part;
+            self.card([x, ry, w, ROW], ROW, clip, quads);
+            let all: Vec<(&str, u32, Hit)> = MODES.iter().enumerate().map(|(i, m)| (m.1, if i == now { look::TINT } else { look::FILL3 }, Hit::Usual(i))).collect();
+            self.draw_row(x, ry, w, "默认权限", ("", look::DIM), (MODES[now].2, look::FAINT), false, true, &all, clip, quads);
+            ry += ROW;
+        }
         for (agent, title, none, from, n) in [
             (true, "子智能体", "还没有。主智能体派活时按各自的说明挑人", 0, agents),
             (false, "命令", "还没有。加上以后在输入框里打「/名字」就能用", agents, defs.len() - agents),

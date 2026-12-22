@@ -948,7 +948,7 @@ impl State {
             let (right, by) = (x + w - 54.0, y - 72.0);
             if confirm == Some(ALL) {
                 let left = self.buttons(right, by, &[("撤回", look::RED_BG, Hit::RevertAll), ("不了", look::FILL3, Hit::Unconfirm)], NO_CLIP, quads);
-                self.text_right("都回到这段会话改之前的样子？", left - 6.0, by + 6.0, look::RED);
+                self.text_right("都回到这段会话改之前的样子？", left - 6.0, by + 6.0, NO_CLIP, look::RED);
             } else {
                 self.buttons(right, by, &[("全部撤回…", look::FILL3, Hit::Confirm(ALL))], NO_CLIP, quads);
             }
@@ -1046,9 +1046,9 @@ impl State {
         }
     }
 
-    pub fn text_right(&mut self, t: &str, right: f32, y: f32, color: u32) {
+    pub fn text_right(&mut self, t: &str, right: f32, y: f32, clip: [f32; 4], color: u32) {
         let (k, lw, _) = self.text.label(t, 12.5, false, None);
-        self.text.push(Src::Label(k), right - lw, y, NO_CLIP, color);
+        self.text.push(Src::Label(k), right - lw, y, clip, color);
     }
 
     // ---------------- 会话列表 ----------------
