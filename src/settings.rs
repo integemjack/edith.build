@@ -218,7 +218,7 @@ impl State {
             }
             Hit::Skill(i) => {
                 if let Some(file) = self.brain.skills.get(i).map(|s| s.file.clone()) {
-                    self.show_file(file);
+                    self.view_file(&file);
                 }
             }
             Hit::SwitchTool(i) => {
@@ -232,7 +232,7 @@ impl State {
                     match hit {
                         Hit::EditDef(_) if self.brain.waiting => {}
                         Hit::EditDef(_) => self.brain.read_def(d.agent, &d.name),
-                        Hit::DefFile(_) => self.show_file(d.file),
+                        Hit::DefFile(_) => self.view_file(&d.file),
                         _ => {
                             self.brain.remove_def(d.agent, &d.name);
                             self.unconfirm();
@@ -387,7 +387,7 @@ impl State {
 
     /// 列表里的一行：名字、小标记、说明，按钮移上去才有（keep：一直有）
     #[allow(clippy::too_many_arguments)]
-    fn draw_row(&mut self, x: f32, y: f32, w: f32, name: &str, tag: (&str, u32), detail: (&str, u32), faint: bool, keep: bool, buttons: Buttons, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_row(&mut self, x: f32, y: f32, w: f32, name: &str, tag: (&str, u32), detail: (&str, u32), faint: bool, keep: bool, buttons: Buttons, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w) = (x + 14.0, w - 28.0);
         let r = [x - 10.0, y + 3.0, w + 20.0, ROW - 6.0];
         let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
@@ -482,7 +482,9 @@ impl State {
         let part = 46.0;
         let agents = defs.iter().filter(|d| d.agent).count();
         let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
-        let mut ry = top - self.scrolled(top, bottom, part * 2.0 + tall(agents) + tall(defs.len() - agents) + 20.0);
+        // 定时任务要助手那头的本事（那台的 edith 旧了、管不了设置的就不列）
+        let loops = self.loop_count();
+        let mut ry = top - self.scrolled(top, bottom, part * 3.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + 20.0);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         for (agent, title, none, from, n) in [
             (true, "子智能体", "还没有。主智能体派活时按各自的说明挑人", 0, agents),
@@ -510,6 +512,14 @@ impl State {
             }
             ry += tall(n);
         }
+        self.words("定时任务", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+        ry += part;
+        if loops == 0 {
+            let note = self.loop_note();
+            self.words(&note, 12.5, false, x, ry, w, clip, look::FAINT);
+        }
+        self.card([x, ry, w, loops as f32 * ROW], ROW, clip, quads);
+        self.draw_loops(x, ry, w, ROW, confirm, clip, quads);
     }
 
     pub fn draw_def_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {

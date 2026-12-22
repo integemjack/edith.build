@@ -124,6 +124,38 @@ impl TextSys {
         self.label_in(Family::Name(mono_name()), text, size, bold, None)
     }
 
+    /// 等宽的一行，一段段上色（没说颜色的照画的时候给的）
+    pub fn code(&mut self, text: &str, size: f32, colors: &[(std::ops::Range<usize>, crate::code::Tok)]) -> (u64, f32, f32) {
+        use std::hash::{Hash, Hasher};
+        let colors: Vec<_> = colors.iter().map(|(r, tok)| (r.clone(), crate::look::hex(crate::doc::color_of(*tok)))).collect();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ("code", text, size.to_bits(), &colors).hash(&mut h);
+        let key = h.finish();
+        if let Some(l) = self.labels.get_mut(&key) {
+            l.used = self.frame;
+            return (key, l.w, l.h);
+        }
+        let mut b = Buffer::new(&mut self.fs, Metrics::new(size, (size * 1.35).round()));
+        b.set_wrap(Wrap::None);
+        b.set_size(None, None);
+        let base = Attrs::new().family(Family::Name(mono_name()));
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for (r, color) in &colors {
+            if r.start >= at {
+                spans.push((&text[at..r.start], base.clone()));
+                spans.push((&text[r.clone()], base.clone().color(cosmic_text::Color((*color) | 0xFF00_0000))));
+                at = r.end;
+            }
+        }
+        spans.push((&text[at..], base.clone()));
+        b.set_rich_text(spans, &base, Shaping::Advanced, None);
+        b.shape_until_scroll(&mut self.fs, false);
+        let (w, hh) = b.layout_runs().fold((0.0, 0.0), |(w, _): (f32, f32), r| (w.max(r.line_w), r.line_top + r.line_height));
+        self.labels.insert(key, Label { buffer: b, w, h: hh, used: self.frame });
+        (key, w, hh)
+    }
+
     fn label_in(&mut self, family: Family<'static>, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();

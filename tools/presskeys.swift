@@ -1,5 +1,5 @@
 // 用 CGEvent.postToPid 往指定进程发真实键码（经过系统输入法）。
-// 用法：presskeys <pid> <步骤>...   步骤：拼音字母串 / space / return / comma / period / bs / esc / cmd+a（组合键）/ sleep:<毫秒> / ime:<输入法 id>
+// 用法：presskeys <pid> <步骤>...   步骤：拼音字母串 / space / return / comma / period / bs / esc / cmd+a（组合键）/ sleep:<毫秒> / ime:<输入法 id> / hold:<按住 ⌘ 的毫秒>
 import Carbon
 import Foundation
 
@@ -37,6 +37,17 @@ for step in args[2...] {
         continue
     }
     if step.hasPrefix("sleep:") { usleep(useconds_t(Int(step.dropFirst(6))! * 1000)); continue }
+    // 只按住 ⌘（毫秒），不带别的键
+    if step.hasPrefix("hold:") {
+        for flags: CGEventFlags in [.maskCommand, []] {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: flags == .maskCommand)!
+            e.type = .flagsChanged
+            e.flags = flags
+            e.postToPid(pid)
+            if flags == .maskCommand { usleep(useconds_t(Int(step.dropFirst(5))! * 1000)) }
+        }
+        continue
+    }
     if step.hasPrefix("ime:") { selectIME(String(step.dropFirst(4))); usleep(300_000); continue }
     if let k = named[step] { press(k); continue }
     for c in step { if let k = codes[c] { press(k) } }

@@ -84,7 +84,10 @@ impl Entry {
 }
 
 /// 问出去的是什么
-enum Ask {
+pub enum Ask {
+    /// 定时任务（回的都是整份）；「/loop …」记进了哪段会话
+    Loops,
+    Loop(String),
     Hello,
     Subscribe,
     History,
@@ -121,7 +124,7 @@ pub struct Aide {
     working: usize,
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
-    missing: bool,
+    pub missing: bool,
     installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     talk: Option<Talk>,
@@ -131,6 +134,12 @@ pub struct Aide {
     pub code: Option<(String, String)>,
     /// 没打开时来了新的
     pub fresh: bool,
+    /// 定时任务（没问过、问不到的是 None）；打了「/loop …」等着送的：哪段会话、那句话
+    pub loops: Option<Vec<Value>>,
+    looped: bool,
+    pub looping: Option<(String, String)>,
+    /// 哪段会话的存档变了，要重读
+    noted: Option<String>,
     /// 说一声（没成的、推来的）
     pub note: Option<String>,
     pub alert: bool,
@@ -163,7 +172,7 @@ impl Aide {
         self.entries.iter().rev().take(200).find(|e| e.waiting())
     }
 
-    fn ask(&mut self, method: &str, params: Value, what: Ask) {
+    pub fn ask(&mut self, method: &str, params: Value, what: Ask) {
         if let Some(conn) = self.conn.as_mut() {
             let id = conn.request(method, params);
             self.asked.insert(id, what);
@@ -269,6 +278,16 @@ impl Aide {
                 }
             }
             (Ask::Say(_), Ok(_)) => {}
+            (Ask::Loops, Ok(v)) => self.loops = v["tasks"].as_array().cloned(),
+            (Ask::Loop(id), Ok(_)) => {
+                self.noted = Some(id);
+                self.ask("loops.list", json!({}), Ask::Loops);
+            }
+            (Ask::Loops, Err((_, e))) => {
+                self.note = Some(e);
+                self.loops.get_or_insert_default();
+            }
+            (Ask::Loop(_), Err((_, e))) => self.note = Some(format!("没建成：{e}")),
             (Ask::Hello | Ask::Subscribe, Err((_, e))) => self.status = format!("连不上助手：{e}"),
             (Ask::Say(text), Err((_, e))) => {
                 self.returned = text;
@@ -309,6 +328,7 @@ impl Aide {
             "assistant.push" => self.alert |= params["targets"].as_array().is_none_or(Vec::is_empty),
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
             "powers" => self.powers = params,
+            "loops" => self.loops = params["tasks"].as_array().cloned(),
             "voice.state" => {
                 if params["active"] != true {
                     self.stop_talk();
@@ -469,6 +489,7 @@ impl State {
                 self.aide.ask("powers.subscribe", json!({}), Ask::Powers);
             }
         }
+        self.follow_loops(o);
         self.swap_chat();
         if let Some(note) = self.aide.note.take() {
             self.say(note);
@@ -524,6 +545,32 @@ impl State {
         }
     }
 
+    /// 定时任务：看着那页时问一遍；打了「/loop …」的连上就送
+    fn follow_loops(&mut self, o: &Opts) {
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Agents));
+        if (looking || self.aide.looping.is_some()) && self.aide.conn.is_none() && self.aide.status.is_empty() {
+            self.reach_aide(o);
+        }
+        if self.aide.connected() {
+            if looking && !std::mem::replace(&mut self.aide.looped, true) {
+                self.aide.ask("loops.list", json!({}), Ask::Loops);
+            }
+            if let Some((id, text)) = self.aide.looping.take() {
+                self.aide.ask("runner.submit", json!({ "conversationID": id, "text": text }), Ask::Loop(id));
+            }
+        } else if self.aide.conn.is_none() && !self.aide.status.is_empty() && let Some((_, text)) = self.aide.looping.take() {
+            // 连不上：话还回去
+            let why = if self.aide.missing { "定时任务要先装助手：设置 › 助手".into() } else { self.aide.status.clone() };
+            self.say(why);
+            if self.composer.text.is_empty() {
+                self.composer.set(&text);
+            }
+        }
+        if let Some(id) = self.aide.noted.take() {
+            self.brain.reread(&id);
+        }
+    }
+
     /// 点开、收起了哪一行
     pub fn touch_aide(&mut self) {
         self.aide.changed = self.aide.changed.max(Changed::All);
@@ -554,6 +601,9 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
+        if self.press_loop(hit) || self.press_viewer(hit) {
+            return true;
+        }
         match hit {
             Hit::Aide if self.at_aide() => self.page = None,
             Hit::Aide => self.open_aide(o),
@@ -942,6 +992,11 @@ for line in sys.stdin:
             {"id": "4", "at": "2026-12-22T10:00:03Z", "kind": "receipt", "text": "等确认｜甲\n删掉 a.txt", "data": {"approvalEventID": "E1"}}]}
     elif method == "assistant.resolveApproval":
         event("assistant.entry", {"entry": {"id": "4", "at": "x", "kind": "receipt", "text": "等确认｜甲\n删掉 a.txt", "data": {"approvalEventID": "E1", "approval": {"state": "approved", "text": "已批准"}}}})
+    elif method.startswith("loops."):
+        tasks = [{"id": "L1", "content": "看邮件", "trigger": {"kind": "interval", "minutes": 60}, "paused": p.get("paused", False)}]
+        result = {"tasks": [] if method == "loops.remove" else tasks}
+    elif method == "runner.submit":
+        event("loops", {"tasks": [{"id": "L1"}, {"id": "L2"}]})
     elif method == "assistant.history":
         result = {"entries": [{"id": "0", "at": "2026-12-22T09:00:00Z", "kind": "notice", "text": "助手开了"}], "hasOlder": False}
     elif method == "assistant.say" and p["text"] == "坏的":
@@ -993,6 +1048,17 @@ for line in sys.stdin:
         // 没发成的话还回来
         a.ask("assistant.say", json!({ "text": "坏的" }), Ask::Say("坏的".into()));
         until(&mut a, "没发成", |a| a.returned == "坏的" && a.note.as_deref() == Some("没发出去：没有模型"));
+
+        // 定时任务：列、暂停、建一个（记进了哪段会话）、删
+        let paused = |a: &Aide| a.loops.as_ref().and_then(|l| l.first()).map(|t| t["paused"] == true);
+        a.ask("loops.list", json!({}), Ask::Loops);
+        until(&mut a, "列出来", |a| paused(a) == Some(false));
+        a.ask("loops.setPaused", json!({ "id": "L1", "paused": true }), Ask::Loops);
+        until(&mut a, "暂停", |a| paused(a) == Some(true));
+        a.ask("runner.submit", json!({ "conversationID": "C", "text": "/loop 1h 看邮件" }), Ask::Loop("C".into()));
+        until(&mut a, "记进会话", |a| a.noted.as_deref() == Some("C") && a.loops.as_ref().is_some_and(|l| l.len() == 1));
+        a.ask("loops.remove", json!({ "id": "L1" }), Ask::Loops);
+        until(&mut a, "删掉", |a| a.loops.as_ref().is_some_and(Vec::is_empty));
 
         // 说话：假麦克风一直有声音，听到「你好」，念半秒；念的时候不往那头送
         unsafe {

@@ -12,6 +12,7 @@ use crate::pictures::Look;
 use crate::places::{self, Place};
 use crate::settings::TELL;
 use crate::text::Src;
+use crate::when;
 use crate::{inside, local, reveal, wrap, Hit, Hold, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
 
 /// 侧边栏的两个输入框（页上的从 0 数）
@@ -21,6 +22,8 @@ const RENAME: usize = 101;
 const BACK: usize = 200;
 /// 问「全部撤回」时 confirm 里写的
 const ALL: usize = usize::MAX;
+/// 会话列表里一段的标题多高
+const PART_H: f32 = 28.0;
 
 
 pub enum Kind {
@@ -44,6 +47,8 @@ pub enum Kind {
     Channel(&'static str),
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>) },
+    /// 看一个文件（viewer.rs）
+    File(Box<crate::viewer::Viewer>),
 }
 
 pub struct Page {
@@ -62,7 +67,10 @@ impl Page {
 
     /// 设置里的（弹窗），不是占着对话那块的
     pub fn in_sheet(&self) -> bool {
-        !matches!(self.kind, Kind::Place { .. } | Kind::Aide | Kind::Changes { .. })
+        match &self.kind {
+            Kind::File(v) => v.from.as_ref().is_some_and(|p| p.in_sheet()),
+            kind => !matches!(kind, Kind::Place { .. } | Kind::Aide | Kind::Changes { .. }),
+        }
     }
 
     pub fn is_changes(&self) -> bool {
@@ -217,6 +225,10 @@ impl State {
 
     /// 关掉开着的那页。还没选目录时，选目录那页关不掉
     pub fn close_page(&mut self) {
+        if let Some(Page { kind: Kind::File(v), .. }) = self.page.as_mut() {
+            self.page = v.from.take().map(|p| *p);
+            return;
+        }
         if self.in_sheet() || self.place.is_some() {
             self.page = self.back.take();
         }
@@ -320,7 +332,7 @@ impl State {
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
-        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveDef(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll))
+        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll))
             && let Some(p) = self.page.as_mut()
         {
             p.confirm = None;
@@ -351,6 +363,16 @@ impl State {
                     fields[1].take();
                     *folders = None;
                     *focus = 1;
+                }
+            }
+            Hit::Pin(i) => {
+                if let Some((id, pinned)) = self.brain.summaries.get(i).map(|s| (s.id.clone(), s.pinned)) {
+                    self.brain.pin(&id, !pinned);
+                }
+            }
+            Hit::WholeFile(i) => {
+                if let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) {
+                    self.view_file(&path);
                 }
             }
             Hit::Rename(i) => {
@@ -490,6 +512,7 @@ impl State {
         }
         self.follow_told();
         self.follow_def();
+        self.follow_viewer();
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
         }
@@ -521,6 +544,7 @@ impl State {
             }
         }
         for (path, got) in std::mem::take(&mut self.brain.read) {
+            let Some(got) = self.viewer_takes(&path, got) else { continue };
             if let Err(e) = &got {
                 eprintln!("读不了图 {path}：{e}");
             }
@@ -612,6 +636,7 @@ impl State {
             Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
             Some(Kind::Models { .. }) => self.draw_models(area, quads),
             Some(Kind::Changes { .. }) => self.draw_changes(area, quads),
+            Some(Kind::File(_)) => self.draw_viewer(area, quads),
             Some(Kind::Agents) => self.draw_agents(area, quads),
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
@@ -920,8 +945,10 @@ impl State {
                 self.hit_in(r, clip, Hit::File(i));
                 let left = if confirm == Some(i) {
                     self.buttons(x + w, ry + 3.0, &[("撤回", look::RED_BG, Hit::Revert(i)), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads)
-                } else if over && can && c.known {
-                    self.buttons(x + w, ry + 3.0, &[("撤回…", look::FILL3, Hit::Confirm(i))], clip, quads)
+                } else if over {
+                    let mut all = vec![("看全文", look::FILL3, Hit::WholeFile(i)), ("撤回…", look::FILL3, Hit::Confirm(i))];
+                    all.truncate(if can && c.known { 2 } else { 1 });
+                    self.buttons(x + w, ry + 3.0, &all[usize::from(c.status == "D")..], clip, quads)
                 } else {
                     x + w
                 };
@@ -995,6 +1022,7 @@ impl State {
         let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || s.dir.to_lowercase().contains(w));
         let all = &self.brain.summaries;
         let mut out: Vec<_> = all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, _)| (i, None)).collect();
+        out.sort_by_key(|(i, _)| !all[*i].pinned); // 置顶的在前，其余先后不变
         if !q.is_empty() {
             for (id, text) in &self.brain.inside {
                 if let Some(i) = all.iter().position(|s| s.id == *id && !hit(s)) {
@@ -1003,6 +1031,19 @@ impl State {
             }
         }
         out
+    }
+
+    /// ⌘ 按着有一会儿了
+    pub fn numbered(&self) -> bool {
+        self.held.is_some_and(|at| at.elapsed() >= crate::HOLD)
+    }
+
+    /// ⌘1–9：从上往下第几段
+    pub fn open_nth(&mut self, n: usize) {
+        if let Some((i, _)) = self.found().get(n) {
+            let i = *i;
+            self.open_row(i);
+        }
     }
 
     /// 打开列表里的第几段；是按内容搜到的就直接翻到那几个字
@@ -1044,12 +1085,32 @@ impl State {
         if found.is_empty() && !self.side.search.text.trim().is_empty() {
             self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, look::FAINT);
         }
-        self.side_scroll = self.side_scroll.clamp(0.0, (found.len() as f32 * ROW_H - (bottom - top)).max(0.0));
+        // 没在搜的时候分段：置顶、今天、昨天……（只有一段今天的就不写）
+        let today = when::today();
+        let searching = !self.side.search.text.trim().is_empty();
+        let section = |s: &brain::Summary| if s.pinned { "置顶" } else { when::section(s.updated, today) };
+        let mut heads: Vec<&str> = if searching { Vec::new() } else { found.iter().map(|(i, _)| section(&self.brain.summaries[*i])).collect() };
+        if heads.last().is_none_or(|last| *last == "今天") && heads.first() == heads.last() {
+            heads.clear();
+        }
+        let mut ys = Vec::with_capacity(found.len());
+        let mut total = 0.0;
+        for n in 0..found.len() {
+            total += if heads.get(n).is_some_and(|h| n == 0 || heads[n - 1] != *h) { PART_H } else { 0.0 };
+            ys.push(total);
+            total += ROW_H;
+        }
+        self.side_scroll = self.side_scroll.clamp(0.0, (total - (bottom - top)).max(0.0));
+        let numbered = self.numbered();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let first = (self.side_scroll / ROW_H).floor() as usize;
-        let rows = ((bottom - top) / ROW_H).ceil() as usize + 1;
-        for (n, (i, inside_text)) in found.iter().enumerate().skip(first).take(rows) {
-            let (i, y) = (*i, top + n as f32 * ROW_H - self.side_scroll);
+        for (n, (i, inside_text)) in found.iter().enumerate() {
+            let (i, y) = (*i, top + ys[n] - self.side_scroll);
+            if y + ROW_H < top || y - PART_H > bottom {
+                continue;
+            }
+            if let Some(head) = heads.get(n).filter(|h| n == 0 || heads[n - 1] != **h) {
+                self.words(head, 11.5, true, 18.0, y - PART_H + 8.0, 120.0, list, look::FAINT);
+            }
             let s = self.brain.summaries[i].clone();
             let sel = self.brain.current() == Some(s.id.as_str());
             let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
@@ -1067,14 +1128,20 @@ impl State {
                 _ if self.brain.unseen.contains(&s.id) => Some(look::GREEN),
                 _ => None,
             };
-            let tw = SIDEBAR_W - 36.0 - if dot.is_some() { 14.0 } else { 0.0 };
+            let digit = numbered && n < 9;
+            let tw = SIDEBAR_W - 36.0 - if dot.is_some() || digit { 14.0 } else { 0.0 };
             if renaming {
                 self.draw_field(RENAME, [12.0, y + 6.0, SIDEBAR_W - 25.0, 28.0], "", list, quads);
                 self.words("回车改好，Esc 不改", 11.5, false, 22.0, y + 35.0, tw, list, look::FAINT);
                 continue;
             }
             self.words(&s.title, 13.5, sel, 18.0, y + 9.0, tw, list, if sel { look::INK } else { look::SOFT });
-            if let Some(color) = dot {
+            if digit {
+                let b = [SIDEBAR_W - 35.0, y + 9.0, 18.0, 18.0];
+                quads.push(Quad::new(b[0], b[1], b[2], b[3], rgba(look::FILL3, 1.0), 6.0, list));
+                let (k, lw, lh) = self.text.label(&(n + 1).to_string(), 11.5, true, None);
+                self.text.push(Src::Label(k), b[0] + (b[2] - lw) / 2.0, b[1] + (b[3] - lh) / 2.0, list, look::SOFT);
+            } else if let Some(color) = dot {
                 quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(color, 1.0), 3.5, list));
             }
             // 第二行右边：移上去才有的
@@ -1082,6 +1149,9 @@ impl State {
             if asked {
                 links = vec![("删掉", look::RED, Hit::Remove(i)), ("留着", look::SOFT, Hit::Keep)];
             } else if over && self.brain.connected() {
+                if self.brain.manage {
+                    links.push((if s.pinned { "不置顶" } else { "置顶" }, look::DIM, Hit::Pin(i)));
+                }
                 if self.brain.manage && !busy {
                     links.push(("改名", look::DIM, Hit::Rename(i)));
                 }

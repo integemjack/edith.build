@@ -1,0 +1,148 @@
+//! 定时任务：到点了往那段会话里说一句。建的、跑的都是 edith-friday（助手住的那个，和 Friday 是同一份），
+//! 这里只列出来、暂停、马上跑、删，走助手那条连接。对话里打「/loop …」建。
+
+use serde_json::{Value, json};
+
+use crate::aide::Ask;
+use crate::brain::parse_iso;
+use crate::gfx::Quad;
+use crate::{Hit, State, look, when};
+
+/// 「删掉…」问着的时候 confirm 里从这里数（前面的是子智能体、命令）
+pub const LOOPS: usize = 1 << 20;
+
+pub fn is_loop(text: &str) -> bool {
+    text.trim().strip_prefix("/loop").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// 多久一次（和网关、Friday 的说法一样）
+fn schedule(t: &Value) -> String {
+    let minutes = t["minutes"].as_i64().unwrap_or(0);
+    match t["kind"].as_str().unwrap_or("") {
+        "self" => "自己定节奏".into(),
+        "interval" if minutes == 1440 => "每天一次".into(),
+        "interval" if minutes % 1440 == 0 => format!("每 {} 天", minutes / 1440),
+        "interval" if minutes % 60 == 0 => format!("每 {} 小时", minutes / 60),
+        "interval" => format!("每 {minutes} 分钟"),
+        "weekly" => {
+            let (days, at) = (t["days"].as_u64().unwrap_or(0), t["minuteOfDay"].as_u64().unwrap_or(0));
+            let which = match days {
+                0b111_1111 => "每天".to_string(),
+                0b001_1111 => "工作日".to_string(),
+                0b110_0000 => "周末".to_string(),
+                _ => format!("每周{}", "一二三四五六日".chars().enumerate().filter(|(i, _)| days >> i & 1 == 1).map(|(_, c)| c.to_string()).collect::<Vec<_>>().join("、")),
+            };
+            format!("{which} {}:{:02}", at / 60, at % 60)
+        }
+        "once" => format!("{} 一次", when::clock(parse_iso(t["at"].as_str().unwrap_or("")), when::today())),
+        _ => String::new(),
+    }
+}
+
+/// 第二行：现在怎么样、跑过几次、在哪段会话、上次说了什么
+fn detail(t: &Value) -> String {
+    let text = |key: &str| t[key].as_str().unwrap_or("");
+    let mut parts = Vec::new();
+    if !text("runStartedAt").is_empty() {
+        parts.push("正在做".to_string());
+    } else if t["paused"] == true {
+        parts.push("暂停了".into());
+    } else if !text("nextRun").is_empty() {
+        parts.push(format!("下次 {}", when::clock(parse_iso(text("nextRun")), when::today())));
+    }
+    if let Some(n) = t["runCount"].as_i64().filter(|n| *n > 0) {
+        parts.push(format!("跑过 {n} 次"));
+    }
+    if !text("targetLabel").is_empty() {
+        parts.push(text("targetLabel").into());
+    }
+    if !text("lastResult").is_empty() {
+        parts.push(format!("上次：{}", text("lastResult").split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    parts.join(" · ")
+}
+
+impl State {
+    /// 打了「/loop …」：交给助手那头，等连上再送
+    pub fn send_loop(&mut self, text: String) {
+        let Some(id) = self.brain.current().filter(|_| self.brain.connected()).map(str::to_string) else {
+            return self.say("先在这里说一句话，再给这段会话定时".into());
+        };
+        self.composer.take();
+        self.aide.looping = Some((id, text));
+        self.chat.at_bottom = true;
+    }
+
+    pub fn press_loop(&mut self, hit: Hit) -> bool {
+        let (Hit::LoopPause(i) | Hit::LoopRun(i) | Hit::LoopRemove(i)) = hit else { return false };
+        let Some(task) = self.aide.loops.as_ref().and_then(|l| l.get(i)) else { return true };
+        let (id, paused) = (task["id"].clone(), task["paused"] == true);
+        let (method, params) = match hit {
+            Hit::LoopPause(_) => ("loops.setPaused", json!({ "id": id, "paused": !paused })),
+            Hit::LoopRun(_) => ("loops.runNow", json!({ "id": id })),
+            _ => ("loops.remove", json!({ "id": id })),
+        };
+        self.aide.ask(method, params, Ask::Loops);
+        self.unconfirm();
+        true
+    }
+
+    /// 有几个（画多高要先知道）
+    pub fn loop_count(&self) -> usize {
+        self.aide.loops.as_ref().map_or(0, Vec::len)
+    }
+
+    /// 没有东西可列时说什么
+    pub fn loop_note(&self) -> String {
+        match &self.aide.loops {
+            Some(_) => "还没有。在对话里打「/loop 每天9:00 看看邮件」就建一个，到点它自己做".into(),
+            None if self.aide.missing => "装上助手才有：到「助手」那页装".into(),
+            None if self.aide.status.is_empty() || self.aide.status.starts_with("正在") => "正在问…".into(),
+            None => self.aide.status.clone(),
+        }
+    }
+
+    pub fn draw_loops(&mut self, x: f32, mut y: f32, w: f32, row: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) {
+        for (i, t) in self.aide.loops.clone().unwrap_or_default().iter().enumerate() {
+            if y + row > clip[1] && y < clip[3] {
+                let asked = confirm == Some(LOOPS + i);
+                let (paused, running) = (t["paused"] == true, t["runStartedAt"].is_string());
+                let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉…", look::FILL3, Hit::Confirm(LOOPS + i))];
+                if !running {
+                    all.insert(0, ("马上跑", look::FILL3, Hit::LoopRun(i)));
+                }
+                if asked {
+                    all = vec![("删掉", look::RED_BG, Hit::LoopRemove(i)), ("留着", look::FILL3, Hit::Unconfirm)];
+                }
+                let name = t["content"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
+                self.draw_row(x, y, w, &name, (&schedule(&t["trigger"]), look::DIM), (&detail(t), look::FAINT), paused, asked, &all, clip, quads);
+            }
+            y += row;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_when_and_how() {
+        assert!(is_loop("/loop") && is_loop(" /loop 10m 看 CI") && !is_loop("/loopback") && !is_loop("说说 /loop"));
+        let said = [
+            json!({ "kind": "self" }),
+            json!({ "kind": "interval", "minutes": 10 }),
+            json!({ "kind": "interval", "minutes": 120 }),
+            json!({ "kind": "interval", "minutes": 1440 }),
+            json!({ "kind": "interval", "minutes": 4320 }),
+            json!({ "kind": "weekly", "days": 127, "minuteOfDay": 540 }),
+            json!({ "kind": "weekly", "days": 31, "minuteOfDay": 570 }),
+            json!({ "kind": "weekly", "days": 5, "minuteOfDay": 605 }),
+        ]
+        .map(|t| schedule(&t));
+        assert_eq!(said, ["自己定节奏", "每 10 分钟", "每 2 小时", "每天一次", "每 3 天", "每天 9:00", "工作日 9:30", "每周一、三 10:05"]);
+        assert_eq!(detail(&json!({ "paused": true, "nextRun": "2026-12-23T01:00:00Z", "runCount": 2, "targetLabel": "会话：甲", "lastResult": "都\n过了" })), "暂停了 · 跑过 2 次 · 会话：甲 · 上次：都 过了");
+        assert!(detail(&json!({ "nextRun": "2026-12-23T01:00:00Z" })).starts_with("下次 "));
+        assert_eq!(detail(&json!({ "nextRun": "2026-12-23T01:00:00Z", "runStartedAt": "2026-12-23T01:00:00Z" })), "正在做");
+    }
+}

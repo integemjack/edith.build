@@ -509,7 +509,7 @@ fn mono(size: f32, line: f32, color: u32) -> Attrs<'static> {
     Attrs::new().family(Family::Name(crate::text::mono_name())).metrics(Metrics::new(size, line)).color(rgb(color))
 }
 
-fn color_of(tok: Tok) -> u32 {
+pub fn color_of(tok: Tok) -> u32 {
     match tok {
         Tok::Keyword => look::VIOLET,
         Tok::Str => look::GREEN,
@@ -543,6 +543,8 @@ fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>, maths: &mut
     let mut attrs = AttrsList::new(base);
     let size = base.metrics_opt.map(Metrics::from).unwrap_or(Metrics::new(FONT, LINE));
     let mut marks = false;
+    // 写成代码的文件名：点了看那个文件
+    let mut files = Vec::new();
     for (a, b, m) in &parsed.spans {
         if *m == Mark::default() {
             continue;
@@ -571,11 +573,16 @@ fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>, maths: &mut
         if m.link > 0 {
             s = s.color(rgb(look::ACCENT));
             meta |= (links.len() + m.link).min(META_LINK);
+        } else if m.code && crate::viewer::file_ref(&parsed.text[*a..*b]).is_some() {
+            files.push(parsed.text[*a..*b].to_string());
+            s = s.color(rgb(look::ACCENT));
+            meta |= (links.len() + parsed.links.len() + files.len()).min(META_LINK);
         }
         marks |= meta != 0;
         attrs.add_span(*a..*b, &s.metadata(meta));
     }
     links.extend(parsed.links);
+    links.extend(files);
     maths.extend(parsed.maths);
     ((parsed.text, attrs, None), marks)
 }

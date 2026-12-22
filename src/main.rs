@@ -21,6 +21,7 @@ mod folders;
 mod frame;
 mod gfx;
 mod icon;
+mod loops;
 mod install;
 mod look;
 mod math;
@@ -38,7 +39,9 @@ mod shaper;
 mod text;
 mod timeline;
 mod update;
+mod viewer;
 mod voice;
+mod when;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -67,6 +70,8 @@ use text::{Src, TextSys};
 
 const SIDEBAR_W: f32 = 256.0;
 const ROW_H: f32 = 54.0;
+/// 按着 ⌘ 多久才显示数字（随手按 ⌘C 不闪）
+const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
 /// 标题行里的按钮从哪开始（高 28，居中）
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
@@ -278,6 +283,7 @@ enum Hit {
     CancelEdit,
     Update,
     /// 会话那行的：改名、问要不要删、真的删、不删了
+    Pin(usize),
     Rename(usize),
     AskRemove(usize),
     Remove(usize),
@@ -298,6 +304,10 @@ enum Hit {
     /// 文件改动那页：打开、展开第几个、撤回第几个、全部撤回
     Changes,
     File(usize),
+    WholeFile(usize),
+    /// 看文件那页
+    CopyFile,
+    RevealFile,
     Revert(usize),
     RevertAll,
     /// 智能体问的题：选第几个、多选选好了、跳过、上一题
@@ -331,6 +341,10 @@ enum Hit {
     EditDef(usize),
     DefFile(usize),
     RemoveDef(usize),
+    /// 定时任务：暂停 / 恢复、马上跑、删
+    LoopPause(usize),
+    LoopRun(usize),
+    LoopRemove(usize),
     /// 记忆：点开第几条、记一条、改 / 常驻 / 删点开的那条
     Memo(usize),
     NewMemo,
@@ -484,6 +498,8 @@ struct State {
     clicks: (Instant, (f32, f32), u32),
     /// 按住了标题行的哪儿：挪开几个像素才算拖窗口（frame.rs）
     grab: Option<(f32, f32)>,
+    /// 从什么时候起按着 ⌘ 没按别的：过一会儿会话旁边显示数字
+    held: Option<Instant>,
     toast: Option<(String, Instant)>,
     /// 到这时候醒来重画一次
     wake_at: Option<Instant>,
@@ -948,6 +964,9 @@ impl State {
                 self.answer_ask(text.trim().to_string());
             }
             return;
+        }
+        if self.editing.is_none() && loops::is_loop(&text) {
+            return self.send_loop(text);
         }
         let sent = match self.editing.as_ref().map(|e| e.0) {
             Some(at) => self.brain.resend(at, text),
@@ -2231,8 +2250,13 @@ impl State {
         self.chat.sel = None;
         match target {
             Target::Toggle(key) if key.starts_with(doc::FILE) => {
-                let path = self.brain.full(&key[doc::FILE.len()..]);
-                self.show_file(path);
+                let path = &key[doc::FILE.len()..];
+                if brain::is_image(path) {
+                    let path = self.brain.full(path);
+                    self.show_file(path);
+                } else {
+                    self.view_file(path);
+                }
             }
             Target::Toggle(key) => {
                 if !self.open.remove(&key) {
@@ -2244,7 +2268,13 @@ impl State {
                 self.touch_aide();
                 self.sync_chat();
             }
-            Target::Link(url) => open_url(&url),
+            Target::Link(url) if url.starts_with("https://") || url.starts_with("http://") => open_url(&url),
+            Target::Link(path) => {
+                let path = path.strip_prefix("file://").unwrap_or(&path);
+                if viewer::file_ref(path).is_some() {
+                    self.view_file(path);
+                }
+            }
             Target::Picture(path) => self.viewing = Some(path),
             Target::CopyCode(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);
@@ -2376,6 +2406,7 @@ impl ApplicationHandler<UserEvent> for App {
             hold: Hold::None,
             clicks: (Instant::now(), (-9.0, -9.0), 0),
             grab: None,
+            held: None,
             toast: None,
             wake_at: None,
             cursor: CursorIcon::Default,
@@ -2512,8 +2543,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
+                let was = st.numbered();
                 st.mods = m.state();
-                redraw = false;
+                let alone = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+                st.held = (st.mods == alone && !st.in_sheet()).then(Instant::now);
+                if st.held.is_some() {
+                    let soon = Instant::now() + HOLD;
+                    st.wake_at = Some(st.wake_at.map_or(soon, |at| at.min(soon)));
+                }
+                redraw = was;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let s = st.scale();
@@ -2794,6 +2832,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("key {:?} text={:?}", event.logical_key, event.text);
                 }
+                st.held = None;
                 // ⌘J / Ctrl+` 开终端、进去、收起
                 let backtick = st.mods.control_key() && matches!(&event.logical_key, Key::Character(c) if c == "`");
                 if !st.in_sheet() && (backtick || st.mods.super_key() && matches!(&event.logical_key, Key::Character(c) if c == "j")) {
@@ -2895,6 +2934,8 @@ impl ApplicationHandler<UserEvent> for App {
                         "f" if st.place.is_some() => st.search(),
                         "g" => st.chat.seek(if shift { -1 } else { 1 }),
                         "," => st.open_settings(),
+                        // ⌘1–9：列表里从上往下第几段
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if st.place.is_some() => st.open_nth(c.parse::<usize>().unwrap() - 1),
                         "t" => {
                             st.panel.shown = !st.panel.shown;
                             st.panel.version = u64::MAX;
