@@ -447,7 +447,7 @@ impl State {
 
     /// 键盘归终端吗
     pub fn in_terminal(&self) -> bool {
-        self.terms.shown && self.terms.focused
+        self.terms.shown && self.terms.focused && !self.in_sheet()
     }
 
     pub fn toggle_terminal(&mut self) {
@@ -536,7 +536,7 @@ impl State {
         let cw = self.terms.cw;
         let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 6.0];
         self.terms.body = body;
-        let focused = self.terms.focused && self.focused && self.page.is_none();
+        let focused = self.terms.focused && self.focused && self.page.is_none() && !self.behind;
         let place = self.place.clone();
         if let Some((_, t)) = self.terms.all.iter_mut().find(|(p, _)| Some(p) == place.as_ref()) {
             t.resize((body[2] / cw) as usize, (body[3] / CELL_H) as usize);

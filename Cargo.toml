@@ -32,6 +32,11 @@ winit = "0.30"
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 cpal = "0.18"
 
+# 系统的窗口按钮挪到标题行中间（frame.rs）；winit、rfd 本来就带着它
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+
 # Windows 的程序图标：在 Windows 上编时才用
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

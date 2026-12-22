@@ -376,7 +376,8 @@ impl Aide {
 impl State {
     /// 助手这页开着（不算它的设置）
     pub fn at_aide(&self) -> bool {
-        self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Aide))
+        // 设置盖着它时也算
+        [&self.page, &self.back].into_iter().flatten().any(|p| matches!(p.kind, Kind::Aide))
     }
 
     pub fn open_aide(&mut self, o: &Opts) {
@@ -431,7 +432,7 @@ impl State {
 
     /// 换了地方：那台的助手不看了
     pub fn drop_aide(&mut self) {
-        self.page = None;
+        (self.page, self.back) = (None, None);
         self.swap_chat();
         self.aide = Aide::default();
     }
@@ -476,7 +477,7 @@ impl State {
             self.brain.alert = true;
         }
         // 没发成的还给输入框
-        if self.at_aide() && !self.aide.returned.is_empty() {
+        if self.at_aide() && !self.in_sheet() && !self.aide.returned.is_empty() {
             let text = std::mem::take(&mut self.aide.returned);
             if let Some(f) = self.page.as_mut().map(|p| &mut p.fields[0]).filter(|f| f.text.is_empty()) {
                 f.set(&text);
@@ -613,7 +614,7 @@ impl State {
                 let mut p = Page::new(Kind::Channel(kind));
                 p.fields = (0..if kind == "schat" { 2 } else { 1 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
                 p.fields.last_mut().unwrap().secret = true;
-                self.page = Some(p);
+                self.sheet(p);
             }
             _ => return false,
         }
@@ -770,11 +771,12 @@ impl State {
         self.hits.push(([r[0] + 6.0, r[1] + 4.0, r[2] - 12.0, r[3] - 8.0], Hit::Field(0)));
         let on = self.focus_id() == Some(0) && !self.in_terminal();
         let clip = [r[0], r[1] + 6.0, r[0] + r[2], r[1] + r[3] - 6.0];
+        let source = self.source(0);
         let State { page, text, aide, .. } = self;
         let field = &mut page.as_mut().unwrap().fields[0];
         field.wide = Some(r[2] - 32.0);
         aide.draft.clone_from(&field.text);
-        field.draw(Src::Field(0), r[0] + 16.0, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  Enter 发送，Shift+Enter 换行", on);
+        field.draw(Src::Field(source), r[0] + 16.0, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  Enter 发送，Shift+Enter 换行", on);
         if self.chat.near_top(area[3]) {
             self.aide.load_older();
         }
@@ -782,7 +784,7 @@ impl State {
 
     /// 设置里它的那页
     pub fn draw_aide_settings(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_tabs(area, Tab::Aide, "住在那台机器上，和 Friday 里的是同一个", quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", "住在那台机器上，和 Friday 里的是同一个", quads);
         if !self.aide.connected() {
             self.words(&self.aide.status.clone(), 13.0, false, x, y, w, NO_CLIP, look::DIM);
             if self.aide.missing && self.aide.installing.is_none() {
@@ -804,16 +806,15 @@ impl State {
         let mut ry = top - self.scrolled(top, bottom, total);
 
         let on = |key: &str| config[key] == true;
+        self.card([x, ry, w, 150.0], 50.0, clip, quads);
         for (key, name, about) in [
             ("enabled", "助手", "盯着这台机器上的会话，替你转达；关了它什么都不做"),
             ("autoContinue", "没做到的让它接着做", "一轮做完它对照你的要求看一遍，差的直接让会话补上；关着先问你"),
             ("confirmDestructive", "删除类的先问你", "你让它转达的活里有删东西、不好撤回的，先跟你确认"),
         ] {
-            let label = if on(key) { "开着" } else { "关着" };
-            let bg = if on(key) { look::TINT } else { look::FILL3 };
-            let left = self.buttons(x + w, ry + 10.0, &[(label, bg, Hit::AideSwitch(key))], clip, quads);
-            self.words(name, 14.0, false, x, ry + 5.0, left - x - 12.0, clip, look::INK);
-            self.words(about, 11.5, false, x, ry + 26.0, left - x - 12.0, clip, look::FAINT);
+            self.switch(x + w - 14.0, ry + 15.0, on(key), Hit::AideSwitch(key), clip, quads);
+            self.words(name, 14.0, false, x + 14.0, ry + 6.0, w - 84.0, clip, look::INK);
+            self.words(about, 11.5, false, x + 14.0, ry + 27.0, w - 84.0, clip, look::FAINT);
             ry += 50.0;
         }
 
@@ -863,13 +864,15 @@ impl State {
             self.words("还没有。加上后不在电脑前也能在手机上跟它说话、批准", 12.5, false, x, ry, w, clip, look::FAINT);
         }
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        self.card([x, ry, w, channels.len() as f32 * 50.0], 50.0, clip, quads);
+        let (x, w) = (x + 14.0, w - 28.0);
         for (i, c) in channels.iter().enumerate() {
             let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
             let off = c["enabled"] == false;
-            let r = [x - 10.0, ry, w + 20.0, 48.0];
+            let r = [x - 10.0, ry + 3.0, w + 20.0, 44.0];
             let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
             }
             let asked = confirm == Some(i);
             let all: &[(&str, u32, Hit)] = if asked {
@@ -895,7 +898,7 @@ impl State {
     /// 打开设置里它的那页
     pub fn list_aide(&mut self) {
         self.aide.code = None;
-        self.page = Some(Page::new(Kind::AideSettings));
+        self.sheet(Page::new(Kind::AideSettings));
         self.aide.powered = false;
     }
 

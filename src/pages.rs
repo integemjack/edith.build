@@ -10,18 +10,22 @@ use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
-use crate::settings::{Tab, TELL};
+use crate::settings::TELL;
 use crate::text::Src;
-use crate::{inside, local, reveal, wrap, Hit, Hold, State, HEADER_H, ROW_H, SIDEBAR_W};
+use crate::{inside, local, reveal, wrap, Hit, Hold, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
 
 /// 侧边栏的两个输入框（页上的从 0 数）
 const SEARCH: usize = 100;
 const RENAME: usize = 101;
+/// 被设置盖着的那页上的输入框，从这里数
+const BACK: usize = 200;
 /// 问「全部撤回」时 confirm 里写的
 const ALL: usize = usize::MAX;
 
 
 pub enum Kind {
+    /// 设置：通用
+    General,
     Place { hosts: Vec<String> },
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
     Models { editing: bool, id: Option<String>, secret: &'static str },
@@ -49,6 +53,11 @@ pub struct Page {
 impl Page {
     pub fn new(kind: Kind) -> Page {
         Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, confirm: None }
+    }
+
+    /// 设置里的（弹窗），不是占着对话那块的
+    pub fn in_sheet(&self) -> bool {
+        !matches!(self.kind, Kind::Place { .. } | Kind::Aide | Kind::Changes { .. })
     }
 
     pub fn is_changes(&self) -> bool {
@@ -80,12 +89,13 @@ impl Side {
     }
 }
 
-pub fn field_of<'a>(page: &'a Option<Page>, side: &'a Side, find: &'a Find, tell: &'a Composer, i: usize) -> Option<&'a Composer> {
+pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Side, find: &'a Find, tell: &'a Composer, i: usize) -> Option<&'a Composer> {
     match i {
         SEARCH => Some(&side.search),
         FIND => Some(&find.field),
         TELL => Some(tell),
         RENAME => side.rename.as_ref().map(|r| &r.1),
+        i if i >= BACK => back.as_ref()?.fields.get(i - BACK),
         _ => page.as_ref()?.fields.get(i),
     }
 }
@@ -147,6 +157,9 @@ impl State {
 
     /// 在哪个小输入框里（没有就是下面的大输入框，或者页上没有能打字的）
     pub fn focus_id(&self) -> Option<usize> {
+        if self.behind {
+            return Some(usize::MAX); // 被盖着的都不在打字
+        }
         if self.side.rename.is_some() {
             return Some(RENAME);
         }
@@ -163,7 +176,7 @@ impl State {
     }
 
     pub fn field_at(&self, i: usize) -> Option<&Composer> {
-        field_of(&self.page, &self.side, &self.find, &self.tell, i)
+        field_of(&self.page, &self.back, &self.side, &self.find, &self.tell, i)
     }
 
     pub fn field(&mut self) -> &mut Composer {
@@ -180,6 +193,33 @@ impl State {
 
     pub fn picking_place(&self) -> bool {
         self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Place { .. }))
+    }
+
+    /// 设置开着
+    pub fn in_sheet(&self) -> bool {
+        self.page.as_ref().is_some_and(Page::in_sheet)
+    }
+
+    /// 在设置里打开一页；原来开着的那页（助手、文件改动）留在后面
+    pub fn sheet(&mut self, p: Page) {
+        if !self.in_sheet() {
+            self.side.leave();
+            (self.telling, self.find.typing, self.menu) = (false, false, None);
+            self.back = self.page.take();
+        }
+        self.page = Some(p);
+    }
+
+    /// 关掉开着的那页。还没选目录时，选目录那页关不掉
+    pub fn close_page(&mut self) {
+        if self.in_sheet() || self.place.is_some() {
+            self.page = self.back.take();
+        }
+    }
+
+    /// 输入框的字登记成哪一个
+    pub fn source(&self, i: usize) -> usize {
+        if self.behind && i < SEARCH { BACK + i } else { i }
     }
 
     pub fn search(&mut self) {
@@ -246,8 +286,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
                 Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) => self.back_to_list(),
-                _ if self.place.is_some() => self.page = None,
-                _ => {}
+                _ => self.close_page(),
             }
         } else {
             return false;
@@ -433,7 +472,7 @@ impl State {
             if !models {
                 self.back_to_list();
             } else if self.brain.unset {
-                self.page = None;
+                self.close_page();
                 self.say("配好了，可以开始了".into());
             } else {
                 self.list_models();
@@ -490,6 +529,7 @@ impl State {
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 8.0, clip));
         quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(look::FILL1, 1.0), 7.0, clip));
         self.hit_in(r, clip, Hit::Field(i));
+        let source = self.source(i);
         let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
         let State { page, side, find, tell, text, .. } = self;
         let field = match i {
@@ -500,11 +540,11 @@ impl State {
             _ => &mut page.as_mut().unwrap().fields[i],
         };
         if field.wide.is_some() {
-            field.draw(Src::Field(i), r[0] + 10.0, r[1] + 8.0, r[3] - 16.0, inner, text, quads, hint, on);
+            field.draw(Src::Field(source), r[0] + 10.0, r[1] + 8.0, r[3] - 16.0, inner, text, quads, hint, on);
             return;
         }
         let off = (field.caret.0 - (r[2] - 24.0)).max(0.0);
-        field.draw(Src::Field(i), r[0] + 10.0 - off, r[1] + (r[3] - chat::LINE) / 2.0, chat::LINE, inner, text, quads, hint, on);
+        field.draw(Src::Field(source), r[0] + 10.0 - off, r[1] + (r[3] - chat::LINE) / 2.0, chat::LINE, inner, text, quads, hint, on);
     }
 
     /// 从 right 往左排几个按钮，返回最左边
@@ -527,6 +567,16 @@ impl State {
 
     /// 标题、说明、「关闭」；返回（左边、宽、下面从哪开始）
     pub fn draw_head(&mut self, area: [f32; 4], wide: f32, title: &str, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
+        // 设置里：标题、关闭在弹窗自己那行，这里只有要填的那张表叫什么、一行说明
+        if self.in_sheet() {
+            let (x, mut y, w) = (area[0] + 24.0, area[1] + 16.0, area[2] - 48.0);
+            if !title.is_empty() {
+                self.words(title, 15.0, true, x, y, w, NO_CLIP, look::INK);
+                y += 28.0;
+            }
+            self.words(note, 12.0, false, x, y, w, NO_CLIP, look::DIM);
+            return (x, w, y + 30.0);
+        }
         let w = (area[2] - 64.0).min(wide);
         let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
         self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, look::INK);
@@ -546,6 +596,7 @@ impl State {
 
     pub fn draw_page(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::General) => self.draw_general(area, quads),
             Some(Kind::Place { .. }) => self.draw_places(area, quads),
             Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
             Some(Kind::Models { .. }) => self.draw_models(area, quads),
@@ -637,16 +688,17 @@ impl State {
     // ---------------- 模型 ----------------
 
     pub fn open_models(&mut self) {
+        self.tab = crate::settings::Tab::Models;
         self.brain.look_models();
         self.list_models();
-        if self.brain.models.is_empty() {
+        if self.brain.models.is_empty() && self.reachable() {
             self.edit_model(None);
         }
     }
 
     fn list_models(&mut self) {
         self.brain.page_error.clear();
-        self.page = Some(Page::new(Kind::Models { editing: false, id: None, secret: "" }));
+        self.sheet(Page::new(Kind::Models { editing: false, id: None, secret: "" }));
     }
 
     fn edit_model(&mut self, id: Option<String>) {
@@ -662,7 +714,7 @@ impl State {
             }
             p.focus = 2;
         }
-        self.page = Some(p);
+        self.sheet(p);
     }
 
     fn save_model(&mut self) {
@@ -686,24 +738,26 @@ impl State {
     }
 
     fn draw_models(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_tabs(area, Tab::Models, "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
-        self.button(x, y, "加一个", look::TINT, look::INK, Hit::NewModel, quads);
-        let top = self.draw_page_error(x, y + 40.0, w) + 4.0;
+        let (x, w, y) = self.draw_head(area, 640.0, "", "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
+        self.buttons(x + w, y - 38.0, &[("加一个", look::TINT, Hit::NewModel)], NO_CLIP, quads);
+        let top = self.draw_page_error(x, y, w);
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
         let models = self.brain.models.clone();
         let row = 52.0;
         let scroll = self.scrolled(top, bottom, models.len() as f32 * row + 20.0);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        self.card([x, top - scroll, w, models.len() as f32 * row], row, clip, quads);
+        let (x, w) = (x + 14.0, w - 28.0);
         for (i, m) in models.iter().enumerate() {
             let ry = top + i as f32 * row - scroll;
             if ry + row < top || ry > bottom {
                 continue;
             }
-            let r = [x - 10.0, ry, w + 20.0, row - 4.0];
+            let r = [x - 10.0, ry + 3.0, w + 20.0, row - 6.0];
             let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
             }
             if !m.fixed {
                 self.hit_in(r, clip, Hit::EditModel(i));
@@ -910,7 +964,7 @@ impl State {
         }
     }
 
-    fn text_right(&mut self, t: &str, right: f32, y: f32, color: u32) {
+    pub fn text_right(&mut self, t: &str, right: f32, y: f32, color: u32) {
         let (k, lw, _) = self.text.label(t, 12.5, false, None);
         self.text.push(Src::Label(k), right - lw, y, NO_CLIP, color);
     }
@@ -936,7 +990,7 @@ impl State {
 
     /// 打开列表里的第几段；是按内容搜到的就直接翻到那几个字
     pub fn open_row(&mut self, i: usize) {
-        self.page = None;
+        (self.page, self.back) = (None, None);
         let within = self.found().into_iter().find(|hit| hit.0 == i).is_some_and(|hit| hit.1.is_some());
         let word = self.side.search.text.split_whitespace().next().filter(|_| within).map(str::to_string);
         let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
@@ -1081,7 +1135,7 @@ impl State {
             }
         }
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
-        self.words(&name, 13.5, false, side, 18.0, w * 0.6, NO_CLIP, look::SOFT);
+        self.words(&name, 13.5, false, side.max(crate::frame::left() + 4.0), HEAD_Y + 5.0, w * 0.6, NO_CLIP, look::SOFT);
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         let label = if !here {
             "复制路径"
@@ -1090,7 +1144,7 @@ impl State {
         } else {
             "看它在哪"
         };
-        self.buttons(w - side, 12.0, &[(label, look::FILL3, Hit::RevealView), ("关闭", look::FILL3, Hit::CloseView)], NO_CLIP, over);
+        self.buttons(w - side.max(crate::frame::right() + 12.0), HEAD_Y, &[(label, look::FILL3, Hit::RevealView), ("关闭", look::FILL3, Hit::CloseView)], NO_CLIP, over);
         self.text.top = false;
     }
 }

@@ -1,0 +1,53 @@
+// 往指定进程发真的鼠标事件（不动用户的光标），看窗口怎么响应：mouse <pid> 步骤…
+// 步骤：click:x,y / double:x,y / drag:x0,y0,x1,y1（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ id（窗口号，截图用）
+import AppKit
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count > 2, let pid = pid_t(args[1]) else { print("mouse <pid> 步骤..."); exit(1) }
+
+func window() -> (Int, CGRect) {
+    let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as! [[String: Any]]
+    let mine = all.filter { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
+        .map { ($0[kCGWindowNumber as String] as! Int, CGRect(dictionaryRepresentation: $0[kCGWindowBounds as String] as! CFDictionary)!) }
+    return mine.max { $0.1.width * $0.1.height < $1.1.width * $1.1.height } ?? (0, .zero)
+}
+typealias Place = @convention(c) (CGEvent, CGPoint) -> Void
+let place = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")!, to: Place.self)
+func post(_ type: NSEvent.EventType, _ x: Double, _ y: Double, _ clicks: Int = 1) {
+    let (number, r) = window()
+    let flipped = NSPoint(x: x, y: r.height - y)
+    let e = NSEvent.mouseEvent(with: type, location: flipped, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: number, context: nil, eventNumber: 0, clickCount: clicks, pressure: type == .leftMouseUp ? 0 : 1)!.cgEvent!
+    e.location = CGPoint(x: r.minX + x, y: r.minY + y)
+    // 收的那边按窗口里的位置算，得另外写上（系统没公开的函数）
+    place(e, CGPoint(x: x, y: y))
+    e.postToPid(pid)
+    usleep(40_000)
+}
+for step in args[2...] {
+    let parts = step.split(separator: ":").map(String.init)
+    let n = (parts.count > 1 ? parts[1] : "").split(separator: ",").compactMap { Double($0) }
+    switch parts[0] {
+    case "sleep": usleep(useconds_t(n[0] * 1000))
+    case "id": print(window().0)
+    case "rect": let r = window().1; print("窗口 \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))")
+    case "click", "double":
+        post(.mouseMoved, n[0], n[1])
+        for i in 1...(parts[0] == "double" ? 2 : 1) {
+            post(.leftMouseDown, n[0], n[1], i)
+            post(.leftMouseUp, n[0], n[1], i)
+        }
+    case "drag":
+        let from = window().1.origin
+        let to = { (x: Double, y: Double) in let now = window().1.origin; return (from.x + x - now.x, from.y + y - now.y) }
+        post(.leftMouseDown, n[0], n[1])
+        for i in 1...10 {
+            let (x, y) = to(n[0] + (n[2] - n[0]) * Double(i) / 10, n[1] + (n[3] - n[1]) * Double(i) / 10)
+            post(.leftMouseDragged, x, y)
+        }
+        let (x, y) = to(n[2], n[3])
+        post(.leftMouseUp, x, y)
+    default: print("不认识：\(step)")
+    }
+}

@@ -17,7 +17,9 @@ mod composer;
 mod diff;
 mod doc;
 mod find;
+mod frame;
 mod gfx;
+mod icon;
 mod install;
 mod look;
 mod math;
@@ -64,7 +66,9 @@ use text::{Src, TextSys};
 
 const SIDEBAR_W: f32 = 256.0;
 const ROW_H: f32 = 54.0;
-const HEADER_H: f32 = 46.0;
+const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
+/// 标题行里的按钮从哪开始（高 28，居中）
+const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
 const MANAGE: &str = "+";
@@ -301,7 +305,10 @@ enum Hit {
     Word(usize),
     Seek(isize),
     CloseFind,
-    /// 设置：换到哪页、存、不存了；MCP 服务：加、连一下、开关、删；看技能的文件、开关工具
+    /// 设置：打开（停在上次那页）、弹窗自己（挡住后面的）、换配色；换到哪页、存、不存了；MCP 服务：加、连一下、开关、删；看技能的文件、开关工具
+    OpenSettings,
+    Sheet,
+    Scheme(usize),
     Settings(settings::Tab),
     SavePage,
     BackToList,
@@ -338,6 +345,10 @@ enum Hit {
     ChannelCode(usize),
     ChannelRemove(usize),
     ChannelAdd(&'static str),
+    /// 自己画的窗口按钮
+    Minimize,
+    Maximize,
+    CloseWindow,
     /// 放大看的图：关掉、在访达里看
     CloseView,
     RevealView,
@@ -435,6 +446,11 @@ struct State {
     places: Places,
     /// 盖在对话上的一页：选目录、模型、文件改动
     page: Option<Page>,
+    /// 设置盖着的那页（没有就是对话）；正在画被盖着的
+    back: Option<Page>,
+    behind: bool,
+    /// 设置上次停在哪页
+    tab: settings::Tab,
     side: Side,
     words: find::Words,
     find: find::Find,
@@ -696,7 +712,7 @@ impl State {
         self.open.clear();
         self.composer.take();
         (self.menu, self.editing, self.setup) = (None, None, None);
-        (self.retries, self.picked, self.autos, self.page, self.side_scroll) = (0, false, false, None, 0.0);
+        (self.retries, self.picked, self.autos, self.page, self.back, self.side_scroll) = (0, false, false, None, None, 0.0);
         (self.viewing, self.asked_model) = (None, false);
         self.side.leave();
         self.side.search.take();
@@ -901,7 +917,7 @@ impl State {
     }
 
     fn new_conversation(&mut self) {
-        self.page = None;
+        (self.page, self.back) = (None, None);
         self.cancel_edit();
         self.close_find();
         self.brain.new_conversation();
@@ -1007,7 +1023,6 @@ impl State {
                 lines.extend(u.compact.map(|n| format!("到 {} 时自动把前面的压短", brain::tokens(n))));
                 return (lines.into_iter().map(|l| (String::new(), l, "")).collect(), usize::MAX);
             }
-            Pref::Look => (look::SCHEMES.iter().map(|s| (s.0.to_string(), s.1.to_string(), s.2)).collect(), self.scheme.clone()),
         };
         let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
         (list, at)
@@ -1022,11 +1037,6 @@ impl State {
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
         match menu.pref {
             Pref::Context => {}
-            Pref::Look => {
-                self.places.keep_scheme(value);
-                self.scheme = value.clone();
-                self.dress();
-            }
             pref => self.brain.choose(pref, value),
         }
     }
@@ -1097,7 +1107,7 @@ impl State {
         let full = list.len() as f32 * row;
         let h = full.min(from[1] - HEADER_H - 30.0).max(row);
         let scroll = scroll.clamp(0.0, full - h);
-        let left = if pref == Pref::Look { 0.0 } else { self.chat_rect[0] };
+        let left = self.chat_rect[0];
         let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(left + 8.0);
         let y = from[1] - h - 18.0;
         quads.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, h + 14.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
@@ -1277,6 +1287,9 @@ impl State {
     }
 
     fn update_ime_area(&self) {
+        if self.behind {
+            return; // 画完弹窗再算
+        }
         if self.in_terminal() {
             let [x, y] = self.terminal_cursor();
             self.window.set_ime_cursor_area(LogicalPosition::new(x as f64, y as f64), LogicalSize::new(2.0, 18.0));
@@ -1284,7 +1297,7 @@ impl State {
         }
         let field = self.focus_id();
         let (r, c, pad) = match field.and_then(|i| self.field_at(i).map(|c| (i, c))) {
-            Some((i, c)) => (self.hits.iter().find(|h| h.1 == Hit::Field(i)).map_or([0.0; 4], |h| h.0), c, (10.0, 6.0)),
+            Some((i, c)) => (self.hits.iter().rev().find(|h| h.1 == Hit::Field(i)).map_or([0.0; 4], |h| h.0), c, (10.0, 6.0)),
             None => (self.composer_rect(), &self.composer, (16.0, 12.0)),
         };
         // 单行的长了往左挪过（draw_field）
@@ -1297,7 +1310,7 @@ impl State {
         let w = self.composer_rect()[2] - 32.0;
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
-        let page = self.page.iter_mut().flat_map(|p| &mut p.fields);
+        let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
         for f in page.chain([&mut self.side.search, &mut self.find.field, &mut self.tell]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
             f.layout(&mut self.text.fs, f.wide.unwrap_or(4000.0)); // 单行的不折
         }
@@ -1488,16 +1501,20 @@ impl State {
         quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
         quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
         let name = self.place.as_ref().map_or("选一个目录".into(), Place::name);
-        let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - 112.0));
-        if self.picking_place() || inside([8.0, 9.0, lw + 18.0, 28.0], self.mouse.0, self.mouse.1) {
-            quads.push(Quad::new(8.0, 9.0, lw + 18.0, 28.0, rgba(look::FILL2, 1.0), 6.0, clip));
+        let left = frame::left();
+        let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - left - 62.0));
+        let r = [left, HEAD_Y, lw + 18.0, 28.0];
+        if self.picking_place() || inside(r, self.mouse.0, self.mouse.1) {
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
         }
-        self.text.push(Src::Label(k), 17.0, (HEADER_H - lh) / 2.0, clip, look::INK);
-        self.hits.push(([8.0, 9.0, lw + 18.0, 28.0], Hit::Picker));
-        let (k, lw, lh) = self.text.label("新对话", 13.0, false, None);
-        let r = [SIDEBAR_W - lw - 36.0, 9.0, lw + 22.0, 28.0];
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
-        self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (28.0 - lh) / 2.0, clip, look::SOFT);
+        self.text.push(Src::Label(k), left + 9.0, (HEADER_H - lh) / 2.0, clip, look::INK);
+        self.hits.push((r, Hit::Picker));
+        // 新对话
+        let r = [SIDEBAR_W - 41.0, HEAD_Y, 32.0, 28.0];
+        if inside(r, self.mouse.0, self.mouse.1) {
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+        }
+        self.text.push(Src::Icon(icon::Icon::Compose, 18), r[0] + 7.0, r[1] + 5.0, clip, look::SOFT);
         self.hits.push((r, Hit::New));
         let bottom = h - if self.update.is_some() { 84.0 } else { 36.0 };
         self.draw_conversations(bottom, quads);
@@ -1516,28 +1533,18 @@ impl State {
             Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
             _ => format!("● {}", self.brain.server),
         };
-        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - if self.brain.manage { 112.0 } else { 74.0 }));
+        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 74.0));
         quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
         let color = if self.brain.connected() && self.brain.status.is_empty() { look::GREEN } else { look::AMBER };
         if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
             self.hits.push(([0.0, h - 36.0, SIDEBAR_W - 48.0, 36.0], Hit::Connect));
         }
-        if self.page.is_none() {
-            let r = [SIDEBAR_W - 46.0, h - 31.0, 38.0, 26.0];
-            if inside(r, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
-            }
-            self.words("配色", 11.5, false, r[0] + 7.0, r[1] + 5.0, 40.0, clip, look::DIM);
-            self.hits.push((r, Hit::Menu(Pref::Look)));
-            if self.brain.manage && self.brain.connected() {
-                let r = [r[0] - 40.0, r[1], r[2], r[3]];
-                if inside(r, self.mouse.0, self.mouse.1) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
-                }
-                self.words("设置", 11.5, false, r[0] + 7.0, r[1] + 5.0, 40.0, clip, look::DIM);
-                self.hits.push((r, Hit::Models));
-            }
+        let r = [SIDEBAR_W - 46.0, h - 31.0, 38.0, 26.0];
+        if inside(r, self.mouse.0, self.mouse.1) {
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
         }
+        self.words("设置", 11.5, false, r[0] + 7.0, r[1] + 5.0, 40.0, clip, look::DIM);
+        self.hits.push((r, Hit::OpenSettings));
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
     }
 
@@ -1577,13 +1584,19 @@ impl State {
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
+        // 设置开着：先把它盖着的照常画上（鼠标不算在上面），最后画它
+        let (sheet, mouse) = (self.in_sheet(), self.mouse);
+        if sheet {
+            std::mem::swap(&mut self.page, &mut self.back);
+            (self.behind, self.mouse) = (true, (-1.0, -1.0));
+        }
 
         // ---- 左：会话列表 ----
         self.draw_sidebar(full, &mut under);
 
         // ---- 中：对话 ----
         let title = self.brain.title();
-        let mut right = cx + cw - 16.0;
+        let mut right = cx + cw - 16.0 - if self.panel.shown { 0.0 } else { frame::right() };
         if self.brain.conv.is_some() && self.panel.real {
             let (all, busy) = (self.brain.agents.len(), self.brain.agents.iter().filter(|a| a.running()).count());
             let label = match (all, busy) {
@@ -1594,7 +1607,7 @@ impl State {
             let (_, lw, _) = self.text.label(&label, 13.0, false, None);
             right -= lw + 22.0;
             let bg = if self.panel.shown { look::FILL3 } else { look::FILL2 };
-            self.button(right, 9.0, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Tree, &mut under);
+            self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Tree, &mut under);
             right -= 8.0;
         }
         if self.brain.conv.is_some() && !self.brain.changes.is_empty() {
@@ -1602,20 +1615,20 @@ impl State {
             let (_, lw, _) = self.text.label(&label, 13.0, false, None);
             right -= lw + 22.0;
             let bg = if self.page.as_ref().is_some_and(Page::is_changes) { look::FILL3 } else { look::FILL2 };
-            self.button(right, 9.0, &label, bg, look::SOFT, Hit::Changes, &mut under);
+            self.button(right, HEAD_Y, &label, bg, look::SOFT, Hit::Changes, &mut under);
             right -= 8.0;
         }
         if self.place.is_some() {
             let (_, lw, _) = self.text.label("终端", 13.0, false, None);
             right -= lw + 22.0;
             let bg = if self.terms.shown { look::FILL3 } else { look::FILL2 };
-            self.button(right, 9.0, "终端", bg, look::SOFT, Hit::Terminal, &mut under);
+            self.button(right, HEAD_Y, "终端", bg, look::SOFT, Hit::Terminal, &mut under);
             right -= 8.0;
         }
         if self.brain.generating() {
             let (_, lw, _) = self.text.label("停下", 13.0, false, None);
             right -= lw + 22.0;
-            self.button(right, 9.0, "停下", look::FILL2, look::ACCENT, Hit::Stop, &mut under);
+            self.button(right, HEAD_Y, "停下", look::FILL2, look::ACCENT, Hit::Stop, &mut under);
         }
         if !title.is_empty() {
             let hud = if o.bench.is_some() || std::env::var("EDITH_HUD").is_ok() { 300.0 } else { f32::MAX };
@@ -1740,20 +1753,6 @@ impl State {
             }
             self.text.top = false;
         }
-        if let Some((text, until)) = self.toast.clone() {
-            if Instant::now() < until {
-                let (k, lw, lh) = self.text.label(&text, 13.0, false, None);
-                let (tx, ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
-                over.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(look::FILL3, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
-                self.text.top = true;
-                self.text.push(Src::Label(k), tx, ty, NO_CLIP, look::INK);
-                self.text.top = false;
-                self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
-            } else {
-                self.toast = None;
-            }
-        }
-
         self.draw_terminal([cx, h, cw, full - h], &mut under);
         let h = full;
 
@@ -1767,7 +1766,7 @@ impl State {
             let p = [cx + cw, 0.0, w - cx - cw, h];
             under.push(Quad::new(p[0], p[1], p[2], p[3], rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
             under.push(Quad::new(p[0], p[1], 1.0, p[3], rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
-            let hy = 10.0;
+            let hy = HEAD_Y;
             let mut x = p[0] + 14.0;
             for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !pn.panel3d), ("3D 总览", Hit::Panel3d, pn.panel3d)] {
                 let (k, lw, lh) = self.text.label(label, 13.0, on, None);
@@ -1792,7 +1791,7 @@ impl State {
                 let s = pn.replay.s();
                 let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.replay.now) == agents::St::Run).count();
                 let line = if pn.real { format!("干了 {} · {busy} 个子智能体在跑", fmt_t(s.end)) } else { format!("{} · {}/{} · {} 个在跑", s.title, fmt_t(pn.replay.now), fmt_t(s.end), busy) };
-                let maxw = (p[0] + p[2] - x - 30.0).max(60.0);
+                let maxw = (p[0] + p[2] - frame::right() - x - 30.0).max(60.0);
                 let (k, lw, lh) = self.text.label(&line, 12.0, false, Some(maxw));
                 self.text.push(Src::Label(k), x + 18.0, hy + (28.0 - lh) / 2.0, NO_CLIP, look::DIM);
                 if !pn.real {
@@ -1800,7 +1799,7 @@ impl State {
                 }
             }
             let card_h = if pn.real { 160.0 } else { 0.0 } + if telling { 40.0 } else { 0.0 };
-            let view = [p[0] + 1.0, 48.0, p[2] - 1.0, p[3] - 48.0 - card_h];
+            let view = [p[0] + 1.0, HEADER_H + 2.0, p[2] - 1.0, p[3] - HEADER_H - 2.0 - card_h];
             if pn.real {
                 card = Some([p[0] + 12.0, p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
             }
@@ -1838,6 +1837,30 @@ impl State {
         }
 
         self.draw_viewing(w, h, &mut over);
+        // ---- 设置 ----
+        let (mut above, mut top) = (Vec::new(), Vec::new());
+        self.text.sheet = true;
+        if sheet {
+            std::mem::swap(&mut self.page, &mut self.back);
+            (self.behind, self.mouse) = (false, mouse);
+            self.draw_sheet(w, h, &mut above);
+            self.update_ime_area();
+        }
+        self.text.top = true;
+        self.draw_frame(w, &mut top);
+        if let Some((text, until)) = self.toast.clone() {
+            if Instant::now() < until {
+                let (k, lw, lh) = self.text.label(&text, 13.0, false, None);
+                let (tx, ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
+                top.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(look::FILL3, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
+                self.text.push(Src::Label(k), tx, ty, NO_CLIP, look::INK);
+                self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
+            } else {
+                self.toast = None;
+            }
+        }
+
+        (self.text.top, self.text.sheet) = (false, false);
         for path in self.pictures.wanted() {
             self.brain.read_file(&path);
         }
@@ -1864,8 +1887,15 @@ impl State {
             self.text.push(Src::Label(k), hx, hy2, NO_CLIP, look::FAINT);
         }
 
-        let under_n = under.len();
-        under.extend_from_slice(&over);
+        // 一层一层的底板：各从哪开始
+        let at = [under.len(), over.len(), above.len(), top.len()].map({
+            let mut n = 0;
+            move |len| {
+                n += len;
+                n
+            }
+        });
+        under.extend(over.into_iter().chain(above).chain(top));
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
         self.pictures.upload(&self.gpu.queue, [w, h], scale);
         if let Some((u, inst, _)) = &scene_u {
@@ -1875,13 +1905,13 @@ impl State {
         {
             let chat = &self.chat;
             let composer = &self.composer;
-            let (page, side, find, tell) = (&self.page, &self.side, &self.find, &self.tell);
+            let (page, back, side, find, tell) = (&self.page, &self.back, &self.side, &self.find, &self.tell);
             let res = (self.gpu.config.width, self.gpu.config.height);
             self.text.prepare(&self.gpu.device, &self.gpu.queue, res, scale, |s| match s {
                 Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| (&p.buffer, &p.maths[..])),
-                Src::Field(i) => pages::field_of(page, side, find, tell, i).map(|f| (&f.buffer, &[][..])),
+                Src::Field(i) => pages::field_of(page, back, side, find, tell, i).map(|f| (&f.buffer, &[][..])),
                 Src::Composer => Some((&composer.buffer, &[])),
-                Src::Label(_) => None,
+                Src::Label(_) | Src::Icon(..) => None,
             });
         }
         self.dbg_prep_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
@@ -1918,7 +1948,7 @@ impl State {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.quads.draw(&mut pass, 0..under_n);
+            self.quads.draw(&mut pass, 0..at[0]);
             if let Some((_, _, view)) = &scene_u {
                 let (fw, fh) = (self.gpu.config.width, self.gpu.config.height);
                 let vx = (view[0] * scale).max(0.0);
@@ -1932,10 +1962,14 @@ impl State {
                 pass.set_scissor_rect(0, 0, fw, fh);
             }
             self.pictures.draw(&mut pass, false);
-            self.text.render(&mut pass, false);
-            self.quads.draw(&mut pass, under_n..self.quads.count);
+            self.text.render(&mut pass, 0);
+            self.quads.draw(&mut pass, at[0]..at[1]);
             self.pictures.draw(&mut pass, true);
-            self.text.render(&mut pass, true);
+            self.text.render(&mut pass, 1);
+            for layer in [2, 3] {
+                self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
+                self.text.render(&mut pass, layer);
+            }
         }
         self.gpu.queue.submit(Some(enc.finish()));
         let total = t_frame.elapsed().as_secs_f64() * 1000.0 - acquire;
@@ -2076,7 +2110,7 @@ impl State {
         match hold {
             Hold::Field(i) if self.field_at(*i).is_some() => {
                 let f = self.field_at(*i).unwrap();
-                let r = self.hits.iter().find(|h| h.1 == Hit::Field(*i)).map_or([0.0; 4], |h| h.0);
+                let r = self.hits.iter().rev().find(|h| h.1 == Hit::Field(*i)).map_or([0.0; 4], |h| h.0);
                 if f.wide.is_some() {
                     return f.index_at(x - r[0] - 10.0, y - r[1] - 8.0 + f.scroll);
                 }
@@ -2121,11 +2155,13 @@ impl State {
             self.cursor
         } else {
             match self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
-                _ if self.on_terminal_edge(x, y) => CursorIcon::RowResize,
+                _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
+                Some(Hit::Sheet) => CursorIcon::Default,
+                _ if !self.in_sheet() && self.on_terminal_edge(x, y) => CursorIcon::RowResize,
                 Some(Hit::Composer | Hit::Field(_)) => CursorIcon::Text,
                 Some(_) => CursorIcon::Pointer,
                 None if inside(self.terms.rect, x, y) => CursorIcon::Text,
-                None if (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
+                None if y < HEADER_H || (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
                 None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
                 None => CursorIcon::Text,
             }
@@ -2135,7 +2171,7 @@ impl State {
             self.window.set_cursor(icon);
         }
         match self.hold.clone() {
-            Hold::None => self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < SIDEBAR_W || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            Hold::None => y < HEADER_H || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < SIDEBAR_W || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
             Hold::Chat(_) => {
                 let (at, clicks) = (self.clicks.1, self.clicks.2);
                 if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
@@ -2218,10 +2254,11 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let t0 = Instant::now();
-        let attrs = Window::default_attributes().with_title("EDITH").with_inner_size(LogicalSize::new(self.o.width, self.o.height)).with_window_icon(icon());
+        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_min_inner_size(LogicalSize::new(760.0, 480.0)).with_inner_size(LogicalSize::new(self.o.width, self.o.height)).with_window_icon(icon());
         #[cfg(target_os = "linux")]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
         let window = Arc::new(el.create_window(attrs).expect("window"));
+        frame::seat(&window);
         window.set_ime_allowed(true);
         let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
@@ -2309,6 +2346,9 @@ impl ApplicationHandler<UserEvent> for App {
             place,
             places,
             page: None,
+            back: None,
+            behind: false,
+            tab: settings::Tab::General,
             side,
             words: Default::default(),
             find,
@@ -2376,7 +2416,10 @@ impl ApplicationHandler<UserEvent> for App {
                 st.dark = theme == winit::window::Theme::Dark;
                 st.dress();
             }
-            WindowEvent::Resized(s) => st.gpu.resize(s.width, s.height),
+            WindowEvent::Resized(s) => {
+                st.gpu.resize(s.width, s.height);
+                frame::seat(&st.window);
+            }
             WindowEvent::RedrawRequested => {
                 redraw = false;
                 if !st.render(&o, &self.proxy) {
@@ -2500,6 +2543,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let (mx, my) = st.mouse;
                 if let Some(m) = st.menu.as_mut() {
                     m.scroll -= dy;
+                } else if st.in_sheet() {
+                    st.page.as_mut().unwrap().scroll -= dy;
                 } else if st.words.holds(mx, my) {
                     st.words.wheel(dy);
                 } else if mx < SIDEBAR_W {
@@ -2535,7 +2580,15 @@ impl ApplicationHandler<UserEvent> for App {
                             st.window.request_redraw();
                             return;
                         }
-                        if st.press_terminal(mx, my, button) && hit.is_none() {
+                        if hit == Some(Hit::CloseWindow) {
+                            el.exit();
+                            return;
+                        }
+                        if st.press_frame(hit, button, mx, my) {
+                            st.window.request_redraw();
+                            return;
+                        }
+                        if !st.in_sheet() && st.press_terminal(mx, my, button) && hit.is_none() {
                             st.window.request_redraw();
                             return;
                         }
@@ -2591,11 +2644,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.new_conversation();
                             }
                             Some(Hit::Picker) if !st.picking_place() => st.pick_place(),
-                            Some(Hit::Picker | Hit::ClosePicker) => {
-                                if st.place.is_some() {
-                                    st.page = None;
-                                }
-                            }
+                            Some(Hit::Picker | Hit::ClosePicker) => st.close_page(),
                             Some(Hit::Browse) => st.browse(&self.proxy),
                             Some(Hit::Go) => {
                                 if let Some(place) = st.typed_place() {
@@ -2725,13 +2774,25 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // ⌘J / Ctrl+` 开终端、进去、收起
                 let backtick = st.mods.control_key() && matches!(&event.logical_key, Key::Character(c) if c == "`");
-                if backtick || (st.mods.super_key() && matches!(&event.logical_key, Key::Character(c) if c == "j")) {
+                if !st.in_sheet() && (backtick || st.mods.super_key() && matches!(&event.logical_key, Key::Character(c) if c == "j")) {
                     st.toggle_terminal();
                     st.window.request_redraw();
                     return;
                 }
                 if st.in_terminal() && st.menu.is_none() && st.viewing.is_none() && st.terminal_key(&event) {
                     st.window.request_redraw();
+                    return;
+                }
+                // 设置开着：别的快捷键先不管
+                if st.in_sheet()
+                    && (st.mods.super_key() || st.mods.control_key())
+                    && let Key::Character(c) = &event.logical_key
+                    && !["v", "c", "x", "a", "z", "q"].contains(&c.to_lowercase().as_str())
+                {
+                    if c == "w" {
+                        st.close_page();
+                        st.window.request_redraw();
+                    }
                     return;
                 }
                 let (cmd, shift, alt) = (st.mods.super_key() || st.mods.control_key(), st.mods.shift_key(), st.mods.alt_key());
@@ -2748,7 +2809,7 @@ impl ApplicationHandler<UserEvent> for App {
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
                     Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
                     Key::Named(NamedKey::Enter) if st.focus_id() == Some(find::FIND) => st.chat.seek(if shift { -1 } else { 1 }),
-                    Key::Named(NamedKey::Enter) if shift && st.focus_id() == Some(0) && st.at_aide() => st.field().insert("\n"),
+                    Key::Named(NamedKey::Enter) if shift && st.focus_id() == Some(0) && st.at_aide() && !st.in_sheet() => st.field().insert("\n"),
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.enter() {
                             st.go_to(place, &o, &self.proxy);
@@ -2774,6 +2835,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::ArrowDown) => st.field().go(if cmd { Go::End } else { Go::Down }, shift),
                     Key::Named(NamedKey::Home) => st.field().go(Go::LineStart, shift),
                     Key::Named(NamedKey::End) => st.field().go(Go::LineEnd, shift),
+                    Key::Named(key @ (NamedKey::PageUp | NamedKey::PageDown)) if st.in_sheet() => st.page.as_mut().unwrap().scroll += if *key == NamedKey::PageUp { -400.0 } else { 400.0 },
                     Key::Named(NamedKey::PageUp) => st.chat.scroll_by(-(st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Named(NamedKey::PageDown) => st.chat.scroll_by((st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Character(c) if cmd => match c.to_lowercase().as_str() {
@@ -2808,7 +2870,7 @@ impl ApplicationHandler<UserEvent> for App {
                         "f" if !shift && st.page.is_none() && st.chat.msg_count() > 0 => st.open_find(None),
                         "f" if st.place.is_some() => st.search(),
                         "g" => st.chat.seek(if shift { -1 } else { 1 }),
-                        "," if st.brain.manage => st.open_models(),
+                        "," => st.open_settings(),
                         "t" => {
                             st.panel.shown = !st.panel.shown;
                             st.panel.version = u64::MAX;

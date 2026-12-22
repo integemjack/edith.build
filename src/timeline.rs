@@ -340,5 +340,12 @@ mod tests {
         assert_eq!(got.1, ["4.5+0.7 run_shell ls ✗"]);
         assert_eq!((got.2, got.3, got.4), (4.0, 9.0, 9.0));
         assert_eq!(got, draw(again));
+
+        // 最后一步一下子就完了：到头时主智能体不算还在跑
+        let mut short = Track::default();
+        short.turn(t0, "干活");
+        short.push("text", "", t0 + 1000, Some(0), "好了", true);
+        let s = assemble(String::new(), short, &[], false, t0 + 99_000);
+        assert!(matches!(s.agents[0].state(s.end), crate::agents::St::Idle));
     }
 }

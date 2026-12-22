@@ -92,7 +92,8 @@ impl Agent {
         if t < self.start {
             St::Pending
         } else if self.main {
-            if self.live || self.step_at(t).is_some() { St::Run } else { St::Idle }
+            // 太短的步子画长过一点，会伸到结尾外面：到头了就不算
+            if self.live || (t < self.end && self.step_at(t).is_some()) { St::Run } else { St::Idle }
         } else if t < self.end {
             if self.wait { St::Idle } else { St::Run }
         } else if self.fail {

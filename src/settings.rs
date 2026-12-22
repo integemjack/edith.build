@@ -1,10 +1,13 @@
-//! 设置的另外几页：工具（MCP 服务、技能、自带的工具）、记忆；和给正在跑的子智能体补一句。模型那页在 pages.rs。
+//! 设置：盖在窗口上的弹窗，样子同 Friday 的（左栏分组，右边标题行和「×」，下面是那一页）。
+//! 这里画弹窗自己和通用、扩展（MCP 服务、技能、自带的工具）、记忆几页；模型那页在 pages.rs，助手那页在 aide.rs。还有给正在跑的子智能体补一句。
 //! 都存在大脑那台机器上，和 Friday 的设置是同一份文件。
 
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::look;
+use crate::icon::Icon;
 use crate::pages::{Kind, Page};
+use crate::text::Src;
 use crate::{chat, inside, wrap, Hit, State};
 
 /// 补一句的输入框（和 find.rs 的接着编号）
@@ -15,23 +18,45 @@ const SIGN_IN: &str = "要登录";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tab {
+    General,
     Models,
     Tools,
     Memory,
     Aide,
 }
 
+/// 左栏的几组，名字、图标同 Friday 的
+const TABS: [(Tab, &str, Icon); 5] =
+    [(Tab::General, "通用", Icon::Gear), (Tab::Models, "模型", Icon::Chip), (Tab::Memory, "记忆", Icon::Brain), (Tab::Tools, "扩展", Icon::Puzzle), (Tab::Aide, "助手", Icon::Sparkles)];
+/// 左栏多宽、标题行多高（同 Friday 的）
+const LEFT: f32 = 200.0;
+const HEAD: f32 = 52.0;
+
 /// 一行右边的按钮
 type Buttons<'a> = &'a [(&'a str, u32, Hit)];
 
 impl State {
+    /// 打开设置，停在上次那页
+    pub fn open_settings(&mut self) {
+        if !self.in_sheet() {
+            self.open_tab(self.tab);
+        }
+    }
+
+    /// 除了「通用」都存在大脑那台：连着、是全权的才看得了、改得了
+    pub fn reachable(&self) -> bool {
+        self.brain.manage && self.brain.connected()
+    }
+
     pub fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
         match tab {
+            Tab::General => self.sheet(Page::new(Kind::General)),
             Tab::Models => self.open_models(),
             Tab::Tools => {
                 self.brain.page_error.clear();
                 self.brain.look_tools();
-                self.page = Some(Page::new(Kind::Tools { adding: false }));
+                self.sheet(Page::new(Kind::Tools { adding: false }));
             }
             Tab::Memory => self.list_memos(String::new()),
             Tab::Aide => self.list_aide(),
@@ -45,13 +70,13 @@ impl State {
         let mut search = Composer::new(&mut self.text.fs, 14.0);
         search.set(&query);
         p.fields = vec![search];
-        self.page = Some(p);
+        self.sheet(p);
     }
 
     /// 存好了、不填了：回到列表
     pub fn back_to_list(&mut self) {
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. }) => self.page = Some(Page::new(Kind::Tools { adding: false })),
+            Some(Kind::Tools { .. }) => self.sheet(Page::new(Kind::Tools { adding: false })),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -67,7 +92,7 @@ impl State {
         let mut p = Page::new(Kind::Tools { adding: true });
         p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[0].wide = Some(560.0);
-        self.page = Some(p);
+        self.sheet(p);
     }
 
     fn edit_memo(&mut self, id: Option<String>) {
@@ -83,7 +108,7 @@ impl State {
         }
         let mut p = Page::new(Kind::Memory { open: None, editing: Some(id.unwrap_or_default()), query });
         p.fields = vec![field];
-        self.page = Some(p);
+        self.sheet(p);
     }
 
     /// 填好了（回车、点保存）
@@ -112,7 +137,14 @@ impl State {
             _ => None,
         };
         match hit {
+            Hit::Sheet => {}
+            Hit::OpenSettings => self.open_settings(),
             Hit::Settings(tab) => self.open_tab(tab),
+            Hit::Scheme(i) => {
+                self.scheme = look::SCHEMES[i].0.to_string();
+                self.places.keep_scheme(&self.scheme);
+                self.dress();
+            }
             Hit::AddServer => self.add_server(),
             Hit::SavePage => self.save_page(),
             Hit::BackToList => self.back_to_list(),
@@ -173,27 +205,133 @@ impl State {
 
     // ---------------- 画 ----------------
 
-    /// 几页的标题并排着，点哪个去哪个；返回（左边、宽、下面从哪开始）
-    pub fn draw_tabs(&mut self, area: [f32; 4], now: Tab, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
-        let (x, w, y) = self.draw_head(area, 640.0, "", note, quads);
-        let mut tx = x;
-        for (tab, label) in [(Tab::Models, "模型"), (Tab::Tools, "工具"), (Tab::Memory, "记忆"), (Tab::Aide, "助手")] {
-            let ty = area[1] + 40.0;
-            let hot = inside([tx - 4.0, ty, 50.0, 30.0], self.mouse.0, self.mouse.1);
-            let lw = self.words(label, 21.0, true, tx, ty, 100.0, NO_CLIP, if tab == now { look::INK } else if hot { look::SOFT } else { look::FAINT });
-            self.hits.push(([tx - 4.0, ty, lw + 8.0, 30.0], Hit::Settings(tab)));
-            tx += lw + 22.0;
+    /// 弹窗：后面的压暗，左栏几组，右边标题行、当前那页
+    pub fn draw_sheet(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        self.hits.clear(); // 后面的都点不着
+        self.hits.push(([0.0, 0.0, w, h], Hit::Sheet));
+        quads.push(Quad::new(0.0, 0.0, w, h, rgba(0, if self.dark { 0.5 } else { 0.28 }), 0.0, NO_CLIP));
+        let (sw, sh) = ((w - 80.0).min(1040.0), (h - 80.0).min(740.0));
+        let (x, y) = (((w - sw) / 2.0).round(), ((h - sh) / 2.0).round());
+        let split = x + LEFT;
+        // 一圈淡影、一道边
+        for grow in [14.0, 8.0, 3.0] {
+            quads.push(Quad::new(x - grow, y - grow + 4.0, sw + grow * 2.0, sh + grow * 2.0, rgba(0, 0.05), 16.0 + grow, NO_CLIP));
         }
-        (x, w, y)
+        quads.push(Quad::new(x - 1.0, y - 1.0, sw + 2.0, sh + 2.0, rgba(look::FILL3, 1.0), 17.0, NO_CLIP));
+        quads.push(Quad::new(x, y, sw, sh, rgba(look::SIDE, 1.0), 16.0, [x, y, split, y + sh]));
+        quads.push(Quad::new(x, y, sw, sh, rgba(look::BG, 1.0), 16.0, [split, y, x + sw, y + sh]));
+        quads.push(Quad::new(split, y, 1.0, sh, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+        quads.push(Quad::new(split, y + HEAD, sw - LEFT, 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+
+        let mut ry = y + 12.0;
+        for (tab, name, icon) in TABS {
+            let r = [x + 10.0, ry, LEFT - 20.0, 32.0];
+            let on = tab == self.tab;
+            if on || inside(r, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::FILL3 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
+            }
+            self.text.push(Src::Icon(icon, 18), r[0] + 9.0, r[1] + 7.0, NO_CLIP, look::ACCENT);
+            self.words(name, 13.5, false, r[0] + 36.0, r[1] + 6.5, r[2] - 40.0, NO_CLIP, look::INK);
+            self.hits.push((r, Hit::Settings(tab)));
+            ry += 34.0;
+        }
+
+        let title = TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.1);
+        self.words(title, 16.0, true, split + 24.0, y + (HEAD - 22.0) / 2.0, 200.0, NO_CLIP, look::INK);
+        let r = [x + sw - 42.0, y + 12.0, 28.0, 28.0];
+        if inside(r, self.mouse.0, self.mouse.1) {
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
+        }
+        self.text.push(Src::Icon(Icon::Close, 18), r[0] + 5.0, r[1] + 5.0, NO_CLIP, look::SOFT);
+        self.hits.push((r, Hit::ClosePicker));
+
+        let area = [split + 1.0, y + HEAD + 1.0, sw - LEFT - 1.0, sh - HEAD - 2.0];
+        if self.tab != Tab::General && !self.reachable() {
+            let why = if self.place.is_none() { "先打开一个目录，连上那里的 EDITH 才看得到" } else if self.brain.connected() { "那台机器上的 EDITH 旧了，还不会这个：等它更新" } else { "还没连上那里的 EDITH，连上了才看得到" };
+            self.words(why, 13.0, false, area[0] + 24.0, area[1] + 20.0, area[2] - 48.0, NO_CLIP, look::DIM);
+            return;
+        }
+        self.draw_page(area, quads);
+    }
+
+    /// 几行一块的底：圆角，行和行之间一道线
+    pub fn card(&mut self, r: [f32; 4], row: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+        if r[3] < 1.0 {
+            return;
+        }
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+        for i in 1..(r[3] / row).round() as usize {
+            quads.push(Quad::new(r[0] + 14.0, r[1] + i as f32 * row, r[2] - 28.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+        }
+    }
+
+    /// 开关
+    pub fn switch(&mut self, right: f32, y: f32, on: bool, hit: Hit, clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let r = [right - 36.0, y, 36.0, 20.0];
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 10.0, clip));
+        let knob = if on { r[0] + 18.0 } else { r[0] + 2.0 };
+        quads.push(Quad::new(knob, y + 2.0, 16.0, 16.0, rgba(0xFFFFFF, 1.0), 8.0, clip));
+        self.hit_in([r[0] - 6.0, y - 8.0, 48.0, 36.0], clip, hit);
+    }
+
+    pub fn draw_general(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, top, bottom) = (area[0] + 24.0, area[2] - 48.0, area[1], area[1] + area[3]);
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let (part, row) = (40.0, 52.0);
+        let mut y = top - self.scrolled(top, bottom, part * 2.0 + row * 5.0 + 30.0);
+
+        self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        y += part;
+        self.card([x, y, w, row * 2.0], row, clip, quads);
+        let version = crate::update::TAG.unwrap_or("开发版");
+        let update = self.update.as_ref().map(|u| format!("重启更新到 {}", u.tag));
+        let about = if update.is_some() { "新版本下好了" } else if crate::update::TAG.is_some() { "有新版本会自己下好" } else { "自己编的，不会自动更新" };
+        let left = match &update {
+            Some(label) => self.buttons(x + w - 14.0, y + 12.0, &[(label, look::TINT, Hit::Update)], clip, quads),
+            None => x + w - 14.0,
+        };
+        let brain = if self.brain.connected() { self.brain.server.clone() } else { "没连着".into() };
+        for (i, (name, detail)) in [(format!("EDITH 桌面版 {version}"), about.to_string()), ("连着的大脑".into(), brain)].into_iter().enumerate() {
+            let (ry, room) = (y + i as f32 * row, if i == 0 { left - x - 28.0 } else { w - 28.0 });
+            self.words(&name, 14.0, false, x + 14.0, ry + 7.0, room, clip, look::INK);
+            self.words(&detail, 11.5, false, x + 14.0, ry + 28.0, room, clip, look::FAINT);
+        }
+        y += row * 2.0;
+
+        self.words("配色", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        self.text_right("深浅跟着系统", x + w, y + 15.0, look::FAINT);
+        y += part;
+        self.card([x, y, w, row * 3.0], row, clip, quads);
+        for (i, scheme) in look::SCHEMES.iter().enumerate() {
+            let ry = y + i as f32 * row;
+            let r = [x + 4.0, ry + 3.0, w - 8.0, row - 6.0];
+            if inside(r, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            }
+            self.hit_in(r, clip, Hit::Scheme(i));
+            // 样子：侧边栏、底、强调
+            let [bg, side, _, accent] = if self.dark { scheme.4 } else { scheme.3 };
+            let (sx, sy) = (x + 14.0, ry + 13.0);
+            quads.push(Quad::new(sx - 1.0, sy - 1.0, 38.0, 28.0, rgba(look::FILL3, 1.0), 7.0, clip));
+            quads.push(Quad::new(sx, sy, 36.0, 26.0, rgba(side, 1.0), 6.0, [sx, sy, (sx + 13.0).min(clip[2]), clip[3]]));
+            quads.push(Quad::new(sx, sy, 36.0, 26.0, rgba(bg, 1.0), 6.0, [sx + 13.0, sy.max(clip[1]), clip[2], clip[3]]));
+            quads.push(Quad::new(sx + 19.0, sy + 9.0, 11.0, 8.0, rgba(accent, 1.0), 4.0, clip));
+            self.words(scheme.1, 14.0, false, x + 64.0, ry + 7.0, w - 110.0, clip, look::INK);
+            self.words(scheme.2, 11.5, false, x + 64.0, ry + 28.0, w - 110.0, clip, look::FAINT);
+            if scheme.0 == self.scheme || (i == 0 && self.scheme.is_empty()) {
+                self.words("✓", 15.0, true, x + w - 32.0, ry + 15.0, 20.0, clip, look::ACCENT);
+            }
+        }
     }
 
     /// 列表里的一行：名字、小标记、说明，按钮移上去才有（keep：一直有）
     #[allow(clippy::too_many_arguments)]
     fn draw_row(&mut self, x: f32, y: f32, w: f32, name: &str, tag: (&str, u32), detail: (&str, u32), faint: bool, keep: bool, buttons: Buttons, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let r = [x - 10.0, y, w + 20.0, ROW - 2.0];
+        let (x, w) = (x + 14.0, w - 28.0);
+        let r = [x - 10.0, y + 3.0, w + 20.0, ROW - 6.0];
         let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
         if over {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
         }
         let left = if over || keep { self.buttons(x + w, y + 10.0, buttons, clip, quads) } else { x + w };
         let room = left - x - 12.0;
@@ -204,7 +342,7 @@ impl State {
     }
 
     pub fn draw_tools(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_tabs(area, Tab::Tools, "存在大脑那台机器上，和 Friday 用的是同一份；下一句话起生效", quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", "存在大脑那台机器上，和 Friday 用的是同一份；下一句话起生效", quads);
         let top = self.draw_page_error(x, y, w);
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
@@ -222,6 +360,7 @@ impl State {
         if servers.is_empty() {
             self.words("还没有。加上的工具用到时才连", 12.5, false, x, ry, w, clip, look::FAINT);
         }
+        self.card([x, ry, w, servers.len() as f32 * ROW], ROW, clip, quads);
         for (i, s) in servers.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
             let state = match &self.brain.checked.get(&s.name) {
                 _ if s.off => String::new(),
@@ -258,6 +397,7 @@ impl State {
         if skills.is_empty() {
             self.words("还没有。放在那台的 ~/.edith/skills 里，一个文件夹一个", 12.5, false, x, ry, w, clip, look::FAINT);
         }
+        self.card([x, ry, w, skills.len() as f32 * ROW], ROW, clip, quads);
         for (i, s) in skills.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
             self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, false, &[("看文件", look::FILL3, Hit::Skill(i))], clip, quads);
         }
@@ -265,6 +405,7 @@ impl State {
 
         self.words("别的工具", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += part;
+        self.card([x, ry, w, tools.len() as f32 * ROW], ROW, clip, quads);
         for (i, t) in tools.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
             let (turn, tag) = if t.off { ("打开", "关着") } else { ("关掉", "") };
             self.draw_row(x, ry + i as f32 * ROW, w, &t.name, (tag, look::DIM), (&t.about, look::FAINT), t.off, false, &[(turn, look::FILL3, Hit::SwitchTool(i))], clip, quads);
@@ -298,7 +439,7 @@ impl State {
     }
 
     pub fn draw_memos(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_tabs(area, Tab::Memory, "你让它记住的事，存在大脑那台机器上，和 Friday 是同一份。常驻的每次都带着，别的用到时才查", quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", "你让它记住的事，存在大脑那台机器上，和 Friday 是同一份。常驻的每次都带着，别的用到时才查", quads);
         let add_w = self.text.label("记一条", 13.0, false, None).1 + 22.0;
         self.draw_field(0, [x, y, w - add_w - 8.0, 36.0], "搜记忆", NO_CLIP, quads);
         self.button(x + w - add_w, y + 4.0, "记一条", look::TINT, look::INK, Hit::NewMemo, quads);
@@ -324,13 +465,19 @@ impl State {
             self.words(none, 12.5, false, x, ry + 8.0, w, clip, look::FAINT);
         }
         let confirm = self.page.as_ref().is_some_and(|p| p.confirm.is_some());
+        let all = memos.len() as f32 * ROW + if lines.is_empty() { 0.0 } else { tall };
+        self.card([x, ry, w, all], f32::INFINITY, clip, quads);
+        let (x, w) = (x + 14.0, w - 28.0);
         for (i, m) in memos.iter().enumerate() {
+            if i > 0 {
+                quads.push(Quad::new(x, ry, w, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+            }
             let on = opened.as_ref() == Some(&m.id);
             let h = if on { ROW + tall } else { ROW };
             if ry + h > top && ry < bottom {
-                let r = [x - 10.0, ry, w + 20.0, h - 2.0];
+                let r = [x - 10.0, ry + 3.0, w + 20.0, h - 6.0];
                 if on || (inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::Memo(i));
                 let mut ty = ry + 5.0;

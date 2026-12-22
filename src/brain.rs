@@ -193,8 +193,6 @@ pub enum Pref {
     Team,
     /// 只看不选：上下文用了多少
     Context,
-    /// 这台的配色，不归会话管
-    Look,
 }
 
 impl Pref {
@@ -204,7 +202,7 @@ impl Pref {
             Pref::Thinking => "thinking",
             Pref::Engine => "engine",
             Pref::Team => "team",
-            Pref::Context | Pref::Look => "",
+            Pref::Context => "",
         }
     }
 }
@@ -818,7 +816,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
-            Pref::Context | Pref::Look => return,
+            Pref::Context => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个

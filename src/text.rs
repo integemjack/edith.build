@@ -9,6 +9,7 @@ use glyphon::{
     TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 
+use crate::icon::{self, Icon};
 use crate::math;
 
 /// 正文、等宽的字体：各系统自带的里头一个有的
@@ -40,6 +41,8 @@ pub enum Src {
     Field(usize),
     Composer,
     Label(u64),
+    /// 图标、画多大
+    Icon(Icon, u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,7 +52,7 @@ pub struct Item {
     pub y: f32,
     pub clip: [f32; 4],
     pub color: u32,
-    top: bool,
+    layer: usize,
 }
 
 pub struct Label {
@@ -64,10 +67,13 @@ pub struct TextSys {
     swash: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
-    /// 下面一层、盖在上面的一层（菜单、提示：连底板一起盖住下面的字）
-    renderers: [TextRenderer; 2],
-    /// 之后登记的画在上面那层
+    /// 从下往上：界面、盖在上面的（菜单）；弹窗、盖在弹窗上面的（提示）。连底板一起盖住下面的字
+    renderers: [TextRenderer; 4],
+    /// 之后登记的画在上面那层；画在弹窗里
     pub top: bool,
+    pub sheet: bool,
+    /// 只有图标没有字时用
+    blank: Buffer,
     pub labels: HashMap<u64, Label>,
     frame: u64,
     pub items: Vec<Item>,
@@ -87,14 +93,15 @@ impl TextSys {
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
         let mut atlas = TextAtlas::new(device, queue, &cache, format);
-        let renderers = [0, 1].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
-        TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, labels: HashMap::new(), frame: 0, items: Vec::new() }
+        let renderers = [0; 4].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
+        let blank = Buffer::new(&mut fs, Metrics::new(16.0, 16.0));
+        TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new() }
     }
 
     pub fn begin(&mut self) {
         self.frame += 1;
         self.items.clear();
-        self.top = false;
+        (self.top, self.sheet) = (false, false);
         // 很久没用的标签丢掉
         if self.labels.len() > 3000 {
             let f = self.frame;
@@ -151,7 +158,7 @@ impl TextSys {
 
     pub fn push(&mut self, src: Src, x: f32, y: f32, clip: [f32; 4], color: u32) {
         let color = crate::look::hex(color);
-        self.items.push(Item { src, x, y, clip, color, top: self.top });
+        self.items.push(Item { src, x, y, clip, color, layer: self.sheet as usize * 2 + self.top as usize });
     }
 
     /// 按登记的条目准备 glyphon；resolve 把 Src 换成 Buffer
@@ -170,6 +177,10 @@ impl TextSys {
             .items
             .iter()
             .map(|it| {
+                if let Src::Icon(icon, size) = it.src {
+                    let size = size as f32;
+                    return vec![CustomGlyph { id: icon.id(), left: 0.0, top: 0.0, width: size, height: size, color: None, snap_to_physical_pixel: true, metadata: 0 }];
+                }
                 let placed = if matches!(it.src, Src::Label(_)) { &[] } else { resolve(it.src).map_or(&[][..], |(_, m)| m) };
                 let mut out = Vec::new();
                 for at in placed.iter().filter(|at| it.y + at.y < it.clip[3] + 40.0 && it.y + at.y + at.em * 20.0 > it.clip[1]) {
@@ -184,15 +195,16 @@ impl TextSys {
                 out
             })
             .collect();
-        let labels = &self.labels;
-        let areas = |top: bool| {
+        let (labels, blank) = (&self.labels, &self.blank);
+        let areas = |layer: usize| {
             self.items
             .iter()
             .zip(&maths)
-            .filter(move |(it, _)| it.top == top)
+            .filter(move |(it, _)| it.layer == layer)
             .filter_map(|(it, maths)| {
                 let buffer = match it.src {
                     Src::Label(k) => &labels.get(&k)?.buffer,
+                    Src::Icon(..) => blank,
                     other => resolve(other)?.0,
                 };
                 let c = it.color;
@@ -213,18 +225,21 @@ impl TextSys {
             })
             .collect::<Vec<_>>()
         };
-        for (renderer, top) in self.renderers.iter_mut().zip([false, true]) {
+        for (layer, renderer) in self.renderers.iter_mut().enumerate() {
             let draw = |r: RasterizeCustomGlyphRequest| {
+                if let Some(icon) = icon::ALL.iter().find(|i| i.id() == r.id) {
+                    return Some(RasterizedCustomGlyph { data: icon.mask(r.width as usize, r.height as usize), content_type: ContentType::Mask });
+                }
                 let (f, layer) = formulas.get(&r.id)?;
                 Some(RasterizedCustomGlyph { data: f.mask(*layer, r.width as usize, r.height as usize), content_type: ContentType::Mask })
             };
-            let done = renderer.prepare_with_custom(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas(top), &mut self.swash, draw);
+            let done = renderer.prepare_with_custom(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas(layer), &mut self.swash, draw);
             done.expect("text prepare");
         }
     }
 
-    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>, top: bool) {
-        self.renderers[top as usize].render(&self.atlas, &self.viewport, pass).expect("text render");
+    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>, layer: usize) {
+        self.renderers[layer].render(&self.atlas, &self.viewport, pass).expect("text render");
     }
 
     pub fn trim(&mut self) {

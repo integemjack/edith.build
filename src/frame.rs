@@ -1,0 +1,154 @@
+//! 窗口的边框：不要系统标题栏，标题行就是窗口的最上面——空的地方拖着走，双击放大。
+//! macOS 留着系统的红黄绿三个按钮（挪到标题行中间）；Windows、Linux 的三个按钮、拖边改大小自己来。
+
+use winit::event::MouseButton;
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
+
+use crate::gfx::{Quad, rgba};
+use crate::icon::Icon;
+use crate::text::Src;
+use crate::{HEADER_H, Hit, NO_CLIP, State, inside, look};
+
+/// 一个按钮多宽（同 Windows 11）
+const WIDE: f32 = 46.0;
+/// 离边多近算拖边
+const EDGE: f32 = 5.0;
+
+/// 按钮、边自己画自己管（EDITH_FRAME=own：在 mac 上也这样，看样子用）
+pub fn own() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| !cfg!(target_os = "macos") || std::env::var("EDITH_FRAME").is_ok_and(|v| v == "own"))
+}
+
+/// 标题行左边让出来多少（系统的三个按钮）、右边让出来多少（自己画的三个）
+pub fn left() -> f32 {
+    if own() { 8.0 } else { 86.0 }
+}
+
+pub fn right() -> f32 {
+    if own() { WIDE * 3.0 } else { 0.0 }
+}
+
+pub fn bare(attrs: WindowAttributes) -> WindowAttributes {
+    if own() {
+        #[cfg(windows)]
+        let attrs = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attrs, true);
+        return attrs.with_decorations(false);
+    }
+    #[cfg(target_os = "macos")]
+    let attrs = {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+    };
+    attrs
+}
+
+/// 挂一条空的工具栏：系统的三个按钮就往下挪到标题行中间。全屏时摘掉，不然顶上多一条灰的
+#[cfg(target_os = "macos")]
+pub fn seat(window: &Window) {
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSView, NSWindowToolbarStyle};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if own() {
+        return;
+    }
+    let Some(main) = objc2::MainThreadMarker::new() else { return };
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    // 视图是这个窗口的，这会儿一定在
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    let Some(ns) = view.window() else { return };
+    let want = window.fullscreen().is_none();
+    if ns.toolbar().is_some() != want {
+        ns.setToolbar(want.then(|| NSToolbar::new(main)).as_deref());
+        ns.setToolbarStyle(NSWindowToolbarStyle::Unified);
+        ns.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn seat(_: &Window) {}
+
+/// 在哪条边、哪个角上
+fn edge(x: f32, y: f32, w: f32, h: f32) -> Option<ResizeDirection> {
+    use ResizeDirection::*;
+    let side = |v: f32, all: f32, near: f32| if v < near { -1 } else if v > all - near { 1 } else { 0 };
+    // 角上宽一点，好抓
+    let (cx, cy) = (side(x, w, EDGE * 2.0), side(y, h, EDGE * 2.0));
+    Some(match (side(x, w, EDGE), side(y, h, EDGE)) {
+        (0, 0) => return None,
+        _ if (cx, cy) == (-1, -1) => NorthWest,
+        _ if (cx, cy) == (1, -1) => NorthEast,
+        _ if (cx, cy) == (-1, 1) => SouthWest,
+        _ if (cx, cy) == (1, 1) => SouthEast,
+        (-1, _) => West,
+        (1, _) => East,
+        (_, -1) => North,
+        _ => South,
+    })
+}
+
+impl State {
+    fn on_edge(&self, x: f32, y: f32) -> Option<ResizeDirection> {
+        let (w, h) = self.logical();
+        edge(x, y, w, h).filter(|_| own() && !self.window.is_maximized() && self.window.fullscreen().is_none())
+    }
+
+    pub fn edge_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
+        self.on_edge(x, y).map(CursorIcon::from)
+    }
+
+    /// 按在边上、标题行空的地方、窗口按钮上：归窗口管，回 true
+    pub fn press_frame(&mut self, hit: Option<Hit>, button: MouseButton, x: f32, y: f32) -> bool {
+        if button != MouseButton::Left {
+            return false;
+        }
+        if let Some(direction) = self.on_edge(x, y) {
+            let _ = self.window.drag_resize_window(direction);
+            return true;
+        }
+        match hit {
+            Some(Hit::Minimize) => self.window.set_minimized(true),
+            Some(Hit::Maximize) => self.window.set_maximized(!self.window.is_maximized()),
+            None | Some(Hit::Sheet) if y < HEADER_H && self.viewing.is_none() => {
+                if self.clicked(x, y) == 2 {
+                    self.window.set_maximized(!self.window.is_maximized());
+                } else {
+                    let _ = self.window.drag_window();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// 右上角自己画的三个
+    pub fn draw_frame(&mut self, w: f32, quads: &mut Vec<Quad>) {
+        if !own() || self.window.fullscreen().is_some() {
+            return;
+        }
+        let middle = if self.window.is_maximized() { Icon::Restore } else { Icon::Maximize };
+        for (i, (icon, hit)) in [(Icon::Minimize, Hit::Minimize), (middle, Hit::Maximize), (Icon::Close, Hit::CloseWindow)].into_iter().enumerate() {
+            let r = [w - WIDE * (3 - i) as f32, 0.0, WIDE, HEADER_H - 1.0];
+            let over = inside(r, self.mouse.0, self.mouse.1);
+            if over {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if hit == Hit::CloseWindow { look::RED_BG } else { look::FILL3 }, 1.0), 0.0, NO_CLIP));
+            }
+            self.text.push(Src::Icon(icon, 16), r[0] + (WIDE - 16.0) / 2.0, r[1] + (r[3] - 16.0) / 2.0, NO_CLIP, if over { look::INK } else { look::SOFT });
+            self.hits.push((r, hit));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_and_corners() {
+        let at = |x, y| edge(x, y, 800.0, 600.0);
+        assert_eq!((at(400.0, 300.0), at(2.0, 300.0), at(799.0, 300.0)), (None, Some(ResizeDirection::West), Some(ResizeDirection::East)));
+        assert_eq!((at(400.0, 1.0), at(400.0, 598.0)), (Some(ResizeDirection::North), Some(ResizeDirection::South)));
+        // 角：一条边贴着、另一条近就算；两条都不贴着的不算
+        assert_eq!((at(1.0, 8.0), at(792.0, 599.0)), (Some(ResizeDirection::NorthWest), Some(ResizeDirection::SouthEast)));
+        assert_eq!(at(8.0, 8.0), None);
+    }
+}
