@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
+use crate::brain::Secret;
 use crate::look;
+use crate::when;
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::text::Src;
@@ -204,7 +206,7 @@ impl State {
             Kind::Tools { adding: true } if !at(0).is_empty() => self.brain.add_server(at(1), at(0)),
             Kind::Secret(old) if old.is_empty() => {
                 let name = at(0).to_uppercase();
-                match self.brain.secrets.as_ref().is_some_and(|all| all.iter().any(|s| s.0 == name)) {
+                match self.brain.secrets.as_ref().is_some_and(|all| all.iter().any(|s| s.name == name)) {
                     true => self.brain.page_error = format!("已经有 {name} 了：要换新的，点它那行的「换掉」"),
                     false => self.brain.save_secret(&name, at(1)),
                 }
@@ -262,9 +264,10 @@ impl State {
                 self.unconfirm();
             }
             Hit::NewSecret => self.edit_secret(String::new()),
-            Hit::SwapSecret(i) | Hit::RemoveSecret(i) => {
-                if let Some(name) = self.brain.secrets.as_ref().and_then(|all| all.get(i)).map(|s| s.0.clone()) {
+            Hit::SwapSecret(i) | Hit::RemoveSecret(i) | Hit::ReleaseSecret(i) => {
+                if let Some(name) = self.brain.secrets.as_ref().and_then(|all| all.get(i)).map(|s| s.name.clone()) {
                     match hit {
+                        Hit::ReleaseSecret(_) => self.brain.release_secret(&name),
                         Hit::SwapSecret(_) => self.edit_secret(name),
                         _ => {
                             self.brain.remove_secret(&name);
@@ -553,23 +556,25 @@ impl State {
             self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewSecret)], clip, quads);
             ry += part;
             if secrets.is_empty() {
-                self.words("还没有。智能体缺哪个会来问你要，它自己看不到", 12.5, false, x, ry, w, clip, look::FAINT);
+                self.words("还没有。智能体缺哪个会来问你要；你贴在话里的、命令输出里的会自动收进来", 12.5, false, x, ry, w, clip, look::FAINT);
             }
             self.card([x, ry, w, secrets.len() as f32 * ROW], ROW, clip, quads);
-            for (i, (name, users)) in secrets.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
+            for (i, Secret { name, users, from }) in secrets.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
                 let asked = confirm == Some(SECRETS + i);
-                let detail = match () {
+                let detail = match from {
+                    Some((from, at)) if users.is_empty() => format!("自动收进来的 · {from} · {}", when::clock(*at / 1000, when::today())),
                     _ if users.is_empty() => "没看到模型、服务在用；命令、脚本里可能写着它".to_string(),
                     _ if asked => format!("删了，{users} 就连不上了"),
                     _ => format!("用在 {users}"),
                 };
-                let all: &[(&str, u32, Hit)] = if asked {
-                    &[("删掉", look::RED_BG, Hit::RemoveSecret(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-                } else {
-                    &[("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::Confirm(SECRETS + i))]
-                };
+                let mut all = vec![("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::Confirm(SECRETS + i))];
+                if asked {
+                    all = vec![("删掉", look::RED_BG, Hit::RemoveSecret(i)), ("留着", look::FILL3, Hit::Unconfirm)];
+                } else if from.is_some() {
+                    all.insert(0, ("不是密钥", look::FILL3, Hit::ReleaseSecret(i)));
+                }
                 let color = if asked && !users.is_empty() { look::RED } else { look::FAINT };
-                self.draw_row(x, ry + i as f32 * ROW, w, name, ("", look::DIM), (&detail, color), false, asked, all, clip, quads);
+                self.draw_row(x, ry + i as f32 * ROW, w, name, ("", look::DIM), (&detail, color), false, asked, &all, clip, quads);
             }
             ry += none(secrets.len());
         }

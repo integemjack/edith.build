@@ -444,6 +444,14 @@ pub struct Ask {
     pub recommended: Option<usize>,
 }
 
+/// 密钥库里的一个：叫什么、谁在用、自动收进来的是从哪来的（什么时候，Unix 毫秒）
+#[derive(Clone)]
+pub struct Secret {
+    pub name: String,
+    pub users: String,
+    pub from: Option<(String, i64)>,
+}
+
 pub struct Question {
     request: Value,
     pub session: String,
@@ -537,8 +545,9 @@ pub struct Brain {
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
-    /// 密钥库里有哪些：名字、谁在用（那台的 edith 旧了不会列是 None）
-    pub secrets: Option<Vec<(String, String)>>,
+    /// 密钥库里有哪些（那台的 edith 旧了不会列是 None）；刚才那句话里贴着的收成了哪几个
+    pub secrets: Option<Vec<Secret>>,
+    pub kept: Option<String>,
     /// 内容里有要找的词的会话（id、那一段）；问的是什么、问到了没有
     pub inside: Vec<(String, String)>,
     looked: (String, bool),
@@ -638,6 +647,7 @@ impl Brain {
             approvals: Vec::new(),
             questions: Vec::new(),
             secrets: None,
+            kept: None,
             inside: Vec::new(),
             looked: (String::new(), true),
             completes: false,
@@ -1201,6 +1211,11 @@ impl Brain {
 
     pub fn remove_secret(&mut self, name: &str) {
         self.ask_models("secrets.remove", json!({ "name": name }), Req::Change);
+    }
+
+    /// 自动收错了，不是密钥：移出去，以后也不收它
+    pub fn release_secret(&mut self, name: &str) {
+        self.ask_models("secrets.release", json!({ "name": name }), Req::Change);
     }
 
     pub fn look_defs(&mut self) {
@@ -1851,7 +1866,8 @@ impl Brain {
             }
             Req::Secrets => {
                 let users = |s: &Value| s["users"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).collect::<Vec<_>>().join("、");
-                self.secrets = Some(r["secrets"].as_array().into_iter().flatten().map(|s| (s["name"].as_str().unwrap_or("").to_string(), users(s))).collect());
+                let one = |s: &Value| Secret { name: s["name"].as_str().unwrap_or("").into(), users: users(s), from: s["from"].as_str().map(|from| (from.to_string(), s["at"].as_i64().unwrap_or(0))) };
+                self.secrets = Some(r["secrets"].as_array().into_iter().flatten().map(one).collect());
             }
             Req::Memos { query } => {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
@@ -1980,6 +1996,10 @@ impl Brain {
                 }
             }
             Req::Sense { .. } => {
+                let kept: Vec<&str> = r["secrets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+                if !kept.is_empty() {
+                    self.kept = Some(kept.join("、"));
+                }
                 self.hint = match r["disposition"].as_str() {
                     Some("interjected") => "已补充给它，做完手头这一步就看到".into(),
                     _ => String::new(),
@@ -3029,7 +3049,17 @@ mod tests {
         a.save_secret("other", "1");
         until(&mut [&mut a], "列出来", |c| c[0].saved && c[0].secrets.as_ref().is_some_and(|s| s.len() == 2));
         a.remove_secret("DEMO_KEY");
-        until(&mut [&mut a], "删掉", |c| c[0].secrets.as_ref().is_some_and(|s| s.len() == 1 && s[0].0 == "OTHER"));
+        until(&mut [&mut a], "删掉", |c| c[0].secrets.as_ref().is_some_and(|s| s.len() == 1 && s[0].name == "OTHER"));
+        // 话里直接贴出来的：收进库，显示的是名字
+        let pasted = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+        say(&mut a, &format!("只聊天，用 {pasted}"));
+        assert_eq!(a.kept.take().as_deref(), Some("GITHUB_TOKEN"));
+        assert!(shows(&a).iter().any(|m| m.contains("用 ${secret:GITHUB_TOKEN}")) && !shows(&a).concat().contains(pasted), "{:?}", shows(&a));
+        same_after_reopen(&mut a);
+        a.look_tools();
+        until(&mut [&mut a], "写着从哪来", |c| c[0].secrets.as_ref().is_some_and(|s| s[0].from.as_ref().is_some_and(|f| f.0.contains("对话"))));
+        a.release_secret("GITHUB_TOKEN");
+        until(&mut [&mut a], "移出去", |c| c[0].secrets.as_ref().is_some_and(|s| s.len() == 1));
     }
 
     #[test]

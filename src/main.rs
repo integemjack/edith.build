@@ -418,6 +418,7 @@ enum Hit {
     NewSecret,
     SwapSecret(usize),
     RemoveSecret(usize),
+    ReleaseSecret(usize),
     Skill(usize),
     SwitchTool(usize),
     /// 子智能体、命令：加一个（是不是子智能体）、改第几个、看它的文件、删

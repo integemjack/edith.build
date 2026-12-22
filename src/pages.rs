@@ -538,7 +538,7 @@ impl State {
             Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
                 self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
             }
-            Some(Kind::Tools { .. }) if i >= crate::settings::SECRETS => b.secrets.as_ref().and_then(|l| l.get(i - crate::settings::SECRETS)).map(|s| s.0.clone()),
+            Some(Kind::Tools { .. }) if i >= crate::settings::SECRETS => b.secrets.as_ref().and_then(|l| l.get(i - crate::settings::SECRETS)).map(|s| s.name.clone()),
             Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
             Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
             Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
@@ -593,6 +593,9 @@ impl State {
             }
         }
         self.follow_told();
+        if let Some(names) = self.brain.kept.take() {
+            self.say(format!("话里的密钥收进了密钥库，叫 {names}，它只看得到名字"));
+        }
         self.follow_def();
         self.follow_viewer();
         if let Some(url) = self.brain.to_open.take() {
