@@ -1,5 +1,6 @@
 //! 终端：在对话下面开一条，本机是用户自己的 shell，远程是 ssh 过去的登录 shell。解析、滚动、选字用 alacritty_terminal，这里管画、按键、鼠标。
 //! 是人自己用的，和大脑没关系：它跑命令有自己的工具。一个地方一个，换走了还开着，切回来接着用；窗口关了一起结束。
+//! 智能体开在后台的命令（run_in_terminal，跑在 edith-friday 里）也列在这条上：点开接着看它的输出，能按键、能停，走助手那条连接。
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -17,7 +18,9 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty::{self, Options, Shell};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
+use base64::prelude::*;
+use serde_json::{Value, json};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
@@ -38,7 +41,30 @@ const PAD: f32 = 14.0;
 struct Ears {
     said: Arc<Mutex<Vec<Event>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    back: Arc<OnceLock<EventLoopSender>>,
+    back: Arc<OnceLock<Out>>,
+}
+
+/// 打的字、改的大小送到哪：自己起的给那个线程；接着看的先排着，助手那条连接来取
+#[derive(Clone)]
+enum Out {
+    Own(EventLoopSender),
+    Far(String, Arc<Mutex<Vec<(&'static str, Value)>>>),
+}
+
+impl Out {
+    fn put(&self, bytes: Vec<u8>) {
+        match self {
+            Out::Own(tx) => drop(tx.send(Msg::Input(Cow::Owned(bytes)))),
+            Out::Far(id, queue) => queue.lock().unwrap().push(("term.write", json!({ "id": id, "data": BASE64_STANDARD.encode(bytes) }))),
+        }
+    }
+
+    fn resize(&self, size: Size) {
+        match self {
+            Out::Own(tx) => drop(tx.send(Msg::Resize(window(size)))),
+            Out::Far(id, queue) => queue.lock().unwrap().push(("term.resize", json!({ "id": id, "cols": size.cols, "rows": size.rows }))),
+        }
+    }
 }
 
 impl EventListener for Ears {
@@ -66,8 +92,8 @@ impl EventListener for Ears {
 
 impl Ears {
     fn reply(&self, text: String) {
-        if let Some(tx) = self.back.get() {
-            let _ = tx.send(Msg::Input(Cow::Owned(text.into_bytes())));
+        if let Some(out) = self.back.get() {
+            out.put(text.into_bytes());
         }
     }
 }
@@ -93,7 +119,10 @@ impl Dimensions for Size {
 pub struct Terminal {
     term: Arc<FairMutex<Term<Ears>>>,
     ears: Ears,
-    tx: EventLoopSender,
+    out: Out,
+    /// 接着看的：拆转义用的；还没拿到以前的输出时，先来的攒在这里
+    parser: Processor<StdSyncHandler>,
+    early: Option<Vec<u8>>,
     size: Size,
     title: String,
     /// 里面的 shell 退了
@@ -105,7 +134,9 @@ pub struct Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::Shutdown);
+        if let Out::Own(tx) = &self.out {
+            let _ = tx.send(Msg::Shutdown);
+        }
     }
 }
 
@@ -141,9 +172,43 @@ impl Terminal {
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         let run = EventLoop::new(term.clone(), ears.clone(), pty, false, false)?;
         let tx = run.channel();
-        let _ = ears.back.set(tx.clone());
+        let _ = ears.back.set(Out::Own(tx.clone()));
         run.spawn();
-        Ok(Terminal { term, ears, tx, size, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 })
+        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 })
+    }
+
+    /// 接着看别处开的一个：字从 feed 来
+    fn far(id: &str) -> Terminal {
+        let size = Size { cols: 80, rows: 24 };
+        let ears = Ears { said: Default::default(), wake: Arc::new(|| {}), back: Default::default() };
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
+        let out = Out::Far(id.to_string(), Default::default());
+        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        match self.early.as_mut() {
+            Some(early) => early.extend(bytes),
+            None => self.parser.advance(&mut *self.term.lock(), bytes),
+        }
+    }
+
+    /// 以前的输出来了：按那边的大小重放。里面问终端的话不回，早就有人回过了
+    fn replay(&mut self, cols: usize, rows: usize, bytes: &[u8]) {
+        let Some(early) = self.early.take() else { return };
+        self.size = Size { cols: cols.clamp(10, 500), rows: rows.clamp(2, 200) };
+        self.term.lock().resize(self.size);
+        self.feed(bytes);
+        let _ = self.ears.back.set(self.out.clone());
+        self.feed(&early);
+    }
+
+    /// 要送过去的
+    fn sending(&self) -> Vec<(&'static str, Value)> {
+        match &self.out {
+            Out::Far(_, queue) => std::mem::take(&mut *queue.lock().unwrap()),
+            Out::Own(_) => Vec::new(),
+        }
     }
 
     fn poll(&mut self) {
@@ -158,10 +223,10 @@ impl Terminal {
 
     fn resize(&mut self, cols: usize, rows: usize) {
         let size = Size { cols: cols.clamp(10, 500), rows: rows.clamp(2, 200) };
-        if size != self.size {
+        if size != self.size && self.early.is_none() {
             self.size = size;
             self.term.lock().resize(size);
-            let _ = self.tx.send(Msg::Resize(window(size)));
+            self.out.resize(size);
         }
     }
 
@@ -170,7 +235,7 @@ impl Terminal {
         term.scroll_display(Scroll::Bottom);
         term.selection = None;
         drop(term);
-        let _ = self.tx.send(Msg::Input(Cow::Owned(bytes.into())));
+        self.out.put(bytes.into());
     }
 
     pub fn paste(&self, text: &str) {
@@ -292,7 +357,7 @@ impl Terminal {
         }
         if button & 32 == 0 || mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
             let end = if down { 'M' } else { 'm' };
-            let _ = self.tx.send(Msg::Input(Cow::Owned(format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes())));
+            self.out.put(format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes());
         }
         true
     }
@@ -427,6 +492,9 @@ fn bytes_of(key: &Key, text: Option<&str>, mods: ModifiersState, mode: TermMode)
 #[derive(Default)]
 pub struct Terminals {
     all: Vec<(Place, Terminal)>,
+    /// 接着看的后台命令；现在看的是哪个（没有就是自己的终端）
+    far: Vec<(String, Terminal)>,
+    tab: Option<String>,
     pub shown: bool,
     pub focused: bool,
     /// 多高（拖上边改）
@@ -439,10 +507,96 @@ pub struct Terminals {
     since: Option<Instant>,
 }
 
+/// 智能体开在后台的一个命令
+pub struct Job {
+    pub id: String,
+    command: String,
+    pub running: bool,
+    exit: Option<i64>,
+}
+
+impl Terminals {
+    /// 助手那条连接断了：接着看的都不算数了
+    pub fn lost(&mut self) {
+        self.far.clear();
+    }
+
+    pub fn output(&mut self, id: &str, data: &str) {
+        if let (Some((_, t)), Ok(bytes)) = (self.far.iter_mut().find(|f| f.0 == id), BASE64_STANDARD.decode(data)) {
+            t.feed(&bytes);
+        }
+    }
+
+    pub fn attached(&mut self, id: &str, v: &Value) {
+        let n = |key: &str, or: u64| v[key].as_u64().unwrap_or(or) as usize;
+        if let Some((_, t)) = self.far.iter_mut().find(|f| f.0 == id) {
+            t.replay(n("cols", 80), n("rows", 24), &BASE64_STANDARD.decode(v["data"].as_str().unwrap_or("")).unwrap_or_default());
+        }
+    }
+
+    pub fn sending(&self) -> Vec<(&'static str, Value)> {
+        self.far.iter().flat_map(|(_, t)| t.sending()).collect()
+    }
+}
+
 impl State {
+    /// 这段会话的后台命令，先开的在前
+    pub fn jobs(&self) -> Vec<Job> {
+        let Some(id) = self.brain.current() else { return Vec::new() };
+        let mine = self.aide.terminals.iter().filter(|t| t["conversationID"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(id)));
+        let job = |t: &Value| Some(Job { id: t["id"].as_str()?.into(), command: t["command"].as_str()?.into(), running: t["running"] == true, exit: t["exitCode"].as_i64() });
+        mine.filter_map(job).collect()
+    }
+
+    /// 键盘、鼠标归哪个：看着的后台命令，或者自己的终端
     pub fn terminal(&mut self) -> Option<&mut Terminal> {
+        match &self.terms.tab {
+            Some(id) => self.terms.far.iter_mut().find(|f| f.0 == *id).map(|(_, t)| t),
+            None => self.shell(),
+        }
+    }
+
+    fn shell(&mut self) -> Option<&mut Terminal> {
         let place = self.place.as_ref()?;
         self.terms.all.iter_mut().find(|(p, _)| p == place).map(|(_, t)| t)
+    }
+
+    /// 点了哪个标签：0 是自己的终端
+    pub fn pick_terminal(&mut self, i: usize) {
+        self.terms.tab = i.checked_sub(1).and_then(|i| self.jobs().get(i).map(|j| j.id.clone()));
+        self.terms.focused = true;
+    }
+
+    /// 停掉（跑完的收掉）看着的这个：还在跑的，网关会告诉开它的会话
+    pub fn stop_job(&mut self) {
+        if let Some(id) = &self.terms.tab {
+            self.aide.ask("term.close", json!({ "id": id }), crate::aide::Ask::Do("停掉"));
+        }
+    }
+
+    /// 每帧：没了的收起来，看着的没接上就接
+    fn follow_jobs(&mut self) {
+        let jobs = self.jobs();
+        for (_, t) in &mut self.terms.far {
+            t.poll();
+        }
+        self.terms.far.retain(|(id, _)| self.aide.terminals.iter().any(|t| t["id"] == id.as_str()));
+        let Some(id) = self.terms.tab.clone() else { return };
+        let Some(job) = jobs.iter().find(|j| j.id == id) else {
+            // 收掉了、换了会话：回自己的终端，没开过就收起来
+            self.terms.tab = None;
+            if self.shell().is_none() {
+                (self.terms.shown, self.terms.focused) = (false, false);
+            }
+            return;
+        };
+        if !self.terms.far.iter().any(|f| f.0 == id) {
+            self.terms.far.push((id.clone(), Terminal::far(&id)));
+            self.aide.ask("term.attach", json!({ "id": id }), crate::aide::Ask::Attach(id.clone()));
+        }
+        if let Some((_, t)) = self.terms.far.iter_mut().find(|f| f.0 == id) {
+            t.ended = !job.running;
+        }
     }
 
     /// 键盘归终端吗
@@ -458,7 +612,14 @@ impl State {
         }
         self.terms.shown = !self.terms.shown && self.place.is_some();
         self.terms.focused = self.terms.shown;
-        if self.terms.shown && self.terminal().is_none_or(|t| t.ended) {
+        if !self.terms.shown {
+            return;
+        }
+        // 自己没开着终端、有命令在后台跑：多半是来看它的
+        if self.terms.tab.is_none() && self.shell().is_none() {
+            self.terms.tab = self.jobs().iter().rev().find(|j| j.running).map(|j| j.id.clone());
+        }
+        if self.terms.tab.is_none() && self.shell().is_none_or(|t| t.ended) {
             self.open_terminal();
         }
     }
@@ -488,17 +649,18 @@ impl State {
         for (_, t) in &mut self.terms.all {
             t.poll();
         }
+        self.follow_jobs();
         if !self.terms.shown {
             return 0.0;
         }
-        if self.place.is_some() && self.terminal().is_none() {
+        if self.terms.tab.is_none() && self.place.is_some() && self.shell().is_none() {
             let focused = self.terms.focused;
             self.open_terminal();
             self.terms.focused &= focused;
         }
         // shell 自己退的（打了 exit）：收起来。刚起来就退的留着，让人看见为什么
         let young = self.terms.since.is_some_and(|t| t.elapsed().as_secs() < 3);
-        if self.terminal().is_some_and(|t| t.ended) && !young {
+        if self.terms.tab.is_none() && self.shell().is_some_and(|t| t.ended) && !young {
             let place = self.place.clone();
             self.terms.all.retain(|(p, _)| Some(p) != place.as_ref());
             (self.terms.shown, self.terms.focused) = (false, false);
@@ -515,16 +677,42 @@ impl State {
         }
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::BG, 1.0), 0.0, NO_CLIP));
         quads.push(Quad::new(r[0], r[1], r[2], 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
-        let (name, ended) = match self.terminal() {
+        let (name, ended) = match self.shell() {
             Some(t) => (t.title.clone(), t.ended),
-            None => (String::new(), true),
+            None => (String::new(), false),
         };
+        let jobs = self.jobs();
+        let at = self.terms.tab.as_ref().and_then(|id| jobs.iter().position(|j| j.id == *id));
         let place = self.place.as_ref().map(Place::detail).unwrap_or_default();
         let name = if ended { format!("终端退了 · {place}") } else if name.is_empty() { format!("终端 · {place}") } else { name };
-        let (k, _, lh) = self.text.label(&name, 12.0, false, Some(r[2] - 160.0));
-        self.text.push(Src::Label(k), r[0] + PAD, r[1] + (BAR - lh) / 2.0, NO_CLIP, look::DIM);
+        // 没有后台命令时只有一行名字；有的话一个个排成标签
+        let each = if jobs.is_empty() { r[2] - 160.0 } else { ((r[2] - 190.0) / (jobs.len() + 1) as f32).min(240.0) };
+        let mut tx = r[0] + PAD;
+        for i in 0..=jobs.len() {
+            let on = i == at.map_or(0, |at| at + 1);
+            let (label, dot) = match i.checked_sub(1).map(|i| &jobs[i]) {
+                None => (if jobs.is_empty() { name.as_str() } else { "终端" }, None),
+                Some(j) if j.running => (j.command.lines().next().unwrap_or(""), Some(look::BLUE)),
+                Some(j) => (j.command.lines().next().unwrap_or(""), Some(if j.exit == Some(0) { look::GREEN } else { look::RED })),
+            };
+            let left = if dot.is_some() { 13.0 } else { 0.0 };
+            let (k, lw, lh) = self.text.label(label, 12.0, false, Some((each - left - 18.0).max(20.0)));
+            let tab = [tx - 8.0, r[1] + 4.0, left + lw + 16.0, BAR - 7.0];
+            if !jobs.is_empty() {
+                if on || inside(tab, self.mouse.0, self.mouse.1) {
+                    quads.push(Quad::new(tab[0], tab[1], tab[2], tab[3], rgba(if on { look::FILL2 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
+                }
+                self.hits.push((tab, Hit::TerminalTab(i)));
+            }
+            if let Some(color) = dot {
+                quads.push(Quad::new(tx, r[1] + BAR / 2.0 - 3.0, 6.0, 6.0, rgba(color, 1.0), 3.0, NO_CLIP));
+            }
+            self.text.push(Src::Label(k), tx + left, r[1] + (BAR - lh) / 2.0, NO_CLIP, if on && !jobs.is_empty() { look::INK } else { look::DIM });
+            tx += tab[2] + 4.0;
+        }
+        let running = at.is_some_and(|i| jobs[i].running);
         let mut x = r[0] + r[2] - 10.0;
-        for (label, hit, on) in [("收起", Hit::Terminal, true), ("重开", Hit::Reopen, ended)] {
+        for (label, hit, on) in [("收起", Hit::Terminal, true), ("重开", Hit::Reopen, ended && at.is_none()), ("停掉", Hit::StopJob, running), ("关掉", Hit::StopJob, at.is_some() && !running)] {
             if on {
                 let (k, lw, lh) = self.text.label(label, 12.0, false, None);
                 x -= lw + 16.0;
@@ -539,8 +727,12 @@ impl State {
         let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 6.0];
         self.terms.body = body;
         let focused = self.terms.focused && self.focused && self.page.is_none() && !self.behind;
-        let place = self.place.clone();
-        if let Some((_, t)) = self.terms.all.iter_mut().find(|(p, _)| Some(p) == place.as_ref()) {
+        let (place, tab) = (self.place.clone(), self.terms.tab.clone());
+        let found = match &tab {
+            Some(id) => self.terms.far.iter_mut().find(|f| f.0 == *id).map(|(_, t)| t),
+            None => self.terms.all.iter_mut().find(|(p, _)| Some(p) == place.as_ref()).map(|(_, t)| t),
+        };
+        if let Some(t) = found {
             t.resize((body[2] / cw) as usize, (body[3] / CELL_H) as usize);
             self.terms.cursor = t.draw(body, cw, focused, &mut self.text, quads);
         }
@@ -658,7 +850,7 @@ impl State {
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             // less、man 这类：滚轮当上下键
             let one = if mode.contains(TermMode::APP_CURSOR) { "\x1bO" } else { "\x1b[" };
-            let _ = t.tx.send(Msg::Input(Cow::Owned(format!("{one}{}", if lines > 0 { 'A' } else { 'B' }).repeat(lines.unsigned_abs() as usize).into_bytes())));
+            t.out.put(format!("{one}{}", if lines > 0 { 'A' } else { 'B' }).repeat(lines.unsigned_abs() as usize).into_bytes());
         } else {
             t.term.lock().scroll_display(Scroll::Delta(lines));
         }
@@ -729,8 +921,10 @@ impl State {
             t.term.lock().scroll_display(page);
             return true;
         }
-        if t.ended && event.logical_key == Key::Named(NamedKey::Enter) {
-            self.open_terminal();
+        if t.ended {
+            if self.terms.tab.is_none() && event.logical_key == Key::Named(NamedKey::Enter) {
+                self.open_terminal();
+            }
             return true;
         }
         if let Some(bytes) = bytes_of(&event.logical_key, event.text.as_deref(), mods, t.mode()) {
@@ -743,6 +937,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_far_terminal_replays_then_follows() {
+        let mut t = Terminal::far("T1");
+        // 以前的输出还没到，先来了新的；这时改大小也不算
+        t.feed("后来的\r\n".as_bytes());
+        t.resize(100, 40);
+        assert!(t.sending().is_empty());
+        // 以前的输出里问过终端（ESC[6n 问光标在哪）：早有人回过了，不再回
+        t.replay(40, 6, "\x1b[32m以前的\x1b[0m\x1b[6n\r\n".as_bytes());
+        assert_eq!(t.screen().lines().map(str::trim_end).take(2).collect::<Vec<_>>(), ["以前的", "后来的"]);
+        assert!(t.sending().is_empty());
+        // 往后问的回，打的字、改的大小排着等送
+        t.feed(b"\x1b[6n");
+        t.write("y");
+        t.resize(50, 8);
+        let sent = t.sending();
+        assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), ["term.write", "term.write", "term.resize"]);
+        assert_eq!(sent[1].1, json!({ "id": "T1", "data": "eQ==" }));
+        assert_eq!(sent[2].1, json!({ "id": "T1", "cols": 50, "rows": 8 }));
+    }
 
     #[test]
     fn keys_become_what_shells_expect() {

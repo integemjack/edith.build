@@ -88,6 +88,8 @@ pub enum Ask {
     /// 定时任务（回的都是整份）；「/loop …」记进了哪段会话
     Loops,
     Loop(String),
+    /// 接着看哪个后台命令
+    Attach(String),
     /// 哪家的额度：地址、密钥名
     Usage(String, String),
     Hello,
@@ -105,6 +107,9 @@ pub enum Ask {
 pub struct Aide {
     conn: Option<Conn>,
     asked: HashMap<u64, Ask>,
+    /// 那台机器上开着的终端；它们说的、接上了的，等着交给 term.rs
+    pub terminals: Vec<Value>,
+    streams: Vec<(String, Value)>,
     /// 不在这页时，它的对话停在这里；在这页时停的是会话的那份
     chat: Option<Chat>,
     /// 现在 State.chat 是它的
@@ -230,6 +235,7 @@ impl Aide {
                 }
                 Incoming::Closed(why) => {
                     self.conn = None;
+                    self.terminals.clear();
                     self.stop_talk();
                     self.missing = why.contains("没装 edith-friday");
                     self.status = if self.missing {
@@ -247,7 +253,8 @@ impl Aide {
 
     fn answered(&mut self, what: Ask, result: Result<Value, (i64, String)>) {
         match (what, result) {
-            (Ask::Hello, Ok(_)) => {
+            (Ask::Hello, Ok(v)) => {
+                self.terminals = v["state"]["terminals"]["terminals"].as_array().cloned().unwrap_or_default();
                 self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe);
                 self.ask("voice.state", json!({}), Ask::Voice);
             }
@@ -287,6 +294,9 @@ impl Aide {
             (Ask::Usage(url, secret), Ok(v)) => self.usage.told((url, secret), &v),
             // 旧的网关不会：菜单里不写就是了
             (Ask::Usage(..), Err(_)) => {}
+            (Ask::Attach(id), Ok(v)) => self.streams.push((id, v)),
+            // 刚好没了：列表马上会来
+            (Ask::Attach(_), Err(_)) => {}
             (Ask::Loops, Ok(v)) => self.loops = v["tasks"].as_array().cloned(),
             (Ask::Loop(id), Ok(_)) => {
                 self.noted = Some(id);
@@ -337,6 +347,8 @@ impl Aide {
             "assistant.push" => self.alert |= params["targets"].as_array().is_none_or(Vec::is_empty),
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
             "powers" => self.powers = params,
+            "terminals" => self.terminals = params["terminals"].as_array().cloned().unwrap_or_default(),
+            "term.output" => self.streams.push((String::new(), params)),
             "loops" => self.loops = params["tasks"].as_array().cloned(),
             "voice.state" => {
                 if params["active"] != true {
@@ -507,6 +519,7 @@ impl State {
         }
         self.follow_loops(o);
         self.follow_usage(o);
+        self.follow_terminals(o);
         self.swap_chat();
         if let Some(note) = self.aide.note.take() {
             self.say(note);
@@ -559,6 +572,27 @@ impl State {
         }
         if !msgs.last().is_some_and(|m| m.1) {
             self.chat.settle();
+        }
+    }
+
+    /// 后台命令：这段会话开过的话，连上才看得到
+    fn follow_terminals(&mut self, o: &Opts) {
+        for (id, v) in std::mem::take(&mut self.aide.streams) {
+            if id.is_empty() {
+                self.terms.output(v["id"].as_str().unwrap_or(""), v["data"].as_str().unwrap_or(""));
+            } else {
+                self.terms.attached(&id, &v);
+            }
+        }
+        if self.aide.conn.is_none() {
+            self.terms.lost();
+            if self.aide.status.is_empty() && self.brain.commanded() {
+                self.reach_aide(o);
+            }
+            return;
+        }
+        for (method, params) in self.terms.sending() {
+            self.aide.ask(method, params, Ask::Do("传到终端"));
         }
     }
 

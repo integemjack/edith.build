@@ -334,6 +334,9 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    /// 终端那条上：换到哪个、停掉看着的后台命令
+    TerminalTab(usize),
+    StopJob,
     /// 默认权限选第几种
     Usual(usize),
     CloseFind,
@@ -1701,10 +1704,13 @@ impl State {
             right -= 8.0;
         }
         if self.place.is_some() {
-            let (_, lw, _) = self.text.label("终端", 13.0, false, None);
+            // 智能体开在后台的命令还在跑几个
+            let busy = self.jobs().iter().filter(|j| j.running).count();
+            let label = if busy > 0 { format!("终端 {busy}") } else { "终端".into() };
+            let (_, lw, _) = self.text.label(&label, 13.0, false, None);
             right -= lw + 22.0;
             let bg = if self.terms.shown { look::FILL3 } else { look::FILL2 };
-            self.button(right, HEAD_Y, "终端", bg, look::SOFT, Hit::Terminal, &mut under);
+            self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Terminal, &mut under);
             right -= 8.0;
         }
         if self.brain.generating() {
@@ -2823,10 +2829,15 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 }
                             }
                             Some(Hit::Terminal) => {
+                                if st.brain.commanded() {
+                                    st.retry_aide();
+                                }
                                 st.terms.focused = st.terms.shown;
                                 st.toggle_terminal();
                             }
                             Some(Hit::Reopen) => st.open_terminal(),
+                            Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
+                            Some(Hit::StopJob) => st.stop_job(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
                             Some(Hit::Edit(at)) => st.edit(at),
                             Some(Hit::Retry(at)) => {

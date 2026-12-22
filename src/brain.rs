@@ -723,6 +723,11 @@ impl Brain {
         (out, from)
     }
 
+    /// 打开着的会话用过后台命令
+    pub fn commanded(&self) -> bool {
+        self.messages().0.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Tool(t) if t.name == "run_in_terminal")))
+    }
+
     /// 每条消息后面要列的子智能体：(接在第几块后面, 那一行)。按开始的时间找是哪一轮，接在派它的那次工具调用后面
     pub fn rows(&self) -> Vec<Vec<(usize, Tool)>> {
         let (msgs, _) = self.messages();
@@ -2036,8 +2041,8 @@ impl Brain {
 /// 一轮开头那句；子智能体交回引起的不是用户说的，只留一行说明
 fn first(turn: &str, text: &str, at: i64) -> Msg {
     let id = format!("{turn}-0");
-    match aside(text) {
-        Some(note) => Msg::new(id, false, vec![Block::Note(note)]),
+    match aside(text, &id) {
+        Some(note) => Msg::new(id, false, vec![note]),
         None => Msg { at, ..Msg::said(id, &shown(text)) },
     }
 }
@@ -2206,8 +2211,8 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
         match item["role"].as_str().unwrap_or("") {
             "user" => {
                 let text = content(item);
-                if let Some(note) = aside(&text) {
-                    reply(&mut out, base + i).blocks.push(Block::Note(note));
+                if let Some(note) = aside(&text, &format!("h{}", base + i)) {
+                    reply(&mut out, base + i).blocks.push(note);
                 } else {
                     let at = item["x_edith_at"].as_i64().unwrap_or(0);
                     // 打的是「/命令」：存的是展开的，给人看打的那句
@@ -2299,17 +2304,31 @@ fn content(m: &Value) -> String {
 }
 
 /// 存成用户消息、其实不是用户说的：框架追的提醒、子智能体交回的（同 edith-friday 的 is_framework / report_from）
-fn aside(text: &str) -> Option<String> {
+fn aside(text: &str, id: &str) -> Option<Block> {
+    let note = |text: String| Some(Block::Note(text));
     if ["（Friday 检查", "（Friday 交付检查", "（Friday 验收"].iter().any(|p| text.starts_with(p)) {
-        return Some("交付检查追了一条提醒".into());
+        return note("交付检查追了一条提醒".into());
     }
     if let Some((name, _)) = text.strip_prefix("子 Agent「").and_then(|rest| rest.split_once('」')) {
-        return Some(format!("子智能体「{name}」交回了"));
+        return note(format!("子智能体「{name}」交回了"));
     }
     if ["[并联派出的", "[打回的", "[工作流（"].iter().any(|p| text.starts_with(p)) {
-        return Some("子智能体交回了".into());
+        return note("子智能体交回了".into());
     }
-    None
+    let (name, result) = from_terminal(&shown(text))?;
+    if result.is_empty() {
+        return note(name);
+    }
+    Some(Block::Tool(Box::new(Tool { id: id.to_string(), name, status: "点开看", result, ..Default::default() })))
+}
+
+/// 后台命令送来的（跑完了、打出要它留意的行）→ 一行说明和其余的内容。同 edith-friday 的 agent_terminals
+fn from_terminal(text: &str) -> Option<(String, String)> {
+    let (first, rest) = text.strip_prefix("[终端 ")?.split_once('\n')?;
+    let (command, what) = first.strip_suffix(']')?.split_once('「')?.1.rsplit_once("」里的命令")?;
+    let (line, more) = rest.split_once('\n').unwrap_or((rest, ""));
+    let line = line.trim_end_matches("最后的输出：").trim_end_matches('。');
+    Some((format!("后台命令「{command}」{}{line}", if what.starts_with("跑完") && !line.starts_with("终端被关掉") { "跑完了：" } else { "：" }), more.trim().to_string()))
 }
 
 /// 用户的话给人看的样子：去掉大脑给模型附的（钩子补的、发出时间、标来源的第一行；同 edith-friday 的 shown_user_text）
@@ -2536,6 +2555,21 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn background_commands_report_as_notes() {
+        let from = "（下面这段由能力「friday」（command）传来）\n";
+        let say = |text: &str| match aside(&format!("{from}{text}"), "h1") {
+            Some(Block::Note(t)) => (t, String::new()),
+            Some(Block::Tool(t)) => (t.name, t.result),
+            _ => Default::default(),
+        };
+        let done = say("[终端 1a2b「make 「全部」」里的命令跑完了]\n退出码 3，跑了 9 秒。最后的输出：\n$ make\n坏了");
+        assert_eq!(done, ("后台命令「make 「全部」」跑完了：退出码 3，跑了 9 秒".into(), "$ make\n坏了".into()));
+        assert_eq!(say("[终端 1a2b「make」里的命令跑完了]\n终端被关掉了，命令没跑完就停了（跑了 19 秒）。").0, "后台命令「make」：终端被关掉了，命令没跑完就停了（跑了 19 秒）");
+        assert_eq!(say("[终端 1a2b「make」里的命令发来消息，它还在跑]\n好了").0, "后台命令「make」：好了");
+        assert!(aside("[终端 是别的", "h1").is_none() && aside("看看 [终端 1「a」里的命令跑完了]\nx", "h1").is_none());
+    }
 
     #[test]
     fn ids_are_random() {
