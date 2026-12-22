@@ -41,6 +41,8 @@ pub enum Kind {
     Fetch(crate::local::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
     Tune(String, f32),
+    /// 看图、画图、语音用哪个：展开着第几项、在填豆包语音的密钥（abilities.rs）
+    Abilities { open: Option<usize>, key: bool },
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
     /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）
@@ -297,7 +299,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -323,7 +325,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -699,6 +701,7 @@ impl State {
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch(_)) => self.draw_fetch(area, quads),
             Some(Kind::Tune(..)) => self.draw_tune(area, quads),
+            Some(Kind::Abilities { .. }) => self.draw_abilities(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),

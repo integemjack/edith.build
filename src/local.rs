@@ -429,6 +429,9 @@ impl State {
         }
 
         self.words("本地能力", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        if self.aide.connected() {
+            self.buttons(x + w, y + 8.0, &[("看图、画图、语音用哪个", look::FILL3, Hit::Abilities)], clip, quads);
+        }
         y += PART;
         if powers.is_empty() {
             let error = self.aide.powers["indexError"].as_str().unwrap_or("").to_string();

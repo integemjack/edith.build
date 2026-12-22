@@ -116,6 +116,8 @@ pub enum Ask {
     Voice,
     Powers,
     Code(String),
+    /// 六项能力用哪个（abilities.rs）
+    Able,
     /// 只看成没成
     Do(&'static str),
 }
@@ -147,6 +149,8 @@ pub struct Aide {
     pub powers: Value,
     /// 那台的本地模型、在下的；问过了没有；模型列表该重新问了
     pub stock: Value,
+    /// 六项能力用哪个（abilities.rs）
+    pub able: crate::abilities::Able,
     pub stocked: bool,
     /// 哪个没下成
     pub unfetched: Option<String>,
@@ -327,6 +331,8 @@ impl Aide {
             (Ask::Voice, Ok(v)) => self.voice = v,
             (Ask::Powers, Ok(v)) => self.powers = v,
             (Ask::Stock, Ok(v)) => self.stock = v,
+            (Ask::Able, Ok(v)) => self.able.told(&v),
+            (Ask::Able, Err((_, e))) => self.able.failed(e),
             (Ask::Hunt(n), r) => self.hunted = Some((n, r)),
             (Ask::VoicePut, Ok(v)) => self.send_voice(v["path"].as_str()),
             (Ask::VoiceAdd, Ok(v)) => self.added = Some(Ok(v["voice"].as_str().unwrap_or("").into())),
@@ -604,6 +610,7 @@ impl State {
         self.follow_loops(o);
         self.follow_plugins(o);
         self.follow_local(o);
+        self.follow_abilities();
         self.follow_timbre();
         self.follow_bring(o);
         self.follow_usage(o);
@@ -741,7 +748,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {

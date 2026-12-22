@@ -8,6 +8,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod abilities;
 mod agents;
 mod aide;
 mod brain;
@@ -351,6 +352,12 @@ enum Hit {
     HuntFrom(bool),
     HuntOpen(usize),
     HuntGet(usize),
+    /// 看图、画图、语音用哪个（abilities.rs）：打开那页、展开第几项、第几项用第几个、开关第几家、填豆包语音的密钥
+    Abilities,
+    AbilityOpen(usize),
+    AbilityPick(usize, usize),
+    AbilityService(usize),
+    AbilityKey,
     /// 第几项能力的选项；第几个选项改成第几样
     TunePower(usize),
     Tune(usize, usize),
