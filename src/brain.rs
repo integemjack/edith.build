@@ -562,6 +562,8 @@ pub struct Brain {
     pub alert: bool,
     /// 做完了还没看过的会话
     pub unseen: HashSet<String>,
+    /// 窗口藏着：正开着的那段做完了也算没看过
+    pub away: bool,
     /// 刚删掉的：别的窗口也要知道
     pub removed: Vec<String>,
     /// 读着的文件、读完的（没读成的写着原因）
@@ -636,6 +638,7 @@ impl Brain {
             diff: None,
             alert: false,
             unseen: HashSet::new(),
+            away: false,
             removed: Vec::new(),
             reading: HashMap::new(),
             read: Vec::new(),
@@ -1986,8 +1989,10 @@ impl Brain {
                 let live = self.live.remove(session);
                 self.list();
                 self.alert = true;
-                if !here {
+                if !here || self.away {
                     self.unseen.insert(session.to_string());
+                }
+                if !here {
                     return;
                 }
                 self.hint.clear();

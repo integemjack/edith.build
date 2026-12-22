@@ -362,7 +362,7 @@ impl State {
         let (x, w, top, bottom) = (area[0] + 24.0, area[2] - 48.0, area[1], area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
-        let mut y = top - self.scrolled(top, bottom, part * 4.0 + row * 8.0 + 30.0);
+        let mut y = top - self.scrolled(top, bottom, part * 5.0 + row * 9.0 + 30.0);
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -389,6 +389,16 @@ impl State {
         self.words(&format!("界面大小 {}%", (self.zoom * 100.0).round()), 14.0, false, x + 14.0, y + 7.0, w * 0.6, clip, look::INK);
         self.words(keys, 11.5, false, x + 14.0, y + 28.0, w * 0.6, clip, look::FAINT);
         self.buttons(x + w - 14.0, y + 12.0, &[("原样", look::FILL3, Hit::Zoom(0)), ("小一点", look::FILL3, Hit::Zoom(-1)), ("大一点", look::FILL3, Hit::Zoom(1))], clip, quads);
+        y += row;
+
+        let bar = if cfg!(target_os = "macos") { "菜单栏" } else { "托盘" };
+        self.words(bar, 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        y += part;
+        self.card([x, y, w, row], row, clip, quads);
+        self.words(&format!("在{bar}放一个图标"), 14.0, false, x + 14.0, y + 7.0, w - 90.0, clip, look::INK);
+        self.words("谁在等你、谁在跑看得到；关掉窗口只是藏起来，退出在它的菜单里", 11.5, false, x + 14.0, y + 28.0, w - 90.0, clip, look::FAINT);
+        let on = self.kept.borrow().tray();
+        self.switch(x + w - 14.0, y + 16.0, on, Hit::Tray, clip, quads);
         y += row;
 
         self.words("配色", 13.0, true, x, y + 14.0, w, clip, look::SOFT);

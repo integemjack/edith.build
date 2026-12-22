@@ -138,10 +138,17 @@ impl App {
         for st in &mut self.windows {
             st.closing |= st.orphaned();
         }
+        // 最后一个完整的：有图标在就藏起来
+        let sized = self.o.sized;
+        if self.windows.iter().filter(|s| s.alone.is_none()).all(|s| s.closing)
+            && self.stays()
+            && let Some(st) = self.windows.iter_mut().find(|s| s.alone.is_none())
+        {
+            st.hide(!sized);
+        }
         if !self.windows.is_empty() && self.windows.iter().all(|s| s.closing) {
             return el.exit(); // 最后一个：留着它，退之前还要存
         }
-        let sized = self.o.sized;
         self.windows.retain_mut(|st| {
             if st.closing {
                 st.keep(!sized && st.alone.is_none());
@@ -176,6 +183,7 @@ impl App {
                 None => {}
             }
         }
+        self.follow_tray();
         // 哪些会话单独开着：列表里点它是叫到前面；做完了也不算没看过
         for i in 0..self.windows.len() {
             let place = self.windows[i].place.clone();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""画图标：三条并行的时间线拼成一个 E，亮着的点是正在干的那个。出 assets/icon.png（1024）、icon.icns、icon.ico。"""
+"""画图标：三条并行的时间线拼成一个 E，亮着的点是正在干的那个。出 assets/icon.png（1024）、icon.icns、icon.ico，和菜单栏用的 tray.png（只有黑，系统自己换颜色）。"""
 import os, subprocess, tempfile
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -44,3 +44,12 @@ with tempfile.TemporaryDirectory(suffix=".iconset") as t:
         icon.resize((n, n), Image.LANCZOS).save(f"{t}/icon_{n}x{n}.png")
         icon.resize((n * 2, n * 2), Image.LANCZOS).save(f"{t}/icon_{n}x{n}@2x.png")
     subprocess.run(["iconutil", "-c", "icns", t, "-o", os.path.join(here, "icon.icns")], check=True)
+
+# 菜单栏：18 点见方的两倍图；线粗一点，不要底
+bar = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+d = ImageDraw.Draw(bar)
+INK, w = (0, 0, 0, 255), 124
+for x0, y0, x1, y1 in [(180, 120, 180 + w, 904), (180, 120, 844, 120 + w), (180, 450, 600, 450 + w), (180, 780, 844, 780 + w)]:
+    box(d, x0, y0, x1, y1, w / 2, INK)
+d.ellipse([(690) * S, 440 * S, (690 + 144) * S, (440 + 144) * S], fill=INK)
+bar.resize((36, 36), Image.LANCZOS).save(os.path.join(here, "tray.png"))

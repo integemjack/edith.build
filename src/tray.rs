@@ -1,0 +1,387 @@
+//! 菜单栏（Windows、Linux 是托盘）里常驻的图标：谁在等你、谁在跑、谁做完了没看过，点一下就到那段。
+//! 有它在，关掉最后一个完整的窗口只是藏起来，会话和远程的连接都还在；退出在它的菜单里，或者 ⌘Q。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+
+use crate::places::Place;
+use crate::{App, State, UserEvent};
+
+/// 每样最多列几段
+const MOST: usize = 8;
+
+/// 一段会话：在哪、id、标题
+type Row = (Option<Place>, String, String);
+
+/// 菜单里有什么；变了才重做
+#[derive(Default, PartialEq, Clone)]
+struct Shown {
+    waiting: Vec<Row>,
+    working: Vec<Row>,
+    done: Vec<Row>,
+    update: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Tray {
+    icon: Option<TrayIcon>,
+    shown: Option<Shown>,
+    /// 做不出来：不再试
+    failed: bool,
+}
+
+impl Shown {
+    fn groups(&self) -> [(&'static str, &Vec<Row>); 3] {
+        [("等你", &self.waiting), ("在跑", &self.working), ("做完了，还没看", &self.done)]
+    }
+
+    fn menu(&self) -> Menu {
+        let menu = Menu::new();
+        let line = |id: &str, text: &str, on: bool| drop(menu.append(&MenuItem::with_id(id, text, on, None)));
+        for (g, (name, rows)) in self.groups().into_iter().enumerate().filter(|(_, (_, rows))| !rows.is_empty()) {
+            line("", &format!("{name} {}", rows.len()), false);
+            for (i, row) in rows.iter().take(MOST).enumerate() {
+                line(&format!("{g}:{i}"), &format!("    {}", short(&row.2)), true);
+            }
+        }
+        if self.groups().iter().all(|g| g.1.is_empty()) {
+            line("", "没有在跑的", false);
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let line = |id: &str, text: &str| drop(menu.append(&MenuItem::with_id(id, text, true, None)));
+        line("show", "打开 EDITH");
+        line("new", "新对话");
+        if let Some(tag) = &self.update {
+            line("update", &format!("重启更新到 {tag}"));
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&MenuItem::with_id("quit", "退出", true, None));
+        menu
+    }
+
+    /// 图标旁边写的（只有 macOS 写得了）
+    fn title(&self) -> String {
+        match (self.waiting.len(), self.working.len()) {
+            (0, 0) => String::new(),
+            (0, n) => n.to_string(),
+            (n, _) => format!("等你 {n}"),
+        }
+    }
+
+    fn tip(&self) -> String {
+        let said: Vec<String> = self.groups().iter().filter(|g| !g.1.is_empty()).map(|(name, rows)| format!("{name} {}", rows.len())).collect();
+        if said.is_empty() { "EDITH".into() } else { format!("EDITH：{}", said.join("，")) }
+    }
+}
+
+/// 菜单里的标题：不要太长；& 在菜单里是快捷键的记号，写两个才是它自己
+fn short(title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = title.chars().take(28).collect();
+    let cut = if cut.is_empty() { "没有标题".into() } else if cut.len() < title.len() { cut + "…" } else { cut };
+    cut.replace('&', "&&")
+}
+
+/// macOS 是一张黑的、系统按菜单栏的深浅换颜色；别处是彩色的，有等你的右下角点一个橙点
+fn picture(dot: bool) -> Option<Icon> {
+    if cfg!(target_os = "macos") {
+        let img = image::load_from_memory(include_bytes!("../assets/tray.png")).ok()?.into_rgba8();
+        let (w, h) = img.dimensions();
+        return Icon::from_rgba_with_scale(img.into_raw(), w, h, 2.0).ok();
+    }
+    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok()?.into_rgba8();
+    let mut img = image::imageops::resize(&img, 32, 32, image::imageops::FilterType::Lanczos3);
+    if dot {
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let far = ((x as f32 - 23.5).powi(2) + (y as f32 - 23.5).powi(2)).sqrt();
+            if far < 8.5 {
+                *p = if far < 7.0 { image::Rgba([0xF0, 0x8A, 0x24, 255]) } else { image::Rgba([0, 0, 0, 0]) };
+            }
+        }
+    }
+    Icon::from_rgba(img.into_raw(), 32, 32).ok()
+}
+
+/// 点了图标、点了菜单、点了程序坞：送进事件循环
+pub fn listen(proxy: &EventLoopProxy<(u32, UserEvent)>) {
+    let p = proxy.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| drop(p.send_event((0, UserEvent::Tray(e.id.0)))))));
+    let p = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        // macOS 左键就是菜单
+        if !cfg!(target_os = "macos") && matches!(e, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+            let _ = p.send_event((0, UserEvent::Tray("show".into())));
+        }
+    }));
+    #[cfg(target_os = "macos")]
+    dock::listen(proxy.clone());
+}
+
+/// 窗口都藏起来时点程序坞的图标：系统问一句「要不要重新打开」，winit 没接，给它的代理补上
+#[cfg(target_os = "macos")]
+mod dock {
+    use std::sync::OnceLock;
+
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use winit::event_loop::EventLoopProxy;
+
+    use crate::UserEvent;
+
+    static TO: OnceLock<EventLoopProxy<(u32, UserEvent)>> = OnceLock::new();
+
+    unsafe extern "C-unwind" fn reopen(_: *mut AnyObject, _: Sel, _: *mut AnyObject, visible: Bool) -> Bool {
+        if !visible.as_bool()
+            && let Some(p) = TO.get()
+        {
+            let _ = p.send_event((0, UserEvent::Tray("show".into())));
+        }
+        Bool::YES
+    }
+
+    pub fn listen(proxy: EventLoopProxy<(u32, UserEvent)>) {
+        let _ = TO.set(proxy);
+        let Some(class) = AnyClass::get(c"WinitApplicationDelegate") else { return };
+        // 参数和类型串对得上 applicationShouldHandleReopen:hasVisibleWindows:
+        unsafe {
+            let imp: Imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool, Imp>(reopen);
+            objc2::ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), objc2::sel!(applicationShouldHandleReopen:hasVisibleWindows:), imp, c"B@:@B".as_ptr());
+        }
+    }
+}
+
+/// Linux 的桌面不一定有放图标的地方（GNOME 要装扩展）：没有就别藏，不然找不回来
+fn seen() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let name = "org.kde.StatusNotifierWatcher";
+    let args = ["--user", "--timeout=1", "get-property", name, "/StatusNotifierWatcher", name, "IsStatusNotifierHostRegistered"];
+    std::process::Command::new("busctl").args(args).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
+}
+
+impl App {
+    /// 每批事件之后：该有就有、该没就没，菜单跟着会话变
+    pub fn follow_tray(&mut self) {
+        let Some(st) = self.windows.first() else { return };
+        if !st.kept.borrow().tray() || self.o.quit_after.is_some() || self.o.bench.is_some() || self.o.shot.is_some() {
+            self.tray = Tray::default();
+            return;
+        }
+        if self.tray.failed {
+            return;
+        }
+        let now = self.look_tray();
+        if self.tray.shown.as_ref() == Some(&now) {
+            return;
+        }
+        let icon = picture(!now.waiting.is_empty());
+        let Some(t) = &self.tray.icon else {
+            let mut b = TrayIconBuilder::new().with_id("edith-desktop").with_menu(Box::new(now.menu())).with_tooltip(now.tip()).with_menu_on_left_click(cfg!(target_os = "macos"));
+            if let Some(icon) = icon {
+                #[cfg(target_os = "macos")]
+                let made = b.with_icon_templated(icon);
+                #[cfg(not(target_os = "macos"))]
+                let made = b.with_icon(icon);
+                b = made;
+            }
+            match b.build() {
+                Ok(t) => {
+                    t.set_title(Some(now.title()));
+                    self.tray = Tray { icon: Some(t), shown: Some(now), failed: false };
+                }
+                Err(e) => {
+                    eprintln!("放不了图标：{e}");
+                    self.tray.failed = true;
+                }
+            }
+            return;
+        };
+        t.set_menu(Some(Box::new(now.menu())));
+        let _ = t.set_tooltip(Some(now.tip()));
+        t.set_title(Some(now.title()));
+        if !cfg!(target_os = "macos") {
+            let _ = t.set_icon(icon);
+        }
+        self.tray.shown = Some(now);
+    }
+
+    /// 关了窗口还在不在
+    pub fn stays(&self) -> bool {
+        self.tray.icon.is_some() && seen()
+    }
+
+    fn look_tray(&self) -> Shown {
+        let mut now = Shown::default();
+        let mut places = Vec::new();
+        for st in &self.windows {
+            now.update = now.update.or(st.update.as_ref().map(|u| u.tag.clone()));
+            // 几个窗口开着同一个地方：看一个就够（完整的那个知道哪些没看过，先看它）
+            if st.alone.is_some() && self.windows.iter().any(|s| s.alone.is_none() && s.place == st.place) || places.contains(&&st.place) {
+                continue;
+            }
+            places.push(&st.place);
+            let b = &st.brain;
+            let row = |id: &str| (st.place.clone(), id.to_string(), b.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone()));
+            for id in b.approvals.iter().map(|a| &a.session).chain(b.questions.iter().map(|q| &q.session)) {
+                if !now.waiting.iter().any(|r| r.0 == st.place && r.1 == *id) {
+                    now.waiting.push(row(id));
+                }
+            }
+            for s in &b.summaries {
+                if now.waiting.iter().any(|r| r.0 == st.place && r.1 == s.id) {
+                    continue;
+                }
+                if s.working {
+                    now.working.push(row(&s.id));
+                } else if b.unseen.contains(&s.id) {
+                    now.done.push(row(&s.id));
+                }
+            }
+        }
+        now
+    }
+
+    /// 点了菜单里的一条
+    pub fn picked_tray(&mut self, el: &ActiveEventLoop, id: &str) {
+        let full = self.windows.iter().position(|s| s.alone.is_none());
+        match id {
+            "quit" => el.exit(),
+            "update" => {
+                self.windows.iter_mut().for_each(|s| s.relaunch = true);
+                el.exit();
+            }
+            "show" => self.windows[full.unwrap_or(0)].come_back(),
+            "new" => {
+                let st = &mut self.windows[full.unwrap_or(0)];
+                st.come_back();
+                if st.alone.is_none() && st.place.is_some() {
+                    st.new_conversation();
+                }
+            }
+            _ => {
+                let row = id.split_once(':').and_then(|(g, i)| Some((g.parse::<usize>().ok()?, i.parse::<usize>().ok()?)));
+                let Some((place, id, _)) = row.and_then(|(g, i)| self.tray.shown.as_ref()?.groups().get(g)?.1.get(i).cloned()) else { return };
+                let here = |s: &&mut State| s.place == place;
+                if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id)) {
+                    return st.come_back();
+                }
+                let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.is_none()) else { return };
+                st.come_back();
+                if let Some(i) = st.brain.summaries.iter().position(|s| s.id == id) {
+                    st.open_row(i);
+                }
+            }
+        }
+    }
+}
+
+impl State {
+    /// 关了，其实是藏起来：麦克风停掉，草稿存下
+    pub fn hide(&mut self, whole: bool) {
+        self.keep(whole);
+        self.finish_dictation();
+        self.aide.hang_up();
+        (self.closing, self.hidden, self.focused, self.brain.away) = (false, true, false, true);
+        self.window.set_visible(false);
+    }
+
+    pub fn come_back(&mut self) {
+        (self.hidden, self.brain.away) = (false, false);
+        if let Some(id) = self.brain.current().map(str::to_string) {
+            self.brain.unseen.remove(&id);
+        }
+        self.window.set_visible(true);
+        self.window.set_minimized(false);
+        self.window.focus_window();
+        self.window.request_redraw();
+    }
+}
+
+// ---------------- 又点开了一次程序 ----------------
+// macOS 的系统只留一个；Windows、Linux 会再起一个，而前一个多半藏在图标里：叫它出来，自己不开了。
+
+const FILE: &str = "running";
+
+/// 已经开着一个，叫出来了
+pub fn called(dir: &Path) -> bool {
+    let call = || -> Option<bool> {
+        let port = std::fs::read_to_string(dir.join(FILE)).ok()?.trim().parse().ok()?;
+        let mut to = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(500)).ok()?;
+        to.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        to.write_all(b"edith show\n").ok()?;
+        let mut said = String::new();
+        BufReader::new(to).read_line(&mut said).ok()?;
+        Some(said.trim() == "edith ok")
+    };
+    call().unwrap_or(false)
+}
+
+/// 等着被叫
+pub fn answer(dir: &Path, show: impl Fn() + Send + 'static) -> std::io::Result<()> {
+    let at = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(FILE), at.local_addr()?.port().to_string())?;
+    std::thread::spawn(move || {
+        for mut from in at.incoming().flatten() {
+            let _ = from.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut said = String::new();
+            if BufReader::new((&from).take(64)).read_line(&mut said).is_ok() && said.trim() == "edith show" {
+                show();
+                let _ = from.write_all(b"edith ok\n");
+            }
+        }
+    });
+    Ok(())
+}
+
+/// 要退了：后面起来的自己开（更新重启时新的那个比旧的先走一步）
+pub fn hush(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(FILE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, title: &str) -> Row {
+        (None, id.into(), title.into())
+    }
+
+    #[test]
+    fn says_what_is_going_on() {
+        let mut now = Shown::default();
+        assert_eq!((now.title(), now.tip()), ("".into(), "EDITH".into()));
+        now.working = vec![row("a", "甲"), row("b", "乙")];
+        assert_eq!((now.title(), now.tip()), ("2".into(), "EDITH：在跑 2".into()));
+        now.waiting.push(row("c", "丙"));
+        assert_eq!((now.title(), now.tip()), ("等你 1".into(), "EDITH：等你 1，在跑 2".into()));
+        assert_eq!((short(" 改 A&B\n两处 "), short("")), ("改 A&&B 两处".into(), "没有标题".into()));
+        assert_eq!(short(&"长".repeat(40)).chars().count(), 29);
+        assert!(picture(true).is_some());
+    }
+
+    #[test]
+    fn second_one_calls_the_first() {
+        let dir = std::env::temp_dir().join(format!("edith-tray-{}", std::process::id()));
+        assert!(!called(&dir));
+        let (tx, rx) = std::sync::mpsc::channel();
+        answer(&dir, move || tx.send(()).unwrap()).unwrap();
+        assert!(called(&dir));
+        assert!(rx.try_recv().is_ok());
+        // 端口换了主人：不认识的回话不算
+        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        std::fs::write(dir.join(FILE), other.local_addr().unwrap().port().to_string()).unwrap();
+        std::thread::spawn(move || other.accept().unwrap().0.write_all(b"HTTP/1.1 400\n"));
+        assert!(!called(&dir));
+        hush(&dir);
+        assert!(!called(&dir));
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

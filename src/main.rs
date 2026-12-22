@@ -44,6 +44,7 @@ mod shaper;
 mod text;
 mod timbre;
 mod timeline;
+mod tray;
 mod update;
 mod usage;
 mod viewer;
@@ -108,6 +109,8 @@ enum UserEvent {
     Installed(Option<String>, install::Want, Result<Option<String>, String>),
     /// 客户端的新版本准备好了
     Update(update::Ready),
+    /// 点了菜单栏图标里的哪条
+    Tray(String),
 }
 
 #[derive(Clone, Default)]
@@ -341,6 +344,7 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    Tray,
     /// 本地模型、本地能力（local.rs）：下一个、不下了、再试、用、删；装（更新）、取消、开关、删
     Fetch,
     StopFetch(usize),
@@ -521,6 +525,8 @@ struct State {
     elsewhere: HashSet<String>,
     want: Option<Want>,
     closing: bool,
+    /// 关了，藏在菜单栏的图标里
+    hidden: bool,
     /// 刚换了配色、深浅
     dressed: bool,
     panel: Panel,
@@ -607,6 +613,9 @@ struct App {
     windows: Vec<State>,
     /// 开过几个
     opened: u32,
+    tray: tray::Tray,
+    /// 再点开时叫的是这个：记在哪个目录
+    one: Option<PathBuf>,
 }
 
 /// 窗口的图标（Windows、Linux 的任务栏用；macOS 用 .app 里的）
@@ -2599,6 +2608,7 @@ impl App {
             elsewhere: HashSet::new(),
             want: None,
             closing: false,
+            hidden: false,
             dressed: false,
             front: true,
             kept,
@@ -2628,7 +2638,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, (win, ev): (u32, UserEvent)) {
+    fn user_event(&mut self, el: &ActiveEventLoop, (win, ev): (u32, UserEvent)) {
+        if let UserEvent::Tray(id) = &ev {
+            return self.picked_tray(el, id);
+        }
         let mut ev = Some(ev);
         for st in self.windows.iter_mut().filter(|s| win == 0 || s.proxy.win == win) {
             let (o, post) = (self.o.clone(), st.proxy.clone());
@@ -2665,6 +2678,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 st.gpu.resize(s.width, s.height);
                 frame::seat(&st.window);
             }
+            // 被挡住、藏着时画不了：露出来补一帧
+            WindowEvent::Occluded(covered) => redraw = !covered,
+            WindowEvent::RedrawRequested if st.hidden => redraw = false, // 没人看，不画
             WindowEvent::RedrawRequested => {
                 redraw = false;
                 if !st.render(&o, &post) && first {
@@ -2962,6 +2978,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Seek(step)) => st.seek(step),
                             Some(Hit::Bottom) => st.chat.at_bottom = true,
                             Some(Hit::Zoom(step)) => st.zoom_by(step),
+                            Some(Hit::Tray) => st.kept.borrow_mut().switch_tray(),
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {
                                 let shift = st.mods.shift_key();
@@ -3211,6 +3228,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         for st in &mut self.windows {
             st.keep(!self.o.sized && st.alone.is_none());
         }
+        if let Some(dir) = &self.one {
+            tray::hush(dir);
+        }
         let Some(ready) = self.windows.iter_mut().find_map(|s| s.update.take()) else { return };
         if let Err(e) = ready.apply() {
             eprintln!("更新没成功：{e}");
@@ -3242,9 +3262,22 @@ fn main() {
         return;
     }
     let o = opts();
+    // 又点开了一次（没说要开哪）：叫前面那个出来
+    let dir = Places::load(o.config.as_deref()).dir();
+    let alone = o.dir.is_empty() && o.ssh.is_none() && (!cfg!(target_os = "macos") || std::env::var("EDITH_ONE").is_ok());
+    if alone && tray::called(&dir) {
+        return;
+    }
     let el = EventLoop::<(u32, UserEvent)>::with_user_event().build().expect("event loop");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0 };
+    tray::listen(&proxy);
+    if alone {
+        let p = proxy.clone();
+        if let Err(e) = tray::answer(&dir, move || drop(p.send_event((0, UserEvent::Tray("show".into()))))) {
+            eprintln!("再点开时叫不到这个：{e}");
+        }
+    }
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), one: alone.then_some(dir) };
     el.run_app(&mut app).expect("run");
 }

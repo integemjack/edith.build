@@ -450,7 +450,7 @@ impl Aide {
         self.voice["active"] = json!(false);
     }
 
-    fn hang_up(&mut self) {
+    pub fn hang_up(&mut self) {
         if self.talk.is_some() {
             self.tell("挂断", "voice.stop", json!({}));
         }

@@ -29,6 +29,8 @@ struct Data {
     /// 左、上、宽、高
     window: Option<[f64; 4]>,
     maximized: bool,
+    /// 不要菜单栏的图标
+    no_tray: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +63,15 @@ impl Kept {
 
     fn draft(&self, key: &str) -> &str {
         self.data.drafts.iter().find(|d| d.0 == key).map_or("", |d| &d.1)
+    }
+
+    pub fn tray(&self) -> bool {
+        !self.data.no_tray
+    }
+
+    pub fn switch_tray(&mut self) {
+        self.data.no_tray ^= true;
+        self.save();
     }
 
     pub fn zoom(&self) -> f32 {
