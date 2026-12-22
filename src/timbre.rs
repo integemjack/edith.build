@@ -290,6 +290,7 @@ impl State {
         if self.aide.on_call() {
             return self.say("正在和它说话，挂断了再试听".into());
         }
+        self.reading = None;
         self.aide.tries += 1;
         let turn = self.aide.tries;
         self.aide.ask(method, json!({ key: name }), Ask::VoiceTry(turn));

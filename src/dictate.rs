@@ -154,7 +154,7 @@ fn listen(sender: Option<crate::proto::Sender>, post: Post) -> (Option<Talk>, Re
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.dictateFeed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
             }
-            Told::Playing(_) => {}
+            Told::Playing(_) | Told::Low => {}
             Told::Failed(why) => {
                 let _ = tx.send(why);
                 let _ = post.send_event(UserEvent::Wake);

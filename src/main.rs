@@ -11,6 +11,7 @@
 mod abilities;
 mod agents;
 mod aide;
+mod aloud;
 mod brain;
 mod bring;
 mod chat;
@@ -303,6 +304,7 @@ enum Hit {
     Edit(usize),
     Retry(usize),
     CopyMsg(usize),
+    ReadMsg(usize),
     Fork(usize, isize),
     CancelEdit,
     Update,
@@ -551,6 +553,7 @@ struct State {
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
     dictation: Option<dictate::Dictation>,
+    reading: Option<aloud::Reading>,
     proxy: Post,
     /// 这个程序有窗口在前面（不一定是这个）
     front: bool,
@@ -994,6 +997,7 @@ impl State {
         }
         self.follow_aide(o);
         self.follow_dictation(o);
+        self.follow_reading(o);
         self.check_confirm();
         self.follow_brain();
         // 没发成的放回输入框；已经又写了别的就接在前面
@@ -1333,17 +1337,28 @@ impl State {
         m.scroll = m.scroll.clamp((m.sel as f32 + 1.0) * row - shown, m.sel as f32 * row);
     }
 
-    /// 用户的话下面：分支箭头一直在，别的鼠标移上去才有
+    /// 每条话下面（用户的靠右，回答靠左）：分支箭头、在念的一直在，别的鼠标移上去才有
     fn draw_message_actions(&mut self, list: [f32; 4]) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
-        let mut wanted: Vec<([f32; 4], Vec<(String, Option<Hit>)>)> = Vec::new();
+        let mut wanted: Vec<(bool, [f32; 4], Vec<(String, Option<Hit>)>)> = Vec::new();
         {
-            let (msgs, _) = self.brain.messages();
+            let (msgs, live) = self.brain.messages();
             let forks = self.brain.conv.as_ref().map_or(&[][..], |c| &c.forks);
             for &(mi, r) in &self.chat.bubbles {
                 let Some(m) = msgs.get(mi) else { continue };
                 let can = self.brain.editable(m);
                 let mut items = Vec::new();
+                if !m.user {
+                    // 正在写的写完了再说
+                    let reading = self.reading_label(&m.id);
+                    if mi >= live || !(self.over_msg == Some(mi) || reading.is_some()) || aloud::answer(m).is_empty() {
+                        continue;
+                    }
+                    items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
+                    items.push((reading.unwrap_or("念").into(), Some(Hit::ReadMsg(mi))));
+                    wanted.push((true, r, items));
+                    continue;
+                }
                 if self.over_msg == Some(mi) {
                     items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
                     if can {
@@ -1358,24 +1373,28 @@ impl State {
                     items.push(("›".into(), (can && f.index + 1 < f.count()).then_some(Hit::Fork(at, 1))));
                 }
                 if !items.is_empty() {
-                    wanted.push((r, items));
+                    wanted.push((false, r, items));
                 }
             }
         }
-        for (r, items) in wanted {
-            let mut x = r[0] + r[2] - 2.0;
+        for (left, r, mut items) in wanted {
+            let mut x = if left { r[0] - 5.0 } else { r[0] + r[2] - 2.0 };
             let y = r[1] + r[3] + 2.0;
-            for (label, hit) in items.into_iter().rev() {
+            if !left {
+                items.reverse();
+            }
+            for (label, hit) in items {
                 let (k, lw, lh) = self.text.label(&label, 11.5, false, None);
                 let pad = if label.chars().count() == 1 { 7.0 } else { 5.0 };
-                let b = [x - lw - pad * 2.0, y, lw + pad * 2.0, 19.0];
+                let w = lw + pad * 2.0;
+                let b = [if left { x } else { x - w }, y, w, 19.0];
                 let hot = hit.is_some() && inside(b, self.mouse.0, self.mouse.1);
-                let color = if hot { look::INK } else if hit.is_some() { look::DIM } else { look::FAINT };
+                let color = if label.starts_with('●') { look::ACCENT } else if hot { look::INK } else if hit.is_some() { look::DIM } else { look::FAINT };
                 self.text.push(Src::Label(k), b[0] + pad, y + (19.0 - lh) / 2.0, clip, if label.contains('/') { look::DIM } else { color });
                 if let Some(hit) = hit.filter(|_| b[1] + b[3] < clip[3]) {
                     self.hits.push((b, hit));
                 }
-                x = b[0];
+                x = if left { x + w } else { b[0] };
             }
         }
     }
@@ -2076,10 +2095,15 @@ impl State {
         self.draw_frame(w, &mut top);
         if let Some((text, until)) = self.toast.clone() {
             if Instant::now() < until {
-                let (k, lw, lh) = self.text.label(&text, 13.0, false, None);
-                let (tx, ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
-                top.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(look::FILL3, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
-                self.text.push(Src::Label(k), tx, ty, NO_CLIP, look::INK);
+                // 一行放不下的折行
+                let lines: Vec<_> = wrap(&text, 13.0, (cw - 80.0).min(620.0)).iter().map(|l| self.text.label(l, 13.0, false, None)).collect();
+                let (lw, lh) = lines.iter().fold((0.0f32, 0.0), |(w, h), l| (w.max(l.1), h + l.2));
+                let (tx, mut ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
+                top.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(look::FILL3, 1.0), ((lh + 12.0) / 2.0).min(16.0), NO_CLIP));
+                for (k, _, h) in lines {
+                    self.text.push(Src::Label(k), tx, ty, NO_CLIP, look::INK);
+                    ty += h;
+                }
                 self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
             } else {
                 self.toast = None;
@@ -2591,6 +2615,7 @@ impl App {
             aide: Default::default(),
             carrying: None,
             dictation: None,
+            reading: None,
             proxy: post.clone(),
             panel,
             mods: ModifiersState::empty(),
@@ -2970,10 +2995,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.brain.switch(at, step);
                             }
                             Some(Hit::CopyMsg(i)) => {
-                                if let Some(t) = st.brain.messages().0.get(i).map(|m| m.text().to_string()) {
+                                if let Some(t) = st.brain.messages().0.get(i).map(|m| if m.user { m.text().to_string() } else { aloud::joined(&m.blocks) }) {
                                     st.copy(t);
                                 }
                             }
+                            Some(Hit::ReadMsg(i)) => st.read_aloud(i),
                             Some(Hit::CancelEdit) => st.cancel_edit(),
                             Some(Hit::New) if st.place.is_none() => {}
                             Some(Hit::New) => {
@@ -3181,6 +3207,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                     Key::Named(NamedKey::Escape) if st.leave() => {}
                     Key::Named(NamedKey::Escape) if st.dictation.is_some() => st.finish_dictation(),
+                    Key::Named(NamedKey::Escape) if st.reading.is_some() => st.reading = None,
                     Key::Named(NamedKey::Escape) if st.chat.selected_text().is_some() => st.chat.sel = None,
                     Key::Named(NamedKey::Escape) if st.editing.is_some() => st.cancel_edit(),
                     Key::Named(NamedKey::Escape) => st.brain.stop(),

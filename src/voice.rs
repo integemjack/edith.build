@@ -13,6 +13,8 @@ pub const HEARD: u32 = 16000;
 pub const SAID: u32 = 24000;
 /// 喇叭停了多久才又开始听：房间里的尾音
 const TAIL: Duration = Duration::from_millis(250);
+/// 没放的不到这么多就说一声（8 秒）
+const LOW: usize = SAID as usize * 8;
 
 #[derive(Default)]
 struct Shared {
@@ -22,6 +24,8 @@ struct Shared {
     queue: Mutex<VecDeque<i16>>,
     /// 先停一下（没放的留着）、压低、不说了
     paused: AtomicBool,
+    /// 又给了、还没说过快放完了
+    fed: AtomicBool,
     low: AtomicBool,
     over: AtomicBool,
     failed: Mutex<String>,
@@ -48,6 +52,8 @@ pub enum Told<'a> {
     Heard(&'a [i16]),
     /// 喇叭开始响 / 放完了
     Playing(bool),
+    /// 快放完了：要接着放的该给了
+    Low,
     /// 设备没了、用不了
     Failed(String),
 }
@@ -70,6 +76,9 @@ impl Talk {
                     std::thread::sleep(Duration::from_millis(20));
                     let heard = std::mem::take(&mut *s.heard.lock().unwrap());
                     let sounding = !s.queue.lock().unwrap().is_empty() && !s.paused.load(Relaxed);
+                    if s.queue.lock().unwrap().len() < LOW && s.fed.swap(false, Relaxed) {
+                        tell(Told::Low);
+                    }
                     if sounding && last.is_none() {
                         tell(Told::Playing(true));
                     }
@@ -94,6 +103,7 @@ impl Talk {
 
     pub fn play(&self, pcm: &[u8]) {
         self.shared.queue.lock().unwrap().extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        self.shared.fed.store(true, Relaxed);
     }
 
     pub fn clear(&self) {

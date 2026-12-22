@@ -129,7 +129,7 @@ pub struct Chat {
     /// 上一帧画在哪：(第几段, 文字左边, 正文上沿)
     shown: Vec<(usize, f32, f32)>,
     clip: [f32; 4],
-    /// 上一帧看得见的用户的话：(第几条, 框)
+    /// 上一帧看得见的话：(第几条, 框)
     pub bubbles: Vec<(usize, [f32; 4])>,
     /// 上一帧看得见的图：路径、留给它的框
     pub pictures: Vec<(String, [f32; 4])>,
@@ -504,7 +504,7 @@ impl Chat {
         self.view_h = rect[3];
         self.waiting.clear();
         let top = rect[1];
-        let bottom = rect[1] + rect[3] - 12.0;
+        let bottom = rect[1] + rect[3] - 24.0; // 留出最后一条下面那行按钮
         let n = self.segs.len();
         let mut placed: Vec<(usize, f32)> = Vec::new();
         if n == 0 {
@@ -672,25 +672,25 @@ impl Chat {
             let ready = seg.st == St::Done;
             let body_h = self.body_h(seg);
             let max_w = if ready { seg.max_line_w } else { self.text_w(seg) * 0.9 };
-            let tx = if seg.user {
+            let (tx, frame) = if seg.user {
                 let bw = max_w + BUBBLE_PAD[0] * 2.0;
                 let bx = x0 + tw - bw;
                 let by = if seg.first { body_y - BUBBLE_PAD[1] } else { body_y };
                 let bh = body_h + if seg.first { BUBBLE_PAD[1] } else { 0.0 } + pb;
                 quads.push(Quad::new(bx, by, bw, bh, rgba(look::FILL2, 1.0), if seg.first && seg.last { 16.0 } else { 6.0 }, clip));
-                // 切成几段的一条：框接起来
-                let mi = self.msgs.partition_point(|m| m.seg0 <= i).saturating_sub(1);
-                match self.bubbles.last_mut() {
-                    Some((last, r)) if *last == mi => {
-                        let left = r[0].min(bx);
-                        *r = [left, r[1], x0 + tw - left, by + bh - r[1]];
-                    }
-                    _ => self.bubbles.push((mi, [bx, by, bw, bh])),
-                }
-                bx + BUBBLE_PAD[0]
+                (bx + BUBBLE_PAD[0], [bx, by, bw, bh])
             } else {
-                x0
+                (x0, [x0, body_y, tw, body_h])
             };
+            // 切成几段的一条：框接起来
+            let mi = self.msgs.partition_point(|m| m.seg0 <= i).saturating_sub(1);
+            match self.bubbles.last_mut() {
+                Some((last, r)) if *last == mi => {
+                    let left = r[0].min(frame[0]);
+                    *r = [left, r[1], x0 + tw - left, frame[1] + frame[3] - r[1]];
+                }
+                _ => self.bubbles.push((mi, frame)),
+            }
             if ready {
                 self.shown.push((i, tx, body_y));
                 let from = self.found.partition_point(|s| s.seg < i);
@@ -737,7 +737,7 @@ impl Chat {
         self.stats.layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 
-    /// 鼠标在哪条用户的话上（连同下面放按钮的那一行）
+    /// 鼠标在哪条话上（连同下面放按钮的那一行）
     pub fn bubble_at(&self, x: f32, y: f32) -> Option<usize> {
         let near = |r: &[f32; 4]| x >= self.clip[0] && x <= self.clip[2] && y >= r[1] && y <= r[1] + r[3] + MSG_GAP && y >= self.clip[1] && y <= self.clip[3];
         self.bubbles.iter().find(|b| near(&b.1)).map(|b| b.0)
