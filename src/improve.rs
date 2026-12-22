@@ -13,7 +13,7 @@ use crate::{Hit, State, look, wrap};
 const ROW: f32 = crate::settings::ROW;
 const PICK: f32 = 36.0;
 const PART: f32 = 46.0;
-const LINE: f32 = 20.0;
+pub const LINE: f32 = 20.0;
 const SIZE: f32 = 12.5;
 /// 问「推送」「丢掉」时从这里数第几条
 const PUSH: usize = 1 << 20;
@@ -49,9 +49,9 @@ pub struct Shown {
 }
 
 /// 改动里的一行：加的 +、删的 −、小标题 #、说明（空格）；是不是折下来的
-type Line = (char, String, bool);
+pub type Line = (char, String, bool);
 
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
 
@@ -81,10 +81,32 @@ fn detail(p: &Value) -> String {
     [text(p, "time"), &flat(said)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
+fn put(out: &mut Vec<Line>, w: f32, mark: char, t: &str) {
+    out.extend(wrap(t, SIZE, w).into_iter().enumerate().map(|(n, l)| (mark, l, n > 0)));
+}
+
+/// 改了哪几段、每段加了删了什么（{key, reason, before, after}），折成这么宽
+pub fn changed(changes: &Value, w: f32) -> Vec<Line> {
+    let mut out = Vec::new();
+    for c in changes.as_array().into_iter().flatten() {
+        put(&mut out, w, '#', &[text(c, "key"), text(c, "reason")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("："));
+        // 都补上最后的换行：不然后面加了几行，原来的末行也算改过
+        for row in diff::rows(&format!("{}\n", text(c, "before")), &format!("{}\n", text(c, "after"))) {
+            match row {
+                Row::Gap(n) => put(&mut out, w, '…', &format!("… {n} 行没变")),
+                Row::Same(_, t) => put(&mut out, w, ' ', &t),
+                Row::Add(_, t) => put(&mut out, w, '+', &t),
+                Row::Del(_, t) => put(&mut out, w, '−', &t),
+            }
+        }
+    }
+    out
+}
+
 /// 点开后的内容，折成这么宽
 fn lines(p: &Value, w: f32) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
-    let mut put = |mark: char, t: &str| out.extend(wrap(t, SIZE, w).into_iter().enumerate().map(|(n, l)| (mark, l, n > 0)));
+    let mut put = |mark: char, t: &str| put(&mut out, w, mark, t);
     put(' ', text(p, "diagnosis"));
     if text(p, "kind") == "code" {
         let files: Vec<&str> = p["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -98,18 +120,7 @@ fn lines(p: &Value, w: f32) -> Vec<Line> {
         return out;
     }
     put(' ', text(p, "evalText"));
-    for c in p["changes"].as_array().into_iter().flatten() {
-        put('#', &[text(c, "key"), text(c, "reason")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("："));
-        // 都补上最后的换行：不然后面加了几行，原来的末行也算改过
-        for row in diff::rows(&format!("{}\n", text(c, "before")), &format!("{}\n", text(c, "after"))) {
-            match row {
-                Row::Gap(n) => put('…', &format!("… {n} 行没变")),
-                Row::Same(_, t) => put(' ', &t),
-                Row::Add(_, t) => put('+', &t),
-                Row::Del(_, t) => put('−', &t),
-            }
-        }
-    }
+    out.extend(changed(&p["changes"], w));
     out
 }
 
@@ -186,6 +197,11 @@ impl State {
         self.aide.ask("improve.setRepository", json!({ "path": path }), Ask::Improve);
     }
 
+    /// 还没拿到时说什么
+    pub fn improve_note(&self) -> String {
+        if self.aide.improve_old { "那台的助手程序太旧，等它自己升级".into() } else { self.aide_note() }
+    }
+
     /// 「智能体」那页底下的一行
     pub fn draw_improve_row(&mut self, x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let state = &self.aide.improve;
@@ -193,7 +209,7 @@ impl State {
         let on = state["enabled"] == true;
         let waiting = state["pendingCount"].as_u64().unwrap_or(0);
         let (tag, about) = match () {
-            _ if !known => ("", if self.aide.improve_old { "那台的助手程序太旧，等它自己升级".into() } else { self.aide_note() }),
+            _ if !known => ("", self.improve_note()),
             _ if waiting > 0 => (if on { "开着" } else { "关着" }, format!("有 {waiting} 条建议等你看")),
             _ => (if on { "开着" } else { "关着" }, "改几段提示词，你点头了才用".into()),
         };
@@ -337,7 +353,7 @@ impl State {
         self.draw_row(x, y, w, text(p, "summary"), (&tag(p), if warn { look::AMBER } else { look::DIM }), (&detail(p), look::FAINT), !active(p), asked || open || active(p), &all, clip, quads);
     }
 
-    fn draw_lines(&mut self, laid: &[Line], x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_lines(&mut self, laid: &[Line], x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let from = ((clip[1] - y) / LINE).floor().max(0.0) as usize;
         for (n, (mark, line, folded)) in laid.iter().enumerate().skip(from).take_while(|(n, _)| y + *n as f32 * LINE < clip[3]) {
             let ly = y + n as f32 * LINE;

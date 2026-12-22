@@ -122,6 +122,9 @@ pub enum Ask {
     Able,
     /// 自我改进（improve.rs，回的都是整份）
     Improve,
+    /// 提示词的历史（prompts.rs，回的都是整份）；哪一版改了什么
+    Prompts,
+    PromptChanges(String),
     /// 只看成没成
     Do(&'static str),
 }
@@ -198,6 +201,8 @@ pub struct Aide {
     /// 自我改进（没问到的是空的）；那头太旧、不会这个
     pub improve: Value,
     pub improve_old: bool,
+    pub prompts: Value,
+    pub prompt_changes: Option<(String, Value)>,
     pub looping: Option<(String, String)>,
     /// 各家服务还剩多少
     pub usage: crate::usage::Usage,
@@ -346,6 +351,11 @@ impl Aide {
             (Ask::Improve, Ok(v)) => self.improve = v,
             (Ask::Improve, Err((-32601, _))) => self.improve_old = true,
             (Ask::Improve, Err((_, e))) => self.note = Some(e),
+            (Ask::Prompts, Ok(v)) => self.prompts = v,
+            (Ask::Prompts, Err((-32601, _))) => self.improve_old = true,
+            (Ask::PromptChanges(id), Ok(v)) => self.prompt_changes = Some((id, v["changes"].clone())),
+            (Ask::PromptChanges(_), Err((-32601, _))) => self.note = Some("那台的助手程序太旧，看不了，等它自己升级".into()),
+            (Ask::Prompts | Ask::PromptChanges(_), Err((_, e))) => self.note = Some(e),
             (Ask::Hunt(n), r) => self.hunted = Some((n, r)),
             (Ask::VoicePut, Ok(v)) => self.send_voice(v["path"].as_str()),
             (Ask::VoiceAdd, Ok(v)) => self.added = Some(Ok(v["voice"].as_str().unwrap_or("").into())),
@@ -450,6 +460,7 @@ impl Aide {
             "term.output" => self.streams.push((String::new(), params)),
             "loops" => self.loops = params["tasks"].as_array().cloned(),
             "improve" => self.improve = params,
+            "prompts" => self.prompts = params,
             "voice.state" => {
                 if params["active"] != true {
                     self.stop_talk();
@@ -709,7 +720,7 @@ impl State {
 
     /// 定时任务：看着那页时问一遍；打了「/loop …」的连上就送
     fn follow_loops(&mut self, o: &Opts) {
-        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Agents | Kind::Improve(_)));
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Agents | Kind::Improve(_) | Kind::Prompts(_)));
         if (looking || self.aide.looping.is_some()) && self.aide.conn.is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);
         }
@@ -717,6 +728,7 @@ impl State {
             if looking && !std::mem::replace(&mut self.aide.looped, true) {
                 self.aide.ask("loops.list", json!({}), Ask::Loops);
                 self.aide.ask("improve.get", json!({}), Ask::Improve);
+                self.aide.ask("prompts.get", json!({}), Ask::Prompts);
             }
             if let Some((id, text)) = self.aide.looping.take() {
                 self.aide.ask("runner.submit", json!({ "conversationID": id, "text": text }), Ask::Loop(id));
@@ -765,7 +777,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {
