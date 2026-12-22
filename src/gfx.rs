@@ -266,3 +266,13 @@ pub fn capture(gpu: &Gpu, texture: &wgpu::Texture, path: &str) {
     enc.write_header().and_then(|mut wr| wr.write_image_data(&rgba)).expect("write png");
     eprintln!("截图：{path}（{w}×{h}）");
 }
+
+/// 剪贴板里的图（RGBA）→ PNG
+pub fn png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().and_then(|mut wr| wr.write_image_data(rgba)).map_err(|e| format!("图片存不了：{e}"))?;
+    Ok(out)
+}

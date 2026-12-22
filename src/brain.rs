@@ -3,6 +3,8 @@
 //! 只点名会话，不动焦点（sessions.focus）：焦点是终端和别的界面的。
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -61,12 +63,136 @@ pub struct Msg {
     /// 什么时候说的（一轮的第一句才有，Unix 毫秒）、这一轮的每一步（存档里记着的才有）
     pub at: i64,
     pub steps: Vec<Value>,
+    /// 用户的话：是存档历史的第几条（改了重发从那里分开；正在干的这一轮还没有）、带的附件（在大脑那台上的路径）
+    pub index: Option<usize>,
+    pub files: Vec<String>,
 }
 
 impl Msg {
     fn new(id: String, user: bool, blocks: Vec<Block>) -> Msg {
-        Msg { id, user, blocks, at: 0, steps: Vec::new() }
+        Msg { id, user, blocks, at: 0, steps: Vec::new(), index: None, files: Vec::new() }
     }
+
+    /// 用户说的一句：附件从话里拆出来
+    fn said(id: String, text: &str) -> Msg {
+        let (text, files) = split_files(text);
+        Msg { files, ..Msg::new(id, true, vec![Block::Text(text.to_string())]) }
+    }
+
+    pub fn text(&self) -> &str {
+        self.blocks.iter().find_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).unwrap_or("")
+    }
+}
+
+/// 能选的一个模型（models.list）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub title: String,
+    pub levels: Vec<String>,
+}
+
+/// 这段会话上选的；没选过的是空的
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Prefs {
+    pub mode: String,
+    pub thinking: String,
+    pub engine: String,
+    pub team: String,
+}
+
+/// 选了哪一样
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pref {
+    Mode,
+    Thinking,
+    Engine,
+    Team,
+}
+
+impl Pref {
+    fn key(self) -> &'static str {
+        match self {
+            Pref::Mode => "mode",
+            Pref::Thinking => "thinking",
+            Pref::Engine => "engine",
+            Pref::Team => "team",
+        }
+    }
+}
+
+/// 改一条重发分出去的几支：历史第 at 条那里分开，正在用的是第 index 个
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fork {
+    pub at: usize,
+    pub index: usize,
+    choices: Vec<Option<String>>,
+}
+
+impl Fork {
+    pub fn count(&self) -> usize {
+        self.choices.len()
+    }
+}
+
+/// 附件从哪来：这台上的文件、内存里的（粘贴的图）
+enum Source {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// 要随下一句发的附件
+pub struct Attachment {
+    id: String,
+    pub name: String,
+    /// 在大脑那台上的路径；没有就是还没传完
+    pub path: Option<String>,
+    source: Option<Source>,
+    size: u64,
+    sent: u64,
+}
+
+impl Attachment {
+    /// 传了几成
+    pub fn progress(&self) -> f32 {
+        if self.path.is_some() { 1.0 } else { self.sent as f32 / self.size.max(1) as f32 }
+    }
+
+    /// 下一块（最多 1 MB）
+    fn chunk(&mut self) -> std::io::Result<Vec<u8>> {
+        const CHUNK: usize = 1 << 20;
+        match self.source.as_ref() {
+            Some(Source::Bytes(all)) => Ok(all[(self.sent as usize).min(all.len())..].iter().take(CHUNK).copied().collect()),
+            Some(Source::File(path)) => {
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(self.sent))?;
+                let mut out = Vec::new();
+                file.take(CHUNK as u64).read_to_end(&mut out)?;
+                Ok(out)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+const FILES: &str = "\n\n（附件，在这台机器上：";
+
+/// 话尾巴上的附件清单（同 Friday 的写法）：（话、路径）
+fn split_files(text: &str) -> (&str, Vec<String>) {
+    match text.rsplit_once(FILES).and_then(|(said, list)| Some((said, list.strip_suffix('）')?))) {
+        Some((said, list)) => (said, list.split('、').map(str::to_string).collect()),
+        None => (text, Vec::new()),
+    }
+}
+
+fn with_files(text: &str, files: &[String]) -> String {
+    if files.is_empty() { text.to_string() } else { format!("{text}{FILES}{}）", files.join("、")) }
+}
+
+/// 模型能直接看的图
+fn is_image(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
 }
 
 /// 正在干的一轮
@@ -85,6 +211,23 @@ pub struct Conv {
     /// 还没在大脑里建（发第一句时才建）
     blank: bool,
     pub loaded: bool,
+    pub prefs: Prefs,
+    /// 改了、还没告诉大脑的
+    unsaved: Vec<(&'static str, String)>,
+    pub forks: Vec<Fork>,
+}
+
+impl Conv {
+    fn new(id: String, blank: bool) -> Conv {
+        Conv { id, history: Vec::new(), refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), forks: Vec::new() }
+    }
+}
+
+/// 要发的一句：话、附件（大脑那台上的路径）
+#[derive(Clone)]
+struct Say {
+    text: String,
+    files: Vec<String>,
 }
 
 pub struct Approval {
@@ -99,8 +242,17 @@ enum Req {
     List,
     Get { id: String, t: Instant },
     Agents { id: String },
-    Create { id: String, text: String },
-    Sense { text: String },
+    Create { id: String, say: Say },
+    Sense { say: Say },
+    Models,
+    Prefs { id: String },
+    Forks { id: String },
+    /// 分好了接着发
+    Branch { id: String, say: Say },
+    /// 切到另一支
+    Select { id: String },
+    /// 传了一块附件：哪个、这块多长
+    Put { file: String, len: u64 },
     Other,
 }
 
@@ -131,6 +283,11 @@ pub struct Brain {
     pub hint: String,
     /// 没发出去的话：还给输入框
     pub returned: Option<String>,
+    /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
+    pub models: Vec<Model>,
+    default_model: String,
+    /// 随下一句发的
+    pub files: Vec<Attachment>,
     pub changed: Changed,
     pub reply_ms: f64,
     pub events: usize,
@@ -157,6 +314,9 @@ impl Brain {
             clock: None,
             hint: String::new(),
             returned: None,
+            models: Vec::new(),
+            default_model: String::new(),
+            files: Vec::new(),
             changed: Changed::No,
             reply_ms: 0.0,
             events: 0,
@@ -264,8 +424,7 @@ impl Brain {
         for (i, m) in msgs[..from].iter().enumerate() {
             if m.user {
                 if m.at > 0 {
-                    let said = m.blocks.iter().find_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).unwrap_or("");
-                    main.turn(m.at, said);
+                    main.turn(m.at, m.text());
                 }
             } else if !m.steps.is_empty() {
                 let blocks: Vec<&Block> = msgs[turn_start(&msgs, i)..=i].iter().flat_map(|m| &m.blocks).collect();
@@ -301,28 +460,192 @@ impl Brain {
     // ---------------- 界面要做的 ----------------
 
     pub fn open(&mut self, id: &str) {
-        self.conv = Some(Conv { id: id.to_string(), history: Vec::new(), refetch: false, blank: false, loaded: false });
+        self.conv = Some(Conv::new(id.to_string(), false));
         self.hint.clear();
         self.agents.clear();
         self.timeline += 1;
         self.mark(Changed::Reset);
         self.request("sessions.get", json!({ "id": id }), Req::Get { id: id.to_string(), t: Instant::now() });
         self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.to_string() });
+        self.settings(id);
+    }
+
+    /// 这段会话上选的、分出去的几支
+    fn settings(&mut self, id: &str) {
+        if self.models.is_empty() {
+            return; // 还没报、或者不会：报了再要（Req::Models）
+        }
+        self.request("sessions.prefs", json!({ "id": id }), Req::Prefs { id: id.to_string() });
+        if self.conv.as_ref().is_some_and(|c| !c.blank) {
+            self.request("sessions.branches", json!({ "id": id }), Req::Forks { id: id.to_string() });
+        }
+    }
+
+    /// 能选、能改了重发、能传文件（那边的 edith 够新）
+    pub fn modern(&self) -> bool {
+        !self.models.is_empty()
+    }
+
+    /// 打开着的会话用的模型
+    pub fn model(&self) -> Option<&Model> {
+        let chosen = self.conv.as_ref().map_or("", |c| c.prefs.engine.as_str());
+        let find = |id: &str| self.models.iter().find(|m| m.id == id);
+        find(chosen).or_else(|| find(&self.default_model)).or(self.models.first())
+    }
+
+    pub fn choose(&mut self, pref: Pref, value: &str) {
+        if self.conv.is_none() {
+            self.new_conversation();
+        }
+        let conv = self.conv.as_mut().unwrap();
+        let slot = match pref {
+            Pref::Mode => &mut conv.prefs.mode,
+            Pref::Thinking => &mut conv.prefs.thinking,
+            Pref::Engine => &mut conv.prefs.engine,
+            Pref::Team => &mut conv.prefs.team,
+        };
+        *slot = value.to_string();
+        // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个
+        conv.unsaved.push((pref.key(), value.to_string()));
+        let id = conv.id.clone();
+        if !self.pending.values().any(|req| matches!(req, Req::Prefs { id: other } if *other == id)) {
+            self.save_prefs(&id);
+        }
+    }
+
+    fn save_prefs(&mut self, id: &str) {
+        let Some(conv) = self.conv.as_mut().filter(|c| c.id == id) else { return };
+        let mut params = json!({ "id": id });
+        for (key, value) in conv.unsaved.drain(..) {
+            params[key] = json!(value);
+        }
+        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string() });
+    }
+
+    // ---------------- 附件 ----------------
+
+    /// 加一个附件。here：大脑就在这台上，文件直接用原来的路径；不然传过去
+    pub fn attach_file(&mut self, path: PathBuf, here: bool) -> Result<(), String> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let meta = std::fs::metadata(&path).map_err(|e| format!("读不了 {name}：{e}"))?;
+        let full = path.to_string_lossy().into_owned();
+        if self.files.iter().any(|f| f.path.as_deref() == Some(full.as_str())) {
+            return Ok(());
+        }
+        if here {
+            self.files.push(Attachment { id: proto::new_id(), name, path: Some(full), source: None, size: 0, sent: 0 });
+            return Ok(());
+        }
+        if meta.is_dir() {
+            return Err("别的机器上不能附整个文件夹".into());
+        }
+        self.upload(name, Source::File(path), meta.len())
+    }
+
+    /// 内存里的（粘贴的图）：总是传过去
+    pub fn attach_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let size = bytes.len() as u64;
+        self.upload(name.to_string(), Source::Bytes(bytes), size)
+    }
+
+    fn upload(&mut self, name: String, source: Source, size: u64) -> Result<(), String> {
+        if !self.modern() {
+            return Err("那边的 edith 太旧，还不能传文件".into());
+        }
+        let id = proto::new_id();
+        self.files.push(Attachment { id: id.clone(), name, path: None, source: Some(source), size, sent: 0 });
+        self.put(&id)
+    }
+
+    /// 传下一块；回话到了再传再下一块
+    fn put(&mut self, id: &str) -> Result<(), String> {
+        use base64::Engine;
+        let Some(i) = self.files.iter().position(|f| f.id == id) else { return Ok(()) };
+        let f = &mut self.files[i];
+        let chunk = match f.chunk() {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                let name = self.files.remove(i).name;
+                return Err(format!("读不了 {name}：{e}"));
+            }
+        };
+        let params = json!({ "id": f.id, "name": f.name, "offset": f.sent, "data": base64::engine::general_purpose::STANDARD.encode(&chunk) });
+        self.request("files.put", params, Req::Put { file: id.to_string(), len: chunk.len() as u64 });
+        Ok(())
+    }
+
+    // ---------------- 改了重发、切分支 ----------------
+
+    /// 打开着的会话里的第几条（画着的）能不能改了重发：存好的、没在干活
+    pub fn editable(&self, m: &Msg) -> bool {
+        self.modern() && self.connected() && m.user && m.index.is_some() && !self.generating()
+    }
+
+    /// 从历史第 at 条分开（原来的留着），发改好的
+    pub fn resend(&mut self, at: usize, text: String) -> bool {
+        let Some(say) = self.ready(text) else { return false };
+        let Some(id) = self.current().map(str::to_string).filter(|_| !self.generating()) else { return false };
+        self.files.clear();
+        self.request("sessions.branch", json!({ "id": id, "at": at }), Req::Branch { id, say });
+        true
+    }
+
+    /// 原样再发一次第 at 条
+    pub fn retry(&mut self, at: usize) {
+        let Some(conv) = self.conv.as_ref().filter(|_| !self.generating()) else { return };
+        let Some(m) = conv.history.iter().find(|m| m.index == Some(at)) else { return };
+        let (id, say) = (conv.id.clone(), Say { text: m.text().to_string(), files: m.files.clone() });
+        self.request("sessions.branch", json!({ "id": id, "at": at }), Req::Branch { id, say });
+    }
+
+    /// 切到第 at 条那里的前一支 / 后一支
+    pub fn switch(&mut self, at: usize, step: isize) {
+        let Some(conv) = self.conv.as_ref().filter(|_| !self.generating()) else { return };
+        let Some(fork) = conv.forks.iter().find(|f| f.at == at) else { return };
+        let Some(Some(branch)) = fork.index.checked_add_signed(step).and_then(|i| fork.choices.get(i)) else { return };
+        let (id, branch) = (conv.id.clone(), branch.clone());
+        self.request("sessions.select", json!({ "id": id, "branch": branch }), Req::Select { id });
+    }
+
+    /// 刚分出去、新的那句还没发成：第几条那里（能切回去）
+    pub fn dangling(&self) -> Option<usize> {
+        let conv = self.conv.as_ref().filter(|c| c.loaded && !self.generating() && !c.forks.is_empty())?;
+        let last = conv.history.iter().filter_map(|m| m.index).max();
+        conv.forks.iter().map(|f| f.at).find(|at| last.is_none_or(|last| *at > last))
+    }
+
+    fn reload(&mut self, id: &str) {
+        self.request("sessions.get", json!({ "id": id }), Req::Get { id: id.to_string(), t: Instant::now() });
+        self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.to_string() });
     }
 
     pub fn new_conversation(&mut self) {
-        self.conv = Some(Conv { id: proto::new_id(), history: Vec::new(), refetch: false, blank: true, loaded: true });
+        let id = proto::new_id();
+        self.conv = Some(Conv::new(id.clone(), true));
         self.hint.clear();
         self.agents.clear();
         self.timeline += 1;
         self.mark(Changed::Reset);
+        self.settings(&id);
+    }
+
+    /// 这会儿能发的一句；没连上、空的、附件没传完就不能
+    fn ready(&mut self, text: String) -> Option<Say> {
+        if !self.connected() || (text.trim().is_empty() && self.files.is_empty()) {
+            return None;
+        }
+        if self.files.iter().any(|f| f.path.is_none()) {
+            self.status = "附件还没传完".into();
+            return None;
+        }
+        let text = if text.trim().is_empty() { "看看附件".to_string() } else { text };
+        Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect() })
     }
 
     /// 发一句；没连上就不收（话留在输入框里）
     pub fn send(&mut self, text: String) -> bool {
-        if text.trim().is_empty() || !self.connected() {
-            return false;
-        }
+        let Some(say) = self.ready(text) else { return false };
+        self.files.clear();
         if self.conv.is_none() {
             self.new_conversation();
         }
@@ -330,16 +653,31 @@ impl Brain {
         let conv = self.conv.as_ref().unwrap();
         let id = conv.id.clone();
         if conv.blank {
-            self.request("sessions.create", json!({ "id": id, "cwd": self.workspace }), Req::Create { id, text });
+            self.request("sessions.create", json!({ "id": id, "cwd": self.workspace }), Req::Create { id, say });
         } else {
-            self.sense(&id, text);
+            self.sense(&id, say);
         }
         true
     }
 
-    fn sense(&mut self, id: &str, text: String) {
+    fn sense(&mut self, id: &str, say: Say) {
         // interject：闲着就开始一轮，正在干就补充进这一轮
-        self.request("sense", json!({ "text": text, "kind": "user", "urgency": "interject", "session": id }), Req::Sense { text });
+        let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": "interject", "session": id });
+        let images: Vec<&String> = say.files.iter().filter(|f| is_image(f)).collect();
+        if !images.is_empty() {
+            params["images"] = json!(images);
+        }
+        if let Some(conv) = self.conv.as_ref().filter(|c| c.id == id) {
+            let levels = self.model().map_or(&[][..], |m| &m.levels);
+            let p = &conv.prefs;
+            let thinking = if levels.contains(&p.thinking) { p.thinking.as_str() } else { "" };
+            for (key, value) in [("mode", p.mode.as_str()), ("thinking", thinking), ("engine", &p.engine), ("team", &p.team)] {
+                if !value.is_empty() {
+                    params[key] = json!(value);
+                }
+            }
+        }
+        self.request("sense", params, Req::Sense { say });
     }
 
     pub fn stop(&mut self) {
@@ -386,6 +724,7 @@ impl Brain {
                         self.ready = true;
                         self.status.clear();
                         self.list();
+                        self.request("models.list", json!({}), Req::Models);
                         // 断了重连的：打开着的那段重新取
                         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
                             self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
@@ -405,6 +744,15 @@ impl Brain {
                 },
                 Incoming::Closed(why) => {
                     closed = true;
+                    // 不知道到没到的话：还回来，免得丢了
+                    let unsent = std::mem::take(&mut self.pending).into_values().find_map(|req| match req {
+                        Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => Some(say),
+                        _ => None,
+                    });
+                    if let Some(say) = unsent {
+                        self.give_back(say);
+                    }
+                    self.files.retain(|f| f.path.is_some());
                     let was = std::mem::take(&mut self.ready);
                     self.conn = None;
                     self.server.clear();
@@ -454,11 +802,14 @@ impl Brain {
     fn on_reply(&mut self, req: Req, result: Result<Value, (i64, String)>) {
         let r = match result {
             Ok(r) => r,
+            // 老的 edith 不会报：不能选，别的照旧
+            Err(_) if matches!(req, Req::Models | Req::Prefs { .. } | Req::Forks { .. }) => return,
             Err((code, msg)) => {
                 self.status = format!("出错（{code}）：{msg}");
                 match req {
                     Req::List => self.listing = false,
-                    Req::Create { text, .. } | Req::Sense { text } => self.returned = Some(text),
+                    Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
+                    Req::Put { file, .. } => self.files.retain(|f| f.id != file),
                     _ => {}
                 }
                 return;
@@ -511,11 +862,51 @@ impl Brain {
                     self.mark(Changed::Live);
                 }
             }
-            Req::Create { id, text } => {
+            Req::Create { id, say } => {
                 if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
                     c.blank = false;
                 }
-                self.sense(&id, text);
+                self.sense(&id, say);
+            }
+            Req::Models => {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                let levels = |m: &Value| m["levels"].as_array().into_iter().flatten().map(text).collect();
+                self.default_model = text(&r["default"]);
+                self.models = r["models"].as_array().into_iter().flatten().map(|m| Model { id: text(&m["id"]), title: text(&m["title"]), levels: levels(m) }).collect();
+                if let Some(id) = self.current().map(str::to_string) {
+                    self.settings(&id);
+                }
+            }
+            Req::Prefs { id } => {
+                let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
+                // 这期间又改了：这份是旧的，把改的送去再说
+                if !c.unsaved.is_empty() {
+                    return self.save_prefs(&id);
+                }
+                let text = |key: &str| r[key].as_str().unwrap_or("").to_string();
+                c.prefs = Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team") };
+            }
+            Req::Forks { id } => self.forked(&id, &r),
+            Req::Branch { id, say } => {
+                self.forked(&id, &r);
+                self.reload(&id);
+                self.sense(&id, say);
+            }
+            Req::Select { id } => {
+                self.forked(&id, &r);
+                self.reload(&id);
+            }
+            Req::Put { file, len } => {
+                let Some(f) = self.files.iter_mut().find(|f| f.id == file) else { return };
+                f.sent += len;
+                if f.sent < f.size && len > 0 {
+                    if let Err(e) = self.put(&file) {
+                        self.status = e;
+                    }
+                } else {
+                    f.path = Some(r["path"].as_str().unwrap_or("").to_string());
+                    f.source = None;
+                }
             }
             Req::Sense { .. } => {
                 self.hint = match r["disposition"].as_str() {
@@ -526,6 +917,28 @@ impl Brain {
             }
             Req::Other => {}
         }
+    }
+
+    fn forked(&mut self, id: &str, r: &Value) {
+        let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
+        let forks = r.as_array().into_iter().flatten().map(|f| Fork {
+            at: f["at"].as_u64().unwrap_or(0) as usize,
+            index: f["index"].as_u64().unwrap_or(0) as usize,
+            choices: f["choices"].as_array().into_iter().flatten().map(|c| c.as_str().map(str::to_string)).collect(),
+        });
+        c.forks = forks.collect();
+    }
+
+    /// 没发成的：话还给输入框，附件挂回去
+    fn give_back(&mut self, say: Say) {
+        self.returned = Some(say.text);
+        self.hold_files(say.files);
+    }
+
+    /// 已经在那边的文件挂上（改一条重发时原来带的）
+    pub fn hold_files(&mut self, files: Vec<String>) {
+        let name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+        self.files = files.into_iter().map(|path| Attachment { id: proto::new_id(), name: name(&path), path: Some(path), source: None, size: 0, sent: 0 }).collect();
     }
 
     /// 中途才看到的一轮：先立起来，前面的部分做完后补上。原来没有回 true
@@ -580,6 +993,9 @@ impl Brain {
                         None => None,
                     };
                     live.track.end(at);
+                    if let Some(first) = live.msgs.first_mut().filter(|m| m.user) {
+                        first.index = data["start"].as_u64().map(|at| at as usize);
+                    }
                     let steps = live.track.stored();
                     let reply = reply_of(&mut live);
                     reply.steps = steps;
@@ -618,7 +1034,7 @@ impl Brain {
                 live.track.event(kind, data, at);
                 if kind == "input" {
                     let id = format!("{turn}-{}", live.msgs.len() + 1);
-                    live.msgs.push(Msg::new(id, true, vec![Block::Text(text().to_string())]));
+                    live.msgs.push(Msg::said(id, text()));
                     if here {
                         self.hint.clear();
                     }
@@ -638,7 +1054,7 @@ fn first(turn: &str, text: &str, at: i64) -> Msg {
     let id = format!("{turn}-0");
     match aside(text) {
         Some(note) => Msg::new(id, false, vec![Block::Note(note)]),
-        None => Msg { at, ..Msg::new(id, true, vec![Block::Text(shown(text))]) },
+        None => Msg { at, ..Msg::said(id, &shown(text)) },
     }
 }
 
@@ -775,7 +1191,7 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
                     reply(&mut out, i).blocks.push(Block::Note(note));
                 } else {
                     let at = item["x_edith_at"].as_i64().unwrap_or(0);
-                    out.push(Msg { at, ..Msg::new(format!("h{i}"), true, vec![Block::Text(shown(&text))]) });
+                    out.push(Msg { at, index: Some(i), ..Msg::said(format!("h{i}"), &shown(&text)) });
                 }
             }
             "assistant" => {
@@ -899,6 +1315,10 @@ fn summary(s: &Value) -> Summary {
     if title.is_empty() {
         title = text(&s["turn"]["text"]).lines().next().unwrap_or("").chars().take(40).collect();
     }
+    // 旧的 edith 把附件清单也算进标题
+    if let Some(at) = title.find("（附件，在这台机器上") {
+        title.truncate(title[..at].trim_end().len());
+    }
     if title.is_empty() {
         title = "新对话".into();
     }
@@ -957,6 +1377,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
     while lines.last().is_some_and(|l| matches!(l, Line::Body(t) if t.trim().is_empty())) && lines.len() > 1 {
         lines.pop();
     }
+    lines.extend(m.files.iter().map(|f| Line::File(f.clone())));
     MsgView { id: m.id.clone(), user: m.user, lines }
 }
 
@@ -1065,7 +1486,7 @@ mod tests {
 
     fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
         let text = |l: Line| match l {
-            Line::Body(t) | Line::Plain(t) | Line::Note(t) => t,
+            Line::Body(t) | Line::Plain(t) | Line::Note(t) | Line::File(t) => t,
             Line::Head { text, .. } | Line::Detail { text, .. } => text,
         };
         view(m, agents, &HashSet::new()).lines.into_iter().map(text).collect()
@@ -1225,6 +1646,8 @@ mod tests {
         assert_eq!(w.pids().len(), 1);
         let file = |n: &str| w.root.join("work").join(n);
         let ask = |n: &str| format!(r#"调用工具 write_file 参数 {{"path":"{n}","content":"x"}}"#);
+        // 自动模式写文件不问：换成要问的
+        a.choose(Pref::Mode, "plan");
         // 两个窗口都问；这边答了，那边收掉
         a.send(ask("1.txt"));
         until(&mut [&mut a, &mut b], "两边都问", |c| c[0].asking().is_some() && c[1].approvals.len() == 1);
@@ -1256,6 +1679,7 @@ mod tests {
     fn joins_a_turn_already_running() {
         let w = World::new("join");
         let mut a = w.client();
+        a.choose(Pref::Mode, "plan");
         a.send(r#"调用工具 write_file 参数 {"path":"j.txt","content":"x"}"#.into());
         until(&mut [&mut a], "问", |c| c[0].asking().is_some());
         // 中途连上来：看得到在干的那句，做完后补全，和一直看着的一样
@@ -1275,6 +1699,7 @@ mod tests {
     fn interjects_and_shows_agents() {
         let w = World::new("agents");
         let mut a = w.client();
+        a.choose(Pref::Mode, "plan");
         a.send(r#"调用工具 write_file 参数 {"path":"i.txt","content":"x"}"#.into());
         until(&mut [&mut a], "问", |c| c[0].asking().is_some());
         a.send("顺便只聊天".into());
@@ -1314,6 +1739,122 @@ mod tests {
         assert!(row(&b).starts_with("子智能体「小助手」") && row(&b).ends_with("交回了"), "{:?}", shows(&b));
         assert_eq!(row(&a), row(&b));
         assert_eq!(live.1[0], again.1[0]);
+    }
+
+    fn requests(w: &World) -> Vec<Value> {
+        std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    fn said(b: &Brain) -> Vec<String> {
+        b.messages().0.iter().filter(|m| m.user).map(|m| m.text().to_string()).collect()
+    }
+
+    /// 改了重发、原样重发、切回去；Friday 那边看到的是同一份
+    #[test]
+    #[ignore]
+    fn edits_retries_and_switches_branches() {
+        let w = World::new("edit");
+        let mut b = w.client();
+        say(&mut b, "只聊天");
+        say(&mut b, "第二句");
+        let index = |b: &Brain, n: usize| b.messages().0.iter().filter(|m| m.user).nth(n).and_then(|m| m.index);
+        // 刚说完的就能改，位置和重新打开读到的一样
+        let (live, second) = ((index(&b, 0), index(&b, 1)), index(&b, 1).expect("做完了该知道是第几条"));
+        same_after_reopen(&mut b);
+        assert_eq!(live, (index(&b, 0), index(&b, 1)));
+        assert!(b.editable(b.messages().0.iter().rfind(|m| m.user).unwrap()));
+
+        let settled = |b: &Brain, last: &str, forks: usize| idle(b) && said(b).last().is_some_and(|t| t == last) && b.conv.as_ref().unwrap().forks.first().is_some_and(|f| f.count() == forks);
+        assert!(b.resend(second, "第二句改过".into()));
+        until(&mut [&mut b], "改好的发出去", |b| settled(b[0], "第二句改过", 2) && shows(b[0]).len() == 4);
+        assert_eq!(said(&b), ["只聊天", "第二句改过"]);
+        assert!(b.dangling().is_none());
+        // 模型那边看不到原来的那句
+        assert!(!requests(&w).last().unwrap()["messages"].to_string().contains("第二句\""));
+        b.retry(second);
+        until(&mut [&mut b], "重发", |b| settled(b[0], "第二句改过", 3) || (idle(b[0]) && b[0].conv.as_ref().unwrap().forks.first().is_some_and(|f| f.index == 2)));
+        // 往前切两次，回到最早那句
+        for (step, last) in [(-1, "第二句改过"), (-1, "第二句"), (1, "第二句改过")] {
+            let at = b.conv.as_ref().unwrap().forks[0].index;
+            b.switch(second, step);
+            until(&mut [&mut b], "切过去", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().forks[0].index == at.wrapping_add_signed(step));
+            assert_eq!(said(&b).last().unwrap(), last);
+        }
+        // 到头了不动
+        b.switch(second, 5);
+        assert!(b.pending.is_empty());
+
+        // Friday 网关：同一段会话，三支都在它的树里；在它那边切，这边重新打开也跟着
+        let mut f = Friday::new(&w);
+        let id = b.current().unwrap().to_uppercase();
+        let tree = f.ask("conversation.subscribe", json!({ "id": id }))["conversation"].to_string();
+        assert!(tree.contains("第二句改过") && tree.matches("第二句").count() >= 3, "{tree}");
+    }
+
+    /// 选的模式、模型、思考、工作方式随话带过去，重新打开还在，Friday 那边也看得到
+    #[test]
+    #[ignore]
+    fn remembers_what_was_chosen() {
+        let w = World::new("choose");
+        let engine = json!({ "id": "E2", "title": "另一个", "baseURL": format!("http://127.0.0.1:{}/v1", w.port), "model": "other", "thinking": "effort", "apiKeySecret": "none" });
+        std::fs::write(w.root.join("home/config.json"), json!({ "engines": [engine] }).to_string()).unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| b[0].modern());
+        assert_eq!(b.models.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["fake", "另一个"]);
+        assert_eq!(b.model().unwrap().id, "edith");
+        b.choose(Pref::Engine, "E2");
+        b.choose(Pref::Thinking, "high");
+        b.choose(Pref::Team, "workflow");
+        b.choose(Pref::Mode, "full");
+        until(&mut [&mut b], "记下", |b| idle(b[0]));
+        say(&mut b, "只聊天");
+        let sent = requests(&w).pop().unwrap();
+        assert_eq!((sent["model"].as_str(), sent["reasoning_effort"].as_str()), (Some("other"), Some("high")), "{sent}");
+        assert!(sent["messages"][0]["content"].as_str().unwrap().contains("工作方式：工作流"));
+        let want = Prefs { mode: "full".into(), thinking: "high".into(), engine: "E2".into(), team: "workflow".into() };
+        let id = b.current().unwrap().to_string();
+        let mut again = w.client();
+        again.open(&id);
+        until(&mut [&mut again], "打开", |b| idle(b[0]) && b[0].modern() && !b[0].conv.as_ref().unwrap().prefs.mode.is_empty());
+        assert_eq!(again.conv.as_ref().unwrap().prefs, want);
+        let state = Friday::new(&w).ask("conversation.subscribe", json!({ "id": id.to_uppercase() })).to_string();
+        assert!(state.contains(r#""permissionMode":"full""#) && state.contains(r#""engineID":"E2""#) && state.contains("high"), "{}", &state[state.len().saturating_sub(1500)..]);
+    }
+
+    /// 附件：这台的直接用路径，别的机器的一块块传过去；图给模型看，清单不显示在话里
+    #[test]
+    #[ignore]
+    fn sends_attachments() {
+        let w = World::new("attach");
+        let config = json!({ "supportsVision": true, "visionChecked": "manual" });
+        std::fs::write(w.root.join("home/config.json"), config.to_string()).unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| b[0].modern());
+        let big: Vec<u8> = (0..2_500_000u32).map(|n| (n % 251) as u8).collect();
+        let (local, far) = (w.root.join("说明.txt"), w.root.join("大的.bin"));
+        std::fs::write(&local, "x").unwrap();
+        std::fs::write(&far, &big).unwrap();
+        b.attach_file(local.clone(), true).unwrap();
+        b.attach_file(local.clone(), true).unwrap(); // 同一个只算一次
+        b.attach_file(far, false).unwrap();
+        let shot = crate::gfx::png(&[255; 16], 2, 2).unwrap();
+        b.attach_bytes("粘贴的图片.png", shot.clone()).unwrap();
+        assert!(!b.send("看看".into()), "没传完不该发");
+        until(&mut [&mut b], "传完", |b| b[0].files.iter().all(|f| f.path.is_some()));
+        assert_eq!(b.files.len(), 3);
+        let paths: Vec<String> = b.files.iter().filter_map(|f| f.path.clone()).collect();
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), big);
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), shot);
+        say(&mut b, "只聊天");
+        assert!(b.files.is_empty());
+        // 看图的开关没定过，后台还会拿一张小图核对：不看那一次
+        let sent = requests(&w).iter().map(|r| r["messages"].to_string()).find(|m| m.contains("只聊天")).unwrap();
+        assert!(sent.contains("data:image/png;base64,") && sent.contains("说明.txt") && sent.contains("大的.bin"), "{}", &sent[..sent.len().min(3000)]);
+        for _ in 0..2 {
+            let (msgs, _) = b.messages();
+            assert_eq!((msgs[0].text(), &msgs[0].files), ("只聊天", &paths));
+            same_after_reopen(&mut b);
+        }
     }
 
     #[test]

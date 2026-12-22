@@ -26,6 +26,7 @@ pub struct Item {
     pub y: f32,
     pub clip: [f32; 4],
     pub color: u32,
+    top: bool,
 }
 
 pub struct Label {
@@ -40,7 +41,10 @@ pub struct TextSys {
     swash: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
-    renderer: TextRenderer,
+    /// 下面一层、盖在上面的一层（菜单、提示：连底板一起盖住下面的字）
+    renderers: [TextRenderer; 2],
+    /// 之后登记的画在上面那层
+    pub top: bool,
     pub labels: HashMap<u64, Label>,
     frame: u64,
     pub items: Vec<Item>,
@@ -56,13 +60,14 @@ impl TextSys {
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
         let mut atlas = TextAtlas::new(device, queue, &cache, format);
-        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
-        TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderer, labels: HashMap::new(), frame: 0, items: Vec::new() }
+        let renderers = [0, 1].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
+        TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, labels: HashMap::new(), frame: 0, items: Vec::new() }
     }
 
     pub fn begin(&mut self) {
         self.frame += 1;
         self.items.clear();
+        self.top = false;
         // 很久没用的标签丢掉
         if self.labels.len() > 3000 {
             let f = self.frame;
@@ -104,7 +109,7 @@ impl TextSys {
     }
 
     pub fn push(&mut self, src: Src, x: f32, y: f32, clip: [f32; 4], color: u32) {
-        self.items.push(Item { src, x, y, clip, color });
+        self.items.push(Item { src, x, y, clip, color, top: self.top });
     }
 
     /// 按登记的条目准备 glyphon；resolve 把 Src 换成 Buffer
@@ -118,9 +123,10 @@ impl TextSys {
     ) {
         self.viewport.update(queue, Resolution { width: res.0, height: res.1 });
         let labels = &self.labels;
-        let areas: Vec<TextArea> = self
-            .items
+        let areas = |top: bool| {
+            self.items
             .iter()
+            .filter(move |it| it.top == top)
             .filter_map(|it| {
                 let buffer = match it.src {
                     Src::Label(k) => &labels.get(&k)?.buffer,
@@ -142,12 +148,15 @@ impl TextSys {
                     custom_glyphs: &[],
                 })
             })
-            .collect();
-        self.renderer.prepare(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas, &mut self.swash).expect("text prepare");
+            .collect::<Vec<_>>()
+        };
+        for (renderer, top) in self.renderers.iter_mut().zip([false, true]) {
+            renderer.prepare(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas(top), &mut self.swash).expect("text prepare");
+        }
     }
 
-    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
-        self.renderer.render(&self.atlas, &self.viewport, pass).expect("text render");
+    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>, top: bool) {
+        self.renderers[top as usize].render(&self.atlas, &self.viewport, pass).expect("text render");
     }
 
     pub fn trim(&mut self) {

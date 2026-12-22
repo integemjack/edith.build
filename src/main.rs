@@ -8,6 +8,7 @@
 mod agents;
 mod brain;
 mod chat;
+mod code;
 mod composer;
 mod doc;
 mod gfx;
@@ -19,6 +20,7 @@ mod text;
 mod timeline;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,7 +35,7 @@ use agents::{Overview3d, Replay, Timeline2d};
 use chat::{Chat, Pos, Target};
 use composer::{Composer, Go};
 use gfx::{rgba, Gpu, Quad, QuadRenderer, NO_CLIP};
-use brain::{Brain, Changed};
+use brain::{Attachment, Brain, Changed, Pref};
 use places::{Place, Places};
 use proto::Conn;
 use scene3d::Scene3d;
@@ -54,6 +56,8 @@ enum UserEvent {
     Reconnect,
     /// 系统的选文件夹窗口选好了
     Picked(String),
+    /// 选好了要附上的文件
+    Files(Vec<PathBuf>),
 }
 
 #[derive(Clone, Default)]
@@ -81,6 +85,8 @@ struct Opts {
     open: Option<String>,
     send: Option<String>,
     at: Option<f32>,
+    /// 一开始就附上的文件（测试用）
+    attach: Vec<PathBuf>,
     // 回放面板（第 0 步的 Agent 树）
     replay: bool,
     data: String,
@@ -135,6 +141,7 @@ fn opts() -> Opts {
             "--home" => o.home = Some(v),
             "--open" => o.open = Some(v),
             "--send" => o.send = Some(v),
+            "--attach" => o.attach.push(v.into()),
             "--at" => o.at = v.parse().ok(),
             "--data" => o.data = v,
             "--panel" => o.panel3d = v == "3d",
@@ -203,7 +210,32 @@ enum Hit {
     Tree,
     StopAgent,
     Composer,
+    /// 输入框下面那排：加附件、弹出哪个菜单、菜单里的第几项
+    Attach,
+    Menu(Pref),
+    Pick(usize),
+    /// 不要第几个附件了
+    DropFile(usize),
+    /// 用户的话下面的：改历史第几条、原样重发、复制画着的第几条、切到前 / 后一支
+    Edit(usize),
+    Retry(usize),
+    CopyMsg(usize),
+    Fork(usize, isize),
+    CancelEdit,
 }
+
+/// 弹着的菜单
+struct Menu {
+    pref: Pref,
+    /// 从哪个按钮弹出来的
+    from: [f32; 4],
+    /// 键盘走到第几项
+    sel: usize,
+    scroll: f32,
+}
+
+/// 菜单的一项：值、写什么、说明
+type Choice = (String, String, &'static str);
 
 /// 选目录、选机器那页
 struct Picker {
@@ -290,6 +322,12 @@ struct State {
     /// 到这时候醒来重画一次
     wake_at: Option<Instant>,
     cursor: CursorIcon,
+    menu: Option<Menu>,
+    /// 正在改历史第几条、改之前输入框里的草稿和挂着的附件
+    editing: Option<(usize, String, Vec<Attachment>)>,
+    over_msg: Option<usize>,
+    /// 正拖着文件在窗口上
+    dropping: bool,
 }
 
 struct App {
@@ -335,6 +373,27 @@ fn local(dir: &str) -> Place {
         None => std::path::absolute(dir).unwrap_or_else(|_| dir.into()),
     };
     Place { host: None, dir: path.to_string_lossy().into_owned() }
+}
+
+/// 在访达 / 资源管理器里指出这个文件（不直接打开：路径可能是别人的话里带来的）
+fn reveal(path: &str) {
+    let path = std::path::Path::new(path);
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(format!("/select,{}", path.display()));
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    if let Err(e) = command.spawn() {
+        eprintln!("打不开 {}：{e}", path.display());
+    }
 }
 
 /// 在系统的浏览器里打开；只认网址（模型写的别的地址不碰）
@@ -406,6 +465,7 @@ impl State {
         self.chat.clear();
         self.open.clear();
         self.composer.take();
+        (self.menu, self.editing) = (None, None);
         (self.retries, self.picked, self.autos, self.picker, self.side_scroll) = (0, false, false, None, 0.0);
         self.place = Some(place);
         self.connect(o, proxy);
@@ -428,6 +488,52 @@ impl State {
                 let _ = proxy.send_event(UserEvent::Picked(dir.path().to_string_lossy().into_owned()));
             }
         });
+    }
+
+    /// 系统的选文件窗口（可以选几个）
+    fn pick_files(&self, proxy: &EventLoopProxy<UserEvent>) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("选要附上的文件").set_parent(&*self.window);
+        if let Some(p) = self.place.as_ref().filter(|p| p.host.is_none()) {
+            dialog = dialog.set_directory(&p.dir);
+        }
+        let (picked, proxy) = (dialog.pick_files(), proxy.clone());
+        std::thread::spawn(move || {
+            if let Some(files) = pollster::block_on(picked) {
+                let _ = proxy.send_event(UserEvent::Files(files.iter().map(|f| f.path().to_path_buf()).collect()));
+            }
+        });
+    }
+
+    fn attach(&mut self, files: Vec<PathBuf>) {
+        let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
+        for path in files {
+            if let Err(e) = self.brain.attach_file(path, here) {
+                self.say(e);
+            }
+        }
+    }
+
+    /// 粘贴：复制的文件、图片当附件，别的当字
+    fn paste(&mut self) {
+        let Ok(mut board) = arboard::Clipboard::new() else { return };
+        if self.picker.is_none() {
+            if let Ok(files) = board.get().file_list()
+                && !files.is_empty()
+            {
+                return self.attach(files);
+            }
+            // 表格之类复制出来又有字又有图：要字
+            if board.get_text().is_err()
+                && let Ok(image) = board.get_image()
+            {
+                let done = gfx::png(&image.bytes, image.width as u32, image.height as u32).and_then(|bytes| self.brain.attach_bytes("粘贴的图片.png", bytes));
+                return if let Err(e) = done { self.say(e) };
+            }
+        }
+        let Ok(t) = board.get_text() else { return };
+        let t = t.replace("\r\n", "\n");
+        let single = self.picker.is_some();
+        self.field().insert(if single { t.lines().next().unwrap_or("") } else { &t });
     }
 
     /// 选目录那页填好了：有主机就是远程，没有就是本机的
@@ -479,10 +585,12 @@ impl State {
                 self.places.opened(place);
             }
         }
-        if let Some(text) = self.brain.returned.take().filter(|_| self.composer.text.is_empty()) {
-            self.composer.insert(&text);
+        // 没发成的放回输入框；已经又写了别的就接在前面
+        if let Some(text) = self.brain.returned.take() {
+            let now = std::mem::take(&mut self.composer.text);
+            self.composer.set(&if now.is_empty() { text } else { format!("{text}\n{now}") });
         }
-        if self.brain.listed && !self.picked {
+        if self.brain.listed && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
             self.picked = true;
             let list = &self.brain.summaries;
             let pick = match &o.open {
@@ -492,8 +600,12 @@ impl State {
                 None => None,
             };
             match pick.map(|s| s.id.clone()) {
-                Some(id) => self.open(&id),
+                Some(id) => {
+                    self.open(&id);
+                    self.attach(o.attach.clone());
+                }
                 None if o.bench.is_none() && self.autos => {
+                    self.attach(o.attach.clone());
                     if let Some(t) = o.send.clone() {
                         self.send(t); // 没指定会话：开新对话发
                     }
@@ -549,27 +661,285 @@ impl State {
     }
 
     fn open(&mut self, id: &str) {
+        self.cancel_edit();
+        self.brain.files.clear();
         self.opened = OpenTiming { req: Some(Instant::now()), ..Default::default() };
         self.brain.open(id);
     }
 
-    /// 发出去了回 true；没连上就不收
-    fn send(&mut self, text: String) -> bool {
-        let sent = self.brain.send(text);
-        if sent {
-            self.chat.at_bottom = true;
-            self.sent_at = Some(Instant::now());
+    /// 发一句；没连上、附件没传完就不收，话留在输入框里
+    fn send(&mut self, text: String) {
+        let sent = match self.editing.as_ref().map(|e| e.0) {
+            Some(at) => self.brain.resend(at, text),
+            None => self.brain.send(text),
+        };
+        if !sent {
+            return;
         }
-        sent
+        self.composer.take();
+        // 改的那句发出去了：之前的草稿、附件还回来
+        if let Some((_, draft, held)) = self.editing.take() {
+            self.brain.files = held;
+            self.composer.set(&draft);
+        }
+        self.chat.at_bottom = true;
+        self.sent_at = Some(Instant::now());
+    }
+
+    /// 改以前说的一句：放进输入框，发出去时从那里分开
+    fn edit(&mut self, at: usize) {
+        let (msgs, _) = self.brain.messages();
+        let Some((text, files)) = msgs.iter().find(|m| m.index == Some(at)).map(|m| (m.text().to_string(), m.files.clone())) else { return };
+        if self.brain.files.iter().any(|f| f.path.is_none()) {
+            return self.say("附件还没传完".into());
+        }
+        let (draft, held) = match self.editing.take() {
+            Some((_, draft, held)) => (draft, held),
+            None => (self.composer.text.clone(), std::mem::take(&mut self.brain.files)),
+        };
+        self.editing = Some((at, draft, held));
+        self.brain.hold_files(files);
+        self.chat.sel = None;
+        self.composer.set(&text);
+    }
+
+    fn cancel_edit(&mut self) {
+        if let Some((_, draft, held)) = self.editing.take() {
+            self.composer.set(&draft);
+            self.brain.files = held;
+        }
     }
 
     // ---------------- 界面 ----------------
+
+    /// 菜单里有哪些、现在选的是第几个
+    fn choices(&self, pref: Pref) -> (Vec<Choice>, usize) {
+        let fixed = |all: &[(&str, &str, &'static str)]| all.iter().map(|(v, l, d)| (v.to_string(), l.to_string(), *d)).collect::<Vec<Choice>>();
+        let prefs = self.brain.conv.as_ref().map(|c| c.prefs.clone()).unwrap_or_default();
+        let model = self.brain.model();
+        let (list, now) = match pref {
+            Pref::Mode => (
+                fixed(&[
+                    ("auto", "自动", "都自动执行，删除类的先问"),
+                    ("plan", "计划", "先给计划，确认后再做；会改动系统的都问"),
+                    ("full", "完全", "包括删除都自动执行，不再问"),
+                ]),
+                prefs.mode,
+            ),
+            Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
+            Pref::Engine => (self.brain.models.iter().map(|m| (m.id.clone(), m.title.clone(), "")).collect(), model.map(|m| m.id.clone()).unwrap_or_default()),
+            Pref::Thinking => {
+                let levels = model.map_or(&[][..], |m| &m.levels);
+                let name = |level: &str| match level {
+                    "off" => "关",
+                    "low" => "低",
+                    "medium" if levels.len() == 2 => "开",
+                    "medium" => "中",
+                    "high" => "高",
+                    _ => "最高",
+                };
+                (levels.iter().map(|l| (l.clone(), name(l).to_string(), "")).collect(), prefs.thinking)
+            }
+        };
+        let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
+        (list, at)
+    }
+
+    fn pick(&mut self, i: usize) {
+        let Some(menu) = self.menu.take() else { return };
+        let (list, now) = self.choices(menu.pref);
+        if let Some((value, ..)) = list.get(i).filter(|_| i != now) {
+            self.brain.choose(menu.pref, value);
+        }
+    }
+
+    /// 输入框下面那排：附件、怎么干、用哪个模型
+    fn draw_options(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
+        if !self.brain.connected() {
+            return;
+        }
+        let y = cr[1] + cr[3] + 5.0;
+        let mut item = |st: &mut State, x: f32, label: &str, hit: Hit, from_right: bool, max: f32| {
+            let (k, lw, lh) = st.text.label(label, 12.5, false, Some(max));
+            let r = [if from_right { x - lw - 16.0 } else { x }, y, lw + 16.0, 26.0];
+            let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p);
+            if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 6.0, NO_CLIP));
+            }
+            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, 0x9DA3AC);
+            st.hits.push((r, hit));
+            r[2] + 2.0
+        };
+        let mut x = cr[0] + 6.0;
+        x += item(self, x, "＋ 附件", Hit::Attach, false, 80.0);
+        if !self.brain.modern() {
+            return;
+        }
+        let name = |st: &State, pref: Pref| {
+            let (list, at) = st.choices(pref);
+            list.get(at).map(|c| c.1.clone())
+        };
+        for pref in [Pref::Mode, Pref::Team] {
+            let label = format!("{} ▾", name(self, pref).unwrap_or_default());
+            x += item(self, x, &label, Hit::Menu(pref), false, 120.0);
+        }
+        let mut right = cr[0] + cr[2] - 6.0;
+        if self.brain.model().is_some_and(|m| !m.levels.is_empty()) {
+            let label = format!("思考 {} ▾", name(self, Pref::Thinking).unwrap_or("默认".into()));
+            right -= item(self, right, &label, Hit::Menu(Pref::Thinking), true, 120.0);
+        }
+        let label = format!("{} ▾", name(self, Pref::Engine).unwrap_or_default());
+        item(self, right, &label, Hit::Menu(Pref::Engine), true, (right - x - 24.0).clamp(40.0, 260.0));
+    }
+
+    /// 弹着的菜单（画在上面那层）
+    fn draw_menu(&mut self, quads: &mut Vec<Quad>) {
+        let Some((pref, from, sel, scroll)) = self.menu.as_ref().map(|m| (m.pref, m.from, m.sel, m.scroll)) else { return };
+        let (list, now) = self.choices(pref);
+        let row = if list.iter().any(|c| !c.2.is_empty()) { 46.0 } else { 30.0 };
+        let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(c.2, 11.5, false, None).1)).min(360.0) + 52.0;
+        let full = list.len() as f32 * row;
+        let h = full.min(from[1] - HEADER_H - 30.0).max(row);
+        let scroll = scroll.clamp(0.0, full - h);
+        let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(self.chat_rect[0] + 8.0);
+        let y = from[1] - h - 18.0;
+        quads.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, h + 14.0, rgba(0x43474E, 1.0), 11.0, NO_CLIP));
+        quads.push(Quad::new(x, y, w, h + 12.0, rgba(0x26292E, 1.0), 10.0, NO_CLIP));
+        let clip = [x, y + 6.0, x + w, y + 6.0 + h];
+        for (i, (_, label, detail)) in list.iter().enumerate() {
+            let ry = y + 6.0 + i as f32 * row - scroll;
+            if ry + row <= clip[1] || ry >= clip[3] {
+                continue;
+            }
+            let r = [x + 6.0, ry, w - 12.0, row];
+            if i == sel {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x3A3D43, 1.0), 6.0, clip));
+            }
+            if i == now {
+                let (k, _, lh) = self.text.label("✓", 13.0, false, None);
+                self.text.push(Src::Label(k), x + 14.0, ry + (30.0 - lh) / 2.0, clip, 0x7DB8FF);
+            }
+            let (k, _, lh) = self.text.label(label, 13.5, false, Some(w - 48.0));
+            self.text.push(Src::Label(k), x + 34.0, ry + (30.0 - lh) / 2.0, clip, 0xE9E6DF);
+            if !detail.is_empty() {
+                let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
+                self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, 0x8D9098);
+            }
+            // 滚到外面的一截点不着
+            let top = r[1].max(clip[1]);
+            self.hits.push(([r[0], top, r[2], (r[1] + r[3]).min(clip[3]) - top], Hit::Pick(i)));
+        }
+        if let Some(m) = self.menu.as_mut() {
+            m.scroll = scroll;
+        }
+    }
+
+    /// 键盘走到的那项露出来
+    fn menu_go(&mut self, step: isize) {
+        let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return };
+        let n = self.choices(pref).0.len();
+        let row = if matches!(pref, Pref::Mode | Pref::Team) { 46.0 } else { 30.0 };
+        let m = self.menu.as_mut().unwrap();
+        m.sel = m.sel.min(n).saturating_add_signed(step).min(n.saturating_sub(1));
+        let shown = (m.from[1] - HEADER_H - 30.0).max(row);
+        m.scroll = m.scroll.clamp((m.sel as f32 + 1.0) * row - shown, m.sel as f32 * row);
+    }
+
+    /// 用户的话下面：分支箭头一直在，别的鼠标移上去才有
+    fn draw_message_actions(&mut self, list: [f32; 4]) {
+        let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
+        let mut wanted: Vec<([f32; 4], Vec<(String, Option<Hit>)>)> = Vec::new();
+        {
+            let (msgs, _) = self.brain.messages();
+            let forks = self.brain.conv.as_ref().map_or(&[][..], |c| &c.forks);
+            for &(mi, r) in &self.chat.bubbles {
+                let Some(m) = msgs.get(mi) else { continue };
+                let can = self.brain.editable(m);
+                let mut items = Vec::new();
+                if self.over_msg == Some(mi) {
+                    items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
+                    if can {
+                        items.push(("重发".into(), m.index.map(Hit::Retry)));
+                        items.push(("编辑".into(), m.index.map(Hit::Edit)));
+                    }
+                }
+                if let Some(f) = forks.iter().find(|f| Some(f.at) == m.index) {
+                    let at = f.at;
+                    items.push(("‹".into(), (can && f.index > 0).then_some(Hit::Fork(at, -1))));
+                    items.push((format!("{}/{}", f.index + 1, f.count()), None));
+                    items.push(("›".into(), (can && f.index + 1 < f.count()).then_some(Hit::Fork(at, 1))));
+                }
+                if !items.is_empty() {
+                    wanted.push((r, items));
+                }
+            }
+        }
+        for (r, items) in wanted {
+            let mut x = r[0] + r[2] - 2.0;
+            let y = r[1] + r[3] + 2.0;
+            for (label, hit) in items.into_iter().rev() {
+                let (k, lw, lh) = self.text.label(&label, 11.5, false, None);
+                let pad = if label.chars().count() == 1 { 7.0 } else { 5.0 };
+                let b = [x - lw - pad * 2.0, y, lw + pad * 2.0, 19.0];
+                let hot = hit.is_some() && inside(b, self.mouse.0, self.mouse.1);
+                let color = if hot { 0xE9E6DF } else if hit.is_some() { 0x9DA3AC } else { 0x5F636B };
+                self.text.push(Src::Label(k), b[0] + pad, y + (19.0 - lh) / 2.0, clip, if label.contains('/') { 0x8D9098 } else { color });
+                if let Some(hit) = hit.filter(|_| b[1] + b[3] < clip[3]) {
+                    self.hits.push((b, hit));
+                }
+                x = b[0];
+            }
+        }
+    }
+
+    /// 输入框上面：附件、正在改哪句
+    fn draw_attached(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let mut y = cr[1];
+        if !self.brain.files.is_empty() {
+            let files: Vec<(String, f32)> = self.brain.files.iter().map(|f| (f.name.clone(), f.progress())).collect();
+            // 从下往上排，放不下的换行
+            let (mut x, mut rows, mut at) = (cr[0], 0.0, Vec::new());
+            for (name, _) in &files {
+                let w = self.text.label(name, 12.5, false, Some(200.0)).1 + 44.0;
+                if x + w > cr[0] + cr[2] && x > cr[0] {
+                    (x, rows) = (cr[0], rows + 1.0);
+                }
+                at.push((x, rows, w));
+                x += w + 6.0;
+            }
+            y -= (rows + 1.0) * 34.0;
+            for (i, ((name, done), (x, row, w))) in files.into_iter().zip(at).enumerate() {
+                let r = [x, y + row * 34.0, w, 28.0];
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 10.0, NO_CLIP));
+                if done < 1.0 {
+                    quads.push(Quad::new(r[0] + 10.0, r[1] + 24.0, (w - 20.0) * done, 2.0, rgba(0x5AA9FF, 1.0), 1.0, NO_CLIP));
+                }
+                let (k, _, lh) = self.text.label(&name, 12.5, false, Some(200.0));
+                self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, if done < 1.0 { 0x8D9098 } else { 0xCFCCC5 });
+                let (k, lw, lh) = self.text.label("×", 15.0, false, None);
+                self.text.push(Src::Label(k), r[0] + w - 11.0 - lw, r[1] + (28.0 - lh) / 2.0, NO_CLIP, 0x9DA3AC);
+                self.hits.push(([r[0] + w - 28.0, r[1], 28.0, 28.0], Hit::DropFile(i)));
+            }
+        }
+        let bar = if self.editing.is_some() {
+            Some(("正在改前面的一句：发出去就从那里重新开始，原来的留着", "取消", Hit::CancelEdit))
+        } else {
+            self.brain.dangling().map(|at| ("后面的分出去了，这句还没发成", "切回原来的", Hit::Fork(at, -1)))
+        };
+        if let Some((text, label, hit)) = bar {
+            y -= 34.0;
+            let (k, lw, lh) = self.text.label(text, 12.5, false, Some(cr[2] - 120.0));
+            self.text.push(Src::Label(k), cr[0] + 16.0, y + (28.0 - lh) / 2.0, NO_CLIP, 0xD9B87A);
+            self.button(cr[0] + 16.0 + lw + 10.0, y, label, 0x2A2D33, 0xCFCCC5, hit, quads);
+        }
+        y
+    }
 
     fn composer_rect(&self) -> [f32; 4] {
         let c = self.chat_rect;
         let w = (c[2] - 48.0).min(760.0);
         let h = (self.composer.lines_h.min(chat::LINE * 8.0) + 24.0).max(48.0);
-        [c[0] + (c[2] - w) / 2.0, c[1] + c[3] - h - 16.0, w, h]
+        [c[0] + (c[2] - w) / 2.0, c[1] + c[3] - h - 38.0, w, h]
     }
 
     fn update_ime_area(&self) {
@@ -951,7 +1321,12 @@ impl State {
         self.relayout_composer();
         let cr = self.composer_rect();
         let picking = self.picker.is_some();
-        let above = if picking { cr[1] } else { self.draw_above(cr, &mut under) };
+        let above = if picking {
+            cr[1]
+        } else {
+            let y = self.draw_attached(cr, &mut under);
+            self.draw_above([cr[0], y, cr[2], cr[3]], &mut under)
+        };
         let list = [cx, HEADER_H, cw, above - 6.0 - HEADER_H];
         // 后台排好的先换上
         while let Some(d) = self.shaper.try_recv() {
@@ -983,6 +1358,8 @@ impl State {
             self.draw_picker([cx, HEADER_H, cw, h - HEADER_H], &mut under);
         } else {
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+            self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
+            self.draw_message_actions(list);
         }
         self.chat.stats.wait_ms = waited;
         self.chat.prefetch(&placed, &mut self.text.fs, &self.shaper);
@@ -1019,13 +1396,25 @@ impl State {
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
             self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行", true);
             self.hits.push((cr, Hit::Composer));
+            self.draw_options(cr, &mut under);
+            self.text.top = true;
+            self.draw_menu(&mut over);
+            if self.dropping {
+                let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
+                let r = [cr[0], cr[1], cr[2], cr[3]];
+                over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2F4A6B, 1.0), 16.0, NO_CLIP));
+                self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, 0xE9F2FF);
+            }
+            self.text.top = false;
         }
         if let Some((text, until)) = self.toast.clone() {
             if Instant::now() < until {
                 let (k, lw, lh) = self.text.label(&text, 13.0, false, None);
                 let (tx, ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
                 over.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(0x3A3D43, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
+                self.text.top = true;
                 self.text.push(Src::Label(k), tx, ty, NO_CLIP, 0xF2EFE8);
+                self.text.top = false;
                 self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
             } else {
                 self.toast = None;
@@ -1091,9 +1480,11 @@ impl State {
                 let (k, lw, _) = self.text.label(why, 13.0, false, Some(view[2] - 20.0));
                 self.text.push(Src::Label(k), view[0] + (view[2] - lw) / 2.0, view[1] + view[3] * 0.4, NO_CLIP, 0x6B6F77);
             } else if pn.panel3d {
+                self.text.top = true; // 名字压在自己的底板上
                 let (u, inst) = pn.ov.frame(&pn.replay, view, scale, time, &mut self.text);
                 scene_u = Some((u, inst, view));
                 pn.ov.label_plates(&self.text, &mut over);
+                self.text.top = false;
             } else {
                 if pn.real && pn.tl.fit && pn.replay.follow {
                     pn.tl.reset(view[2] - 40.0, pn.replay.s().end.max(5.0));
@@ -1193,8 +1584,9 @@ impl State {
                 pass.set_viewport(0.0, 0.0, fw as f32, fh as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, fw, fh);
             }
+            self.text.render(&mut pass, false);
             self.quads.draw(&mut pass, under_n..self.quads.count);
-            self.text.render(&mut pass);
+            self.text.render(&mut pass, true);
         }
         self.gpu.queue.submit(Some(enc.finish()));
         let total = t_frame.elapsed().as_secs_f64() * 1000.0 - acquire;
@@ -1388,7 +1780,7 @@ impl State {
             self.window.set_cursor(icon);
         }
         match self.hold.clone() {
-            Hold::None => self.picker.is_some() || (y < HEADER_H && x < SIDEBAR_W) || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            Hold::None => self.picker.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || (y < HEADER_H && x < SIDEBAR_W) || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
             Hold::Chat(_) => {
                 let (at, clicks) = (self.clicks.1, self.clicks.2);
                 if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
@@ -1408,11 +1800,33 @@ impl State {
         }
     }
 
+    /// 鼠标移到（移出）哪条话、菜单里的哪项上了；要重画回 true
+    fn over_changed(&mut self, x: f32, y: f32) -> bool {
+        if let Some(m) = self.menu.as_mut() {
+            if let Some(Hit::Pick(i)) = self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
+                m.sel = i;
+            }
+            return true;
+        }
+        let over = self.chat.bubble_at(x, y);
+        over.is_some() || over != self.over_msg
+    }
+
     /// 松开：没拖动的点击在这里算
     fn release(&mut self) {
         let Hold::Chat(Some(target)) = std::mem::replace(&mut self.hold, Hold::None) else { return };
         self.chat.sel = None;
         match target {
+            Target::Toggle(key) if key.starts_with(doc::FILE) => {
+                let path = key[doc::FILE.len()..].to_string();
+                match self.place.as_ref().and_then(|p| p.host.clone()) {
+                    None => reveal(&path),
+                    Some(host) => {
+                        self.copy(path);
+                        self.say(format!("文件在 {host} 上，路径已复制"));
+                    }
+                }
+            }
             Target::Toggle(key) => {
                 if !self.open.remove(&key) {
                     self.open.insert(key);
@@ -1514,6 +1928,10 @@ impl ApplicationHandler<UserEvent> for App {
             toast: None,
             wake_at: None,
             cursor: CursorIcon::Default,
+            menu: None,
+            editing: None,
+            over_msg: None,
+            dropping: false,
         };
         if st.place.is_none() {
             st.pick_place();
@@ -1529,6 +1947,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(st) = self.st.as_mut() {
             match ev {
                 UserEvent::Reconnect if !st.brain.has_conn() => st.connect(&o, &self.proxy),
+                UserEvent::Files(files) => st.attach(files),
                 UserEvent::Picked(dir) => st.go_to(local(&dir), &o, &self.proxy),
                 _ => {}
             }
@@ -1575,6 +1994,13 @@ impl ApplicationHandler<UserEvent> for App {
                     st.window.request_redraw();
                 }
             }
+            WindowEvent::HoveredFile(_) => st.dropping = st.picker.is_none(),
+            WindowEvent::HoveredFileCancelled => st.dropping = false,
+            WindowEvent::DroppedFile(path) => {
+                if std::mem::take(&mut st.dropping) || st.picker.is_none() {
+                    st.attach(vec![path]);
+                }
+            }
             WindowEvent::ModifiersChanged(m) => {
                 st.mods = m.state();
                 redraw = false;
@@ -1617,7 +2043,9 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / s, p.y as f32 / s),
                 };
                 let (mx, my) = st.mouse;
-                if mx < SIDEBAR_W {
+                if let Some(m) = st.menu.as_mut() {
+                    m.scroll -= dy;
+                } else if mx < SIDEBAR_W {
                     st.side_scroll -= dy;
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
                     if st.picker.is_none() {
@@ -1639,10 +2067,47 @@ impl ApplicationHandler<UserEvent> for App {
                 match state {
                     ElementState::Pressed => {
                         let hit = st.hits.iter().rev().find(|h| inside(h.0, mx, my)).map(|h| h.1);
+                        // 菜单开着：点哪都先收起来
+                        if st.menu.is_some() {
+                            match hit {
+                                Some(Hit::Pick(i)) => st.pick(i),
+                                _ => st.menu = None,
+                            }
+                            st.window.request_redraw();
+                            return;
+                        }
                         match hit {
+                            Some(Hit::Attach) => st.pick_files(&self.proxy),
+                            Some(Hit::Menu(pref)) => {
+                                let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
+                                let sel = Some(st.choices(pref).1).filter(|i| *i != usize::MAX).unwrap_or(0);
+                                st.menu = Some(Menu { pref, from, sel, scroll: 0.0 });
+                                st.menu_go(0);
+                            }
+                            Some(Hit::DropFile(i)) => {
+                                if i < st.brain.files.len() {
+                                    st.brain.files.remove(i);
+                                }
+                            }
+                            Some(Hit::Edit(at)) => st.edit(at),
+                            Some(Hit::Retry(at)) => {
+                                st.chat.at_bottom = true;
+                                st.brain.retry(at);
+                            }
+                            Some(Hit::Fork(at, step)) => {
+                                st.cancel_edit();
+                                st.brain.switch(at, step);
+                            }
+                            Some(Hit::CopyMsg(i)) => {
+                                if let Some(t) = st.brain.messages().0.get(i).map(|m| m.text().to_string()) {
+                                    st.copy(t);
+                                }
+                            }
+                            Some(Hit::CancelEdit) => st.cancel_edit(),
                             Some(Hit::New) if st.place.is_none() => {}
                             Some(Hit::New) => {
                                 st.picker = None;
+                                st.cancel_edit();
                                 st.brain.new_conversation();
                             }
                             Some(Hit::Picker) if st.picker.is_none() => st.pick_place(),
@@ -1786,6 +2251,13 @@ impl ApplicationHandler<UserEvent> for App {
                 let picking = st.picker.is_some();
                 let by = |plain: Go, word: Go, line: Go| if cmd { line } else if alt { word } else { plain };
                 match &event.logical_key {
+                    Key::Named(NamedKey::ArrowUp) if st.menu.is_some() => st.menu_go(-1),
+                    Key::Named(NamedKey::ArrowDown) if st.menu.is_some() => st.menu_go(1),
+                    Key::Named(NamedKey::Enter) if st.menu.is_some() => {
+                        let i = st.menu.as_ref().map_or(0, |m| m.sel);
+                        st.pick(i);
+                    }
+                    Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.typed_place() {
                             st.go_to(place, &o, &self.proxy);
@@ -1794,9 +2266,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Enter) if shift => st.composer.insert("\n"),
                     Key::Named(NamedKey::Enter) => {
                         let t = st.composer.text.clone();
-                        if st.send(t) {
-                            st.composer.take();
-                        }
+                        st.send(t);
                     }
                     Key::Named(NamedKey::Tab) => {
                         if let Some(p) = st.picker.as_mut() {
@@ -1808,7 +2278,8 @@ impl ApplicationHandler<UserEvent> for App {
                             st.picker = None;
                         }
                     }
-                    Key::Named(NamedKey::Escape) if st.chat.sel.is_some() => st.chat.sel = None,
+                    Key::Named(NamedKey::Escape) if st.chat.selected_text().is_some() => st.chat.sel = None,
+                    Key::Named(NamedKey::Escape) if st.editing.is_some() => st.cancel_edit(),
                     Key::Named(NamedKey::Escape) => st.brain.stop(),
                     Key::Named(NamedKey::Backspace) => st.field().erase(by(Go::Left, Go::WordLeft, Go::LineStart)),
                     Key::Named(NamedKey::Delete) => st.field().erase(by(Go::Right, Go::WordRight, Go::LineEnd)),
@@ -1821,12 +2292,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::PageUp) => st.chat.scroll_by(-(st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Named(NamedKey::PageDown) => st.chat.scroll_by((st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Character(c) if cmd => match c.to_lowercase().as_str() {
-                        "v" => {
-                            if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                                let t = t.replace("\r\n", "\n");
-                                st.field().insert(if picking { t.lines().next().unwrap_or("") } else { &t });
-                            }
-                        }
+                        "v" => st.paste(),
                         // 输入框里选着的先算，没有才是对话里选着的
                         "c" => {
                             if let Some(t) = st.field().selected().map(str::to_string).or_else(|| st.chat.selected_text()) {
@@ -1851,6 +2317,7 @@ impl ApplicationHandler<UserEvent> for App {
                         "z" => st.field().undo(),
                         "n" if st.place.is_some() => {
                             st.picker = None;
+                            st.cancel_edit();
                             st.brain.new_conversation();
                         }
                         "o" if !picking => st.pick_place(),

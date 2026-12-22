@@ -44,3 +44,29 @@ impl Bucket {
 ---
 
 做完后跑一遍 `cargo test` 就行。
+
+再来几种代码：
+
+```python
+# 统计每个词出现几次
+def count(path: str, top: int = 10) -> list[tuple[str, int]]:
+    """读文件，
+    回最常见的几个"""
+    with open(path, encoding="utf-8") as f:
+        words = f.read().split()
+    return Counter(words).most_common(top)
+```
+
+```json
+{ "name": "edith", "版本": 0.1, "ready": true, "tags": ["rust", "wgpu"] }
+```
+
+```bash
+cd ~/项目 && grep -rn "TODO" src | wc -l   # 还剩多少
+export EDITH_HOME="$HOME/.edith"
+```
+
+```diff
+-    let old = 1;
++    let new = 2;
+```

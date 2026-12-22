@@ -116,6 +116,8 @@ pub struct Chat {
     /// 上一帧画在哪：(第几段, 文字左边, 正文上沿)
     shown: Vec<(usize, f32, f32)>,
     clip: [f32; 4],
+    /// 上一帧看得见的用户的话：(第几条, 框)
+    pub bubbles: Vec<(usize, [f32; 4])>,
     /// 选中的：按下的那头、现在的那头
     pub sel: Option<(Pos, Pos)>,
 }
@@ -138,6 +140,7 @@ impl Chat {
             waiting: Vec::new(),
             shown: Vec::new(),
             clip: [0.0; 4],
+            bubbles: Vec::new(),
             sel: None,
         }
     }
@@ -509,6 +512,7 @@ impl Chat {
     pub fn emit(&mut self, placed: &[(usize, f32)], rect: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, t0: Instant) {
         self.stats.visible = 0;
         self.shown.clear();
+        self.bubbles.clear();
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let tw = (rect[2] - 48.0).min(MAX_TEXT_W);
         let x0 = rect[0] + (rect[2] - tw) / 2.0;
@@ -527,6 +531,15 @@ impl Chat {
                 let by = if seg.first { body_y - BUBBLE_PAD[1] } else { body_y };
                 let bh = body_h + if seg.first { BUBBLE_PAD[1] } else { 0.0 } + pb;
                 quads.push(Quad::new(bx, by, bw, bh, rgba(0x2B2E34, 1.0), if seg.first && seg.last { 16.0 } else { 6.0 }, clip));
+                // 切成几段的一条：框接起来
+                let mi = self.msgs.partition_point(|m| m.seg0 <= i).saturating_sub(1);
+                match self.bubbles.last_mut() {
+                    Some((last, r)) if *last == mi => {
+                        let left = r[0].min(bx);
+                        *r = [left, r[1], x0 + tw - left, by + bh - r[1]];
+                    }
+                    _ => self.bubbles.push((mi, [bx, by, bw, bh])),
+                }
                 bx + BUBBLE_PAD[0]
             } else {
                 x0
@@ -564,6 +577,12 @@ impl Chat {
             quads.push(Quad::new(rect[0] + rect[2] - 7.0, ty, 4.0, th, rgba(0xFFFFFF, 0.14), 2.0, clip));
         }
         self.stats.layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    /// 鼠标在哪条用户的话上（连同下面放按钮的那一行）
+    pub fn bubble_at(&self, x: f32, y: f32) -> Option<usize> {
+        let near = |r: &[f32; 4]| x >= self.clip[0] && x <= self.clip[2] && y >= r[1] && y <= r[1] + r[3] + MSG_GAP && y >= self.clip[1] && y <= self.clip[3];
+        self.bubbles.iter().find(|b| near(&b.1)).map(|b| b.0)
     }
 
     // ---------------- 选字、点中了什么 ----------------

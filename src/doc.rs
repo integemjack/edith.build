@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use crate::code::{self, Hl, Tok};
 use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
 
 pub const FONT: f32 = 15.0;
@@ -50,7 +51,12 @@ pub enum Line {
     /// 展开的内容
     Detail { text: String, tone: Tone },
     Note(String),
+    /// 用户的话带的附件（路径）
+    File(String),
 }
+
+/// 附件那行的键（Piece::action）
+pub const FILE: &str = "file:";
 
 /// 一行之后还在什么里面
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -58,7 +64,7 @@ pub enum Ctx {
     #[default]
     None,
     /// 代码块：围栏的字符、长度、缩进、在几层引用里
-    Code { fence: char, len: usize, indent: usize, quote: u8 },
+    Code { fence: char, len: usize, indent: usize, quote: u8, hl: Hl },
     /// 表格从哪一行开始
     Table(usize),
 }
@@ -438,6 +444,20 @@ fn mono(size: f32, line: f32, color: u32) -> Attrs<'static> {
     Attrs::new().family(Family::Name(crate::text::MONO)).metrics(Metrics::new(size, line)).color(rgb(color))
 }
 
+fn color_of(tok: Tok) -> u32 {
+    match tok {
+        Tok::Keyword => 0xC79BE0,
+        Tok::Str => 0xA3C78B,
+        Tok::Comment => 0x7A8089,
+        Tok::Number => 0xDBA06B,
+        Tok::Call => 0x7DB8FF,
+        Tok::Type => 0xE3C27A,
+        Tok::Name => 0x86C5C9,
+        Tok::Add => 0x8CCB9B,
+        Tok::Del => 0xE59A90,
+    }
+}
+
 /// 一行带样式的字
 type Styled = (String, AttrsList, Option<Align>);
 
@@ -691,6 +711,14 @@ impl<'a> Builder<'a> {
                 self.start(Kind::Flow { indent: 0.0 }, 0.0, 0).lines.push((t.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
+            Line::File(path) => {
+                let base = sans(SMALL, SMALL_LINE, LINK);
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let d = self.start(Kind::Flow { indent: 0.0 }, 0.0, 0);
+                d.action = Some(format!("{FILE}{path}"));
+                d.lines.push((format!("附件 · {name}"), AttrsList::new(&base), None));
+                Ctx::None
+            }
             Line::Detail { text, tone } => {
                 let base = match tone {
                     Tone::Plain => sans(SMALL, SMALL_LINE, DIM),
@@ -714,7 +742,7 @@ impl<'a> Builder<'a> {
             Some(t)
         };
         // 引用里的代码块：引用完了，代码也就完了
-        if let Ctx::Code { fence, len, indent, quote } = ctx
+        if let Ctx::Code { fence, len, indent, quote, mut hl } = ctx
             && let Some(raw) = unquoted(raw, quote)
         {
             let t = raw.trim();
@@ -728,7 +756,12 @@ impl<'a> Builder<'a> {
             let d = self.draft.as_mut().unwrap();
             if !closing {
                 let cut = raw.char_indices().take_while(|(k, c)| *k < indent && c.is_whitespace()).count();
-                d.lines.push((raw[cut..].replace('\t', "    "), AttrsList::new(&mono(MONO_FONT, MONO_LINE, 0xC3CBD7)), None));
+                let text = raw[cut..].replace('\t', "    ");
+                let mut attrs = AttrsList::new(&mono(MONO_FONT, MONO_LINE, 0xC3CBD7));
+                for (range, tok) in code::line(&text, &mut hl) {
+                    attrs.add_span(range, &mono(MONO_FONT, MONO_LINE, color_of(tok)));
+                }
+                d.lines.push((text, attrs, None));
             }
             if ended {
                 if let Kind::Code { last, .. } = &mut d.kind {
@@ -738,7 +771,7 @@ impl<'a> Builder<'a> {
                     d.lines.push((String::new(), AttrsList::new(&mono(2.0, 2.0, TEXT)), None));
                 }
             }
-            return if closing { Ctx::None } else { ctx };
+            return if closing { Ctx::None } else { Ctx::Code { fence, len, indent, quote, hl } };
         }
         // 引用：去掉 > 再认里面的
         let (mut t, mut quote) = (raw, 0u8);
@@ -752,12 +785,13 @@ impl<'a> Builder<'a> {
             if len >= 3 && !trimmed[len..].contains('`') {
                 let indent = indent_of(t);
                 let lang = trimmed[len..].split_whitespace().next().unwrap_or("").to_string();
+                let hl = Hl::new(&lang);
                 let open_end = i + 1 == self.lines.len();
                 let d = self.start(Kind::Code { indent: level(indent), first: true, last: open_end, lang }, 6.0, quote);
                 if open_end {
                     d.lines.push((String::new(), AttrsList::new(&mono(MONO_FONT, MONO_LINE, TEXT)), None));
                 }
-                return Ctx::Code { fence, len, indent, quote };
+                return Ctx::Code { fence, len, indent, quote, hl };
             }
         }
         // 表格
