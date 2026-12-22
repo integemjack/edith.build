@@ -168,6 +168,22 @@ pub struct Prefs {
     pub team: String,
 }
 
+impl Prefs {
+    fn read(r: &Value) -> Prefs {
+        let text = |key: &str| r[key].as_str().unwrap_or("").to_string();
+        Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team") }
+    }
+
+    /// 那份里选了的盖上来
+    fn over(&mut self, new: &Prefs) {
+        for (old, new) in [(&mut self.mode, &new.mode), (&mut self.thinking, &new.thinking), (&mut self.engine, &new.engine), (&mut self.team, &new.team)] {
+            if !new.is_empty() {
+                old.clone_from(new);
+            }
+        }
+    }
+}
+
 /// 选了哪一样
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pref {
@@ -337,13 +353,15 @@ pub struct Conv {
     pub prefs: Prefs,
     /// 改了、还没告诉大脑的
     unsaved: Vec<(&'static str, String)>,
+    /// prefs 是那边报来的（没报来之前是空的，只有这会儿选的）
+    known: bool,
     pub forks: Vec<Fork>,
     pub usage: Option<Usage>,
 }
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), forks: Vec::new(), usage: None }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, forks: Vec::new(), usage: None }
     }
 }
 
@@ -405,6 +423,8 @@ enum Req {
     Agents { id: String },
     Create { id: String, say: Say },
     Sense { say: Say },
+    /// 发之前先问这段会话选的权限模式、模型（还没报来就发，会当成什么都没选）
+    Ready { id: String, say: Say },
     /// 撤回排着的一句
     Unqueue { say: Say },
     Models,
@@ -779,9 +799,13 @@ impl Brain {
 
     /// 打开着的会话用的模型
     pub fn model(&self) -> Option<&Model> {
-        let chosen = self.conv.as_ref().map_or("", |c| c.prefs.engine.as_str());
+        self.model_of(self.conv.as_ref().map_or("", |c| c.prefs.engine.as_str()))
+    }
+
+    /// 选了这个时用的是哪个：没选、没有了就是默认的
+    fn model_of(&self, engine: &str) -> Option<&Model> {
         let find = |id: &str| self.models.iter().find(|m| m.id == id);
-        find(chosen).or_else(|| find(&self.default_model)).or(self.models.first())
+        find(engine).or_else(|| find(&self.default_model)).or(self.models.first())
     }
 
     pub fn choose(&mut self, pref: Pref, value: &str) {
@@ -971,20 +995,25 @@ impl Brain {
     }
 
     fn sense(&mut self, id: &str, say: Say) {
+        match self.conv.as_ref().filter(|c| c.id == id && c.known).map(|c| c.prefs.clone()) {
+            Some(prefs) => self.speak(id, say, &prefs),
+            None => {
+                self.request("sessions.prefs", json!({ "id": id }), Req::Ready { id: id.to_string(), say });
+            }
+        }
+    }
+
+    fn speak(&mut self, id: &str, say: Say, p: &Prefs) {
         // interject：闲着就开始一轮，正在干就补充进这一轮
         let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": if say.later { "queue" } else { "interject" }, "session": id });
         let images: Vec<&String> = say.files.iter().filter(|f| is_image(f)).collect();
         if !images.is_empty() {
             params["images"] = json!(images);
         }
-        if let Some(conv) = self.conv.as_ref().filter(|c| c.id == id) {
-            let levels = self.model().map_or(&[][..], |m| &m.levels);
-            let p = &conv.prefs;
-            let thinking = if levels.contains(&p.thinking) { p.thinking.as_str() } else { "" };
-            for (key, value) in [("mode", p.mode.as_str()), ("thinking", thinking), ("engine", &p.engine), ("team", &p.team)] {
-                if !value.is_empty() {
-                    params[key] = json!(value);
-                }
+        let thinking = if self.models.is_empty() || self.model_of(&p.engine).is_some_and(|m| m.levels.contains(&p.thinking)) { p.thinking.as_str() } else { "" };
+        for (key, value) in [("mode", p.mode.as_str()), ("thinking", thinking), ("engine", &p.engine), ("team", &p.team)] {
+            if !value.is_empty() {
+                params[key] = json!(value);
             }
         }
         if self.completes {
@@ -1287,7 +1316,7 @@ impl Brain {
                     closed = true;
                     // 不知道到没到的话：还回来，免得丢了
                     let unsent = std::mem::take(&mut self.pending).into_values().find_map(|req| match req {
-                        Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => Some(say),
+                        Req::Create { say, .. } | Req::Branch { say, .. } | Req::Ready { say, .. } | Req::Sense { say } => Some(say),
                         _ => None,
                     });
                     if let Some(say) = unsent {
@@ -1353,6 +1382,8 @@ impl Brain {
     }
 
     fn on_reply(&mut self, req: Req, result: Result<Value, (i64, String)>) {
+        // 老的 edith 不会报选了什么：照发
+        let result = if matches!(req, Req::Ready { .. }) { Ok(result.unwrap_or_default()) } else { result };
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
@@ -1509,8 +1540,16 @@ impl Brain {
                 if !c.unsaved.is_empty() {
                     return self.save_prefs(&id);
                 }
-                let text = |key: &str| r[key].as_str().unwrap_or("").to_string();
-                c.prefs = Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team") };
+                c.prefs = Prefs::read(&r);
+                c.known = true;
+            }
+            Req::Ready { id, say } => {
+                let mut prefs = Prefs::read(&r);
+                // 刚选的可能还在存
+                if let Some(c) = self.conv.as_ref().filter(|c| c.id == id) {
+                    prefs.over(&c.prefs);
+                }
+                self.speak(&id, say, &prefs);
             }
             Req::Forks { id } => self.forked(&id, &r),
             Req::Branch { id, say } => {
@@ -2370,7 +2409,7 @@ mod tests {
 
     // ---- 对着真的大脑（edith 仓库的假模型）：cargo test --release -- --ignored ----
 
-    const EDITH: &str = "/Volumes/My Disk/edith";
+    const EDITH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith");
 
     struct World {
         /// 什么模型都没配
@@ -2881,6 +2920,13 @@ mod tests {
         again.open(&id);
         until(&mut [&mut again], "打开", |b| idle(b[0]) && b[0].modern() && !b[0].conv.as_ref().unwrap().prefs.mode.is_empty());
         assert_eq!(again.conv.as_ref().unwrap().prefs, want);
+        // 连上、打开就马上发：选的还没报来也得带上（没带的话每一步都要批准）
+        let mut fast = w.client();
+        fast.open(&id);
+        assert!(fast.conv.as_ref().is_some_and(|c| !c.known) && fast.send("只聊天，快".into(), false));
+        until(&mut [&mut fast], "快的", |b| idle(b[0]) && shows(b[0]).iter().any(|l| l.contains("只聊天，快")) && requests(&w).iter().any(|r| r.to_string().contains("只聊天，快")));
+        let sent = requests(&w).pop().unwrap();
+        assert_eq!((sent["model"].as_str(), sent["reasoning_effort"].as_str()), (Some("other"), Some("high")), "{sent}");
         let state = Friday::new(&w).ask("conversation.subscribe", json!({ "id": id.to_uppercase() })).to_string();
         assert!(state.contains(r#""permissionMode":"full""#) && state.contains(r#""engineID":"E2""#) && state.contains("high"), "{}", &state[state.len().saturating_sub(1500)..]);
     }
@@ -2960,7 +3006,7 @@ mod tests {
 
     impl Friday {
         fn new(w: &World) -> Friday {
-            let gateway = "/Volumes/My Disk/edith.tools/tools/friday/target/release/edith-friday";
+            let gateway = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith.tools/tools/friday/target/release/edith-friday");
             let conn = Conn::spawn(gateway, &["--attach".into()], &w.envs(), "网关".into(), || {}).unwrap();
             let mut f = Friday { conn, events: Vec::new() };
             f.ask("hello", json!({ "protocol": 1, "client": { "name": "Friday", "version": "9.9.9", "platform": "macos", "kind": "desktop" }, "features": [] }));
