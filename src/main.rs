@@ -414,6 +414,10 @@ enum Hit {
     Reopen,
     SwitchServer(usize),
     RemoveServer(usize),
+    /// 密钥：加一个、换掉第几个的、删
+    NewSecret,
+    SwapSecret(usize),
+    RemoveSecret(usize),
     Skill(usize),
     SwitchTool(usize),
     /// 子智能体、命令：加一个（是不是子智能体）、改第几个、看它的文件、删
@@ -1092,7 +1096,7 @@ impl State {
     fn send_as(&mut self, text: String, later: bool) {
         self.drop_dictation();
         // 正在问你：打的字是这一题的回答（带着附件的、改以前的话照常发）
-        if self.brain.questioned().is_some() && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
+        if self.brain.questioned().is_some_and(|q| q.secret.is_none()) && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
             if !text.trim().is_empty() {
                 self.composer.take();
                 self.answer_ask(text.trim().to_string());
@@ -1483,7 +1487,7 @@ impl State {
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
-        for f in page.chain([&mut self.side.search, &mut self.find.field, &mut self.tell]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
+        for f in page.chain([&mut self.side.search, &mut self.side.key, &mut self.find.field, &mut self.tell]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
             f.layout(&mut self.text.fs, f.wide.unwrap_or(4000.0)); // 单行的不折
         }
         self.update_words();
@@ -1915,6 +1919,7 @@ impl State {
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
+                true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
                 true => "点上面的选项，或者在这里写你的回答",
                 false if self.brain.generating() && cfg!(target_os = "macos") => "补充一句…  Enter 这就告诉它，⌘Enter 排到这一轮后面",
                 false if self.brain.generating() => "补充一句…  Enter 这就告诉它，Ctrl+Enter 排到这一轮后面",

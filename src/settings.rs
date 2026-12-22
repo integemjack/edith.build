@@ -15,6 +15,8 @@ use crate::{chat, inside, wrap, Hit, MODES, State};
 /// 补一句的输入框（和 find.rs 的接着编号）
 pub const TELL: usize = 103;
 pub const ROW: f32 = 50.0;
+/// 问「删掉」时，密钥从这里数（plugins.rs 的插件也接着服务数）
+pub const SECRETS: usize = 5000;
 /// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
 const SIGN_IN: &str = "要登录";
 
@@ -131,7 +133,7 @@ impl State {
     pub fn back_to_list(&mut self) {
         self.drop_plugin();
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. } | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
+            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -151,6 +153,15 @@ impl State {
         let mut p = Page::new(Kind::Tools { adding: true });
         p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[0].wide = Some(560.0);
+        self.sheet(p);
+    }
+
+    /// 填一个密钥；old 是换掉哪个的，空的是新加
+    fn edit_secret(&mut self, old: String) {
+        self.brain.page_error.clear();
+        let mut p = Page::new(Kind::Secret(old.clone()));
+        p.fields = (0..if old.is_empty() { 2 } else { 1 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        p.fields.last_mut().unwrap().secret = true;
         self.sheet(p);
     }
 
@@ -191,6 +202,14 @@ impl State {
         let at = |i: usize| p.fields.get(i).map_or("", |f| f.text.trim());
         match &p.kind {
             Kind::Tools { adding: true } if !at(0).is_empty() => self.brain.add_server(at(1), at(0)),
+            Kind::Secret(old) if old.is_empty() => {
+                let name = at(0).to_uppercase();
+                match self.brain.secrets.as_ref().is_some_and(|all| all.iter().any(|s| s.0 == name)) {
+                    true => self.brain.page_error = format!("已经有 {name} 了：要换新的，点它那行的「换掉」"),
+                    false => self.brain.save_secret(&name, at(1)),
+                }
+            }
+            Kind::Secret(old) => self.brain.save_secret(old, at(0)),
             Kind::Def { agent, old } => self.brain.save_def(*agent, old, [at(0), at(1), at(2), at(BODY)]),
             // 列表里一条占一段，换行没有用
             Kind::Memory { editing: Some(id), .. } if !at(0).is_empty() => {
@@ -241,6 +260,18 @@ impl State {
                     self.brain.remove_server(&name);
                 }
                 self.unconfirm();
+            }
+            Hit::NewSecret => self.edit_secret(String::new()),
+            Hit::SwapSecret(i) | Hit::RemoveSecret(i) => {
+                if let Some(name) = self.brain.secrets.as_ref().and_then(|all| all.get(i)).map(|s| s.0.clone()) {
+                    match hit {
+                        Hit::SwapSecret(_) => self.edit_secret(name),
+                        _ => {
+                            self.brain.remove_secret(&name);
+                            self.unconfirm();
+                        }
+                    }
+                }
             }
             Hit::Skill(i) => {
                 if let Some(file) = self.brain.skills.get(i).map(|s| s.file.clone()) {
@@ -473,7 +504,8 @@ impl State {
         let (servers, skills, tools) = (self.brain.servers.clone(), self.brain.skills.clone(), self.brain.tools.clone());
         let part = 46.0;
         let none = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
-        let total = part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + self.plugins_height() + 20.0;
+        let secrets = self.brain.secrets.clone();
+        let total = secrets.as_ref().map_or(0.0, |all| part + none(all.len())) + part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + self.plugins_height() + 20.0;
         let mut ry = top - self.scrolled(top, bottom, total);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let shown = |y: f32| y + ROW > top && y < bottom;
@@ -515,6 +547,32 @@ impl State {
             self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (tag, look::DIM), (&detail, if failed { look::RED } else { look::FAINT }), s.off, asked || sign, &all, clip, quads);
         }
         ry += none(servers.len());
+
+        if let Some(secrets) = secrets {
+            self.words("密钥", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewSecret)], clip, quads);
+            ry += part;
+            if secrets.is_empty() {
+                self.words("还没有。智能体缺哪个会来问你要，它自己看不到", 12.5, false, x, ry, w, clip, look::FAINT);
+            }
+            self.card([x, ry, w, secrets.len() as f32 * ROW], ROW, clip, quads);
+            for (i, (name, users)) in secrets.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
+                let asked = confirm == Some(SECRETS + i);
+                let detail = match () {
+                    _ if users.is_empty() => "没看到模型、服务在用；命令、脚本里可能写着它".to_string(),
+                    _ if asked => format!("删了，{users} 就连不上了"),
+                    _ => format!("用在 {users}"),
+                };
+                let all: &[(&str, u32, Hit)] = if asked {
+                    &[("删掉", look::RED_BG, Hit::RemoveSecret(i)), ("留着", look::FILL3, Hit::Unconfirm)]
+                } else {
+                    &[("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::Confirm(SECRETS + i))]
+                };
+                let color = if asked && !users.is_empty() { look::RED } else { look::FAINT };
+                self.draw_row(x, ry + i as f32 * ROW, w, name, ("", look::DIM), (&detail, color), false, asked, all, clip, quads);
+            }
+            ry += none(secrets.len());
+        }
 
         self.words("技能", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += part;
@@ -630,6 +688,20 @@ impl State {
         self.words("名字", 13.0, false, x, y + 153.0, 60.0, NO_CLIP, look::SOFT);
         self.draw_field(1, [x + 50.0, y + 144.0, 240.0, 36.0], "可以空着，字母、数字", NO_CLIP, quads);
         self.draw_save(x, y + 194.0, w, quads);
+    }
+
+    pub fn draw_secret_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(Kind::Secret(old)) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (title, new) = (if old.is_empty() { "加一个密钥".to_string() } else { format!("换掉 {old}") }, old.is_empty());
+        let (x, w, mut y) = self.draw_head(area, 640.0, &title, "存在大脑那台机器上，智能体只知道名字、看不到值；存好就不再显示", quads);
+        if new {
+            self.words("名字", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
+            self.draw_field(0, [x + 50.0, y, w - 50.0, 36.0], "如 GITHUB_TOKEN；写成 ${secret:GITHUB_TOKEN} 就能用在 MCP 服务里", NO_CLIP, quads);
+            y += 44.0;
+        }
+        self.words("密钥", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
+        self.draw_field(new as usize, [x + 50.0, y, w - 50.0, 36.0], "贴在这里", NO_CLIP, quads);
+        self.draw_save(x + 50.0, y + 50.0, w - 50.0, quads);
     }
 
     /// 填一大段字的框（第 n 个）

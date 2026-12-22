@@ -18,6 +18,8 @@ use crate::{inside, local, reveal, wrap, Hit, Hold, State, HEADER_H, HEAD_Y, ROW
 /// 侧边栏的两个输入框（页上的从 0 数）
 const SEARCH: usize = 100;
 const RENAME: usize = 101;
+/// 填智能体要的密钥（quiz.rs）
+pub const KEY: usize = 104;
 /// 被设置盖着的那页上的输入框，从这里数
 const BACK: usize = 200;
 /// 问「全部撤回」时 confirm 里写的
@@ -45,6 +47,8 @@ pub enum Kind {
     Abilities { open: Option<usize>, fill: crate::abilities::Fill },
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
+    /// 填一个密钥：换哪个的（空的是新加）
+    Secret(String),
     /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）
     Plugin { found: Option<serde_json::Value> },
     Hooks,
@@ -99,6 +103,9 @@ type Laid = (char, usize, String);
 pub struct Side {
     pub search: Composer,
     searching: bool,
+    /// 智能体要的密钥、正在往里打（卡片在输入框上面）
+    pub key: Composer,
+    pub keying: bool,
     /// 正在改哪段会话的名字
     pub rename: Option<(String, Composer)>,
     /// 问着要不要删的
@@ -107,7 +114,9 @@ pub struct Side {
 
 impl Side {
     pub fn new(fs: &mut glyphon::FontSystem) -> Side {
-        Side { search: Composer::new(fs, 13.0), searching: false, rename: None, confirm: None }
+        let mut key = Composer::new(fs, 14.0);
+        key.secret = true;
+        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, confirm: None }
     }
 
     /// 不在这边打字了
@@ -121,6 +130,7 @@ pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Si
         SEARCH => Some(&side.search),
         FIND => Some(&find.field),
         TELL => Some(tell),
+        KEY => Some(&side.key),
         RENAME => side.rename.as_ref().map(|r| &r.1),
         i if i >= BACK => back.as_ref()?.fields.get(i - BACK),
         _ => page.as_ref()?.fields.get(i),
@@ -181,7 +191,7 @@ fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
 
 /// 再点一下就真做的那些
 fn removes(hit: Hit) -> bool {
-    matches!(hit, Hit::RemoveServer(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
+    matches!(hit, Hit::RemoveServer(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
 }
 
 impl State {
@@ -204,6 +214,9 @@ impl State {
         if self.find.typing && self.findable() {
             return Some(FIND);
         }
+        if self.side.keying && self.page.is_none() && self.wants_secret().is_some() {
+            return Some(KEY);
+        }
         self.page.as_ref().filter(|p| !p.fields.is_empty()).map(|p| p.focus)
     }
 
@@ -217,6 +230,7 @@ impl State {
             (Some(SEARCH), _) => &mut self.side.search,
             (Some(FIND), _) => &mut self.find.field,
             (Some(TELL), _) => &mut self.tell,
+            (Some(KEY), _) => &mut self.side.key,
             (Some(i), Some(p)) => &mut p.fields[i],
             (None, Some(_)) => &mut self.sink,
             _ => &mut self.composer,
@@ -280,6 +294,10 @@ impl State {
             self.tell_agent();
             return None;
         }
+        if self.focus_id() == Some(KEY) {
+            self.press_quiz(Hit::Chosen);
+            return None;
+        }
         if let Some((id, name)) = self.side.rename.take() {
             let name = name.text.trim();
             if !name.is_empty() {
@@ -299,7 +317,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -317,6 +335,8 @@ impl State {
             self.side.leave();
         } else if self.focus_id() == Some(TELL) {
             self.telling = false;
+        } else if self.focus_id() == Some(KEY) {
+            self.side.keying = false;
         } else if self.find.open && self.findable() {
             self.close_find();
         } else if let Some(p) = self.page.as_mut() {
@@ -325,7 +345,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -353,6 +373,7 @@ impl State {
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
+        self.side.keying &= hit == Some(Hit::Field(KEY));
         if !hit.is_some_and(removes)
             && let Some(p) = self.page.as_mut()
         {
@@ -374,6 +395,8 @@ impl State {
                     self.find.typing = true;
                 } else if i == TELL {
                     self.telling = true;
+                } else if i == KEY {
+                    self.side.keying = true;
                 } else if i != RENAME
                     && let Some(p) = self.page.as_mut()
                 {
@@ -515,6 +538,7 @@ impl State {
             Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
                 self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
             }
+            Some(Kind::Tools { .. }) if i >= crate::settings::SECRETS => b.secrets.as_ref().and_then(|l| l.get(i - crate::settings::SECRETS)).map(|s| s.0.clone()),
             Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
             Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
             Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
@@ -629,6 +653,7 @@ impl State {
             SEARCH => &mut side.search,
             FIND => &mut find.field,
             TELL => tell,
+            KEY => &mut side.key,
             RENAME => &mut side.rename.as_mut().unwrap().1,
             _ => &mut page.as_mut().unwrap().fields[i],
         };
@@ -705,6 +730,7 @@ impl State {
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
+            Some(Kind::Secret(_)) => self.draw_secret_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),
             Some(Kind::Memory { .. }) => self.draw_memos(area, quads),

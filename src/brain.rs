@@ -449,6 +449,8 @@ pub struct Question {
     pub session: String,
     pub call: String,
     pub asks: Vec<Ask>,
+    /// 要的是一个密钥：叫什么（asks 里那题写着做什么用）
+    pub secret: Option<String>,
 }
 
 enum Req {
@@ -461,6 +463,8 @@ enum Req {
     Seek { name: String },
     /// 工具页、记忆页：读、改（改完重读）、加服务、连一下
     Tools,
+    /// 密钥库里有哪些
+    Secrets,
     /// 子智能体和命令：列表、要改的一个、存好 / 删掉了
     Defs,
     /// 默认权限；是不是刚改的
@@ -533,6 +537,8 @@ pub struct Brain {
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
+    /// 密钥库里有哪些：名字、谁在用（那台的 edith 旧了不会列是 None）
+    pub secrets: Option<Vec<(String, String)>>,
     /// 内容里有要找的词的会话（id、那一段）；问的是什么、问到了没有
     pub inside: Vec<(String, String)>,
     looked: (String, bool),
@@ -631,6 +637,7 @@ impl Brain {
             conv: None,
             approvals: Vec::new(),
             questions: Vec::new(),
+            secrets: None,
             inside: Vec::new(),
             looked: (String::new(), true),
             completes: false,
@@ -1184,6 +1191,16 @@ impl Brain {
 
     pub fn look_tools(&mut self) {
         self.request("tools.list", json!({}), Req::Tools);
+        self.request("secrets.list", json!({}), Req::Secrets);
+    }
+
+    /// 存一个密钥（同名的换掉）、删一个。值只交出去，不回来
+    pub fn save_secret(&mut self, name: &str, value: &str) {
+        self.ask_models("secrets.set", json!({ "name": name, "value": value }), Req::AddServer);
+    }
+
+    pub fn remove_secret(&mut self, name: &str) {
+        self.ask_models("secrets.remove", json!({ "name": name }), Req::Change);
     }
 
     pub fn look_defs(&mut self) {
@@ -1391,11 +1408,20 @@ impl Brain {
 
     /// 答打开着的会话里问的：每题一条，空的是没选
     pub fn reply_question(&mut self, answers: Vec<String>) {
+        self.reply(json!({ "answers": answers }));
+    }
+
+    /// 给它要的密钥，空的是不给
+    pub fn reply_secret(&mut self, value: &str) {
+        self.reply(json!({ "value": value }));
+    }
+
+    fn reply(&mut self, answer: Value) {
         let Some(id) = self.current().map(str::to_string) else { return };
         let Some(i) = self.questions.iter().position(|q| q.session == id) else { return };
         let q = self.questions.remove(i);
         if let Some(c) = self.conn.as_mut() {
-            c.reply(q.request, Ok(json!({ "answers": answers })));
+            c.reply(q.request, Ok(answer));
         }
     }
 
@@ -1483,7 +1509,7 @@ impl Brain {
                         let (session, call, agent) = (text("session"), text("call"), params["agent"].as_str().map(str::to_string));
                         self.approvals.retain(|a| !(a.session == session && a.call == call && a.agent == agent));
                     }
-                    "question.cancel" => self.questions.retain(|q| params["session"] != q.session.as_str() || params["call"] != q.call.as_str()),
+                    "question.cancel" | "secret.cancel" => self.questions.retain(|q| params["session"] != q.session.as_str() || params["call"] != q.call.as_str()),
                     _ => {} // shutdown：大脑要退了，接着就断
                 },
                 Incoming::Closed(why) => {
@@ -1531,7 +1557,7 @@ impl Brain {
                 Ok(json!({
                     "protocolVersion": "1", "name": "desktop",
                     "capability": { "title": "EDITH 桌面端", "version": env!("CARGO_PKG_VERSION") },
-                    "senses": [], "actions": [], "receives": ["*"], "sessions": "all", "approves": true, "asks": true,
+                    "senses": [], "actions": [], "receives": ["*"], "sessions": "all", "approves": true, "asks": true, "secrets": true,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -1544,7 +1570,13 @@ impl Brain {
             }
             "question" => {
                 let (session, call) = (text("session"), text("call"));
-                self.questions.push(Question { request: id, session, call, asks: asks(&p["questions"]) });
+                self.questions.push(Question { request: id, session, call, asks: asks(&p["questions"]), secret: None });
+                self.alert = true;
+                return;
+            }
+            "secret" => {
+                let ask = Ask { text: text("reason"), options: Vec::new(), multiple: false, recommended: None };
+                self.questions.push(Question { request: id, session: text("session"), call: text("call"), asks: vec![ask], secret: Some(text("name")) });
                 self.alert = true;
                 return;
             }
@@ -1579,6 +1611,7 @@ impl Brain {
                 return;
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
+            Err(_) if matches!(req, Req::Secrets) => return self.secrets = None,
             Err((_, msg)) if matches!(req, Req::Check { .. } | Req::Tell { .. } | Req::Login { .. } | Req::LoggedIn { .. }) => {
                 if matches!(req, Req::Login { .. }) {
                     self.signing = None;
@@ -1815,6 +1848,10 @@ impl Brain {
                     let off = c["disabled"] == true;
                     Server { name: name.clone(), what, project: c["scope"] != "全局", off, tools: (!off && !has(unknown, name)).then_some(count) }
                 }).collect();
+            }
+            Req::Secrets => {
+                let users = |s: &Value| s["users"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).collect::<Vec<_>>().join("、");
+                self.secrets = Some(r["secrets"].as_array().into_iter().flatten().map(|s| (s["name"].as_str().unwrap_or("").to_string(), users(s))).collect());
             }
             Req::Memos { query } => {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
@@ -2530,7 +2567,11 @@ fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
     let on = open.contains(&t.id);
     let brief = if t.brief.is_empty() { String::new() } else { format!(" {}", t.brief) };
     let changed = t.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default();
-    let text = if t.name == "ask_user" { asked(t) } else { format!("{}{brief} · {}{changed}", t.name, t.status) };
+    let text = if t.name == "ask_user" {
+        asked(t)
+    } else if t.name == "request_secret" {
+        format!("要密钥 {} · {}", t.brief, if t.status == "在跑" { "等你填" } else if t.result.contains("没给密钥") { "没给" } else { t.status })
+    } else { format!("{}{brief} · {}{changed}", t.name, t.status) };
     lines.push(Line::Head { key: t.id.clone(), text, open: on, think: false });
     if on {
         opened(lines, t);
@@ -2964,6 +3005,31 @@ mod tests {
         a.look_inside("没有这种词");
         until(&mut [&mut a], "找完", |c| !c[0].looking());
         assert!(a.inside.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn gives_a_secret_and_keeps_the_list() {
+        let w = World::new("secret");
+        let (mut a, mut b) = (w.client(), w.client());
+        let ask = r#"调用工具 request_secret 参数 {"name":"DEMO_KEY","reason":"发请求用"}"#;
+        a.send(ask.into(), false);
+        until(&mut [&mut a, &mut b], "两边都要", |c| c[0].questioned().is_some() && c[1].questions.len() == 1);
+        let q = a.questioned().unwrap();
+        assert_eq!((q.secret.as_deref(), q.asks[0].text.as_str()), (Some("DEMO_KEY"), "发请求用"));
+        a.reply_secret("");
+        until(&mut [&mut a, &mut b], "没给", |c| idle(c[0]) && c[1].questions.is_empty());
+        assert!(shows(&a).iter().any(|m| m.contains("要密钥 DEMO_KEY · 没给")), "{:?}", shows(&a));
+        a.send(ask.into(), false);
+        until(&mut [&mut a], "又要", |c| c[0].questioned().is_some());
+        a.reply_secret("demo-value-0123456789");
+        until(&mut [&mut a], "存好", |c| idle(c[0]));
+        assert!(shows(&a).iter().any(|m| m.contains("要密钥 DEMO_KEY · 完成")), "{:?}", shows(&a));
+        assert!(!shows(&a).concat().contains("demo-value"));
+        a.save_secret("other", "1");
+        until(&mut [&mut a], "列出来", |c| c[0].saved && c[0].secrets.as_ref().is_some_and(|s| s.len() == 2));
+        a.remove_secret("DEMO_KEY");
+        until(&mut [&mut a], "删掉", |c| c[0].secrets.as_ref().is_some_and(|s| s.len() == 1 && s[0].0 == "OTHER"));
     }
 
     #[test]
