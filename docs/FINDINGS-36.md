@@ -9,7 +9,7 @@
 
 在线的声音用在智能体念话、聊天工具里的语音回复。在助手页跟它说话一直用本地语音，和这里无关。
 
-顺手修的：智谱、硅基流动没选过音色时，以前拿 OpenAI 的 alloy 去念，那边不认、会报错；现在用它们自己的头一个。Friday 两端还是老样子，没动。
+顺手修的：智谱、硅基流动没选过音色时，以前拿 OpenAI 的 alloy 去念，那边不认、会报错；现在用它们自己的头一个。Friday 两端在第 37 步也改了。
 
 改在客户端的 `src/abilities.rs`、`src/timbre.rs`（那排声音两页共用），edith-friday 的 `speech_voices`、`voice_state`、`capabilities.tryVoice`。
 
