@@ -133,7 +133,7 @@ fn size(found: &Value, files: bool, newer: bool) -> u64 {
 fn picked(found: &Value, files: bool, newer: bool) -> Vec<&str> {
     let need = found["need"].as_array().into_iter().flatten();
     let wanted = need.filter(|f| match f["what"].as_str().unwrap_or("") {
-        "attached" => true,
+        "attached" | "changes" => true,
         "newer" => files && newer,
         _ => files,
     });
@@ -150,6 +150,14 @@ fn said(done: &Value) -> String {
     let n = done["written"].as_u64().unwrap_or(0);
     let all: Vec<String> = [talk.to_string(), if n > 0 { format!("{n} 个文件") } else { String::new() }].into_iter().filter(|s| !s.is_empty()).collect();
     if all.is_empty() { "那边都有了".into() } else { format!("带过去了：{}", all.join("、")) }
+}
+
+/// 没照这边的：权限、模型
+fn missed(done: &Value) -> Option<String> {
+    let mode = (done["missed"]["mode"] == "full").then(|| "「完全」权限没带，那边照它默认的来".to_string());
+    let engine = done["missed"]["engine"].as_str().map(|title| format!("那边没有 {title}，用它默认的模型"));
+    let all: Vec<String> = [mode, engine].into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("；"))
 }
 
 impl State {
@@ -311,7 +319,8 @@ impl State {
         self.draw_row(x, y, w, &format!("到 {}", to.name()), ("", look::DIM), (&place, look::FAINT), false, true, back, NO_CLIP, quads);
         y += ROW;
         if let Some(done) = done {
-            self.draw_row(x, y, w, &said(&done), ("", look::DIM), ("这边的还在；那边聊过的，用同样的办法带回来", look::FAINT), false, true, &[], NO_CLIP, quads);
+            let note = missed(&done).unwrap_or_else(|| "这边的还在；那边聊过的，用同样的办法带回来".into());
+            self.draw_row(x, y, w, &said(&done), ("", look::DIM), (&note, look::FAINT), false, true, &[], NO_CLIP, quads);
             y += ROW;
             if kept > 0 {
                 self.draw_row(x, y, w, &format!("那边改得更晚的 {kept} 个文件没动"), ("", look::DIM), ("要换成这边的，再带一次、打开那个开关", look::FAINT), false, true, &[], NO_CLIP, quads);
@@ -340,7 +349,7 @@ impl State {
             y += ROW;
         }
         y += 20.0;
-        let none = ["same", "less"].contains(&found["state"].as_str().unwrap_or("")) && picked(&found, with, newer).is_empty();
+        let none = ["same", "less"].contains(&found["state"].as_str().unwrap_or("")) && picked(&found, with, newer).iter().all(|id| id.starts_with("changes:"));
         if none {
             let r = self.button(x, y, "去那边接着聊", look::TINT, look::INK, Hit::Give(Do::Follow), quads);
             self.button(x + r[2] + 8.0, y, "好", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
@@ -392,6 +401,8 @@ mod tests {
         let sized = json!({ "need": [{ "id": "project:a", "what": "fresh", "size": 5 }, { "id": "project:b", "what": "newer", "size": 7 }, { "id": "uploads:u/x", "what": "attached", "size": 1 }] });
         assert_eq!((size(&sized, false, false), size(&sized, true, false), size(&sized, true, true), size(&found, true, true)), (1, 6, 13, 0));
         assert_eq!(said(&json!({ "state": "new", "written": 3 })), "带过去了：会话、3 个文件");
+        assert_eq!(missed(&json!({ "missed": {} })), None);
+        assert_eq!(missed(&json!({ "missed": { "mode": "full", "engine": "GLM" } })).unwrap(), "「完全」权限没带，那边照它默认的来；那边没有 GLM，用它默认的模型");
         assert_eq!(said(&json!({ "state": "less", "written": 0 })), "那边都有了");
         assert_eq!(said(&json!({ "state": "apart", "written": 0 })), "带过去了：会话（另存成一段）");
     }
