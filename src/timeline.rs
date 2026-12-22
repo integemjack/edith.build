@@ -1,0 +1,344 @@
+//! 时间线：主智能体的几轮和派出去的子智能体，每一步什么时候开始、多久（大脑记的时间，毫秒）。
+//! 边干边从事件里攒（Track::event），打开旧会话从存档里读；画之前拼成 Agent 树要的样子（assemble），没人干活的空当压短。
+
+use serde_json::{json, Value};
+
+use crate::agents::{Agent, Session, Step, StepKind};
+use crate::brain;
+
+/// 没人干活的空当最多画这么长（毫秒）：隔了一夜再说一句，不至于整张图都是空的
+const IDLE: i64 = 4000;
+
+struct Entry {
+    kind: &'static str,
+    call: String,
+    at: i64,
+    /// 还没完的没有
+    ms: Option<i64>,
+    label: String,
+    ok: bool,
+}
+
+/// 一个智能体做过的每一步
+#[derive(Default)]
+pub struct Track {
+    turns: Vec<(i64, String)>,
+    steps: Vec<Entry>,
+}
+
+fn short(text: &str) -> String {
+    text.trim_start().lines().next().unwrap_or("").chars().take(60).collect()
+}
+
+impl Track {
+    /// 到现在几步
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn turn(&mut self, at: i64, said: &str) {
+        self.turns.push((at, short(said)));
+    }
+
+    /// 一个事件（主会话的，或者 agent.event 里的）
+    pub fn event(&mut self, kind: &str, d: &Value, at: i64) {
+        let text = |key: &str| d[key].as_str().unwrap_or("");
+        match kind {
+            "text" | "thinking" => {
+                let kind = if kind == "text" { "text" } else { "thinking" };
+                match self.steps.last_mut() {
+                    Some(last) if last.kind == kind => {
+                        last.ms = Some(at - last.at);
+                        if last.label.chars().count() < 60 && !last.label.contains('\n') {
+                            last.label = short(&format!("{}{}", last.label, text("text")));
+                        }
+                    }
+                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(text("text")), ok: true }),
+                }
+            }
+            "tool" => self.tool(text("id"), at, None, format!("{} {}", text("name"), brain::brief(&d["arguments"])), true),
+            "result" => self.settle(text("id"), at, d["ok"] == true),
+            "external" => {
+                if !self.steps.iter().any(|s| s.kind == "tool" && s.call == text("id")) {
+                    self.tool(text("id"), at, None, format!("{} {}", text("name"), brain::brief(&d["input"])), true);
+                }
+                if text("status") != "running" {
+                    self.settle(text("id"), at, text("status") == "success");
+                }
+            }
+            "input" => self.turn(at, text("text")),
+            _ => {}
+        }
+    }
+
+    fn tool(&mut self, call: &str, at: i64, ms: Option<i64>, label: String, ok: bool) {
+        self.steps.push(Entry { kind: "tool", call: call.to_string(), at, ms, label: short(&label), ok });
+    }
+
+    fn settle(&mut self, call: &str, at: i64, ok: bool) {
+        if let Some(step) = self.steps.iter_mut().rev().find(|s| s.kind == "tool" && s.call == call) {
+            step.ms = Some(at - step.at);
+            step.ok = ok;
+        }
+    }
+
+    /// 存档里的一步；没记时间的（老的存档）不要
+    pub fn push(&mut self, kind: &str, call: &str, at: i64, ms: Option<i64>, label: &str, ok: bool) {
+        let kind = match kind {
+            "text" => "text",
+            "thinking" => "thinking",
+            "tool" => "tool",
+            _ => return,
+        };
+        if at > 0 {
+            self.steps.push(Entry { kind, call: call.to_string(), at, ms, label: short(label), ok });
+        }
+    }
+
+    /// 停在这里：还没完的算到 at；不知道停在什么时候（0）就算一秒
+    pub fn end(&mut self, at: i64) {
+        for s in self.steps.iter_mut().filter(|s| s.ms.is_none()) {
+            s.ms = Some(if at > s.at { at - s.at } else { 1000 });
+        }
+    }
+
+    pub fn append(&mut self, other: &Track) {
+        self.turns.extend(other.turns.iter().cloned());
+        self.steps.extend(other.steps.iter().map(|s| Entry { kind: s.kind, call: s.call.clone(), at: s.at, ms: s.ms, label: s.label.clone(), ok: s.ok }));
+    }
+
+    /// 换成存档里那样的一步步（这一轮做完，跟着回答收进历史）
+    pub fn stored(&self) -> Vec<Value> {
+        self.steps.iter().map(|s| json!({ "type": s.kind, "call": s.call, "at": s.at, "ms": s.ms, "ok": s.ok, "label": s.label })).collect()
+    }
+}
+
+/// 派出去的一个子智能体
+#[derive(Default)]
+pub struct Rec {
+    pub id: String,
+    pub name: String,
+    parent: Option<String>,
+    state: String,
+    task: String,
+    reply: String,
+    pub started: i64,
+    finished: i64,
+    pub track: Track,
+}
+
+impl Rec {
+    /// agents.list 里的一个（带运行记录），或者 agent 事件里头一次见到的
+    pub fn new(v: &Value, now: i64) -> Rec {
+        let mut rec = Rec { id: v["id"].as_str().unwrap_or("").to_string(), ..Default::default() };
+        for p in v["transcript"].as_array().into_iter().flatten() {
+            let kind = p["type"].as_str().unwrap_or("");
+            let label = match kind {
+                "tool" => format!("{} {}", p["name"].as_str().unwrap_or(""), brain::brief(&brain::parsed(&p["arguments"]))),
+                _ => p["text"].as_str().unwrap_or("").to_string(),
+            };
+            rec.track.push(kind, p["call"].as_str().unwrap_or(""), p["at"].as_i64().unwrap_or(0), p["ms"].as_i64(), &label, p["status"] != "failed");
+        }
+        rec.update(v, now);
+        rec
+    }
+
+    /// 状态变了（agent 事件）
+    pub fn update(&mut self, v: &Value, now: i64) {
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_string();
+        (self.name, self.state, self.task, self.reply) = (text("name"), text("state"), text("task"), text("reply"));
+        self.parent = v["parent"].as_str().map(str::to_string);
+        // 大脑记的开始、结束只到秒，运行记录到毫秒：取早的、晚的
+        if self.started == 0 {
+            let first = self.track.steps.first().map(|s| s.at);
+            self.started = Some(brain::parse_iso(&text("started")) * 1000).filter(|t| *t > 0).into_iter().chain(first).min().unwrap_or(now);
+        }
+        if self.running() {
+            self.finished = 0;
+        } else {
+            let last = self.track.steps.iter().map(|s| s.at + s.ms.unwrap_or(0)).max().unwrap_or(0);
+            self.finished = (brain::parse_iso(&text("finished")) * 1000).max(last).max(self.started);
+            self.track.end(self.finished);
+        }
+    }
+
+    /// 是别的子智能体派的（不是主智能体派的）
+    pub fn nested(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    /// 对话里的那一行
+    pub fn row(&self) -> brain::Tool {
+        brain::Tool {
+            id: format!("agent:{}", self.id),
+            name: format!("子智能体「{}」", self.name),
+            brief: format!("{} 步", self.track.steps.len()),
+            status: match self.state.as_str() {
+                "waiting" => "等着",
+                "done" => "交回了",
+                "failed" => "没做成",
+                "stopped" => "停掉了",
+                _ => "在跑",
+            },
+            lines: None,
+            arguments: serde_json::json!({ "task": self.task }),
+            result: self.reply.clone(),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "waiting")
+    }
+}
+
+/// 派子智能体的工具
+pub fn spawns(tool: &str) -> bool {
+    ["delegate_task", "run_parallel_tasks", "run_workflow"].contains(&tool)
+}
+
+/// 真的时间 → 图上的时间（秒）：有人干活的段照长度，空当压短
+struct Scale {
+    /// (段的开头, 段的结尾, 图上从哪开始)，按先后
+    spans: Vec<(i64, i64, i64)>,
+}
+
+impl Scale {
+    fn new(mut busy: Vec<(i64, i64)>) -> Scale {
+        busy.sort();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (a, b) in busy {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        let (mut at, mut prev) = (0, None);
+        let spans = merged
+            .into_iter()
+            .map(|(a, b)| {
+                at += prev.map_or(0, |p: i64| (a - p).min(IDLE));
+                let span = (a, b, at);
+                at += b - a;
+                prev = Some(b);
+                span
+            })
+            .collect();
+        Scale { spans }
+    }
+
+    fn at(&self, t: i64) -> f32 {
+        let i = self.spans.partition_point(|s| s.0 <= t).saturating_sub(1);
+        let Some(&(a, b, from)) = self.spans.get(i) else { return 0.0 };
+        let over = (t - b).clamp(0, IDLE);
+        ((from + (t.min(b) - a).max(0) + over) as f64 / 1000.0) as f32
+    }
+}
+
+/// 拼成 Agent 树要的一段会话。live：主智能体正在干；now：大脑那台现在几点
+pub fn assemble(title: String, main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
+    let end_of = |s: &Entry| s.at + s.ms.unwrap_or((now - s.at).max(0));
+    let mut busy: Vec<(i64, i64)> = main.steps.iter().map(|s| (s.at, end_of(s))).collect();
+    // 一句话交过去到它开口之间也算在干
+    for (i, (at, _)) in main.turns.iter().enumerate() {
+        let next = main.turns.get(i + 1).map_or(i64::MAX, |t| t.0);
+        let last = main.steps.iter().filter(|s| (*at..next).contains(&s.at)).map(&end_of).max();
+        busy.push((*at, if live && i + 1 == main.turns.len() { now.max(*at) } else { last.unwrap_or(*at).max(*at) }));
+    }
+    busy.extend(recs.iter().map(|r| (r.started, if r.running() { now.max(r.started) } else { r.finished })));
+    let scale = Scale::new(busy);
+    let end = scale.spans.last().map(|s| scale.at(s.1)).unwrap_or(0.0).max(0.1);
+    let steps = |track: &Track| -> Vec<Step> {
+        let mut steps: Vec<Step> = track
+            .steps
+            .iter()
+            .map(|s| {
+                let t = scale.at(s.at);
+                let kind = match s.kind {
+                    "thinking" => StepKind::Think,
+                    "text" => StepKind::Text,
+                    _ if spawns(s.label.split(' ').next().unwrap_or("")) => StepKind::Spawn,
+                    _ => StepKind::Tool,
+                };
+                Step { t, d: (scale.at(end_of(s)) - t).max(0.05), kind, label: s.label.clone(), fail: !s.ok }
+            })
+            .collect();
+        steps.sort_by(|a, b| a.t.total_cmp(&b.t));
+        steps
+    };
+    let place = |id: &str| recs.iter().position(|r| r.id == id).map(|i| i + 1);
+    let mut agents = vec![Agent {
+        id: 0,
+        key: String::new(),
+        parent: None,
+        name: "主智能体".into(),
+        main: true,
+        live,
+        wait: false,
+        fail: false,
+        task: main.turns.last().map(|t| t.1.clone()).unwrap_or_default(),
+        reply: String::new(),
+        start: 0.0,
+        end,
+        steps: steps(&main),
+    }];
+    for (i, r) in recs.iter().enumerate() {
+        agents.push(Agent {
+            id: i + 1,
+            key: r.id.clone(),
+            parent: Some(r.parent.as_deref().and_then(place).unwrap_or(0)),
+            name: r.name.clone(),
+            main: false,
+            live: r.running(),
+            wait: r.state == "waiting",
+            fail: matches!(r.state.as_str(), "failed" | "stopped"),
+            task: r.task.clone(),
+            reply: r.reply.clone(),
+            start: scale.at(r.started),
+            // 还在跑的没有头：画到「现在」
+            end: if r.running() { f32::INFINITY } else { scale.at(r.finished) },
+            steps: steps(&r.track),
+        });
+    }
+    Session { title, turns: main.turns.iter().map(|(at, said)| (scale.at(*at), said.clone())).collect(), agents, end }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_time_is_squeezed() {
+        let s = Scale::new(vec![(1_000_000, 1_010_000), (1_005_000, 1_020_000), (9_000_000, 9_003_000)]);
+        assert_eq!([1_000_000, 1_020_000, 1_022_000, 5_000_000, 9_000_000, 9_003_000].map(|t| s.at(t)), [0.0, 20.0, 22.0, 24.0, 24.0, 27.0]);
+    }
+
+    #[test]
+    fn events_and_the_stored_record_give_the_same_picture() {
+        let t0 = 1_766_390_400_000;
+        let mut live = Track::default();
+        live.turn(t0, "干活\n第二行");
+        live.event("thinking", &json!({ "text": "先" }), t0 + 1000);
+        live.event("thinking", &json!({ "text": "想想" }), t0 + 2000);
+        live.event("tool", &json!({ "id": "c1", "name": "read_file", "arguments": { "path": "a.md" } }), t0 + 2500);
+        live.event("result", &json!({ "id": "c1", "ok": false }), t0 + 4000);
+        live.event("tool", &json!({ "id": "c2", "name": "delegate_task", "arguments": { "name": "小助手" } }), t0 + 4000);
+        live.end(t0 + 5000);
+        let mut again = Track::default();
+        again.turn(t0, "干活");
+        for s in live.stored() {
+            again.push(s["type"].as_str().unwrap(), s["call"].as_str().unwrap(), s["at"].as_i64().unwrap(), s["ms"].as_i64(), s["label"].as_str().unwrap(), s["ok"] == true);
+        }
+        let agent = json!({ "id": "a1", "name": "小助手", "state": "done", "started": "2025-12-22T08:00:04Z", "finished": "2025-12-22T08:00:09Z", "transcript": [
+            { "type": "tool", "call": "x", "name": "run_shell", "arguments": "{\"command\":\"ls\"}", "status": "failed", "at": t0 + 4500, "ms": 700 } ] });
+        let draw = |main: Track| {
+            let s = assemble(String::new(), main, &[Rec::new(&agent, 0)], false, t0 + 99_000);
+            let steps = |i: usize| s.agents[i].steps.iter().map(|p| format!("{:.1}+{:.1} {}{}", p.t, p.d, p.label, if p.fail { " ✗" } else { "" })).collect::<Vec<_>>();
+            (steps(0), steps(1), s.agents[1].start, s.agents[1].end, s.end, s.turns)
+        };
+        let got = draw(live);
+        assert_eq!(got.0, ["1.0+1.0 先想想", "2.5+1.5 read_file a.md ✗", "4.0+1.0 delegate_task 小助手"]);
+        assert_eq!(got.1, ["4.5+0.7 run_shell ls ✗"]);
+        assert_eq!((got.2, got.3, got.4), (4.0, 9.0, 9.0));
+        assert_eq!(got, draw(again));
+    }
+}

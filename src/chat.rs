@@ -6,34 +6,29 @@
 //! 段的第一次排版交给后台线程（shaper.rs）；这一帧等不到的画成占位条，排好了再换上，锚点不动。
 //! 正在变的段（live）和宽度变了的重新折行在主线程做（只是折行，不重新排字形，很便宜）。
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::Instant;
 
-use cosmic_text::{Attrs, AttrsList, Buffer, BufferLine, Color, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight};
+use cosmic_text::{Cursor, FontSystem};
 
+use crate::doc::{self, Builder, Ctx, Kind, Line, Piece, META_CODE, META_LINK, META_STRIKE};
 use crate::gfx::{rgba, Quad};
 use crate::shaper::{Done, Job, Shaper};
 use crate::text::{Src, TextSys};
 
-pub const FONT: f32 = 15.0;
-pub const LINE: f32 = 24.0;
-const SEG_CAP: usize = 2400; // 一段最多多少字（只在行边界切，代码块里也切）
+pub use crate::doc::{FONT, LINE};
+const SEG_CAP: usize = 2400; // 一段最多多少字（只在行边界切，代码块、表格里也切）
 const MSG_GAP: f32 = 22.0;
 const BUBBLE_PAD: [f32; 2] = [14.0, 9.0];
 const MAX_TEXT_W: f32 = 720.0;
 const VISIBLE: u64 = 1 << 40;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LineKind {
-    Body,
-    Think,
-    Tool,
-}
-
 pub struct MsgView {
     pub id: String,
     pub user: bool,
-    pub lines: Vec<(LineKind, String)>,
+    pub lines: Vec<Line>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,7 +42,7 @@ pub struct Seg {
     key: u64,
     ver: u32,
     pub user: bool,
-    pub buffer: Buffer,
+    pub pieces: Vec<Piece>,
     line0: usize,
     laid_w: f32,
     height: f32,
@@ -55,6 +50,8 @@ pub struct Seg {
     st: St,
     pending_seq: u64,
     chars: usize,
+    /// 估的高度：(按多宽估的, 高)
+    guess: Cell<(f32, f32)>,
     first: bool,
     last: bool,
     live: bool,
@@ -63,10 +60,34 @@ pub struct Seg {
 struct Msg {
     id: String,
     user: bool,
-    lines: Vec<(LineKind, String)>,
-    code_after: Vec<bool>,
+    lines: Vec<Line>,
+    ctx: Vec<Ctx>,
     seg0: usize,
     nseg: usize,
+}
+
+/// 选字的一头：第几段、第几块、块里的位置
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pos {
+    pub seg: usize,
+    pub piece: usize,
+    pub cur: Cursor,
+}
+
+impl Pos {
+    fn key(&self) -> (usize, usize, usize, usize) {
+        (self.seg, self.piece, self.cur.line, self.cur.index)
+    }
+}
+
+/// 点中了对话里的什么
+#[derive(Clone, PartialEq, Debug)]
+pub enum Target {
+    /// 展开 / 收起
+    Toggle(String),
+    Link(String),
+    /// 复制这一块代码：(第几段, 第几块)
+    CopyCode(usize, usize),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -92,47 +113,11 @@ pub struct Chat {
     idx_dirty: bool,
     seq: u64,
     waiting: Vec<u64>,
-}
-
-fn style_line(kind: LineKind, raw: &str, in_code: bool, user: bool) -> (String, AttrsList, bool) {
-    let base = Attrs::new().family(Family::SansSerif).metrics(Metrics::new(FONT, LINE));
-    let base = if user { base.color(Color::rgb(0xF2, 0xEF, 0xE8)) } else { base };
-    match kind {
-        LineKind::Think => {
-            let a = base.metrics(Metrics::new(13.0, 22.0)).color(Color::rgb(0x8D, 0x90, 0x98)).style(FontStyle::Italic);
-            return (format!("▸ {raw}"), AttrsList::new(&a), in_code);
-        }
-        LineKind::Tool => {
-            let a = base.metrics(Metrics::new(13.0, 22.0)).color(Color::rgb(0x8F, 0xA9, 0xC4));
-            return (format!("▸ {raw}"), AttrsList::new(&a), in_code);
-        }
-        LineKind::Body => {}
-    }
-    let t = raw.trim_end_matches('\r');
-    if t.trim_start().starts_with("```") {
-        return (String::new(), AttrsList::new(&base.metrics(Metrics::new(8.0, 8.0))), !in_code);
-    }
-    if in_code {
-        let a = Attrs::new().family(Family::Name(crate::text::MONO)).metrics(Metrics::new(13.0, 20.0)).color(Color::rgb(0xB9, 0xC2, 0xCF));
-        return (t.to_string(), AttrsList::new(&a), true);
-    }
-    if let Some(h) = t.strip_prefix('#') {
-        let level = 1 + h.chars().take_while(|c| *c == '#').count();
-        let text = h.trim_start_matches('#').trim().to_string();
-        let size = match level {
-            1 => 22.0,
-            2 => 19.0,
-            _ => 16.5,
-        };
-        let a = base.weight(Weight::SEMIBOLD).metrics(Metrics::new(size, (size * 1.6).round()));
-        return (text, AttrsList::new(&a), false);
-    }
-    if t.starts_with('|') {
-        let a = Attrs::new().family(Family::Name(crate::text::MONO)).metrics(Metrics::new(12.5, 20.0)).color(Color::rgb(0xC9, 0xC6, 0xBF));
-        return (t.to_string(), AttrsList::new(&a), false);
-    }
-    let text = if let Some(rest) = t.strip_prefix("- ") { format!("• {rest}") } else { t.to_string() };
-    (text, AttrsList::new(&base), false)
+    /// 上一帧画在哪：(第几段, 文字左边, 正文上沿)
+    shown: Vec<(usize, f32, f32)>,
+    clip: [f32; 4],
+    /// 选中的：按下的那头、现在的那头
+    pub sel: Option<(Pos, Pos)>,
 }
 
 impl Chat {
@@ -151,6 +136,9 @@ impl Chat {
             idx_dirty: true,
             seq: 0,
             waiting: Vec::new(),
+            shown: Vec::new(),
+            clip: [0.0; 4],
+            sel: None,
         }
     }
 
@@ -161,6 +149,8 @@ impl Chat {
         self.off = 0.0;
         self.at_bottom = true;
         self.idx_dirty = true;
+        self.sel = None;
+        self.shown.clear();
     }
 
     pub fn msg_ids(&self) -> Vec<&str> {
@@ -175,17 +165,15 @@ impl Chat {
         self.segs.iter().map(|s| s.chars).sum()
     }
 
-    fn new_seg(&mut self, user: bool, line0: usize) -> Seg {
-        let mut buffer = Buffer::new_empty(Metrics::new(FONT, LINE));
-        buffer.lines.clear();
+    fn new_seg(&mut self, user: bool, line0: usize, pieces: Vec<Piece>, chars: usize) -> Seg {
         let key = self.next_key;
         self.next_key += 1;
-        Seg { key, ver: 0, user, buffer, line0, laid_w: 0.0, height: 0.0, max_line_w: 0.0, st: St::Fresh, pending_seq: 0, chars: 0, first: false, last: false, live: false }
+        Seg { key, ver: 0, user, pieces, line0, laid_w: 0.0, height: 0.0, max_line_w: 0.0, st: St::Fresh, pending_seq: 0, chars, guess: Cell::new((0.0, 0.0)), first: false, last: false, live: false }
     }
 
     pub fn push_message(&mut self, v: MsgView, live: bool) {
         let seg0 = self.segs.len();
-        self.msgs.push(Msg { id: v.id, user: v.user, lines: v.lines, code_after: Vec::new(), seg0, nseg: 0 });
+        self.msgs.push(Msg { id: v.id, user: v.user, lines: v.lines, ctx: Vec::new(), seg0, nseg: 0 });
         let mi = self.msgs.len() - 1;
         self.rebuild_tail(mi, 0, live);
     }
@@ -217,67 +205,59 @@ impl Chat {
             self.off = 0.0;
         }
         self.idx_dirty = true;
+        self.forget_after(self.segs.len());
+    }
+
+    /// 第 n 段起的换掉了：选中的伸到那里就不算了，画在哪也不作数
+    fn forget_after(&mut self, n: usize) {
+        if self.sel.is_some_and(|(a, b)| a.seg.max(b.seg) >= n) {
+            self.sel = None;
+        }
+        self.shown.retain(|s| s.0 < n);
     }
 
     fn rebuild_tail(&mut self, mi: usize, k: usize, live: bool) {
-        let (seg0, nseg) = (self.msgs[mi].seg0, self.msgs[mi].nseg);
-        let mut s;
-        let removed;
-        if nseg == 0 {
-            let u = self.msgs[mi].user;
-            let seg = self.new_seg(u, 0);
-            self.segs.insert(seg0, seg);
-            s = seg0;
-            removed = 0isize;
-            self.msgs[mi].nseg = 1;
-            // 新消息只加在最后（push_message），后面没有别的消息要挪
-        } else {
-            s = seg0;
-            for j in seg0..seg0 + nseg {
-                if self.segs[j].line0 <= k {
-                    s = j;
+        let (seg0, nseg, user) = (self.msgs[mi].seg0, self.msgs[mi].nseg, self.msgs[mi].user);
+        let k = doc::restart(&self.msgs[mi].lines, &self.msgs[mi].ctx, k.min(self.msgs[mi].ctx.len()));
+        // 从盖着第 k 行的那一段的开头重新认；它前面的段不动
+        let s = (seg0..seg0 + nseg).rev().find(|j| self.segs[*j].line0 <= k).unwrap_or(seg0);
+        let from = if nseg == 0 { 0 } else { self.segs[s].line0 };
+        let mut old = Vec::new();
+        let mut head = None; // 接着用这一段的编号：没变的块连排好的字形一起留着
+        if nseg > 0 {
+            for (n, seg) in self.segs.drain(s..seg0 + nseg).enumerate() {
+                if n == 0 {
+                    head = Some((seg.key, seg.ver));
                 }
+                old.extend(seg.pieces);
             }
-            removed = (seg0 + nseg - (s + 1)) as isize;
-            self.segs.drain(s + 1..seg0 + nseg);
         }
-        let keep = k - self.segs[s].line0;
-        self.segs[s].buffer.lines.truncate(keep);
-        self.segs[s].chars = self.segs[s].buffer.lines.iter().map(|l| l.text().chars().count() + 1).sum();
-        let user = self.segs[s].user;
-        self.msgs[mi].code_after.truncate(k);
-        let mut in_code = if k == 0 { false } else { self.msgs[mi].code_after[k - 1] };
-        let mut cur = s;
-        let mut added = 0isize;
-        let n = self.msgs[mi].lines.len();
-        for li in k..n {
-            if self.segs[cur].chars > SEG_CAP && !self.segs[cur].buffer.lines.is_empty() {
-                let seg = self.new_seg(user, li);
-                self.segs.insert(cur + 1, seg);
-                cur += 1;
-                added += 1;
+        let removed = (seg0 + nseg).saturating_sub(s) as isize;
+        let msg = &mut self.msgs[mi];
+        let ctx0 = if from == 0 { Ctx::None } else { msg.ctx[from - 1] };
+        msg.ctx.truncate(from);
+        let mut b = Builder::new(&msg.lines, SEG_CAP, old);
+        b.run(from, ctx0);
+        let (ctx, built) = (b.ctx, b.segs);
+        msg.ctx.extend(ctx);
+        let added = built.len();
+        let mut segs = Vec::with_capacity(added);
+        for (line0, pieces, chars) in built {
+            let mut seg = self.new_seg(user, line0, pieces, chars);
+            if let Some((key, ver)) = head.take() {
+                (seg.key, seg.ver) = (key, ver + 1);
             }
-            let (kind, ref raw) = self.msgs[mi].lines[li];
-            let (t, attrs, after) = style_line(kind, raw, in_code, user);
-            in_code = after;
-            self.msgs[mi].code_after.push(in_code);
-            let seg = &mut self.segs[cur];
-            seg.chars += t.chars().count() + 1;
-            seg.buffer.lines.push(BufferLine::new(t, LineEnding::Lf, attrs, Shaping::Advanced));
-        }
-        for j in s..=cur {
-            let seg = &mut self.segs[j];
-            seg.ver += 1;
-            seg.st = St::Fresh;
             seg.live = live;
+            segs.push(seg);
         }
-        let new_n = cur - seg0 + 1;
+        self.segs.splice(s..s, segs);
+        let new_n = s - seg0 + added;
         self.msgs[mi].nseg = new_n;
         for j in seg0..seg0 + new_n {
             self.segs[j].first = j == seg0;
             self.segs[j].last = j == seg0 + new_n - 1;
         }
-        let delta = added - removed;
+        let delta = added as isize - removed;
         if delta != 0 {
             for m in &mut self.msgs[mi + 1..] {
                 m.seg0 = (m.seg0 as isize + delta) as usize;
@@ -286,6 +266,8 @@ impl Chat {
                 self.anchor = ((self.anchor as isize + delta).max(s as isize)) as usize;
             }
         }
+        // 正在写的最后一段是往后接的，选中的位置还对得上；别的换了就不算了
+        self.forget_after(if live && s + 1 == self.segs.len() { s + 1 } else { s });
         self.idx_dirty = true;
     }
 
@@ -296,16 +278,7 @@ impl Chat {
 
     fn layout_sync(&mut self, i: usize, fs: &mut FontSystem, w: f32) {
         let seg = &mut self.segs[i];
-        seg.buffer.set_size(Some(w), None);
-        mark_dirty(&mut seg.buffer);
-        seg.buffer.shape_until_scroll(fs, false);
-        let (mut h, mut mw) = (0f32, 0f32);
-        for r in seg.buffer.layout_runs() {
-            h = r.line_top + r.line_height;
-            mw = mw.max(r.line_w);
-        }
-        seg.height = h;
-        seg.max_line_w = mw;
+        (seg.height, seg.max_line_w) = doc::layout(&mut seg.pieces, w, fs);
         seg.laid_w = w;
         seg.st = St::Done;
         self.stats.sync_shaped += 1;
@@ -329,7 +302,7 @@ impl Chat {
             _ => {
                 seg.st = St::Pending;
                 seg.pending_seq = self.seq;
-                shaper.push(Job { key: seg.key, ver: seg.ver, lines: seg.buffer.lines.clone(), w, prio });
+                shaper.push(Job { key: seg.key, ver: seg.ver, pieces: seg.pieces.clone(), w, prio });
                 false
             }
         }
@@ -346,7 +319,7 @@ impl Chat {
         if seg.ver != d.ver || seg.live {
             return false;
         }
-        seg.buffer = d.buffer;
+        seg.pieces = d.pieces;
         seg.height = d.height;
         seg.max_line_w = d.max_w;
         seg.laid_w = d.w;
@@ -378,7 +351,13 @@ impl Chat {
             seg.height * (seg.laid_w / self.text_w(seg)).max(0.5)
         } else {
             let w = self.text_w(seg);
-            (seg.buffer.lines.len() as f32 + seg.chars as f32 * FONT * 0.95 / w) * LINE
+            let (at, h) = seg.guess.get();
+            if at == w {
+                return h;
+            }
+            let h = doc::estimate(&seg.pieces, w);
+            seg.guess.set((w, h));
+            h
         }
     }
 
@@ -529,9 +508,12 @@ impl Chat {
     /// 把摆好的段登记给文字和底板；还没排好的画占位条
     pub fn emit(&mut self, placed: &[(usize, f32)], rect: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, t0: Instant) {
         self.stats.visible = 0;
+        self.shown.clear();
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let tw = (rect[2] - 48.0).min(MAX_TEXT_W);
         let x0 = rect[0] + (rect[2] - tw) / 2.0;
+        self.clip = clip;
+        let range = self.selection();
         for &(i, y) in placed {
             let seg = &self.segs[i];
             let (pt, pb) = Self::pads(seg);
@@ -539,18 +521,19 @@ impl Chat {
             let ready = seg.st == St::Done;
             let body_h = self.body_h(seg);
             let max_w = if ready { seg.max_line_w } else { self.text_w(seg) * 0.9 };
-            let (tx, color) = if seg.user {
+            let tx = if seg.user {
                 let bw = max_w + BUBBLE_PAD[0] * 2.0;
                 let bx = x0 + tw - bw;
                 let by = if seg.first { body_y - BUBBLE_PAD[1] } else { body_y };
                 let bh = body_h + if seg.first { BUBBLE_PAD[1] } else { 0.0 } + pb;
                 quads.push(Quad::new(bx, by, bw, bh, rgba(0x2B2E34, 1.0), if seg.first && seg.last { 16.0 } else { 6.0 }, clip));
-                (bx + BUBBLE_PAD[0], 0xF2EFE8)
+                bx + BUBBLE_PAD[0]
             } else {
-                (x0, 0xE4E1DA)
+                x0
             };
             if ready {
-                text.push(Src::Seg(i), tx, body_y, clip, color);
+                self.shown.push((i, tx, body_y));
+                draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, text, quads);
             } else {
                 // 占位条：大致按行画灰条
                 let rows = (body_h / LINE).floor().max(1.0) as usize;
@@ -583,16 +566,271 @@ impl Chat {
         self.stats.layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 
+    // ---------------- 选字、点中了什么 ----------------
+
+    /// 选中的一段（前后理顺了；一个字没选是 None）
+    fn selection(&self) -> Option<(Pos, Pos)> {
+        let (a, b) = self.sel?;
+        let (a, b) = if a.key() <= b.key() { (a, b) } else { (b, a) };
+        (a.key() != b.key()).then_some((a, b))
+    }
+
+    /// 屏上这一点落在哪个字（离得最近的那块）
+    pub fn hit(&self, x: f32, y: f32) -> Option<Pos> {
+        let (i, tx, ty) = *self.shown.iter().rev().find(|s| y >= s.2).or(self.shown.first())?;
+        let pieces = &self.segs.get(i)?.pieces;
+        let (px, py) = (x - tx, y - ty);
+        // 先找行（上下最近），再在这一行里找左右最近的
+        let far = |p: &Piece| {
+            let dy = (p.y - py).max(py - (p.y + p.h)).max(0.0);
+            let dx = (p.x - px).max(px - (p.x + p.w)).max(0.0);
+            (dy, dx)
+        };
+        let piece = (0..pieces.len()).min_by(|a, b| far(&pieces[*a]).partial_cmp(&far(&pieces[*b])).unwrap())?;
+        let p = &pieces[piece];
+        let cur = p.buffer.hit(px - p.x, (py - p.y).clamp(0.0, (p.h - 0.5).max(0.0)))?;
+        Some(Pos { seg: i, piece, cur })
+    }
+
+    /// 能点的：展开的行、链接、代码右上角的复制
+    pub fn target(&self, x: f32, y: f32) -> Option<Target> {
+        if y < self.clip[1] || y > self.clip[3] {
+            return None;
+        }
+        for &(i, tx, ty) in &self.shown {
+            let seg = &self.segs[i];
+            let w = self.text_w(seg);
+            for (k, p) in seg.pieces.iter().enumerate() {
+                let (px, py) = (x - tx, y - ty);
+                if let Kind::Code { first: true, .. } = &p.kind {
+                    let (cx, cw) = p.panel(w);
+                    if (cx + cw - 60.0..cx + cw).contains(&px) && (p.y - doc::CODE_HEAD..p.y).contains(&py) {
+                        return Some(Target::CopyCode(i, k));
+                    }
+                }
+                if py < p.y || py > p.y + p.h {
+                    continue;
+                }
+                if let Some(key) = &p.action
+                    && px >= p.x
+                    && px <= p.x + p.line_w + 12.0
+                {
+                    return Some(Target::Toggle(key.clone()));
+                }
+                if !p.links.is_empty() {
+                    for r in p.buffer.layout_runs().filter(|r| (r.line_top..r.line_top + r.line_height).contains(&(py - p.y))) {
+                        if let Some(g) = r.glyphs.iter().find(|g| (g.x..g.x + g.w).contains(&(px - p.x)))
+                            && let Some(url) = (g.metadata & META_LINK).checked_sub(1).and_then(|n| p.links.get(n))
+                        {
+                            return Some(Target::Link(url.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 整块代码（切成几段的也接起来）
+    pub fn code_at(&self, seg: usize, piece: usize) -> String {
+        let mut out = String::new();
+        let mut from = piece;
+        for (n, s) in self.segs.iter().skip(seg).enumerate() {
+            for (k, p) in s.pieces.iter().enumerate().skip(from) {
+                let Kind::Code { first, last, .. } = &p.kind else { return out };
+                if *first && (n, k) != (0, piece) {
+                    return out;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&p.text());
+                if *last {
+                    return out;
+                }
+            }
+            from = 0;
+        }
+        out
+    }
+
+    /// 双击选词（连着的一串同类字）、三击选整行
+    pub fn select_word(&mut self, at: Pos, whole_line: bool) {
+        let Some(line) = self.segs.get(at.seg).and_then(|s| s.pieces.get(at.piece)).and_then(|p| p.buffer.lines.get(at.cur.line)) else { return };
+        let range = if whole_line { 0..line.text().len() } else { word_at(line.text(), at.cur.index) };
+        let pos = |index| Pos { cur: Cursor::new(at.cur.line, index), ..at };
+        self.sel = Some((pos(range.start), pos(range.end)));
+    }
+
+    pub fn select_all(&mut self) {
+        let Some(seg) = self.segs.last() else { return };
+        let Some(p) = seg.pieces.last() else { return };
+        let start = Pos { seg: 0, piece: 0, cur: Cursor::new(0, 0) };
+        let end = Cursor::new(p.buffer.lines.len().saturating_sub(1), p.buffer.lines.last().map(|l| l.text().len()).unwrap_or(0));
+        self.sel = Some((start, Pos { seg: self.segs.len() - 1, piece: seg.pieces.len() - 1, cur: end }));
+    }
+
+    /// 选中的字：表格的格子用制表符隔开，消息之间空一行
+    pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection()?;
+        let mut out = String::new();
+        let mut begun = false;
+        for i in a.seg..=b.seg.min(self.segs.len().checked_sub(1)?) {
+            for (k, p) in self.segs[i].pieces.iter().enumerate() {
+                let Some((from, to)) = part(i, k, (a, b)) else { continue };
+                if begun {
+                    out.push_str(match &p.kind {
+                        _ if k == 0 && self.segs[i].first => "\n\n",
+                        _ if p.starts_row() => "\n",
+                        Kind::Cell { .. } => "\t",
+                        _ => " ",
+                    });
+                }
+                begun = true;
+                let last = p.buffer.lines.len().saturating_sub(1);
+                for n in from.line..=to.line.min(last) {
+                    let t = p.buffer.lines[n].text();
+                    let start = if n == from.line { from.index.min(t.len()) } else { 0 };
+                    let end = if n == to.line { to.index.min(t.len()) } else { t.len() };
+                    if n > from.line {
+                        out.push('\n');
+                    }
+                    out.push_str(t.get(start..end.max(start)).unwrap_or(""));
+                }
+            }
+        }
+        Some(out)
+    }
+
     pub fn debug_tail(&self, placed: &[(usize, f32)]) -> String {
         let n = self.segs.len();
         (n.saturating_sub(3)..n)
             .map(|i| {
                 let s = &self.segs[i];
                 let y = placed.iter().find(|p| p.0 == i).map(|p| p.1);
-                format!("[{i} user={} st={:?} live={} lines={} chars={} h={:.0} y={:?}]", s.user, s.st as u8, s.live, s.buffer.lines.len(), s.chars, self.h(i), y)
+                format!("[{i} user={} st={:?} live={} pieces={} chars={} h={:.0} y={:?}]", s.user, s.st as u8, s.live, s.pieces.len(), s.chars, self.h(i), y)
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// 选中的那一段落在第 i 段第 k 块里的部分
+fn part(i: usize, k: usize, (a, b): (Pos, Pos)) -> Option<(Cursor, Cursor)> {
+    if (i, k) < (a.seg, a.piece) || (i, k) > (b.seg, b.piece) {
+        return None;
+    }
+    let from = if (i, k) == (a.seg, a.piece) { a.cur } else { Cursor::new(0, 0) };
+    let to = if (i, k) == (b.seg, b.piece) { b.cur } else { Cursor::new(usize::MAX, usize::MAX) };
+    Some((from, to))
+}
+
+/// 光标处连着的一串同类字（汉字、字母数字、空白、符号）
+pub fn word_at(t: &str, index: usize) -> Range<usize> {
+    let class = |c: char| match c {
+        _ if c.is_whitespace() => 0,
+        '_' => 1,
+        _ if c.is_alphanumeric() => if (c as u32) < 0x2E80 { 1 } else { 2 },
+        _ => 3,
+    };
+    let at = t.char_indices().take_while(|(i, _)| *i <= index).last();
+    let Some((at, c)) = at else { return 0..0 };
+    let want = class(c);
+    let start = t[..at].char_indices().rev().take_while(|(_, c)| class(*c) == want).last().map_or(at, |(i, _)| i);
+    let end = t[at..].char_indices().find(|(_, c)| class(*c) != want).map_or(t.len(), |(i, _)| at + i);
+    start..end
+}
+
+/// 一段的底板、记号、选中的底色和文字
+#[allow(clippy::too_many_arguments)]
+fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: Option<(Pos, Pos)>, text: &mut TextSys, quads: &mut Vec<Quad>) {
+    let line = rgba(0x34373D, 1.0);
+    for (k, p) in seg.pieces.iter().enumerate() {
+        let (x, y) = (tx + p.x, ty + p.y);
+        if y > clip[3] || y + p.h + 40.0 < clip[1] {
+            continue;
+        }
+        for q in 0..p.quote {
+            quads.push(Quad::new(tx + q as f32 * 16.0 + 2.0, y, 3.0, p.h, rgba(0x4A4E55, 1.0), 1.5, clip));
+        }
+        let (px, pw) = p.panel(w);
+        match &p.kind {
+            Kind::Code { first, last, lang, .. } => {
+                let top = if *first { doc::CODE_HEAD } else { 0.0 };
+                let h = top + p.h + if *last { 10.0 } else { 0.0 };
+                let bg = rgba(0x1F2226, 1.0);
+                quads.push(Quad::new(tx + px, y - top, pw, h, bg, if *first || *last { 10.0 } else { 0.0 }, clip));
+                // 切开的一块代码：接缝那头不要圆角
+                if !*last {
+                    quads.push(Quad::new(tx + px, y - top + h - 12.0, pw, 12.0, bg, 0.0, clip));
+                }
+                if !*first {
+                    quads.push(Quad::new(tx + px, y - top, pw, 12.0, bg, 0.0, clip));
+                }
+                if *first {
+                    let (key, _, lh) = text.label(if lang.is_empty() { "代码" } else { lang }, 11.5, false, Some(pw - 90.0));
+                    text.push(Src::Label(key), tx + px + 14.0, y - top + (top - lh) / 2.0 + 1.0, clip, 0x7A7E86);
+                    let (key, lw, lh) = text.label("复制", 11.5, false, None);
+                    text.push(Src::Label(key), tx + px + pw - 14.0 - lw, y - top + (top - lh) / 2.0 + 1.0, clip, 0x9DA3AC);
+                }
+            }
+            Kind::Cell { col: 0, header, .. } => {
+                let row = seg.pieces[k..].iter().enumerate().take_while(|(n, p)| *n == 0 || !p.starts_row()).fold(0f32, |h, (_, p)| h.max(p.h));
+                let by = y + row + 6.0;
+                quads.push(Quad::new(tx + px, by, pw, if *header { 1.5 } else { 1.0 }, if *header { rgba(0x4A4E55, 1.0) } else { line }, 0.0, clip));
+            }
+            Kind::Rule => {
+                quads.push(Quad::new(tx + px, y + p.h / 2.0, pw, 1.0, rgba(0x3A3D43, 1.0), 0.0, clip));
+                continue;
+            }
+            _ => {}
+        }
+        let picked = sel.and_then(|range| part(i, k, range));
+        if p.marks || picked.is_some() {
+            for r in p.buffer.layout_runs() {
+                let ry = y + r.line_top;
+                if ry > clip[3] || ry + r.line_height < clip[1] {
+                    continue;
+                }
+                if p.marks {
+                    marks(&r, x, ry, clip, quads);
+                }
+                if let Some((from, to)) = picked
+                    && r.line_i >= from.line
+                    && r.line_i <= to.line
+                {
+                    for (sx, sw) in r.highlight(from, to) {
+                        quads.push(Quad::new(x + sx, ry, sw, r.line_height, rgba(0x3E6FA8, 0.62), 0.0, clip));
+                    }
+                }
+            }
+        }
+        text.push(Src::Piece(i, k), x, y, clip, 0xE4E1DA);
+    }
+}
+
+/// 行内代码的底、删除线、链接的下划线：连着的同一种字形画一条
+fn marks(r: &cosmic_text::LayoutRun, x: f32, y: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    let mut i = 0;
+    while i < r.glyphs.len() {
+        let meta = r.glyphs[i].metadata;
+        let mut end = i + 1;
+        while end < r.glyphs.len() && r.glyphs[end].metadata == meta {
+            end += 1;
+        }
+        if meta != 0 {
+            let (a, b) = (r.glyphs[i].x, r.glyphs[end - 1].x + r.glyphs[end - 1].w);
+            if meta & META_CODE != 0 {
+                quads.push(Quad::new(x + a - 2.0, y + 3.0, b - a + 4.0, r.line_height - 6.0, rgba(0x2B2E34, 1.0), 4.0, clip));
+            }
+            if meta & META_STRIKE != 0 {
+                quads.push(Quad::new(x + a, y + r.line_height * 0.52, b - a, 1.0, rgba(0x8D9098, 1.0), 0.0, clip));
+            }
+            if meta & META_LINK != 0 {
+                quads.push(Quad::new(x + a, y + r.line_height - 4.0, b - a, 1.0, rgba(0x7DB8FF, 0.45), 0.0, clip));
+            }
+        }
+        i = end;
     }
 }
 

@@ -2,33 +2,39 @@
 //! 第 0 步：winit + wgpu + glyphon 画中文长对话、拼音输入框、Agent 树 2D / 3D（--replay 打开回放面板）。
 //! 第 1 步：直接连 EDITH 的大脑——本机 `edith attach --stdio 目录`，远程前面加上 ssh（proto.rs、brain.rs）；
 //! 一个窗口 = 一个目录 = 一个大脑。左边会话列表，中间打开的会话（增量更新、后台排版），可以新建、发话、停下、批准。
+//! 第 2 步：Markdown（doc.rs）、展开工具和思考、选字复制、真的 Agent 树（timeline.rs → agents.rs）、界面里选目录和机器（places.rs）。
 //! 不动时不重画；--bench 跑脚本量帧耗时，--shot 截图。
 
 mod agents;
 mod brain;
 mod chat;
 mod composer;
+mod doc;
 mod gfx;
+mod places;
 mod proto;
 mod scene3d;
 mod shaper;
 mod text;
+mod timeline;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use agents::{Overview3d, Replay, Timeline2d};
-use chat::Chat;
-use composer::Composer;
+use chat::{Chat, Pos, Target};
+use composer::{Composer, Go};
 use gfx::{rgba, Gpu, Quad, QuadRenderer, NO_CLIP};
 use brain::{Brain, Changed};
+use places::{Place, Places};
 use proto::Conn;
 use scene3d::Scene3d;
 use shaper::Shaper;
@@ -42,10 +48,12 @@ const ROW_H: f32 = 54.0;
 const HEADER_H: f32 = 46.0;
 const WAIT_MS: u64 = 8;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     Wake,
     Reconnect,
+    /// 系统的选文件夹窗口选好了
+    Picked(String),
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +65,12 @@ struct Opts {
     quit_after: Option<f32>,
     /// 到第几秒在哪点一下：x,y,秒（测试用，和真的点击走同一个入口）
     click: Vec<(f64, f64, f32)>,
+    /// 到第几秒从哪拖到哪：x0,y0,x1,y1,秒（测试用）
+    drag: Vec<[f64; 5]>,
+    /// 记打开过的目录的配置放哪（测试用）
+    config: Option<String>,
+    /// 一开始就打开 Agent 树
+    tree: bool,
     width: f64,
     height: f64,
     // 连接
@@ -101,6 +115,15 @@ fn opts() -> Opts {
                 if let [x, y, t] = p[..] {
                     o.click.push((x, y, t as f32));
                 }
+            }
+            "--drag" => {
+                let p: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                o.drag.extend(<[f64; 5]>::try_from(p));
+            }
+            "--config" => o.config = Some(v),
+            "--tree" => {
+                o.tree = true;
+                took = false;
             }
             "--size" => {
                 let mut p = v.split('x');
@@ -167,6 +190,37 @@ enum Hit {
     Stop,
     Answer(&'static str),
     Connect,
+    /// 选目录那页：打开它、关掉它、系统的选文件夹窗口、连远程、最近的第几个、忘掉第几个、第几台机器、第几个输入框
+    Picker,
+    ClosePicker,
+    Browse,
+    Go,
+    Recent(usize),
+    Forget(usize),
+    Host(usize),
+    Field(usize),
+    /// Agent 树：开关、停掉选中的
+    Tree,
+    StopAgent,
+    Composer,
+}
+
+/// 选目录、选机器那页
+struct Picker {
+    /// 主机、目录
+    fields: [Composer; 2],
+    focus: usize,
+    hosts: Vec<String>,
+}
+
+/// 鼠标按着在干什么
+#[derive(Clone, PartialEq)]
+enum Hold {
+    None,
+    /// 在对话里选字；没拖动、按下时点中了什么
+    Chat(Option<Target>),
+    Composer,
+    Field(usize),
 }
 
 /// 打开一段会话的计时（--bench open）
@@ -184,6 +238,12 @@ struct Panel {
     scene: Scene3d,
     panel3d: bool,
     view_rect: [f32; 4],
+    shown: bool,
+    /// 画的是打开着的会话（不然是回放）
+    real: bool,
+    /// 画的是哪段会话、拼到第几版
+    conv: Option<String>,
+    version: u64,
 }
 
 struct State {
@@ -194,7 +254,7 @@ struct State {
     shaper: Shaper,
     chat: Chat,
     composer: Composer,
-    panel: Option<Panel>,
+    panel: Panel,
     mods: ModifiersState,
     mouse: (f32, f32),
     hits: Vec<([f32; 4], Hit)>,
@@ -215,6 +275,21 @@ struct State {
     dbg_poll_ms: f64,
     dbg_prep_ms: f64,
     dbg_text_ms: f64,
+    /// 开着哪个目录；没有就是还没选
+    place: Option<Place>,
+    places: Places,
+    picker: Option<Picker>,
+    /// 命令行里要自动打开 / 发的，只管头一个目录
+    autos: bool,
+    /// 展开着的工具、思考
+    open: HashSet<String>,
+    hold: Hold,
+    /// 连着点了几下：时刻、哪里、几下
+    clicks: (Instant, (f32, f32), u32),
+    toast: Option<(String, Instant)>,
+    /// 到这时候醒来重画一次
+    wake_at: Option<Instant>,
+    cursor: CursorIcon,
 }
 
 struct App {
@@ -234,22 +309,53 @@ fn quoted(word: &str) -> String {
 }
 
 /// 起连接的命令。--stdio 写在 attach 前面：老的 edith 不认识会直接报错，写在后面会被它当成一句话发出去
-fn command_of(o: &Opts) -> (String, Vec<String>, Vec<(String, String)>) {
-    match &o.ssh {
+fn command_of(o: &Opts, place: &Place) -> (String, Vec<String>, Vec<(String, String)>) {
+    match &place.host {
         Some(host) => {
             let edith = quoted(o.edith.as_deref().unwrap_or("~/.edith/bin/edith"));
             let home = o.home.as_deref().map(|h| format!("EDITH_HOME={} ", quoted(h))).unwrap_or_default();
-            let dir = quoted(if o.dir.is_empty() { "~" } else { &o.dir });
-            let args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", host, &format!("{home}exec {edith} --stdio attach {dir}")];
+            // -- 之后才是主机：名字以 - 开头的不会被当成 ssh 的选项
+            let args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &format!("{home}exec {edith} --stdio attach {}", quoted(&place.dir))];
             ("ssh".into(), args.map(str::to_string).to_vec(), Vec::new())
         }
         None => {
             let installed = std::env::home_dir().unwrap_or_default().join(".edith/bin").join(if cfg!(windows) { "edith.exe" } else { "edith" });
             let edith = o.edith.clone().unwrap_or_else(|| if installed.is_file() { installed.to_string_lossy().into() } else { "edith".into() });
-            let dir = if o.dir.is_empty() { ".".to_string() } else { o.dir.clone() };
-            (edith, vec!["--stdio".into(), "attach".into(), dir], o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
+            (edith, vec!["--stdio".into(), "attach".into(), place.dir.clone()], o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
         }
     }
+}
+
+/// 本机的目录：~ 展开、相对的补全
+fn local(dir: &str) -> Place {
+    let home = std::env::home_dir().unwrap_or_default();
+    let path = match dir.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if dir == "~" => home,
+        None => std::path::absolute(dir).unwrap_or_else(|_| dir.into()),
+    };
+    Place { host: None, dir: path.to_string_lossy().into_owned() }
+}
+
+/// 在系统的浏览器里打开；只认网址（模型写的别的地址不碰）
+fn open_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else {
+        ("xdg-open", &[])
+    };
+    if let Err(e) = std::process::Command::new(program).args(args).arg(url).spawn() {
+        eprintln!("打不开 {url}：{e}");
+    }
+}
+
+fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
 /// 要批准的那段话按宽度折行（粗算：汉字一个字宽、别的半个多一点）
@@ -288,9 +394,76 @@ impl State {
         let wake = move || {
             let _ = p.send_event(UserEvent::Wake);
         };
-        let (program, args, envs) = command_of(o);
-        let label = o.ssh.clone().unwrap_or_else(|| "本机".into());
+        let Some(place) = &self.place else { return };
+        let (program, args, envs) = command_of(o, place);
+        let label = place.host.clone().unwrap_or_else(|| "本机".into());
         self.brain.attach(Conn::spawn(&program, &args, &envs, label, wake));
+    }
+
+    /// 换到另一个目录：断开这边的，从头来
+    fn go_to(&mut self, place: Place, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+        self.brain = Brain::new();
+        self.chat.clear();
+        self.open.clear();
+        self.composer.take();
+        (self.retries, self.picked, self.autos, self.picker, self.side_scroll) = (0, false, false, None, 0.0);
+        self.place = Some(place);
+        self.connect(o, proxy);
+    }
+
+    fn pick_place(&mut self) {
+        let fields = [Composer::new(&mut self.text.fs, 14.0), Composer::new(&mut self.text.fs, 14.0)];
+        self.picker = Some(Picker { fields, focus: 0, hosts: places::ssh_hosts() });
+    }
+
+    /// 系统的选文件夹窗口：在主线程起、在别的线程等（在事件处理里等会把窗口的事件卡死）
+    fn browse(&self, proxy: &EventLoopProxy<UserEvent>) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("选一个目录").set_parent(&*self.window);
+        if let Some(p) = self.place.as_ref().filter(|p| p.host.is_none()) {
+            dialog = dialog.set_directory(&p.dir);
+        }
+        let (picked, proxy) = (dialog.pick_folder(), proxy.clone());
+        std::thread::spawn(move || {
+            if let Some(dir) = pollster::block_on(picked) {
+                let _ = proxy.send_event(UserEvent::Picked(dir.path().to_string_lossy().into_owned()));
+            }
+        });
+    }
+
+    /// 选目录那页填好了：有主机就是远程，没有就是本机的
+    fn typed_place(&self) -> Option<Place> {
+        let p = self.picker.as_ref()?;
+        let (host, dir) = (p.fields[0].text.trim(), p.fields[1].text.trim());
+        match (host, dir) {
+            ("", "") => None,
+            ("", dir) => Some(local(dir)),
+            (host, dir) => Some(Place { host: Some(host.into()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
+        }
+    }
+
+    /// 现在打字打到哪：选目录那页的输入框，或者下面的
+    fn field(&mut self) -> &mut Composer {
+        match &mut self.picker {
+            Some(p) => &mut p.fields[p.focus],
+            None => &mut self.composer,
+        }
+    }
+
+    fn copy(&mut self, text: String) {
+        // 测试时不动用户的剪贴板
+        if std::env::var("EDITH_NO_CLIPBOARD").is_ok() {
+            println!("复制：{text:?}");
+            return self.say("已复制".into());
+        }
+        let done = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
+        self.say(match done {
+            Ok(()) => "已复制".into(),
+            Err(e) => format!("复制不了：{e}"),
+        });
+    }
+
+    fn say(&mut self, text: String) {
+        self.toast = Some((text, Instant::now() + Duration::from_millis(1400)));
     }
 
     /// 收大脑说的，对话跟着变
@@ -302,6 +475,9 @@ impl State {
             self.retry_later(proxy);
         } else if self.brain.connected() {
             self.retries = 0;
+            if !was && let Some(place) = &self.place {
+                self.places.opened(place);
+            }
         }
         if let Some(text) = self.brain.returned.take().filter(|_| self.composer.text.is_empty()) {
             self.composer.insert(&text);
@@ -310,13 +486,14 @@ impl State {
             self.picked = true;
             let list = &self.brain.summaries;
             let pick = match &o.open {
+                _ if !self.autos => None,
                 Some(q) => list.iter().find(|s| s.title.contains(q.as_str())),
                 None if o.bench.is_some() => list.first(),
                 None => None,
             };
             match pick.map(|s| s.id.clone()) {
                 Some(id) => self.open(&id),
-                None if o.bench.is_none() => {
+                None if o.bench.is_none() && self.autos => {
                     if let Some(t) = o.send.clone() {
                         self.send(t); // 没指定会话：开新对话发
                     }
@@ -352,14 +529,15 @@ impl State {
         let t = Instant::now();
         let live = self.brain.generating();
         let (msgs, from) = self.brain.messages();
+        let rows = self.brain.rows();
         let same = self.chat.msg_ids().iter().zip(&msgs).take_while(|(a, m)| **a == m.id).count();
         self.chat.truncate_messages(same);
         for (i, m) in msgs.iter().enumerate() {
             let writing = live && i + 1 == msgs.len();
             if i >= same {
-                self.chat.push_message(brain::view(m), writing);
-            } else if i >= from || changed != Changed::Live || i + 1 == msgs.len() {
-                self.chat.update_message(i, brain::view(m), writing);
+                self.chat.push_message(brain::view(m, &rows[i], &self.open), writing);
+            } else if i >= from || changed != Changed::Live || i + 1 == msgs.len() || !rows[i].is_empty() {
+                self.chat.update_message(i, brain::view(m, &rows[i], &self.open), writing);
             }
         }
         if !live {
@@ -395,14 +573,21 @@ impl State {
     }
 
     fn update_ime_area(&self) {
-        let r = self.composer_rect();
-        let (x, y) = (r[0] + 16.0 + self.composer.caret.0, r[1] + 12.0 + self.composer.caret.1);
+        let (r, c) = match &self.picker {
+            Some(p) => (self.hits.iter().find(|h| h.1 == Hit::Field(p.focus)).map_or([0.0; 4], |h| h.0), &p.fields[p.focus]),
+            None => (self.composer_rect(), &self.composer),
+        };
+        let pad = if self.picker.is_some() { (10.0, 6.0) } else { (16.0, 12.0) };
+        let (x, y) = (r[0] + pad.0 + c.caret.0, r[1] + pad.1 + c.caret.1 - c.scroll);
         self.window.set_ime_cursor_area(LogicalPosition::new(x as f64, y as f64), LogicalSize::new(2.0, chat::LINE as f64));
     }
 
     fn relayout_composer(&mut self) {
         let w = self.composer_rect()[2] - 32.0;
         self.composer.layout(&mut self.text.fs, w);
+        for f in self.picker.iter_mut().flat_map(|p| &mut p.fields) {
+            f.layout(&mut self.text.fs, 4000.0); // 单行，不折
+        }
         self.update_ime_area();
     }
 
@@ -473,12 +658,183 @@ impl State {
         y
     }
 
+    /// 一个按钮，返回它占的框
+    fn button(&mut self, x: f32, y: f32, label: &str, bg: u32, fg: u32, hit: Hit, quads: &mut Vec<Quad>) -> [f32; 4] {
+        let (k, lw, lh) = self.text.label(label, 13.0, false, None);
+        let r = [x, y, lw + 22.0, 28.0];
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
+        self.text.push(Src::Label(k), x + 11.0, y + (28.0 - lh) / 2.0, NO_CLIP, fg);
+        self.hits.push((r, hit));
+        r
+    }
+
+    /// 选目录、选机器那页（盖在对话的位置）
+    fn draw_picker(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let w = (area[2] - 64.0).min(600.0);
+        let x = area[0] + (area[2] - w) / 2.0;
+        let mut y = area[1] + 56.0;
+        let clip = [area[0], area[1], area[0] + area[2], area[1] + area[3]];
+        let label = |st: &mut State, t: &str, size: f32, bold: bool, y: f32, color: u32| {
+            let (k, _, lh) = st.text.label(t, size, bold, Some(w));
+            st.text.push(Src::Label(k), x, y, clip, color);
+            lh
+        };
+        label(self, "打开一个目录", 21.0, true, y, 0xF2EFE8);
+        if self.place.is_some() {
+            self.button(x + w - 48.0, y, "关闭", 0x2A2D33, 0xCFCCC5, Hit::ClosePicker, quads);
+        }
+        y += 34.0;
+        label(self, "一个目录一个大脑，会话存在那台机器上，和 Friday 看到的是同一批", 12.5, false, y, 0x8D9098);
+        y += 38.0;
+        label(self, "这台电脑", 13.0, true, y, 0xCFCCC5);
+        y += 26.0;
+        self.button(x, y, "选文件夹…", 0x3A5F8A, 0xF2EFE8, Hit::Browse, quads);
+        y += 52.0;
+        label(self, "别的机器（经 SSH）", 13.0, true, y, 0xCFCCC5);
+        y += 26.0;
+        let (focus, hosts) = self.picker.as_ref().map(|p| (p.focus, p.hosts.clone())).unwrap_or_default();
+        let go_w = 58.0;
+        let widths = [w * 0.34, w - w * 0.34 - go_w - 16.0];
+        let mut fx = x;
+        for (i, fw) in widths.into_iter().enumerate() {
+            let r = [fx, y, fw, 36.0];
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if focus == i { 0x5AA9FF } else { 0x34373D }, 1.0), 10.0, NO_CLIP));
+            quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(0x1F2226, 1.0), 9.0, NO_CLIP));
+            self.hits.push((r, Hit::Field(i)));
+            let hint = ["主机，如 user@1.2.3.4", "那台上的目录，如 ~/项目"][i];
+            let inner = [r[0] + 10.0, r[1], r[0] + r[2] - 10.0, r[1] + r[3]];
+            if let Some(p) = self.picker.as_mut() {
+                // 单行：长了往左挪，光标总看得见
+                let off = (p.fields[i].caret.0 - (fw - 24.0)).max(0.0);
+                p.fields[i].draw(Src::Field(i), r[0] + 10.0 - off, r[1] + 6.0, 24.0, inner, &mut self.text, quads, hint, focus == i);
+            }
+            fx += fw + 8.0;
+        }
+        self.button(x + w - go_w, y + 4.0, "连接", 0x3A5F8A, 0xF2EFE8, Hit::Go, quads);
+        y += 46.0;
+        let mut hx = x;
+        for (i, host) in hosts.iter().enumerate() {
+            let (_, lw, _) = self.text.label(host, 13.0, false, None);
+            if hx + lw + 22.0 > x + w {
+                break;
+            }
+            hx += self.button(hx, y, host, 0x24272C, 0x9DA3AC, Hit::Host(i), quads)[2] + 6.0;
+        }
+        y += if hosts.is_empty() { 14.0 } else { 48.0 };
+        if self.places.recent.is_empty() {
+            return;
+        }
+        label(self, "最近", 13.0, true, y, 0xCFCCC5);
+        y += 26.0;
+        for (i, p) in self.places.recent.clone().iter().enumerate() {
+            if y + 46.0 > clip[3] - 12.0 {
+                break;
+            }
+            let r = [x - 10.0, y, w + 20.0, 44.0];
+            let over = inside(r, self.mouse.0, self.mouse.1);
+            if over || self.place.as_ref() == Some(p) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { 0x26292E } else { 0x1F2226 }, 1.0), 10.0, NO_CLIP));
+            }
+            label(self, &p.name(), 14.0, false, y + 4.0, 0xE9E6DF);
+            let (k, _, _) = self.text.label(&p.detail(), 11.5, false, Some(w - 40.0));
+            self.text.push(Src::Label(k), x, y + 25.0, clip, 0x7A7E86);
+            self.hits.push((r, Hit::Recent(i)));
+            if over {
+                let (k, lw, lh) = self.text.label("×", 16.0, false, None);
+                self.text.push(Src::Label(k), x + w - 6.0 - lw, y + (44.0 - lh) / 2.0, clip, 0x9DA3AC);
+                self.hits.push(([x + w - 26.0, y + 6.0, 32.0, 32.0], Hit::Forget(i)));
+            }
+            y += 46.0;
+        }
+    }
+
+    /// 让 Agent 树和打开着的会话一致
+    fn sync_tree(&mut self) {
+        let pn = &mut self.panel;
+        if !pn.real || !pn.shown || (pn.version == self.brain.timeline && !self.brain.moving()) {
+            return;
+        }
+        let s = self.brain.session();
+        pn.version = self.brain.timeline;
+        let id = self.brain.current().map(str::to_string);
+        let fresh = pn.conv != id || pn.replay.sessions[0].agents[0].steps.is_empty();
+        pn.conv = id;
+        pn.replay.now = s.end;
+        if fresh {
+            pn.replay.sel = 0;
+            pn.replay.follow = true;
+            pn.tl.fit = true;
+        }
+        pn.replay.sel = pn.replay.sel.min(s.agents.len() - 1);
+        pn.scene.set_statics(&self.gpu.device, &self.gpu.queue, &pn.ov.setup(&s));
+        pn.replay.sessions = vec![s];
+        if self.brain.moving() {
+            // 还在动：一秒画十五次就够看，不用跟着屏幕刷
+            self.wake_at = Some(Instant::now() + Duration::from_millis(66));
+        }
+    }
+
+    /// Agent 树下面：选中的那个在干什么
+    fn draw_agent_card(&mut self, p: [f32; 4], quads: &mut Vec<Quad>) {
+        let r = &self.panel.replay;
+        let Some(a) = r.s().agents.get(r.sel) else { return };
+        let st = a.state(r.now);
+        let state = match st {
+            agents::St::Run => "在跑",
+            agents::St::Fail => "没做成",
+            agents::St::Idle | agents::St::Pending => "等着",
+            agents::St::Done => "做完了",
+        };
+        let last = if !a.reply.is_empty() { a.reply.clone() } else { a.steps.last().map(|s| s.label.clone()).unwrap_or_default() };
+        let (name, task, can_stop) = (format!("{} · {state} · {} 步", a.name, a.steps.len()), a.task.clone(), a.live && !a.main);
+        let color = agents::agent_color(a, st);
+        quads.push(Quad::new(p[0], p[1], p[2], p[3], rgba(0x24272C, 1.0), 10.0, NO_CLIP));
+        quads.push(Quad::new(p[0] + 14.0, p[1] + 17.0, 7.0, 7.0, rgba(color, 1.0), 3.5, NO_CLIP));
+        let clip = [p[0], p[1], p[0] + p[2], p[1] + p[3]];
+        let (k, _, _) = self.text.label(&name, 13.0, true, Some(p[2] - 110.0));
+        self.text.push(Src::Label(k), p[0] + 28.0, p[1] + 11.0, clip, 0xE9E6DF);
+        if can_stop {
+            self.button(p[0] + p[2] - 58.0, p[1] + 7.0, "停掉", 0x3A3D43, 0xF2EFE8, Hit::StopAgent, quads);
+        }
+        let mut y = p[1] + 38.0;
+        for (text, rows, color) in [(&task, 2, 0x9DA3AC), (&last, 3, 0xCFCCC5)] {
+            for line in wrap(text, 12.0, p[2] - 32.0).iter().filter(|l| !l.trim().is_empty()).take(rows) {
+                let (k, _, _) = self.text.label(line, 12.0, false, Some(p[2] - 26.0));
+                self.text.push(Src::Label(k), p[0] + 14.0, y, clip, color);
+                y += 18.0;
+            }
+            y += 4.0;
+        }
+    }
+
+    /// 在对话里选字时拖出了上下边：接着滚
+    fn drag_scroll(&mut self) {
+        let (_, y) = self.mouse;
+        let (top, bottom) = (HEADER_H, self.composer_rect()[1] - 6.0);
+        let over = if y < top { y - top } else if y > bottom { y - bottom } else { return };
+        if matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() {
+            self.chat.scroll_by((over * 0.35).clamp(-40.0, 40.0));
+            self.drag_to(self.mouse.0, y.clamp(top + 1.0, bottom - 1.0));
+        }
+    }
+
+    fn drag_to(&mut self, x: f32, y: f32) {
+        if let (Some(pos), Some(sel)) = (self.chat.hit(x, y), self.chat.sel.as_mut()) {
+            sel.1 = pos;
+        }
+    }
+
     fn draw_sidebar(&mut self, h: f32, quads: &mut Vec<Quad>) {
         let clip = [0.0, 0.0, SIDEBAR_W, h];
         quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(SIDE, 1.0), 0.0, NO_CLIP));
         quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgba(0x2C2F35, 1.0), 0.0, NO_CLIP));
-        let (k, _, lh) = self.text.label("EDITH", 15.0, true, None);
-        self.text.push(Src::Label(k), 16.0, (HEADER_H - lh) / 2.0, clip, 0xE9E6DF);
+        let name = self.place.as_ref().map_or("选一个目录".into(), Place::name);
+        let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - 112.0));
+        if self.picker.is_some() || inside([8.0, 9.0, lw + 18.0, 28.0], self.mouse.0, self.mouse.1) {
+            quads.push(Quad::new(8.0, 9.0, lw + 18.0, 28.0, rgba(0x2A2D33, 1.0), 6.0, clip));
+        }
+        self.text.push(Src::Label(k), 17.0, (HEADER_H - lh) / 2.0, clip, 0xE9E6DF);
+        self.hits.push(([8.0, 9.0, lw + 18.0, 28.0], Hit::Picker));
         let (k, lw, lh) = self.text.label("新对话", 13.0, false, None);
         let r = [SIDEBAR_W - lw - 36.0, 9.0, lw + 22.0, 28.0];
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 6.0, clip));
@@ -514,11 +870,16 @@ impl State {
             self.hits.push(([8.0, y, SIDEBAR_W - 16.0, ROW_H], Hit::Row(i)));
         }
         // 底部：连接状态
-        let line = if !self.brain.status.is_empty() { self.brain.status.clone() } else { format!("● {}", self.brain.server) };
+        let line = match &self.place {
+            None => "还没打开目录".into(),
+            _ if !self.brain.status.is_empty() => self.brain.status.clone(),
+            Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
+            _ => format!("● {}", self.brain.server),
+        };
         let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 28.0));
         quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(0x2C2F35, 1.0), 0.0, clip));
         let color = if self.brain.connected() && self.brain.status.is_empty() { 0x7FB98A } else { 0xD9A35B };
-        if !self.brain.has_conn() {
+        if !self.brain.has_conn() && self.place.is_some() {
             self.hits.push(([0.0, h - 36.0, SIDEBAR_W, 36.0], Hit::Connect));
         }
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
@@ -537,12 +898,14 @@ impl State {
         if let Some(b) = o.bench.clone() {
             self.bench_step(&b, o);
         }
-        if let Some(p) = self.panel.as_mut() {
-            p.replay.tick(dt);
+        if !self.panel.real {
+            self.panel.replay.tick(dt);
         }
+        self.drag_scroll();
+        self.sync_tree();
         let scale = self.scale();
         let (w, h) = self.logical();
-        let panel_w = if self.panel.is_some() { (w * 0.34).round() } else { 0.0 };
+        let panel_w = if self.panel.shown { (w * 0.34).round() } else { 0.0 };
         let mut cw = w - SIDEBAR_W - panel_w;
         if o.bench.as_deref() == Some("resize") && self.bench_ready {
             cw = (cw * (0.75 + 0.25 * (self.bench_frames as f32 * 0.21).sin())).round();
@@ -560,21 +923,35 @@ impl State {
 
         // ---- 中：对话 ----
         let title = self.brain.title();
-        if !title.is_empty() {
-            let (k, _, lh) = self.text.label(&title, 15.0, true, Some(300.0));
-            self.text.push(Src::Label(k), cx + 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, 0xE9E6DF);
+        let mut right = cx + cw - 16.0;
+        if self.brain.conv.is_some() && self.panel.real {
+            let (all, busy) = (self.brain.agents.len(), self.brain.agents.iter().filter(|a| a.running()).count());
+            let label = match (all, busy) {
+                (0, _) => "智能体".to_string(),
+                (n, 0) => format!("智能体 {n}"),
+                (n, b) => format!("智能体 {b}/{n}"),
+            };
+            let (_, lw, _) = self.text.label(&label, 13.0, false, None);
+            right -= lw + 22.0;
+            let bg = if self.panel.shown { 0x34383F } else { 0x2A2D33 };
+            self.button(right, 9.0, &label, bg, if busy > 0 { 0x5AA9FF } else { 0xCFCCC5 }, Hit::Tree, &mut under);
+            right -= 8.0;
         }
         if self.brain.generating() {
-            let (k, lw, lh) = self.text.label("停下", 13.0, false, None);
-            let r = [cx + cw - lw - 42.0, 9.0, lw + 22.0, 28.0];
-            under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 6.0, NO_CLIP));
-            self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, 0x5AA9FF);
-            self.hits.push((r, Hit::Stop));
+            let (_, lw, _) = self.text.label("停下", 13.0, false, None);
+            right -= lw + 22.0;
+            self.button(right, 9.0, "停下", 0x2A2D33, 0x5AA9FF, Hit::Stop, &mut under);
+        }
+        if !title.is_empty() {
+            let hud = if o.bench.is_some() || std::env::var("EDITH_HUD").is_ok() { 300.0 } else { f32::MAX };
+            let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - cx - 40.0).clamp(40.0, hud)));
+            self.text.push(Src::Label(k), cx + 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, 0xE9E6DF);
         }
         under.push(Quad::new(cx, HEADER_H - 1.0, cw, 1.0, rgba(0x24272C, 1.0), 0.0, NO_CLIP));
         self.relayout_composer();
         let cr = self.composer_rect();
-        let above = self.draw_above(cr, &mut under);
+        let picking = self.picker.is_some();
+        let above = if picking { cr[1] } else { self.draw_above(cr, &mut under) };
         let list = [cx, HEADER_H, cw, above - 6.0 - HEADER_H];
         // 后台排好的先换上
         while let Some(d) = self.shaper.try_recv() {
@@ -602,7 +979,11 @@ impl State {
         if std::env::var("EDITH_DEBUGCHAT").is_ok() && self.frame_no % 30 == 0 {
             eprintln!("f{} at_bottom={} gen={} {}", self.frame_no, self.chat.at_bottom, self.brain.generating(), self.chat.debug_tail(&placed));
         }
-        self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+        if picking {
+            self.draw_picker([cx, HEADER_H, cw, h - HEADER_H], &mut under);
+        } else {
+            self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+        }
         self.chat.stats.wait_ms = waited;
         self.chat.prefetch(&placed, &mut self.text.fs, &self.shaper);
         if self.chat.stats.waiting > 0 && self.bench_ready {
@@ -622,25 +1003,41 @@ impl State {
             }
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
-        if self.brain.conv.is_none() && !self.brain.has_conn() {
+        if !picking && self.brain.conv.is_none() && !self.brain.has_conn() {
             let text = format!("{}\n\n点左下角那行重新连", self.brain.status);
             for (i, line) in wrap(&text, 14.0, (cw - 80.0).min(620.0)).iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, 0xD9A35B);
             }
         }
-        if self.brain.conv.is_none() && self.brain.connected() {
+        if !picking && self.brain.conv.is_none() && self.brain.connected() {
             let (k, lw, _) = self.text.label("左边选一段会话，或者直接在下面说话开始新对话", 14.0, false, None);
             self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, 0x6B6F77);
         }
-        under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(0x24272C, 1.0), 16.0, NO_CLIP));
-        let cclip = [cr[0], cr[1], cr[0] + cr[2], cr[1] + cr[3]];
-        self.composer.draw(cr[0] + 16.0, cr[1] + 12.0, cclip, &mut self.text, &mut under, true);
+        if !picking {
+            under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(0x24272C, 1.0), 16.0, NO_CLIP));
+            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
+            self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行", true);
+            self.hits.push((cr, Hit::Composer));
+        }
+        if let Some((text, until)) = self.toast.clone() {
+            if Instant::now() < until {
+                let (k, lw, lh) = self.text.label(&text, 13.0, false, None);
+                let (tx, ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
+                over.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(0x3A3D43, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
+                self.text.push(Src::Label(k), tx, ty, NO_CLIP, 0xF2EFE8);
+                self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
+            } else {
+                self.toast = None;
+            }
+        }
 
-        // ---- 右：Agent 树回放（--replay） ----
+        // ---- 右：Agent 树（打开着的会话，或者 --replay 的回放） ----
         let time = self.started.elapsed().as_secs_f32();
         let mut scene_u = None;
-        if let Some(pn) = self.panel.as_mut() {
+        let mut card = None;
+        if self.panel.shown {
+            let pn = &mut self.panel;
             let p = [cx + cw, 0.0, w - cx - cw, h];
             under.push(Quad::new(p[0], p[1], p[2], p[3], rgba(PANEL, 1.0), 0.0, NO_CLIP));
             under.push(Quad::new(p[0], p[1], 1.0, p[3], rgba(0x2C2F35, 1.0), 0.0, NO_CLIP));
@@ -656,7 +1053,8 @@ impl State {
             }
             let play = if pn.replay.playing { "暂停" } else { "播放" };
             let speed = format!("{}×", pn.replay.speed as u32);
-            for (label, hit) in [(play, Hit::Play), (speed.as_str(), Hit::Speed)] {
+            let replay: &[(&str, Hit)] = if pn.real { &[] } else { &[(play, Hit::Play), (speed.as_str(), Hit::Speed)] };
+            for &(label, hit) in replay {
                 let (k, lw, lh) = self.text.label(label, 13.0, false, None);
                 let r = [x + 8.0, hy, lw + 20.0, 28.0];
                 under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x26292E, 1.0), 6.0, NO_CLIP));
@@ -667,24 +1065,44 @@ impl State {
             {
                 let s = pn.replay.s();
                 let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.replay.now) == agents::St::Run).count();
-                let line = format!("{} · {}/{} · {} 个在跑", s.title, fmt_t(pn.replay.now), fmt_t(s.end), busy);
+                let line = if pn.real { format!("干了 {} · {busy} 个子智能体在跑", fmt_t(s.end)) } else { format!("{} · {}/{} · {} 个在跑", s.title, fmt_t(pn.replay.now), fmt_t(s.end), busy) };
                 let maxw = (p[0] + p[2] - x - 30.0).max(60.0);
                 let (k, lw, lh) = self.text.label(&line, 12.0, false, Some(maxw));
                 self.text.push(Src::Label(k), x + 18.0, hy + (28.0 - lh) / 2.0, NO_CLIP, 0x8D9098);
-                self.hits.push(([x + 14.0, hy, lw + 8.0, 28.0], Hit::Session));
+                if !pn.real {
+                    self.hits.push(([x + 14.0, hy, lw + 8.0, 28.0], Hit::Session));
+                }
             }
-            let view = [p[0] + 1.0, 48.0, p[2] - 1.0, p[3] - 48.0];
+            let card_h = if pn.real { 160.0 } else { 0.0 };
+            let view = [p[0] + 1.0, 48.0, p[2] - 1.0, p[3] - 48.0 - card_h];
+            if pn.real {
+                card = Some([p[0] + 12.0, p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
+            }
             pn.view_rect = view;
             let prog = (pn.replay.now / pn.replay.s().end).clamp(0.0, 1.0);
             under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(0x2C2F35, 1.0), 0.0, NO_CLIP));
-            under.push(Quad::new(view[0], view[1] - 2.0, view[2] * prog, 2.0, rgba(0x5AA9FF, 1.0), 0.0, NO_CLIP));
-            if pn.panel3d {
+            if !pn.real {
+                under.push(Quad::new(view[0], view[1] - 2.0, view[2] * prog, 2.0, rgba(0x5AA9FF, 1.0), 0.0, NO_CLIP));
+            }
+            let s = pn.replay.s();
+            if pn.real && s.turns.is_empty() && s.agents.len() == 1 {
+                card = None;
+                let why = if self.chat.msg_count() == 0 { "发一句话，它干的每一步会画在这里" } else { "这段会话是旧版 EDITH 存的，没记每一步的时间" };
+                let (k, lw, _) = self.text.label(why, 13.0, false, Some(view[2] - 20.0));
+                self.text.push(Src::Label(k), view[0] + (view[2] - lw) / 2.0, view[1] + view[3] * 0.4, NO_CLIP, 0x6B6F77);
+            } else if pn.panel3d {
                 let (u, inst) = pn.ov.frame(&pn.replay, view, scale, time, &mut self.text);
                 scene_u = Some((u, inst, view));
                 pn.ov.label_plates(&self.text, &mut over);
             } else {
+                if pn.real && pn.tl.fit && pn.replay.follow {
+                    pn.tl.reset(view[2] - 40.0, pn.replay.s().end.max(5.0));
+                }
                 pn.tl.draw(view, &pn.replay, &mut self.text, &mut under);
             }
+        }
+        if let Some(r) = card {
+            self.draw_agent_card(r, &mut under);
         }
 
         // ---- 性能读数 ----
@@ -704,25 +1122,26 @@ impl State {
             self.chat.total_chars() as f64 / 1e6
         );
         let (k, lw, lh) = self.text.label(&hud, 11.0, false, None);
-        let right = if self.brain.generating() { 110.0 } else { 20.0 };
-        let (hx, hy2) = (cx + cw - lw - right, (HEADER_H - lh) / 2.0);
-        if hx > cx + 340.0 {
+        let (hx, hy2) = (right - lw - 14.0, (HEADER_H - lh) / 2.0);
+        if hx > cx + 340.0 && (o.bench.is_some() || std::env::var("EDITH_HUD").is_ok()) {
             self.text.push(Src::Label(k), hx, hy2, NO_CLIP, 0x5F636B);
         }
 
         let under_n = under.len();
         under.extend_from_slice(&over);
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
-        if let (Some((u, inst, _)), Some(pn)) = (&scene_u, self.panel.as_mut()) {
-            pn.scene.update(&self.gpu.device, &self.gpu.queue, u, inst);
+        if let Some((u, inst, _)) = &scene_u {
+            self.panel.scene.update(&self.gpu.device, &self.gpu.queue, u, inst);
         }
         let t_prep = Instant::now();
         {
             let chat = &self.chat;
             let composer = &self.composer;
+            let picker = &self.picker;
             let res = (self.gpu.config.width, self.gpu.config.height);
             self.text.prepare(&self.gpu.device, &self.gpu.queue, res, scale, |s| match s {
-                Src::Seg(i) => chat.segs.get(i).map(|x| &x.buffer),
+                Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| &p.buffer),
+                Src::Field(i) => picker.as_ref().map(|p| &p.fields[i].buffer),
                 Src::Composer => Some(&composer.buffer),
                 Src::Label(_) => None,
             });
@@ -762,7 +1181,7 @@ impl State {
                 multiview_mask: None,
             });
             self.quads.draw(&mut pass, 0..under_n);
-            if let (Some((_, _, view)), Some(pn)) = (&scene_u, self.panel.as_ref()) {
+            if let Some((_, _, view)) = &scene_u {
                 let (fw, fh) = (self.gpu.config.width, self.gpu.config.height);
                 let vx = (view[0] * scale).max(0.0);
                 let vy = (view[1] * scale).max(0.0);
@@ -770,7 +1189,7 @@ impl State {
                 let vh = (view[3] * scale).min(fh as f32 - vy).max(1.0);
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
-                pn.scene.draw(&mut pass);
+                self.panel.scene.draw(&mut pass);
                 pass.set_viewport(0.0, 0.0, fw as f32, fh as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, fw, fh);
             }
@@ -805,6 +1224,18 @@ impl State {
                     gfx::capture(&self.gpu, &frame.texture, path);
                 }
                 println!("输入框：{:?}　组字：{:?}", self.composer.text, self.composer.preedit);
+                if std::env::var("EDITH_DUMP").is_ok() {
+                    let (rows, (msgs, _)) = (self.brain.rows(), self.brain.messages());
+                    for (m, r) in msgs.iter().zip(&rows) {
+                        println!("--- {} 用户={}", m.id, m.user);
+                        for l in brain::view(m, r, &self.open).lines {
+                            println!("{}", format!("{l:?}").chars().take(160).collect::<String>());
+                        }
+                    }
+                }
+                if let Some(text) = self.chat.selected_text() {
+                    println!("选中：{text:?}");
+                }
                 quit = true;
             }
         } else if let Some(path) = &o.shot {
@@ -872,8 +1303,136 @@ impl State {
         );
     }
 
+    // ---------------- 鼠标 ----------------
+
+    /// 在输入框里按下：光标到那里，双击选词、三击全选
+    fn press_text(&mut self, hold: Hold, x: f32, y: f32) {
+        let n = self.clicked(x, y);
+        let at = self.text_at(&hold, x, y);
+        self.chat.sel = None;
+        let shift = self.mods.shift_key();
+        let c = self.field();
+        match n {
+            1 if shift => {
+                let from = c.selection().map_or(c.cursor, |r| if r.start == c.cursor { r.end } else { r.start });
+                c.select(from, at);
+            }
+            1 => c.select(at, at),
+            2 => {
+                let r = chat::word_at(&c.text, at);
+                c.select(r.start, r.end);
+            }
+            _ => {
+                let end = c.text.len();
+                c.select(0, end);
+            }
+        }
+        self.hold = hold;
+        self.relayout_composer();
+    }
+
+    fn text_at(&self, hold: &Hold, x: f32, y: f32) -> usize {
+        match (hold, &self.picker) {
+            (Hold::Field(i), Some(p)) => {
+                let r = self.hits.iter().find(|h| h.1 == Hit::Field(*i)).map_or([0.0; 4], |h| h.0);
+                let off = (p.fields[*i].caret.0 - (r[2] - 24.0)).max(0.0);
+                p.fields[*i].index_at(x - r[0] - 10.0 + off, 1.0)
+            }
+            _ => {
+                let r = self.composer_rect();
+                self.composer.index_at(x - r[0] - 16.0, y - r[1] - 12.0 + self.composer.scroll)
+            }
+        }
+    }
+
+    /// 连着点了几下（1 / 2 / 3）
+    fn clicked(&mut self, x: f32, y: f32) -> u32 {
+        let (t, at, n) = self.clicks;
+        let again = t.elapsed() < Duration::from_millis(400) && (at.0 - x).abs() + (at.1 - y).abs() < 5.0;
+        let n = if again { n % 3 + 1 } else { 1 };
+        self.clicks = (Instant::now(), (x, y), n);
+        n
+    }
+
+    fn press_chat(&mut self, x: f32, y: f32) {
+        let n = self.clicked(x, y);
+        let target = self.chat.target(x, y);
+        let had: Option<(Pos, Pos)> = self.chat.sel;
+        let Some(pos) = self.chat.hit(x, y).filter(|_| y > HEADER_H) else { return };
+        // 按住 Shift 点：从原来那头选到这里
+        self.chat.sel = Some((had.filter(|_| self.mods.shift_key()).map_or(pos, |s| s.0), pos));
+        if n > 1 {
+            self.chat.select_word(pos, n == 3);
+            return;
+        }
+        let end = self.composer.cursor;
+        self.composer.select(end, end);
+        self.hold = Hold::Chat(target);
+    }
+
+    /// 动了鼠标；要重画回 true
+    fn moved(&mut self, x: f32, y: f32) -> bool {
+        let icon = if self.hold != Hold::None {
+            self.cursor
+        } else {
+            match self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
+                Some(Hit::Composer | Hit::Field(_)) => CursorIcon::Text,
+                Some(_) => CursorIcon::Pointer,
+                None if self.picker.is_some() || x < SIDEBAR_W || x > self.chat_rect[0] + self.chat_rect[2] || y < HEADER_H => CursorIcon::Default,
+                None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
+                None => CursorIcon::Text,
+            }
+        };
+        if icon != self.cursor {
+            self.cursor = icon;
+            self.window.set_cursor(icon);
+        }
+        match self.hold.clone() {
+            Hold::None => self.picker.is_some() || (y < HEADER_H && x < SIDEBAR_W) || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            Hold::Chat(_) => {
+                let (at, clicks) = (self.clicks.1, self.clicks.2);
+                if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
+                    self.hold = Hold::Chat(None);
+                }
+                self.drag_to(x, y);
+                true
+            }
+            hold => {
+                let at = self.text_at(&hold, x, y);
+                let c = self.field();
+                let from = c.selection().map_or(c.cursor, |r| if r.start == c.cursor { r.end } else { r.start });
+                c.select(from, at);
+                self.relayout_composer();
+                true
+            }
+        }
+    }
+
+    /// 松开：没拖动的点击在这里算
+    fn release(&mut self) {
+        let Hold::Chat(Some(target)) = std::mem::replace(&mut self.hold, Hold::None) else { return };
+        self.chat.sel = None;
+        match target {
+            Target::Toggle(key) => {
+                if !self.open.remove(&key) {
+                    self.open.insert(key);
+                }
+                // 点的那行留在原处，内容往下撑开
+                self.chat.at_bottom = false;
+                self.brain.changed = self.brain.changed.max(Changed::All);
+                self.sync_chat();
+            }
+            Target::Link(url) => open_url(&url),
+            Target::CopyCode(seg, piece) => {
+                let code = self.chat.code_at(seg, piece);
+                self.copy(code);
+            }
+        }
+    }
+
     fn needs_frames(&self, o: &Opts) -> bool {
-        self.panel.as_ref().is_some_and(|p| p.replay.playing) || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
+        let dragging = matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() && (self.mouse.1 < HEADER_H || self.mouse.1 > self.composer_rect()[1] - 6.0);
+        dragging || (!self.panel.real && self.panel.replay.playing) || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
     }
 }
 
@@ -894,24 +1453,27 @@ impl ApplicationHandler<UserEvent> for App {
         let shaper = Shaper::new(&text.fs, move || {
             let _ = p.send_event(UserEvent::Wake);
         });
-        let composer = Composer::new(&mut text.fs);
-        let panel = if self.o.replay {
-            let mut scene = Scene3d::new(&gpu.device, gpu.config.format);
-            let sessions = agents::load(&self.o.data);
-            let mut replay = Replay { sessions, cur: self.o.session, now: 0.0, playing: true, speed: 30.0, sel: 0, follow: true };
-            replay.cur %= replay.sessions.len();
-            let mut ov = Overview3d::new();
-            let statics = ov.setup(&replay.sessions[replay.cur]);
-            scene.set_statics(&gpu.device, &gpu.queue, &statics);
-            let mut tl = Timeline2d::new();
-            tl.reset(self.o.width as f32 * 0.34, replay.s().end);
-            if let Some(t) = self.o.t {
-                replay.now = replay.s().end * t;
-                replay.playing = false;
-            }
-            Some(Panel { replay, tl, ov, scene, panel3d: self.o.panel3d, view_rect: [0.0; 4] })
-        } else {
-            None
+        let composer = Composer::new(&mut text.fs, chat::FONT);
+        let mut scene = Scene3d::new(&gpu.device, gpu.config.format);
+        let real = !self.o.replay;
+        let sessions = if real { vec![brain::Brain::new().session()] } else { agents::load(&self.o.data) };
+        let mut replay = Replay { cur: self.o.session % sessions.len(), sessions, now: 0.0, playing: !real, speed: 30.0, sel: 0, follow: true };
+        let mut ov = Overview3d::new();
+        scene.set_statics(&gpu.device, &gpu.queue, &ov.setup(replay.s()));
+        let mut tl = Timeline2d::new();
+        tl.reset(self.o.width as f32 * 0.34, replay.s().end);
+        if let Some(t) = self.o.t {
+            replay.now = replay.s().end * t;
+            replay.playing = false;
+        }
+        let shown = !real || self.o.tree;
+        let panel = Panel { replay, tl, ov, scene, panel3d: self.o.panel3d, view_rect: [0.0; 4], shown, real, conv: None, version: u64::MAX };
+        let places = Places::load(self.o.config.as_deref());
+        // 命令行给了就开那个；没给就接着开上次的
+        let place = match (&self.o.ssh, self.o.dir.as_str()) {
+            (Some(host), dir) => Some(Place { host: Some(host.clone()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
+            (None, "") => places.recent.first().cloned(),
+            (None, dir) => Some(local(dir)),
         };
         let mut st = State {
             window,
@@ -942,7 +1504,20 @@ impl ApplicationHandler<UserEvent> for App {
             dbg_poll_ms: 0.0,
             dbg_prep_ms: 0.0,
             dbg_text_ms: 0.0,
+            place,
+            places,
+            picker: None,
+            autos: true,
+            open: HashSet::new(),
+            hold: Hold::None,
+            clicks: (Instant::now(), (-9.0, -9.0), 0),
+            toast: None,
+            wake_at: None,
+            cursor: CursorIcon::Default,
         };
+        if st.place.is_none() {
+            st.pick_place();
+        }
         st.connect(&self.o, &self.proxy);
         eprintln!("启动到第一帧前：{:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
         st.window.request_redraw();
@@ -952,8 +1527,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         let o = self.o.clone();
         if let Some(st) = self.st.as_mut() {
-            if matches!(ev, UserEvent::Reconnect) && !st.brain.has_conn() {
-                st.connect(&o, &self.proxy);
+            match ev {
+                UserEvent::Reconnect if !st.brain.has_conn() => st.connect(&o, &self.proxy),
+                UserEvent::Picked(dir) => st.go_to(local(&dir), &o, &self.proxy),
+                _ => {}
             }
             st.poll(&o, &self.proxy);
             st.window.request_redraw();
@@ -983,6 +1560,17 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                if let Some(i) = self.o.drag.iter().position(|d| t >= d[4] as f32) {
+                    let [x0, y0, x1, y1, _] = self.o.drag.remove(i);
+                    let device_id = winit::event::DeviceId::dummy();
+                    let moved = |x: f64, y: f64| WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() };
+                    self.window_event(el, id, moved(x0, y0));
+                    self.window_event(el, id, WindowEvent::MouseInput { device_id, state: ElementState::Pressed, button: MouseButton::Left });
+                    self.window_event(el, id, moved((x0 + x1) / 2.0, (y0 + y1) / 2.0));
+                    self.window_event(el, id, moved(x1, y1));
+                    self.window_event(el, id, WindowEvent::MouseInput { device_id, state: ElementState::Released, button: MouseButton::Left });
+                    return;
+                }
                 if st.needs_frames(&o) {
                     st.window.request_redraw();
                 }
@@ -996,8 +1584,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let (x, y) = (position.x as f32 / s, position.y as f32 / s);
                 let (dx, dy) = (x - st.mouse.0, y - st.mouse.1);
                 st.mouse = (x, y);
-                redraw = false;
-                if let Some(pn) = st.panel.as_mut() {
+                redraw = st.moved(x, y);
+                {
+                    let pn = &mut st.panel;
                     if let Some(d) = pn.tl.drag.as_mut() {
                         if (x - d.0).abs() > 3.0 {
                             d.2 = true;
@@ -1031,8 +1620,11 @@ impl ApplicationHandler<UserEvent> for App {
                 if mx < SIDEBAR_W {
                     st.side_scroll -= dy;
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
-                    st.chat.scroll_by(-dy);
-                } else if let Some(pn) = st.panel.as_mut() {
+                    if st.picker.is_none() {
+                        st.chat.scroll_by(-dy);
+                    }
+                } else {
+                    let pn = &mut st.panel;
                     if my > pn.view_rect[1] {
                         if pn.panel3d {
                             pn.ov.dist = (pn.ov.dist * (-dy * 0.0025).exp()).clamp(10.0, 160.0);
@@ -1046,13 +1638,59 @@ impl ApplicationHandler<UserEvent> for App {
                 let (mx, my) = st.mouse;
                 match state {
                     ElementState::Pressed => {
-                        let hit = st.hits.iter().rev().find(|(r, _)| mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3]).map(|h| h.1);
+                        let hit = st.hits.iter().rev().find(|h| inside(h.0, mx, my)).map(|h| h.1);
                         match hit {
-                            Some(Hit::New) => st.brain.new_conversation(),
+                            Some(Hit::New) if st.place.is_none() => {}
+                            Some(Hit::New) => {
+                                st.picker = None;
+                                st.brain.new_conversation();
+                            }
+                            Some(Hit::Picker) if st.picker.is_none() => st.pick_place(),
+                            Some(Hit::Picker | Hit::ClosePicker) => {
+                                if st.place.is_some() {
+                                    st.picker = None;
+                                }
+                            }
+                            Some(Hit::Browse) => st.browse(&self.proxy),
+                            Some(Hit::Go) => {
+                                if let Some(place) = st.typed_place() {
+                                    st.go_to(place, &o, &self.proxy);
+                                }
+                            }
+                            Some(Hit::Recent(i)) => {
+                                if let Some(place) = st.places.recent.get(i).cloned() {
+                                    st.go_to(place, &o, &self.proxy);
+                                }
+                            }
+                            Some(Hit::Forget(i)) => st.places.forget(i),
+                            Some(Hit::Host(i)) => {
+                                if let Some(p) = st.picker.as_mut() {
+                                    let host = p.hosts[i].clone();
+                                    p.fields[0].set(&host);
+                                    p.focus = 1;
+                                }
+                            }
+                            Some(Hit::Field(i)) => {
+                                if let Some(p) = st.picker.as_mut() {
+                                    p.focus = i;
+                                }
+                                st.press_text(Hold::Field(i), mx, my);
+                            }
+                            Some(Hit::Composer) => st.press_text(Hold::Composer, mx, my),
+                            Some(Hit::Tree) => {
+                                st.panel.shown = !st.panel.shown;
+                                st.panel.version = u64::MAX;
+                            }
+                            Some(Hit::StopAgent) => {
+                                let r = &st.panel.replay;
+                                let id = r.s().agents[r.sel].key.clone();
+                                st.brain.stop_agent(&id);
+                            }
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::Answer(decision)) => st.brain.answer(decision),
                             Some(Hit::Connect) => st.connect(&o, &self.proxy),
                             Some(Hit::Row(i)) => {
+                                st.picker = None;
                                 if let Some(id) = st.brain.summaries.get(i).map(|s| s.id.clone()) {
                                     if st.brain.current() != Some(id.as_str()) {
                                         st.open(&id);
@@ -1061,8 +1699,12 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             other => {
                                 let shift = st.mods.shift_key();
-                                if let Some(pn) = st.panel.as_mut() {
-                                    let in_view = mx >= pn.view_rect[0] && my >= pn.view_rect[1];
+                                if other.is_none() && button == MouseButton::Left && st.picker.is_none() && mx > SIDEBAR_W && mx < st.chat_rect[0] + st.chat_rect[2] {
+                                    st.press_chat(mx, my);
+                                }
+                                {
+                                    let pn = &mut st.panel;
+                                    let in_view = pn.shown && inside(pn.view_rect, mx, my);
                                     match other {
                                         Some(Hit::Panel2d) => pn.panel3d = false,
                                         Some(Hit::Panel3d) => pn.panel3d = true,
@@ -1097,7 +1739,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     ElementState::Released => {
-                        if let Some(pn) = st.panel.as_mut() {
+                        st.release();
+                        {
+                            let pn = &mut st.panel;
                             if let Some(d) = pn.tl.drag.take() {
                                 if !d.2 {
                                     if let Some(id) = pn.tl.lane_at(my) {
@@ -1121,12 +1765,12 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("ime {ime:?}");
                 }
                 match ime {
-                    Ime::Preedit(s, r) => st.composer.set_preedit(s, r),
+                    Ime::Preedit(s, r) => st.field().set_preedit(s, r),
                     Ime::Commit(s) => {
-                        st.composer.set_preedit(String::new(), None);
-                        st.composer.insert(&s);
+                        st.field().set_preedit(String::new(), None);
+                        st.field().insert(&s);
                     }
-                    Ime::Disabled => st.composer.set_preedit(String::new(), None),
+                    Ime::Disabled => st.field().set_preedit(String::new(), None),
                     Ime::Enabled => {}
                 }
                 st.relayout_composer();
@@ -1138,39 +1782,89 @@ impl ApplicationHandler<UserEvent> for App {
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("key {:?} text={:?}", event.logical_key, event.text);
                 }
-                let cmd = st.mods.super_key() || st.mods.control_key();
+                let (cmd, shift, alt) = (st.mods.super_key() || st.mods.control_key(), st.mods.shift_key(), st.mods.alt_key());
+                let picking = st.picker.is_some();
+                let by = |plain: Go, word: Go, line: Go| if cmd { line } else if alt { word } else { plain };
                 match &event.logical_key {
-                    Key::Named(NamedKey::Enter) => {
-                        if st.mods.shift_key() {
-                            st.composer.insert("\n");
-                        } else {
-                            let t = st.composer.text.clone();
-                            if st.send(t) {
-                                st.composer.take();
-                            }
+                    Key::Named(NamedKey::Enter) if picking => {
+                        if let Some(place) = st.typed_place() {
+                            st.go_to(place, &o, &self.proxy);
                         }
                     }
+                    Key::Named(NamedKey::Enter) if shift => st.composer.insert("\n"),
+                    Key::Named(NamedKey::Enter) => {
+                        let t = st.composer.text.clone();
+                        if st.send(t) {
+                            st.composer.take();
+                        }
+                    }
+                    Key::Named(NamedKey::Tab) => {
+                        if let Some(p) = st.picker.as_mut() {
+                            p.focus = 1 - p.focus;
+                        }
+                    }
+                    Key::Named(NamedKey::Escape) if picking => {
+                        if st.place.is_some() {
+                            st.picker = None;
+                        }
+                    }
+                    Key::Named(NamedKey::Escape) if st.chat.sel.is_some() => st.chat.sel = None,
                     Key::Named(NamedKey::Escape) => st.brain.stop(),
-                    Key::Named(NamedKey::Backspace) => st.composer.backspace(),
-                    Key::Named(NamedKey::Delete) => st.composer.delete(),
-                    Key::Named(NamedKey::ArrowLeft) => st.composer.left(),
-                    Key::Named(NamedKey::ArrowRight) => st.composer.right(),
-                    Key::Named(NamedKey::Home) => st.composer.home(),
-                    Key::Named(NamedKey::End) => st.composer.end(),
-                    Key::Character(c) if cmd => match c.as_str() {
+                    Key::Named(NamedKey::Backspace) => st.field().erase(by(Go::Left, Go::WordLeft, Go::LineStart)),
+                    Key::Named(NamedKey::Delete) => st.field().erase(by(Go::Right, Go::WordRight, Go::LineEnd)),
+                    Key::Named(NamedKey::ArrowLeft) => st.field().go(by(Go::Left, Go::WordLeft, Go::LineStart), shift),
+                    Key::Named(NamedKey::ArrowRight) => st.field().go(by(Go::Right, Go::WordRight, Go::LineEnd), shift),
+                    Key::Named(NamedKey::ArrowUp) => st.field().go(if cmd { Go::Start } else { Go::Up }, shift),
+                    Key::Named(NamedKey::ArrowDown) => st.field().go(if cmd { Go::End } else { Go::Down }, shift),
+                    Key::Named(NamedKey::Home) => st.field().go(Go::LineStart, shift),
+                    Key::Named(NamedKey::End) => st.field().go(Go::LineEnd, shift),
+                    Key::Named(NamedKey::PageUp) => st.chat.scroll_by(-(st.chat_rect[3] - 200.0).max(100.0)),
+                    Key::Named(NamedKey::PageDown) => st.chat.scroll_by((st.chat_rect[3] - 200.0).max(100.0)),
+                    Key::Character(c) if cmd => match c.to_lowercase().as_str() {
                         "v" => {
                             if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                                st.composer.insert(&t);
+                                let t = t.replace("\r\n", "\n");
+                                st.field().insert(if picking { t.lines().next().unwrap_or("") } else { &t });
                             }
                         }
-                        "n" => st.brain.new_conversation(),
-                        "q" => el.exit(),
+                        // 输入框里选着的先算，没有才是对话里选着的
+                        "c" => {
+                            if let Some(t) = st.field().selected().map(str::to_string).or_else(|| st.chat.selected_text()) {
+                                st.copy(t);
+                            }
+                        }
+                        "x" => {
+                            if let Some(t) = st.field().selected().map(str::to_string) {
+                                st.copy(t);
+                                st.field().cut();
+                            }
+                        }
+                        // 输入框空着、或者正选着对话里的字：全选对话
+                        "a" => {
+                            if !picking && (st.composer.text.is_empty() || st.chat.sel.is_some()) {
+                                st.chat.select_all();
+                            } else {
+                                let end = st.field().text.len();
+                                st.field().select(0, end);
+                            }
+                        }
+                        "z" => st.field().undo(),
+                        "n" if st.place.is_some() => {
+                            st.picker = None;
+                            st.brain.new_conversation();
+                        }
+                        "o" if !picking => st.pick_place(),
+                        "t" => {
+                            st.panel.shown = !st.panel.shown;
+                            st.panel.version = u64::MAX;
+                        }
+                        "w" | "q" => el.exit(),
                         _ => {}
                     },
                     _ => {
                         if let Some(t) = &event.text {
                             if !cmd && t.chars().all(|c| !c.is_control()) {
-                                st.composer.insert(t);
+                                st.field().insert(t);
                             }
                         }
                     }
@@ -1184,8 +1878,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. })
+            && let Some(st) = self.st.as_mut()
+        {
+            st.wake_at = None;
+            st.window.request_redraw();
+        }
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        el.set_control_flow(ControlFlow::Wait);
+        el.set_control_flow(self.st.as_ref().and_then(|s| s.wake_at).map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 

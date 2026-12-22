@@ -7,7 +7,8 @@ use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
 
 pub struct Gpu {
-    pub instance: wgpu::Instance,
+    #[allow(dead_code)]
+    pub instance: wgpu::Instance, // 留着：画面靠它活着
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub surface: wgpu::Surface<'static>,

@@ -22,8 +22,6 @@ struct RawAgent {
     name: String,
     kind: String,
     status: String,
-    #[serde(default)]
-    model: String,
     start: f32,
     end: f32,
     steps: Vec<serde_json::Value>,
@@ -47,11 +45,18 @@ pub struct Step {
 
 pub struct Agent {
     pub id: usize,
+    /// 大脑里的 id（主智能体、回放的是空的）
+    pub key: String,
     pub parent: Option<usize>,
     pub name: String,
     pub main: bool,
+    /// 真的正在干（回放的按时间算）
+    pub live: bool,
+    /// 派出去了，还在排队
+    pub wait: bool,
     pub fail: bool,
-    pub model: String,
+    pub task: String,
+    pub reply: String,
     pub start: f32,
     pub end: f32,
     pub steps: Vec<Step>,
@@ -86,9 +91,9 @@ impl Agent {
         if t < self.start {
             St::Pending
         } else if self.main {
-            if self.step_at(t).is_some() { St::Run } else { St::Idle }
+            if self.live || self.step_at(t).is_some() { St::Run } else { St::Idle }
         } else if t < self.end {
-            St::Run
+            if self.wait { St::Idle } else { St::Run }
         } else if self.fail {
             St::Fail
         } else {
@@ -109,11 +114,15 @@ pub fn load(path: &str) -> Vec<Session> {
                 .into_iter()
                 .map(|a| Agent {
                     id: a.id,
+                    key: String::new(),
+                    live: false,
+                    wait: false,
+                    task: String::new(),
+                    reply: String::new(),
                     parent: a.parent,
                     name: a.name,
                     main: a.kind == "main",
                     fail: a.status == "fail",
-                    model: a.model,
                     start: a.start,
                     end: a.end,
                     steps: a
@@ -210,17 +219,20 @@ pub struct Timeline2d {
     rect: [f32; 4],
     top: f32,
     pub drag: Option<(f32, f32, bool)>,
+    /// 没自己缩放过：跟着会话变长，一直看得到全程
+    pub fit: bool,
 }
 
 const GUTTER: f32 = 118.0;
 
 impl Timeline2d {
     pub fn new() -> Timeline2d {
-        Timeline2d { t0: 0.0, pps: 2.0, lanes: Vec::new(), lane_h: 20.0, rect: [0.0; 4], top: 0.0, drag: None }
+        Timeline2d { t0: 0.0, pps: 2.0, lanes: Vec::new(), lane_h: 20.0, rect: [0.0; 4], top: 0.0, drag: None, fit: true }
     }
 
     pub fn reset(&mut self, w: f32, end: f32) {
         self.pps = ((w - GUTTER) / end.min(300.0)).max(0.15);
+        self.fit = true;
     }
 
     fn x(&self, t: f32) -> f32 {
@@ -233,6 +245,7 @@ impl Timeline2d {
             r.follow = false;
             return;
         }
+        self.fit = false;
         let lx = mx - self.rect[0] - GUTTER;
         let t_at = self.t0 + lx / self.pps;
         self.pps = (self.pps * (-dy * 0.0022).exp()).clamp(0.05, 400.0);
@@ -391,7 +404,7 @@ impl Overview3d {
 
     /// 换会话时：布局 + 不变的实例（每一步一个点、用户说话处的环）
     pub fn setup(&mut self, s: &Session) -> Vec<Inst> {
-        self.k = (230.0 / s.end).min(0.22);
+        self.k = (230.0 / s.end).min(0.22f32.max(14.0 / s.end)); // 几秒的会话也拉开，不挤成一团
         let mut kids: Vec<&Agent> = s.agents.iter().filter(|a| !a.main).collect();
         kids.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
         self.pos = vec![Vec2::ZERO; s.agents.len()];
@@ -595,6 +608,4 @@ impl Overview3d {
         }
         best
     }
-
-    pub fn reset_turns(&mut self) {}
 }

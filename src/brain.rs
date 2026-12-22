@@ -2,13 +2,15 @@
 //! 打开会话 = 存档的历史（sessions.get）+ 正在干的这一轮（事件一点点拼出来；一轮做完才存档）。
 //! 只点名会话，不动焦点（sessions.focus）：焦点是终端和别的界面的。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::chat::{LineKind, MsgView};
+use crate::chat::MsgView;
+use crate::doc::{Line, Tone};
 use crate::proto::{self, Conn, Incoming};
+use crate::timeline::{self, Rec, Track};
 
 /// 对话要怎么重画
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -34,21 +36,45 @@ pub struct Summary {
 
 pub enum Block {
     Text(String),
-    Think(usize),
-    Tool { id: String, name: String, brief: String, status: &'static str, lines: Option<(u64, u64)> },
+    Think(String),
+    Tool(Box<Tool>),
     Note(String),
+}
+
+/// 一次工具调用
+#[derive(Default)]
+pub struct Tool {
+    pub id: String,
+    pub name: String,
+    pub brief: String,
+    pub status: &'static str,
+    /// 改文件加了几行、删了几行
+    pub lines: Option<(u64, u64)>,
+    pub arguments: Value,
+    pub result: String,
 }
 
 pub struct Msg {
     pub id: String,
     pub user: bool,
     pub blocks: Vec<Block>,
+    /// 什么时候说的（一轮的第一句才有，Unix 毫秒）、这一轮的每一步（存档里记着的才有）
+    pub at: i64,
+    pub steps: Vec<Value>,
+}
+
+impl Msg {
+    fn new(id: String, user: bool, blocks: Vec<Block>) -> Msg {
+        Msg { id, user, blocks, at: 0, steps: Vec::new() }
+    }
 }
 
 /// 正在干的一轮
 struct Live {
     turn: String,
     msgs: Vec<Msg>,
+    /// 这一轮到现在的每一步（时间线用）
+    track: Track,
 }
 
 pub struct Conv {
@@ -72,6 +98,7 @@ pub struct Approval {
 enum Req {
     List,
     Get { id: String, t: Instant },
+    Agents { id: String },
     Create { id: String, text: String },
     Sense { text: String },
     Other,
@@ -94,6 +121,12 @@ pub struct Brain {
     live: HashMap<String, Live>,
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
+    /// 打开着的会话派出去的子智能体
+    pub agents: Vec<Rec>,
+    /// 时间线变过几次（画的那边按它决定要不要重算）
+    pub timeline: u64,
+    /// 大脑那台的钟：最近一个事件的时间、收到它的时刻
+    clock: Option<(i64, Instant)>,
     /// 忙时补充的话已经交给它、还没塞进去
     pub hint: String,
     /// 没发出去的话：还给输入框
@@ -119,6 +152,9 @@ impl Brain {
             live: HashMap::new(),
             conv: None,
             approvals: Vec::new(),
+            agents: Vec::new(),
+            timeline: 0,
+            clock: None,
             hint: String::new(),
             returned: None,
             changed: Changed::No,
@@ -191,6 +227,57 @@ impl Brain {
         (out, from)
     }
 
+    /// 每条消息后面要列的子智能体：(接在第几块后面, 那一行)。按开始的时间找是哪一轮，接在派它的那次工具调用后面
+    pub fn rows(&self) -> Vec<Vec<(usize, Tool)>> {
+        let (msgs, _) = self.messages();
+        let mut out: Vec<Vec<(usize, Tool)>> = msgs.iter().map(|_| Vec::new()).collect();
+        for rec in self.agents.iter().filter(|r| !r.nested()) {
+            // 开始的时间只记到秒：同一秒里的都算
+            let Some(from) = msgs.iter().rposition(|m| m.at > 0 && m.at <= rec.started + 999) else { continue };
+            let end = msgs[from + 1..].iter().position(|m| m.at > 0).map_or(msgs.len(), |n| from + 1 + n);
+            let answers = || (from..end).filter(|i| !msgs[*i].user);
+            let sent = answers().find_map(|i| msgs[i].blocks.iter().rposition(|b| matches!(b, Block::Tool(t) if timeline::spawns(&t.name))).map(|k| (i, k)));
+            if let Some((i, k)) = sent.or_else(|| answers().next().map(|i| (i, msgs[i].blocks.len().saturating_sub(1)))) {
+                out[i].push((k, rec.row()));
+            }
+        }
+        out
+    }
+
+    /// 大脑那台现在几点（Unix 毫秒；远程的钟可能和这台不一样）
+    pub fn now(&self) -> i64 {
+        match self.clock {
+            Some((at, seen)) => at + seen.elapsed().as_millis() as i64,
+            None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0),
+        }
+    }
+
+    /// 打开着的会话还有东西在动（主智能体或者后台的子智能体）
+    pub fn moving(&self) -> bool {
+        self.generating() || self.agents.iter().any(Rec::running)
+    }
+
+    /// 打开着的会话的时间线：主智能体的几轮 + 派出去的
+    pub fn session(&self) -> crate::agents::Session {
+        let mut main = Track::default();
+        let (msgs, from) = self.messages();
+        for (i, m) in msgs[..from].iter().enumerate() {
+            if m.user {
+                if m.at > 0 {
+                    let said = m.blocks.iter().find_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).unwrap_or("");
+                    main.turn(m.at, said);
+                }
+            } else if !m.steps.is_empty() {
+                let blocks: Vec<&Block> = msgs[turn_start(&msgs, i)..=i].iter().flat_map(|m| &m.blocks).collect();
+                stored_steps(&mut main, &blocks, &m.steps);
+            }
+        }
+        if let Some(live) = self.current().and_then(|id| self.live.get(id)) {
+            main.append(&live.track);
+        }
+        timeline::assemble(self.title(), main, &self.agents, self.generating(), self.now())
+    }
+
     fn mark(&mut self, c: Changed) {
         self.changed = self.changed.max(c);
     }
@@ -216,13 +303,18 @@ impl Brain {
     pub fn open(&mut self, id: &str) {
         self.conv = Some(Conv { id: id.to_string(), history: Vec::new(), refetch: false, blank: false, loaded: false });
         self.hint.clear();
+        self.agents.clear();
+        self.timeline += 1;
         self.mark(Changed::Reset);
         self.request("sessions.get", json!({ "id": id }), Req::Get { id: id.to_string(), t: Instant::now() });
+        self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.to_string() });
     }
 
     pub fn new_conversation(&mut self) {
         self.conv = Some(Conv { id: proto::new_id(), history: Vec::new(), refetch: false, blank: true, loaded: true });
         self.hint.clear();
+        self.agents.clear();
+        self.timeline += 1;
         self.mark(Changed::Reset);
     }
 
@@ -255,6 +347,10 @@ impl Brain {
             let id = self.current().unwrap().to_string();
             self.request("sessions.stop", json!({ "id": id }), Req::Other);
         }
+    }
+
+    pub fn stop_agent(&mut self, id: &str) {
+        self.request("agents.stop", json!({ "id": id }), Req::Other);
     }
 
     /// 答打开着的会话里等着的第一件：allow / always / deny
@@ -292,6 +388,7 @@ impl Brain {
                         self.list();
                         // 断了重连的：打开着的那段重新取
                         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
+                            self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
                             self.request("sessions.get", json!({ "id": id }), Req::Get { id, t: Instant::now() });
                         }
                     }
@@ -377,9 +474,9 @@ impl Brain {
                     if let (Some(id), Some(turn)) = (s["id"].as_str(), s["turn"]["id"].as_str())
                         && let Some(live) = self.live.get_mut(id)
                         && live.turn == turn
-                        && !live.msgs[0].user
+                        && live.msgs[0].id != format!("{turn}-0")
                     {
-                        live.msgs.insert(0, Msg { id: format!("{turn}-0"), user: true, blocks: vec![Block::Text(shown(s["turn"]["text"].as_str().unwrap_or("")))] });
+                        live.msgs.insert(0, first(turn, s["turn"]["text"].as_str().unwrap_or(""), 0));
                         if self.conv.as_ref().is_some_and(|c| c.id == id) {
                             self.mark(Changed::All);
                         }
@@ -401,7 +498,18 @@ impl Brain {
                         self.list(); // 交来的那句要从列表里拿
                     }
                 }
+                self.timeline += 1;
                 self.mark(Changed::All);
+            }
+            Req::Agents { id } => {
+                if self.current() == Some(id.as_str()) {
+                    let now = self.now();
+                    self.agents = r.as_array().into_iter().flatten().map(|a| Rec::new(a, now)).collect();
+                    // 开始的时间只记到秒：一起派出去的按名字排
+                    self.agents.sort_by(|a, b| (a.started / 1000, &a.name).cmp(&(b.started / 1000, &b.name)));
+                    self.timeline += 1;
+                    self.mark(Changed::Live);
+                }
             }
             Req::Create { id, text } => {
                 if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
@@ -426,7 +534,7 @@ impl Brain {
             return false;
         }
         let note = Block::Note("这一轮前面的部分，做完后补上".into());
-        self.live.insert(session.to_string(), Live { turn: turn.to_string(), msgs: vec![Msg { id: format!("{turn}-1"), user: false, blocks: vec![note] }] });
+        self.live.insert(session.to_string(), Live { turn: turn.to_string(), msgs: vec![Msg::new(format!("{turn}-1"), false, vec![note])], track: Track::default() });
         true
     }
 
@@ -434,10 +542,27 @@ impl Brain {
         let (session, turn, kind, data) = (p["session"].as_str().unwrap_or(""), p["turn"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or(""), &p["data"]);
         let here = self.current() == Some(session);
         let text = || data["text"].as_str().unwrap_or("");
+        // 老的大脑事件里没有时间：按收到的时候算
+        let at = p["at"].as_i64().unwrap_or_else(|| self.now());
+        self.clock = Some((at, Instant::now()));
+        if here {
+            self.timeline += 1;
+            if kind == "agent" {
+                match self.agents.iter_mut().find(|a| data["id"] == a.id.as_str()) {
+                    Some(agent) => agent.update(data, at),
+                    None => self.agents.push(Rec::new(data, at)),
+                }
+                self.mark(Changed::Live);
+            }
+        }
         match kind {
             "turn.started" => {
-                let said = Msg { id: format!("{turn}-0"), user: true, blocks: vec![Block::Text(text().to_string())] };
-                self.live.insert(session.to_string(), Live { turn: turn.to_string(), msgs: vec![said] });
+                let mut track = Track::default();
+                let said = first(turn, text(), at);
+                if said.user {
+                    track.turn(at, text());
+                }
+                self.live.insert(session.to_string(), Live { turn: turn.to_string(), msgs: vec![said], track });
                 self.list();
             }
             "done" => {
@@ -454,8 +579,12 @@ impl Brain {
                         None if data["stopped"] == true => Some("已停下".into()),
                         None => None,
                     };
+                    live.track.end(at);
+                    let steps = live.track.stored();
+                    let reply = reply_of(&mut live);
+                    reply.steps = steps;
                     if let Some(end) = end {
-                        reply_of(&mut live).blocks.push(Block::Note(end));
+                        reply.blocks.push(Block::Note(end));
                     }
                     conv.history.append(&mut live.msgs);
                 }
@@ -465,9 +594,19 @@ impl Brain {
                 }
                 self.mark(Changed::All);
             }
-            "stats" | "usage" | "approval" | "agent.event" => {}
+            "stats" | "usage" | "approval" => {}
+            "agent.event" => {
+                if here && let Some(agent) = self.agents.iter_mut().find(|a| data["agent"] == a.id.as_str()) {
+                    let steps = agent.track.len();
+                    agent.track.event(data["type"].as_str().unwrap_or(""), &data["data"], at);
+                    if agent.track.len() != steps {
+                        self.mark(Changed::Live);
+                    }
+                }
+            }
+            "agent" => {}
             // 后台的子智能体在这一轮之后还会报：没有正在干的这一轮就不管
-            "agent" | "notice" if self.live.get(session).is_none_or(|l| l.turn != turn) => {}
+            "notice" if self.live.get(session).is_none_or(|l| l.turn != turn) => {}
             _ => {
                 if self.join(session, turn) {
                     self.list();
@@ -476,9 +615,10 @@ impl Brain {
                     }
                 }
                 let live = self.live.get_mut(session).unwrap();
+                live.track.event(kind, data, at);
                 if kind == "input" {
                     let id = format!("{turn}-{}", live.msgs.len() + 1);
-                    live.msgs.push(Msg { id, user: true, blocks: vec![Block::Text(text().to_string())] });
+                    live.msgs.push(Msg::new(id, true, vec![Block::Text(text().to_string())]));
                     if here {
                         self.hint.clear();
                     }
@@ -493,11 +633,20 @@ impl Brain {
     }
 }
 
+/// 一轮开头那句；子智能体交回引起的不是用户说的，只留一行说明
+fn first(turn: &str, text: &str, at: i64) -> Msg {
+    let id = format!("{turn}-0");
+    match aside(text) {
+        Some(note) => Msg::new(id, false, vec![Block::Note(note)]),
+        None => Msg { at, ..Msg::new(id, true, vec![Block::Text(shown(text))]) },
+    }
+}
+
 /// 这一轮正在写的那条回答（最后一条是用户的就新开一条）
 fn reply_of(live: &mut Live) -> &mut Msg {
     if live.msgs.last().is_none_or(|m| m.user) {
         let id = format!("{}-{}", live.turn, live.msgs.len() + 1);
-        live.msgs.push(Msg { id, user: false, blocks: Vec::new() });
+        live.msgs.push(Msg::new(id, false, Vec::new()));
     }
     live.msgs.last_mut().unwrap()
 }
@@ -510,44 +659,28 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
             Some(Block::Text(t)) => t.push_str(d["text"].as_str().unwrap_or("")),
             _ => m.blocks.push(Block::Text(s("text"))),
         },
-        "thinking" => {
-            let n = d["text"].as_str().unwrap_or("").chars().count();
-            match m.blocks.last_mut() {
-                Some(Block::Think(have)) => *have += n,
-                _ => m.blocks.push(Block::Think(n)),
-            }
-        }
-        "tool" => m.blocks.push(Block::Tool { id: s("id"), name: s("name"), brief: brief(&d["arguments"]), status: "在跑", lines: None }),
+        "thinking" => match m.blocks.last_mut() {
+            Some(Block::Think(t)) => t.push_str(d["text"].as_str().unwrap_or("")),
+            _ => m.blocks.push(Block::Think(s("text"))),
+        },
+        "tool" => m.blocks.push(tool(s("id"), s("name"), &d["arguments"], "在跑")),
         "result" => {
-            let end = if d["ok"] == true { "完成" } else { result_status(d["text"].as_str().unwrap_or("")).unwrap_or("失败") };
-            if let Some(Block::Tool { status, lines, .. }) = tool_mut(m, &s("id")) {
-                *status = end;
-                *lines = Some((d["lines"]["added"].as_u64().unwrap_or(0), d["lines"]["removed"].as_u64().unwrap_or(0))).filter(|l| *l != (0, 0));
+            let text = s("text");
+            if let Some(t) = tool_mut(m, &s("id")) {
+                t.status = if d["ok"] == true { "完成" } else { result_status(&text).unwrap_or("失败") };
+                t.lines = lines_of(&d["lines"]);
+                t.result = text;
             }
         }
         "external" => {
             let end = external_status(&s("status"));
-            match tool_mut(m, &s("id")) {
-                Some(Block::Tool { status, .. }) => *status = end,
-                _ => m.blocks.push(Block::Tool { id: s("id"), name: s("name"), brief: brief(&d["input"]), status: end, lines: None }),
+            if tool_mut(m, &s("id")).is_none() {
+                m.blocks.push(tool(s("id"), s("name"), &d["input"], end));
             }
-        }
-        "agent" => {
-            let id = format!("agent:{}", s("id"));
-            let now = match d["state"].as_str().unwrap_or("") {
-                "waiting" => "等着",
-                "done" => "交回了",
-                "failed" => "没做成",
-                "stopped" => "停掉了",
-                _ => "在跑",
-            };
-            let line = format!("{} 步", d["steps"].as_u64().unwrap_or(0));
-            match tool_mut(m, &id) {
-                Some(Block::Tool { status, brief, .. }) => {
-                    *status = now;
-                    *brief = line;
-                }
-                _ => m.blocks.push(Block::Tool { id, name: format!("子智能体「{}」", s("name")), brief: line, status: now, lines: None }),
+            let t = tool_mut(m, &s("id")).unwrap();
+            t.status = end;
+            if let Some(output) = d["output"].as_str() {
+                t.result = output.to_string();
             }
         }
         // 动作进度、子智能体的说明不单列
@@ -556,8 +689,48 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
     }
 }
 
-fn tool_mut<'a>(m: &'a mut Msg, want: &str) -> Option<&'a mut Block> {
-    m.blocks.iter_mut().rev().find(|b| matches!(b, Block::Tool { id, .. } if id == want))
+fn tool(id: String, name: String, arguments: &Value, status: &'static str) -> Block {
+    let arguments = parsed(arguments);
+    Block::Tool(Box::new(Tool { id, name, brief: brief(&arguments), status, lines: None, arguments, result: String::new() }))
+}
+
+/// 参数有的是写成字的 JSON
+pub fn parsed(arguments: &Value) -> Value {
+    match arguments.as_str() {
+        Some(s) => serde_json::from_str(s).unwrap_or_else(|_| arguments.clone()),
+        None => arguments.clone(),
+    }
+}
+
+fn lines_of(v: &Value) -> Option<(u64, u64)> {
+    Some((v["added"].as_u64().unwrap_or(0), v["removed"].as_u64().unwrap_or(0))).filter(|l| *l != (0, 0))
+}
+
+fn tool_mut<'a>(m: &'a mut Msg, want: &str) -> Option<&'a mut Tool> {
+    m.blocks.iter_mut().rev().find_map(|b| match b {
+        Block::Tool(t) if t.id == want => Some(&mut **t),
+        _ => None,
+    })
+}
+
+/// 存档里一轮的每一步 → 时间线；工具的名字按调用 id 去回答里找
+fn stored_steps(track: &mut Track, blocks: &[&Block], steps: &[Value]) {
+    for step in steps {
+        let (kind, at) = (step["type"].as_str().unwrap_or(""), step["at"].as_i64().unwrap_or(0));
+        let label = match kind {
+            "tool" if step["label"].is_null() => blocks
+                .iter()
+                .find_map(|b| match *b {
+                    Block::Tool(t) if step["call"] == t.id.as_str() => Some(format!("{} {}", t.name, t.brief)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "工具".into()),
+            _ => step["label"].as_str().unwrap_or("").to_string(),
+        };
+        track.push(kind, step["call"].as_str().unwrap_or(""), at, step["ms"].as_i64(), &label, step["ok"] != false);
+    }
+    // 没做完就断了的没有时长
+    track.end(steps.iter().find(|s| s["type"] == "end").and_then(|s| s["at"].as_i64()).unwrap_or(0));
 }
 
 fn external_status(s: &str) -> &'static str {
@@ -578,15 +751,7 @@ fn result_status(text: &str) -> Option<&'static str> {
 }
 
 /// 工具参数里最说明问题的一项
-fn brief(arguments: &Value) -> String {
-    let parsed;
-    let a = match arguments.as_str() {
-        Some(s) => {
-            parsed = serde_json::from_str(s).unwrap_or(Value::Null);
-            &parsed
-        }
-        None => arguments,
-    };
+pub fn brief(a: &Value) -> String {
     let v = ["path", "file_path", "command", "query", "pattern", "url", "name", "task"].iter().find_map(|k| a[*k].as_str()).unwrap_or("");
     let line = v.lines().next().unwrap_or("");
     let short: String = line.chars().take(80).collect();
@@ -598,7 +763,7 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::new();
     fn reply(out: &mut Vec<Msg>, i: usize) -> &mut Msg {
         if out.last().is_none_or(|m| m.user) {
-            out.push(Msg { id: format!("h{i}"), user: false, blocks: Vec::new() });
+            out.push(Msg::new(format!("h{i}"), false, Vec::new()));
         }
         out.last_mut().unwrap()
     }
@@ -609,14 +774,15 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
                 if let Some(note) = aside(&text) {
                     reply(&mut out, i).blocks.push(Block::Note(note));
                 } else {
-                    out.push(Msg { id: format!("h{i}"), user: true, blocks: vec![Block::Text(shown(&text))] });
+                    let at = item["x_edith_at"].as_i64().unwrap_or(0);
+                    out.push(Msg { at, ..Msg::new(format!("h{i}"), true, vec![Block::Text(shown(&text))]) });
                 }
             }
             "assistant" => {
                 let m = reply(&mut out, i);
-                let n = item["reasoning_content"].as_str().map(|t| t.trim().chars().count()).unwrap_or(0);
-                if n > 0 {
-                    m.blocks.push(Block::Think(n));
+                let thought = item["reasoning_content"].as_str().unwrap_or("").trim();
+                if !thought.is_empty() {
+                    m.blocks.push(Block::Think(thought.to_string()));
                 }
                 for t in item["x_edith_tools"].as_array().into_iter().flatten() {
                     apply(m, "external", t);
@@ -628,20 +794,58 @@ pub fn history(items: &[Value]) -> Vec<Msg> {
                 for c in item["tool_calls"].as_array().into_iter().flatten() {
                     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
                     // 没有结果的是做到一半被停下的
-                    m.blocks.push(Block::Tool { id: s(&c["id"]), name: s(&c["function"]["name"]), brief: brief(&c["function"]["arguments"]), status: "没做完", lines: None });
+                    m.blocks.push(tool(s(&c["id"]), s(&c["function"]["name"]), &c["function"]["arguments"], "没做完"));
                 }
             }
             "tool" => {
-                let end = result_status(&content(item)).unwrap_or("完成");
+                let text = content(item);
                 let id = item["tool_call_id"].as_str().unwrap_or("");
-                if let Some(Block::Tool { status, .. }) = out.last_mut().and_then(|m| tool_mut(m, id)) {
-                    *status = end;
+                if let Some(t) = out.last_mut().and_then(|m| tool_mut(m, id)) {
+                    t.status = result_status(&text).unwrap_or("完成");
+                    t.result = text;
                 }
             }
             _ => {}
         }
+        // 一轮最后那条回答记着这一轮的每一步：增删行数、成败、怎么停的。说的、想的按先后对上这一轮里的话，取开头当名字
+        let from = items[..=i].iter().rposition(|m| m["x_edith_at"].is_i64()).unwrap_or(0);
+        let mut words = items[from..=i].iter().filter(|m| m["role"] == "assistant").flat_map(|m| {
+            let said = [("thinking", m["reasoning_content"].as_str().unwrap_or("").to_string()), ("text", content(m))];
+            said.into_iter().filter(|w| !w.1.trim().is_empty())
+        });
+        for step in item["x_edith_steps"].as_array().into_iter().flatten() {
+            // 中途补充过一句的，工具可能在前面那条回答里
+            let turn = turn_start(&out, out.len());
+            let call = step["call"].as_str().unwrap_or("");
+            let tool = out[turn..].iter_mut().rev().find_map(|m| tool_mut(m, call));
+            match step["type"].as_str() {
+                Some("tool") => {
+                    if let Some(t) = tool {
+                        t.lines = lines_of(&step["lines"]);
+                        if step["ok"] == false && t.status == "完成" {
+                            t.status = "失败";
+                        }
+                    }
+                }
+                Some("end") => reply(&mut out, i).blocks.push(Block::Note(match step["error"].as_str() {
+                    Some(error) => format!("出错：{error}"),
+                    None => "已停下".into(),
+                })),
+                _ => {}
+            }
+            let mut step = step.clone();
+            if step["type"] != "tool" {
+                step["label"] = json!(words.find(|w| step["type"] == w.0).map(|w| w.1).unwrap_or_default());
+            }
+            reply(&mut out, i).steps.push(step);
+        }
     }
     out
+}
+
+/// 第 n 条之前最近的一轮从第几条开始（一轮的第一句记着时间，中途补充的没有）
+fn turn_start<M: std::borrow::Borrow<Msg>>(msgs: &[M], n: usize) -> usize {
+    msgs[..n].iter().rposition(|m| m.borrow().at > 0).unwrap_or(0)
 }
 
 fn content(m: &Value) -> String {
@@ -708,30 +912,111 @@ fn summary(s: &Value) -> Summary {
     }
 }
 
-/// 一条消息 → 要画的行（正文按行；思考、工具、说明各收成一行）
-pub fn view(m: &Msg) -> MsgView {
-    let mut lines: Vec<(LineKind, String)> = Vec::new();
-    for b in &m.blocks {
+/// 一条消息 → 要画的行：正文按 Markdown，思考、工具收成一行，点开的（open 里有它的键）把内容接在下面
+pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgView {
+    let mut lines: Vec<Line> = Vec::new();
+    let gap = |lines: &mut Vec<Line>| {
+        if lines.last().is_some_and(|l| !matches!(l, Line::Body(t) if t.is_empty())) {
+            lines.push(Line::Body(String::new()));
+        }
+    };
+    for (n, b) in m.blocks.iter().enumerate() {
         match b {
+            Block::Text(t) if m.user => lines.extend(t.split('\n').map(|l| Line::Plain(l.trim_end_matches('\r').to_string()))),
             Block::Text(t) => {
-                if lines.last().is_some_and(|l| l.0 != LineKind::Body) {
-                    lines.push((LineKind::Body, String::new()));
+                let t = t.trim_matches('\n');
+                if t.is_empty() {
+                    continue;
                 }
-                lines.extend(t.split('\n').map(|l| (LineKind::Body, l.to_string())));
+                gap(&mut lines);
+                lines.extend(t.split('\n').map(|l| Line::Body(l.to_string())));
             }
-            Block::Think(n) => lines.push((LineKind::Think, format!("思考 · {n} 字"))),
-            Block::Tool { name, brief, status, lines: changed, .. } => {
-                let brief = if brief.is_empty() { String::new() } else { format!(" {brief}") };
-                let changed = changed.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default();
-                lines.push((LineKind::Tool, format!("{name}{brief} · {status}{changed}")));
+            Block::Think(t) => {
+                let key = format!("{}#{n}", m.id);
+                let on = open.contains(&key);
+                if matches!(lines.last(), Some(Line::Body(_))) {
+                    gap(&mut lines);
+                }
+                lines.push(Line::Head { key, text: format!("思考 · {} 字", t.chars().count()), open: on, think: true });
+                if on {
+                    detail(&mut lines, t, Tone::Plain);
+                }
             }
-            Block::Note(t) => lines.push((LineKind::Think, t.lines().next().unwrap_or("").to_string())),
+            Block::Tool(t) => {
+                if matches!(lines.last(), Some(Line::Body(_))) {
+                    gap(&mut lines);
+                }
+                row(&mut lines, t, open);
+            }
+            Block::Note(t) => lines.push(Line::Note(t.lines().next().unwrap_or("").to_string())),
+        }
+        for (_, t) in agents.iter().filter(|a| a.0 == n) {
+            row(&mut lines, t, open);
         }
     }
-    while lines.last().is_some_and(|l| l.0 == LineKind::Body && l.1.trim().is_empty()) && lines.len() > 1 {
+    while lines.last().is_some_and(|l| matches!(l, Line::Body(t) if t.trim().is_empty())) && lines.len() > 1 {
         lines.pop();
     }
     MsgView { id: m.id.clone(), user: m.user, lines }
+}
+
+/// 一次工具调用、一个子智能体的那行，展开着就接上里面的
+fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
+    let on = open.contains(&t.id);
+    let brief = if t.brief.is_empty() { String::new() } else { format!(" {}", t.brief) };
+    let changed = t.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default();
+    lines.push(Line::Head { key: t.id.clone(), text: format!("{}{brief} · {}{changed}", t.name, t.status), open: on, think: false });
+    if on {
+        opened(lines, t);
+    }
+}
+
+/// 展开的一次工具调用：参数一项一行（改文件的旧内容 / 新内容画成 − / +），空一行接结果
+fn opened(lines: &mut Vec<Line>, t: &Tool) {
+    match t.arguments.as_object() {
+        Some(all) => {
+            for (key, v) in all {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => continue,
+                    v => v.to_string(),
+                };
+                match key.as_str() {
+                    "old_string" | "old_text" | "old" => detail(lines, &prefixed(&text, "− "), Tone::Del),
+                    "new_string" | "new_text" | "new" => detail(lines, &prefixed(&text, "+ "), Tone::Add),
+                    _ if text.contains('\n') => detail(lines, &format!("{key}:\n{text}"), Tone::Mono),
+                    _ => detail(lines, &format!("{key}: {text}"), Tone::Mono),
+                }
+            }
+        }
+        None if !t.arguments.is_null() => detail(lines, &t.arguments.to_string(), Tone::Mono),
+        None => {}
+    }
+    if !t.result.trim().is_empty() {
+        lines.push(Line::Detail { text: String::new(), tone: Tone::Mono });
+        detail(lines, t.result.trim_matches('\n'), Tone::Mono);
+    }
+}
+
+fn prefixed(text: &str, mark: &str) -> String {
+    text.lines().map(|l| format!("{mark}{l}")).collect::<Vec<_>>().join("\n")
+}
+
+/// 展开的内容最多画这么多：几兆的输出不整个排
+fn detail(lines: &mut Vec<Line>, text: &str, tone: Tone) {
+    const LINES: usize = 400;
+    const WIDE: usize = 2000;
+    let total = text.lines().count();
+    for l in text.lines().take(LINES) {
+        let mut shown: String = l.chars().take(WIDE).map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+        if shown.len() < l.len() && l.chars().count() > WIDE {
+            shown.push('…');
+        }
+        lines.push(Line::Detail { text: shown, tone });
+    }
+    if total > LINES {
+        lines.push(Line::Detail { text: format!("……还有 {} 行没显示", total - LINES), tone: Tone::Plain });
+    }
 }
 
 /// ISO 8601（2026-12-18T10:46:07Z / +08:00 / 带小数秒）→ Unix 秒
@@ -777,6 +1062,15 @@ pub fn ago(t: i64, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
+        let text = |l: Line| match l {
+            Line::Body(t) | Line::Plain(t) | Line::Note(t) => t,
+            Line::Head { text, .. } | Line::Detail { text, .. } => text,
+        };
+        view(m, agents, &HashSet::new()).lines.into_iter().map(text).collect()
+    }
+
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
@@ -799,7 +1093,7 @@ mod tests {
             json!({ "role": "user", "content": "（Friday 交付检查：……）" }),
             json!({ "role": "assistant", "content": "好了\n" }),
         ];
-        let got: Vec<_> = history(&items).iter().map(|m| (m.user, view(m).lines.into_iter().map(|l| l.1).collect::<Vec<_>>())).collect();
+        let got: Vec<_> = history(&items).iter().map(|m| (m.user, lines(m, &[]))).collect();
         let want = vec!["思考 · 2 字", "read_file a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
         assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect())]);
     }
@@ -883,7 +1177,7 @@ mod tests {
     }
 
     fn shows(b: &Brain) -> Vec<String> {
-        b.messages().0.iter().map(|m| format!("{}{}", if m.user { "> " } else { "" }, view(m).lines.iter().map(|l| l.1.clone()).collect::<Vec<_>>().join("\n"))).collect()
+        b.messages().0.iter().zip(b.rows()).map(|(m, rows)| format!("{}{}", if m.user { "> " } else { "" }, lines(m, &rows).join("\n"))).collect()
     }
 
     fn idle(b: &Brain) -> bool {
@@ -896,10 +1190,9 @@ mod tests {
         until(&mut [b], "做完", |b| idle(b[0]) && shows(b[0]).len() >= had + 2);
     }
 
-    /// 去掉存档里没有的：增删行数、「收到补充」这类说明（重新打开就看不到了）
+    /// 去掉存档里没有的：「收到补充」这类说明（重新打开就看不到了）
     fn stored(b: &Brain) -> Vec<String> {
-        let line = |l: &str| l.split_once(" · +").map_or(l, |(head, _)| head).to_string();
-        shows(b).iter().map(|m| m.lines().filter(|l| !l.is_empty() && !l.starts_with("收到 1 段补充")).map(line).collect::<Vec<_>>().join("\n")).collect()
+        shows(b).iter().map(|m| m.lines().filter(|l| !l.is_empty() && !l.starts_with("收到 1 段补充")).collect::<Vec<_>>().join("\n")).collect()
     }
 
     /// 边收边拼的和重新打开从存档读的一样
@@ -994,6 +1287,33 @@ mod tests {
         a.send("派活测试".into());
         until(&mut [&mut a], "交回", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m.contains("验收通过")));
         assert!(shows(&a).iter().any(|m| m.contains("子智能体「小助手」 1 步") || m.contains("子智能体「小助手」 0 步")), "{:?}", shows(&a));
+        // 时间线：边干边攒的、大脑重启后从存档读的，是同一张图
+        let picture = |b: &Brain| {
+            let s = b.session();
+            let agents: Vec<_> = s.agents.iter().map(|a| (a.name.clone(), a.parent, a.live, a.steps.iter().map(|p| (p.label.clone(), p.fail)).collect::<Vec<_>>())).collect();
+            (agents, s.turns.iter().map(|t| t.1.clone()).collect::<Vec<_>>())
+        };
+        let live = picture(&a);
+        assert_eq!((live.0.len(), live.0[1].0.as_str(), live.0[1].1, live.0[1].2), (2, "小助手", Some(0), false), "{live:?}");
+        assert!(live.0[0].3.iter().any(|s| s.0.starts_with("delegate_task")) && !live.0[1].3.is_empty(), "{live:?}");
+        for pid in w.pids() {
+            Command::new("kill").arg("-9").arg(pid).status().unwrap();
+        }
+        until(&mut [&mut a], "断开", |c| !c[0].has_conn());
+        let id = a.current().unwrap().to_string();
+        let mut b = w.client();
+        b.open(&id);
+        until(&mut [&mut b], "从存档打开", |c| c[0].pending.is_empty() && c[0].agents.len() == 1);
+        let again = picture(&b);
+        assert_eq!(live.0, again.0);
+        for b in [&a, &b] {
+            assert!(!shows(b).iter().any(|m| m.contains("交回结果")), "交回的原文不该出现：{:?}", shows(b));
+        }
+        // 对话里子智能体那行也还在，接在派它的那次调用后面
+        let row = |b: &Brain| shows(b).iter().flat_map(|m| m.lines()).skip_while(|l| !l.starts_with("delegate_task")).nth(1).unwrap_or("").to_string();
+        assert!(row(&b).starts_with("子智能体「小助手」") && row(&b).ends_with("交回了"), "{:?}", shows(&b));
+        assert_eq!(row(&a), row(&b));
+        assert_eq!(live.1[0], again.1[0]);
     }
 
     #[test]

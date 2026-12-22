@@ -11,7 +11,10 @@ pub const MONO: &str = "Menlo";
 /// 这一帧要画的一段文字从哪来
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Src {
-    Seg(usize),
+    /// 对话的第几段第几块
+    Piece(usize, usize),
+    /// 别的输入框（选目录那页的）
+    Field(usize),
     Composer,
     Label(u64),
 }

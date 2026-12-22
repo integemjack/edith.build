@@ -5,12 +5,14 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use cosmic_text::{Buffer, BufferLine, FontSystem, Metrics};
+use cosmic_text::FontSystem;
+
+use crate::doc::Piece;
 
 pub struct Job {
     pub key: u64,
     pub ver: u32,
-    pub lines: Vec<BufferLine>,
+    pub pieces: Vec<Piece>,
     pub w: f32,
     pub prio: u64,
 }
@@ -18,7 +20,7 @@ pub struct Job {
 pub struct Done {
     pub key: u64,
     pub ver: u32,
-    pub buffer: Buffer,
+    pub pieces: Vec<Piece>,
     pub w: f32,
     pub height: f32,
     pub max_w: f32,
@@ -56,16 +58,9 @@ impl Shaper {
                         v.swap_remove(best)
                     };
                     let t = Instant::now();
-                    let mut b = Buffer::new_empty(Metrics::new(crate::chat::FONT, crate::chat::LINE));
-                    b.lines = job.lines;
-                    b.set_size(Some(job.w), None);
-                    b.shape_until_scroll(&mut fs, false);
-                    let (mut h, mut mw) = (0f32, 0f32);
-                    for r in b.layout_runs() {
-                        h = r.line_top + r.line_height;
-                        mw = mw.max(r.line_w);
-                    }
-                    let done = Done { key: job.key, ver: job.ver, buffer: b, w: job.w, height: h, max_w: mw, ms: t.elapsed().as_secs_f64() * 1000.0 };
+                    let mut pieces = job.pieces;
+                    let (height, max_w) = crate::doc::layout(&mut pieces, job.w, &mut fs);
+                    let done = Done { key: job.key, ver: job.ver, pieces, w: job.w, height, max_w, ms: t.elapsed().as_secs_f64() * 1000.0 };
                     if tx.send(done).is_err() {
                         return;
                     }
@@ -123,7 +118,7 @@ impl Shaper {
 #[allow(dead_code)]
 pub fn _assert_send() {
     fn s<T: Send>() {}
-    s::<Buffer>();
+    s::<Piece>();
     s::<Duration>();
 }
 

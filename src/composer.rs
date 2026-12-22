@@ -1,9 +1,9 @@
 //! 输入框：自己管文字和光标；输入法的组字（preedit）插在光标处显示、画下划线，
-//! 每次光标挪动都把位置报给输入法（候选窗跟着光标）。
+//! 每次光标挪动都把位置报给输入法（候选窗跟着光标）。选中、撤销、点到哪光标到哪也在这里。
 
 use cosmic_text::{Attrs, Buffer, Cursor, Family, FontSystem, Metrics, Shaping};
 
-use crate::chat::{FONT, LINE};
+use crate::chat::LINE;
 use crate::gfx::{rgba, Quad};
 use crate::text::{Src, TextSys};
 
@@ -18,66 +18,184 @@ pub struct Composer {
     pub caret: (f32, f32),
     pub lines_h: f32,
     pre_range: Option<(usize, usize)>,
+    /// 选中的另一头（和光标之间是选中的）
+    anchor: Option<usize>,
+    /// 撤销：改之前的（文字、光标）；连着打字算一次
+    undo: Vec<(String, usize)>,
+    typing: bool,
+    /// 比框高时往上滚了多少
+    pub scroll: f32,
+    size: f32,
+}
+
+/// 光标怎么动
+#[derive(Clone, Copy, PartialEq)]
+pub enum Go {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    Start,
+    End,
 }
 
 impl Composer {
-    pub fn new(fs: &mut FontSystem) -> Composer {
+    pub fn new(fs: &mut FontSystem, size: f32) -> Composer {
         Composer {
             text: String::new(),
             cursor: 0,
             preedit: None,
-            buffer: Buffer::new(fs, Metrics::new(FONT, LINE)),
+            buffer: Buffer::new(fs, Metrics::new(size, LINE)),
             dirty: true,
             laid_w: 0.0,
             caret: (0.0, 0.0),
             lines_h: LINE,
             pre_range: None,
+            anchor: None,
+            undo: Vec::new(),
+            typing: false,
+            scroll: 0.0,
+            size,
         }
+    }
+
+    pub fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let a = self.anchor?;
+        (a != self.cursor).then(|| a.min(self.cursor)..a.max(self.cursor))
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.selection().map(|r| &self.text[r])
+    }
+
+    pub fn select(&mut self, from: usize, to: usize) {
+        self.anchor = Some(from);
+        self.cursor = to;
+        self.typing = false;
+        self.dirty = true;
+    }
+
+    /// 要改了：记下现在的样子；typing 是接着打字，不另记
+    fn change(&mut self, typing: bool) {
+        if !(typing && self.typing) {
+            self.undo.push((self.text.clone(), self.cursor));
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+        }
+        self.typing = typing;
+        self.dirty = true;
+    }
+
+    pub fn undo(&mut self) {
+        if let Some((text, cursor)) = self.undo.pop() {
+            (self.text, self.cursor) = (text, cursor);
+            self.anchor = None;
+            self.typing = false;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set(&mut self, text: &str) {
+        self.change(false);
+        self.text = text.to_string();
+        self.cursor = self.text.len();
+        self.anchor = None;
+    }
+
+    /// 去掉选中的；有选中的回 true
+    pub fn cut(&mut self) -> bool {
+        let Some(r) = self.selection() else { return false };
+        self.change(false);
+        self.cursor = r.start;
+        self.text.replace_range(r, "");
+        self.anchor = None;
+        true
+    }
+
+    pub fn go(&mut self, to: Go, select: bool) {
+        let t = &self.text;
+        let (before, after) = t.split_at(self.cursor);
+        let picked = self.selection();
+        let next = match to {
+            // 有选中的、没按 Shift：左右只是收起选中
+            Go::Left | Go::Right if !select && picked.is_some() => {
+                let r = picked.unwrap();
+                if to == Go::Left { r.start } else { r.end }
+            }
+            Go::Left => self.cursor - before.chars().next_back().map_or(0, char::len_utf8),
+            Go::Right => self.cursor + after.chars().next().map_or(0, char::len_utf8),
+            Go::WordLeft => {
+                let end = before.trim_end().len();
+                end.checked_sub(1).map_or(0, |_| {
+                    let last = before[..end].char_indices().next_back().unwrap().0;
+                    crate::chat::word_at(&before[..end], last).start
+                })
+            }
+            Go::WordRight => {
+                let start = t.len() - after.trim_start().len();
+                if start >= t.len() { t.len() } else { crate::chat::word_at(t, start).end }
+            }
+            Go::LineStart => before.rfind('\n').map_or(0, |i| i + 1),
+            Go::LineEnd => after.find('\n').map_or(t.len(), |i| self.cursor + i),
+            Go::Start => 0,
+            Go::End => t.len(),
+            // 按画出来的行走（自动折的行也算）
+            Go::Up if self.caret.1 < 1.0 => 0,
+            Go::Down if self.caret.1 + LINE * 1.5 > self.lines_h => t.len(),
+            Go::Up => self.index_at(self.caret.0, self.caret.1 - LINE / 2.0),
+            Go::Down => self.index_at(self.caret.0, self.caret.1 + LINE * 1.5),
+        };
+        if select {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = next;
+        self.typing = false;
+        self.dirty = true;
+    }
+
+    /// 每一行从第几个字节开始
+    fn starts(&self) -> Vec<usize> {
+        self.buffer
+            .lines
+            .iter()
+            .scan(0, |at, l| {
+                let start = *at;
+                *at += l.text().len() + 1;
+                Some(start)
+            })
+            .collect()
+    }
+
+    /// 文字区里的一点是第几个字节
+    pub fn index_at(&self, x: f32, y: f32) -> usize {
+        let Some(c) = self.buffer.hit(x, y.max(0.0)) else { return self.text.len() };
+        let before: usize = self.buffer.lines.iter().take(c.line).map(|l| l.text().len() + 1).sum();
+        (before + c.index).min(self.text.len())
     }
 
     pub fn insert(&mut self, s: &str) {
+        if !self.cut() {
+            self.change(s.chars().count() < 12 && s != "\n");
+        }
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
-        self.dirty = true;
+        self.anchor = None;
     }
 
-    pub fn backspace(&mut self) {
-        if let Some(c) = self.text[..self.cursor].chars().next_back() {
-            self.cursor -= c.len_utf8();
-            self.text.remove(self.cursor);
-            self.dirty = true;
+    /// 删到 to 走到的地方；有选中的就删选中的
+    pub fn erase(&mut self, to: Go) {
+        if self.selection().is_none() {
+            self.go(to, true);
         }
-    }
-
-    pub fn delete(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
-            self.dirty = true;
-        }
-    }
-
-    pub fn left(&mut self) {
-        if let Some(c) = self.text[..self.cursor].chars().next_back() {
-            self.cursor -= c.len_utf8();
-            self.dirty = true;
-        }
-    }
-
-    pub fn right(&mut self) {
-        if let Some(c) = self.text[self.cursor..].chars().next() {
-            self.cursor += c.len_utf8();
-            self.dirty = true;
-        }
-    }
-
-    pub fn home(&mut self) {
-        self.cursor = self.text[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        self.dirty = true;
-    }
-
-    pub fn end(&mut self) {
-        self.cursor = self.text[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.text.len());
-        self.dirty = true;
+        self.cut();
+        self.anchor = None;
     }
 
     pub fn set_preedit(&mut self, s: String, range: Option<(usize, usize)>) {
@@ -85,12 +203,11 @@ impl Composer {
         self.dirty = true;
     }
 
-    pub fn composing(&self) -> bool {
-        self.preedit.is_some()
-    }
-
     pub fn take(&mut self) -> String {
         self.cursor = 0;
+        self.anchor = None;
+        self.undo.clear();
+        self.scroll = 0.0;
         self.dirty = true;
         std::mem::take(&mut self.text)
     }
@@ -125,24 +242,35 @@ impl Composer {
         self.dirty = false;
     }
 
-    /// 画在 (x, y) 处（文字区左上角），返回组字下划线等
-    pub fn draw(&self, x: f32, y: f32, clip: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, placeholder: bool) {
-        if placeholder && self.text.is_empty() && self.preedit.is_none() {
-            let (k, _, _) = text.label("给 EDITH 发消息…  Enter 发送，Shift+Enter 换行", FONT, false, None);
-            text.push(Src::Label(k), x, y + (LINE - FONT * 1.35) / 2.0, clip, 0x6E727A);
+    /// 画在 (x, y) 处（文字区左上角，高 h）；focused 才画光标
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, src: Src, x: f32, y: f32, h: f32, clip: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, placeholder: &str, focused: bool) {
+        // 光标总在看得见的地方
+        self.scroll = self.scroll.clamp((self.caret.1 + LINE - h).max(0.0), self.caret.1.max(0.0)).min((self.lines_h - h).max(0.0));
+        let y = y - self.scroll;
+        if self.text.is_empty() && self.preedit.is_none() {
+            let (k, _, _) = text.label(placeholder, self.size, false, None);
+            text.push(Src::Label(k), x, y + (LINE - self.size * 1.35) / 2.0, clip, 0x6E727A);
         } else {
-            text.push(Src::Composer, x, y, clip, 0xEDEAE3);
+            text.push(src, x, y, clip, 0xEDEAE3);
+        }
+        if let Some(r) = self.selection().filter(|_| self.preedit.is_none()) {
+            let starts = self.starts();
+            for run in self.buffer.layout_runs() {
+                let at = |i: usize| Cursor::new(run.line_i, i.saturating_sub(starts[run.line_i]));
+                if r.end <= starts[run.line_i] || r.start > starts[run.line_i] + run.text.len() {
+                    continue;
+                }
+                for (sx, sw) in run.highlight(at(r.start), at(r.end)) {
+                    quads.push(Quad::new(x + sx, y + run.line_top, sw, run.line_height, rgba(0x3E6FA8, 0.62), 0.0, clip));
+                }
+            }
         }
         // 组字下划线：按字形范围画
         if let Some((a, b)) = self.pre_range {
-            let display_line_starts: Vec<usize> = std::iter::once(0)
-                .chain(self.buffer.lines.iter().scan(0usize, |acc, l| {
-                    *acc += l.text().len() + 1;
-                    Some(*acc)
-                }))
-                .collect();
+            let starts = self.starts();
             for run in self.buffer.layout_runs() {
-                let base = display_line_starts[run.line_i];
+                let base = starts[run.line_i];
                 let mut x0 = f32::MAX;
                 let mut x1 = f32::MIN;
                 for g in run.glyphs {
@@ -157,7 +285,50 @@ impl Composer {
                 }
             }
         }
-        // 光标
+        if !focused {
+            return;
+        }
         quads.push(Quad::new(x + self.caret.0, y + self.caret.1 + 3.0, 1.5, LINE - 6.0, rgba(0x5AA9FF, 1.0), 0.0, clip));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::FONT;
+
+    #[test]
+    fn edits_and_undoes() {
+        let mut fs = FontSystem::new();
+        let mut c = Composer::new(&mut fs, FONT);
+        for s in ["你", "好", " wor", "ld"] {
+            c.insert(s);
+        }
+        c.go(Go::WordLeft, true);
+        assert_eq!(c.selected(), Some("world"));
+        c.insert("世界");
+        assert_eq!(c.text, "你好 世界");
+        c.undo();
+        assert_eq!((c.text.as_str(), c.selection()), ("你好 world", None));
+        c.undo();
+        assert_eq!(c.text, "");
+        c.insert("一\n二二二");
+        c.layout(&mut fs, 400.0);
+        c.go(Go::Up, false);
+        c.layout(&mut fs, 400.0);
+        assert!(c.cursor <= "一".len());
+        c.go(Go::Down, false);
+        c.layout(&mut fs, 400.0);
+        assert!(c.cursor > "一\n".len(), "{}", c.cursor);
+        c.go(Go::LineEnd, false);
+        c.erase(Go::LineStart);
+        assert_eq!(c.text, "一\n");
+        c.erase(Go::Left);
+        assert_eq!(c.text, "一");
+        c.go(Go::WordLeft, false);
+        c.go(Go::WordLeft, false);
+        c.go(Go::WordRight, false);
+        c.go(Go::WordRight, false);
+        assert_eq!(c.cursor, 3);
     }
 }
