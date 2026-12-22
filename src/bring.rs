@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
 
+use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::{Hit, Opts, State, UserEvent, inside, install, look, net};
@@ -51,7 +52,8 @@ fn groups(found: &Value) -> Vec<Group> {
                 "memory" => "记忆",
                 "mcp" => " MCP 服务",
                 "model" => "模型（带密钥）",
-                "key" => "密钥和那台不一样的模型 · 勾上就换成这台的",
+                "service" => "在线服务（语音、生图这些，带密钥）",
+                "key" => "密钥和那台不一样的 · 勾上就换成这台的",
                 "command" => "命令",
                 "agent" => "子智能体",
                 _ => "技能",
@@ -75,7 +77,7 @@ fn changed(found: &Value) -> HashSet<String> {
 /// 拷完说一句；没成的另外写
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
-    let all = [("model", "个模型"), ("key", "个模型的新密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
+    let all = [("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
     let did = if carry { "带过去了" } else { "导入了" };
     let all: Vec<String> = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key))).collect();
     let failed = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；");
@@ -164,6 +166,10 @@ impl State {
                 self.brain.brought = Some(v);
                 self.brain.look_models();
                 self.brain.reask();
+                // 在线服务是助手那边管的：问一声它就重读
+                if self.aide.connected() {
+                    self.aide.ask("capabilities.state", json!({}), Ask::Do("看在线服务"));
+                }
                 self.brain.look_tools();
                 self.brain.forget_memos();
             }
@@ -346,7 +352,7 @@ mod tests {
         assert_eq!(b.ids().len(), 3);
         assert_eq!(done(&json!({ "memory": 12, "mcp": 0, "skill": 1, "failed": ["x：太大"] }), false), ("导入了 12 条记忆、1 个技能".into(), "x：太大".into()));
         assert_eq!(done(&json!({ "model": 1, "command": 2 }), true).0, "带过去了 1 个模型、2 个命令");
-        assert_eq!(done(&json!({ "key": 1 }), true).0, "带过去了 1 个模型的新密钥");
+        assert_eq!(done(&json!({ "key": 1 }), true).0, "带过去了 1 个新密钥");
         let keys = json!({ "items": [{ "id": "1", "kind": "model" }, { "id": "2", "kind": "key", "name": "深" }] });
         assert_eq!((changed(&keys), groups(&keys).len()), (HashSet::from(["2".to_string()]), 2));
         assert_eq!(done(&json!({}), true).0, "没有带过去新的");

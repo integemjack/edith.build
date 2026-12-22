@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn windows_do_not_undo_each_other() {
-        let dir = std::env::temp_dir().join(format!("edith-places-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("edith-places-two-{}", std::process::id()));
         let (mut a, mut b) = (Places::load(dir.to_str()), Places::load(dir.to_str()));
         let place = |dir: &str| Place { host: None, dir: dir.into() };
         a.opened(&place("/甲"));
