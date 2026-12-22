@@ -551,6 +551,7 @@ impl State {
         (self.page, self.back) = (None, None);
         self.swap_chat();
         self.aide = Aide::default();
+        self.carrying = None;
     }
 
     /// 打开、关了这页：画着的对话换成它的 / 换回会话的
@@ -589,6 +590,7 @@ impl State {
         self.follow_plugins(o);
         self.follow_local(o);
         self.follow_timbre();
+        self.follow_bring(o);
         self.follow_usage(o);
         self.follow_terminals(o);
         self.swap_chat();
@@ -724,7 +726,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_timbre(hit) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {

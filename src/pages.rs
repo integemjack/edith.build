@@ -45,7 +45,7 @@ pub enum Kind {
     Plugin { found: Option<serde_json::Value> },
     Hooks,
     /// 从别的工具导入：找到的（还没回来的是 None）
-    Bring(Option<crate::bring::Bring>),
+    Bring { carry: bool, found: Option<crate::bring::Bring> },
     /// 点开的那条、在改哪条（空的是新记）、搜的什么
     Memory { open: Option<String>, editing: Option<String>, query: String },
     /// 助手、设置里它的那页、给它加一个聊天工具（aide.rs）
@@ -321,7 +321,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring(_) | Kind::Fetch | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -566,7 +566,6 @@ impl State {
         }
         self.follow_told();
         self.follow_def();
-        self.follow_bring();
         self.follow_viewer();
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
@@ -698,7 +697,7 @@ impl State {
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch) => self.draw_fetch(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
-            Some(Kind::Bring(_)) => self.draw_bring(area, quads),
+            Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),

@@ -1,13 +1,17 @@
 //! 设置 › 通用 › 从别的工具导入：Claude Code、Codex、Xcode、Hermes 里的记忆、MCP 服务、技能，按哪来的、哪一类、哪个项目分成几组，
 //! 默认全选，能展开一条条挑。找和拷都在大脑那台（`import.list` / `import.take`）。
+//! 看着远程时还能把这台电脑上的配置带过去：同一张单子，本机的 `edith --pack` 接到那台的 `edith --unpack` 上，密钥不经过这里。
 
 use std::collections::HashSet;
+use std::io::Write;
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
 
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
-use crate::{Hit, State, inside, look};
+use crate::{Hit, Opts, State, UserEvent, inside, install, look, net};
 
 const GROUP: f32 = 44.0;
 const ONE: f32 = 42.0;
@@ -18,6 +22,8 @@ pub struct Bring {
     groups: Vec<Group>,
     off: HashSet<String>,
     open: HashSet<usize>,
+    /// 从这台电脑带到那台
+    carry: bool,
 }
 
 struct Group {
@@ -35,16 +41,22 @@ fn groups(found: &Value) -> Vec<Group> {
         let (from, kind, project) = (s("from"), s("kind"), s("project"));
         let flat = s("text").split_whitespace().collect::<Vec<_>>().join(" ");
         let end = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
-        let one = if kind == "memory" { (s("id"), flat, end(&s("file"))) } else { (s("id"), s("name"), flat) };
+        // 从这台电脑带的没写从哪来
+        let one = if kind == "memory" && from.is_empty() {
+            (s("id"), flat, String::new())
+        } else if kind == "memory" { (s("id"), flat, end(&s("file"))) } else { (s("id"), s("name"), flat) };
         let key = (from, kind, project);
         let at = all.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
             let what = match key.1.as_str() {
                 "memory" => "记忆",
                 "mcp" => " MCP 服务",
+                "model" => "模型（带密钥）",
+                "command" => "命令",
+                "agent" => "子智能体",
                 _ => "技能",
             };
             let of = if key.2.is_empty() { String::new() } else { format!(" · 只在 {}", end(&key.2)) };
-            let title = format!("{} 的{what}{of}", key.0);
+            let title = if key.0.is_empty() { what.trim().to_string() } else { format!("{} 的{what}{of}", key.0) };
             all.push((key, Group { title, count: String::new(), items: Vec::new() }));
             all.len() - 1
         });
@@ -54,12 +66,13 @@ fn groups(found: &Value) -> Vec<Group> {
 }
 
 /// 拷完说一句；没成的另外写
-fn done(v: &Value) -> (String, String) {
+fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
-    let all = [("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能")];
+    let all = [("model", "个模型"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
+    let did = if carry { "带过去了" } else { "导入了" };
     let all: Vec<String> = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key))).collect();
     let failed = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；");
-    (if all.is_empty() { "没有导入新的".into() } else { format!("导入了 {}", all.join("、")) }, failed)
+    (if all.is_empty() { format!("没有{}新的", did.trim_end_matches('了')) } else { format!("{did} {}", all.join("、")) }, failed)
 }
 
 impl Bring {
@@ -79,37 +92,116 @@ impl Bring {
     }
 }
 
+/// 说错的那行；太旧的不认识这两个选项
+fn why(child: Child, whose: &str) -> Result<Vec<u8>, String> {
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = said.trim().lines().last().unwrap_or("什么都没说").trim_start_matches("edith：").to_string();
+    Err(if said.contains("不认识的选项") { format!("{whose}的 edith 旧了，还不会这个：等它更新") } else { format!("{whose}：{said}") })
+}
+
+/// 在途的那一趟：回来的是单子、带完了的数
+pub type Carrying = Receiver<(bool, Result<Value, String>)>;
+
 impl State {
-    pub fn follow_bring(&mut self) {
+    /// 本机的 --pack 接到那台的 --unpack 上；ids 是空的只看缺什么
+    fn carry(&mut self, o: &Opts, ids: Option<Value>) {
+        self.brain.page_error.clear();
+        let Some(place) = self.place.clone().filter(|p| p.host.is_some()) else { return };
+        let Some(edith) = install::local() else {
+            self.brain.page_error = "这台电脑还没装 EDITH：打开一个这台上的目录就会装".into();
+            return;
+        };
+        let (from, to): (&[&str], &[&str]) = if ids.is_some() { (&["--pack", "--pick"], &["--unpack"]) } else { (&["--pack", "--list"], &["--unpack", "--list"]) };
+        let (program, args, envs) = crate::edith_command(o, &place, to);
+        let from: Vec<String> = from.iter().map(|a| a.to_string()).collect();
+        let (tx, rx) = channel();
+        let proxy = self.proxy.clone();
+        let take = ids.is_some();
+        std::thread::spawn(move || {
+            let run = || -> Result<Value, String> {
+                let mut here = net::command(edith).args(from).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("起不了这台的 edith：{e}"))?;
+                if let (Some(mut input), Some(ids)) = (here.stdin.take(), ids) {
+                    let _ = input.write_all(ids.to_string().as_bytes());
+                }
+                let pipe = Stdio::from(here.stdout.take().unwrap());
+                let there = net::command(program).args(args).envs(envs).stdin(pipe).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("跑不了 ssh：{e}"))?;
+                // 那台先说：它断了，这台跟着写不出去
+                let said = why(there, "那台");
+                let sent = why(here, "这台");
+                match (said, sent) {
+                    (Ok(said), Ok(_)) => serde_json::from_slice(&said).map_err(|_| "那台回的看不懂".into()),
+                    (Err(e), Ok(_)) => Err(e),
+                    // 两头都没成：没收到东西是这台没给
+                    (Err(e), Err(mine)) => Err(if e.contains("没有收到东西") { mine } else { e }),
+                    (Ok(_), Err(mine)) => Err(mine),
+                }
+            };
+            let _ = tx.send((take, run()));
+            let _ = proxy.send_event(UserEvent::Wake);
+        });
+        self.brain.waiting = take;
+        self.carrying = Some(rx);
+    }
+
+    /// 带的那一趟回来了
+    fn carried(&mut self) {
+        let Some((take, result)) = self.carrying.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.carrying = None;
+        self.brain.waiting &= !take;
+        match result {
+            Ok(v) if take => {
+                self.brain.brought = Some(v);
+                self.brain.look_models();
+                self.brain.reask();
+                self.brain.look_tools();
+                self.brain.forget_memos();
+            }
+            Ok(v) => self.brain.bring = Some(v),
+            Err(e) => self.brain.page_error = e,
+        }
+    }
+
+    pub fn follow_bring(&mut self, o: &Opts) {
+        self.carried();
+        let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
         let news = (self.brain.bring.take(), self.brain.brought.take());
-        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring(_)));
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { .. }));
         if let (Some(v), true) = (news.0, looking) {
-            self.page.as_mut().unwrap().kind = Kind::Bring(Some(Bring { groups: groups(&v), ..Bring::default() }));
+            self.page.as_mut().unwrap().kind = Kind::Bring { carry, found: Some(Bring { groups: groups(&v), carry, ..Bring::default() }) };
         }
         if let Some(v) = news.1 {
-            let (said, failed) = done(&v);
+            let (said, failed) = done(&v, carry);
             self.say(said);
             if looking && failed.is_empty() {
                 self.back_to_list();
             } else if looking {
                 // 没成的还在单子里
-                self.look_bring();
+                self.look_bring(o, carry);
                 self.brain.page_error = failed;
             }
         }
     }
 
-    fn look_bring(&mut self) {
-        self.sheet(Page::new(Kind::Bring(None)));
-        self.brain.look_bring();
+    fn look_bring(&mut self, o: &Opts, carry: bool) {
+        self.carrying = None;
+        self.sheet(Page::new(Kind::Bring { carry, found: None }));
+        if carry {
+            self.carry(o, None);
+        } else {
+            self.brain.look_bring();
+        }
     }
 
-    pub fn press_bring(&mut self, hit: Hit) -> bool {
-        if hit == Hit::Bring {
-            self.look_bring();
+    pub fn press_bring(&mut self, hit: Hit, o: &Opts) -> bool {
+        if matches!(hit, Hit::Bring | Hit::Carry) {
+            self.look_bring(o, hit == Hit::Carry);
             return true;
         }
-        let Some(Kind::Bring(Some(b))) = self.page.as_mut().map(|p| &mut p.kind) else { return false };
+        let Some(Kind::Bring { found: Some(b), .. }) = self.page.as_mut().map(|p| &mut p.kind) else { return false };
         match hit {
             Hit::BringGroup(i) => {
                 if let Some(g) = b.groups.get(i) {
@@ -130,7 +222,11 @@ impl State {
             }
             Hit::BringTake if !self.brain.waiting => {
                 let ids = json!(b.ids());
-                self.brain.take_bring(ids);
+                if b.carry {
+                    self.carry(o, Some(ids));
+                } else {
+                    self.brain.take_bring(ids);
+                }
             }
             Hit::BringTake => {}
             _ => return false,
@@ -147,20 +243,27 @@ impl State {
     }
 
     pub fn draw_bring(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "从别的工具导入", "拷一份过来，原来的不动；这里已经有的不列。Claude Code 的技能和命令本来就能用，不用导入", quads);
+        let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
+        let host = self.place.as_ref().and_then(|p| p.host.clone()).unwrap_or_default();
+        let (title, note) = if carry {
+            (format!("从这台电脑带到 {host}"), "拷一份过去，那台已经有的不列、不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务要的程序那台也得有")
+        } else {
+            ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Claude Code 的技能和命令本来就能用，不用导入")
+        };
+        let (x, w, y) = self.draw_head(area, 640.0, &title, note, quads);
         let bottom = area[1] + area[3] - 84.0;
         // 借出来画，画完放回去
         let Some(p) = self.page.as_mut() else { return };
-        let Kind::Bring(found) = &mut p.kind else { return };
+        let Kind::Bring { found, .. } = &mut p.kind else { return };
         let Some(b) = found.take() else {
             if self.brain.page_error.is_empty() {
-                self.words("正在找…", 13.0, false, x, y, w, NO_CLIP, look::FAINT);
+                self.words(if carry { "正在比两边缺什么…" } else { "正在找…" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
             }
             self.draw_page_error(x, y, w);
             return;
         };
         if b.groups.is_empty() {
-            self.words("没有新的：Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们", 13.0, false, x, y, w, NO_CLIP, look::FAINT);
+            self.words(if carry { "没有要带的：这台有的那台都有了" } else { "没有新的：Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
         let clip = [area[0], y, area[0] + area[2], bottom];
         let total: f32 = b.groups.iter().enumerate().map(|(i, g)| GROUP + 6.0 + if b.open.contains(&i) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
@@ -188,7 +291,7 @@ impl State {
                         self.hit_in(r, clip, Hit::BringOne(i, k));
                         let on = !b.off.contains(id);
                         self.tick(x + 44.0, ly + 12.0, true, on, clip, quads);
-                        self.words(name, 13.0, false, x + 74.0, ly + 3.0, w - 90.0, clip, if on { look::INK } else { look::DIM });
+                        self.words(name, 13.0, false, x + 74.0, ly + if note.is_empty() { 12.0 } else { 3.0 }, w - 90.0, clip, if on { look::INK } else { look::DIM });
                         self.words(note, 11.5, false, x + 74.0, ly + 22.0, w - 90.0, clip, look::FAINT);
                     }
                     ly += ONE;
@@ -197,14 +300,19 @@ impl State {
             ly += 6.0;
         }
         let n = b.ids().len();
-        if let Some(Kind::Bring(found)) = self.page.as_mut().map(|p| &mut p.kind) {
+        if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(b);
         }
         quads.push(Quad::new(x, bottom + 6.0, w, 1.0, rgba(look::FILL3, 1.0), 0.0, NO_CLIP));
         if n == 0 {
             self.button(x, bottom + 18.0, "好", look::TINT, look::INK, Hit::BackToList, quads);
         } else {
-            let label = if self.brain.waiting { "正在导入…".into() } else { format!("导入 {n} 项") };
+            let label = match (carry, self.brain.waiting) {
+                (false, true) => "正在导入…".into(),
+                (true, true) => "正在带过去…".into(),
+                (false, false) => format!("导入 {n} 项"),
+                (true, false) => format!("带过去 {n} 项"),
+            };
             let r = self.button(x, bottom + 18.0, &label, look::TINT, look::INK, Hit::BringTake, quads);
             self.button(x + r[2] + 8.0, bottom + 18.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
         }
@@ -229,6 +337,10 @@ mod tests {
         assert_eq!((b.ids(), b.on(&b.groups[0])), (vec!["1", "2"], 1));
         b.turn(vec!["3".into()], true);
         assert_eq!(b.ids().len(), 3);
-        assert_eq!(done(&json!({ "memory": 12, "mcp": 0, "skill": 1, "failed": ["x：太大"] })), ("导入了 12 条记忆、1 个技能".into(), "x：太大".into()));
+        assert_eq!(done(&json!({ "memory": 12, "mcp": 0, "skill": 1, "failed": ["x：太大"] }), false), ("导入了 12 条记忆、1 个技能".into(), "x：太大".into()));
+        assert_eq!(done(&json!({ "model": 1, "command": 2 }), true).0, "带过去了 1 个模型、2 个命令");
+        assert_eq!(done(&json!({}), true).0, "没有带过去新的");
+        let carried = groups(&json!({ "items": [{ "id": "1", "kind": "model", "name": "深", "text": "m · a.com" }, { "id": "2", "kind": "memory", "name": "", "text": "用中文" }] }));
+        assert_eq!(carried.iter().map(|g| (g.title.as_str(), g.items[0].1.as_str(), g.items[0].2.as_str())).collect::<Vec<_>>(), [("模型（带密钥）", "深", "m · a.com"), ("记忆", "用中文", "")]);
     }
 }

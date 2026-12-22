@@ -140,7 +140,7 @@ impl State {
             Some(Kind::Channel(_)) => self.list_aide(),
             Some(Kind::Fetch) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
-            Some(Kind::Bring(_)) => self.sheet(Page::new(Kind::General)),
+            Some(Kind::Bring { .. }) => self.sheet(Page::new(Kind::General)),
             _ => {}
         }
         self.brain.page_error.clear();
@@ -362,7 +362,7 @@ impl State {
         let (x, w, top, bottom) = (area[0] + 24.0, area[2] - 48.0, area[1], area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
-        let mut y = top - self.scrolled(top, bottom, part * 4.0 + row * 7.0 + 30.0);
+        let mut y = top - self.scrolled(top, bottom, part * 4.0 + row * 8.0 + 30.0);
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -417,9 +417,16 @@ impl State {
         }
         y += row * 3.0;
 
-        self.words("别的工具", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        self.words("配置", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
-        self.card([x, y, w, row], row, clip, quads);
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        self.card([x, y, w, if host.is_some() { row * 2.0 } else { row }], row, clip, quads);
+        if let Some(host) = host {
+            let left = self.buttons(x + w - 14.0, y + 12.0, &[("看看缺什么", look::FILL3, Hit::Carry)], clip, quads);
+            self.words(&format!("把这台电脑的带到 {host}"), 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
+            self.words("模型和密钥、记忆、MCP 服务、技能、命令、子智能体；那台已经有的不动", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
+            y += row;
+        }
         let left = match self.brain.connected() {
             true => self.buttons(x + w - 14.0, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads),
             false => x + w - 14.0,

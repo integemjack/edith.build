@@ -353,6 +353,8 @@ enum Hit {
     DropPower(usize),
     /// 从别的工具导入（bring.rs）：看看有什么、勾一组、展开一组、勾第几组的第几条、导入
     Bring,
+    /// 把这台电脑的配置带到看着的那台
+    Carry,
     BringGroup(usize),
     BringOpen(usize),
     BringOne(usize, usize),
@@ -507,6 +509,8 @@ struct State {
     zoom: f32,
     terms: term::Terminals,
     aide: aide::Aide,
+    /// 正往那台带配置（bring.rs）
+    carrying: Option<bring::Carrying>,
     dictation: Option<dictate::Dictation>,
     proxy: Post,
     /// 这个程序有窗口在前面（不一定是这个）
@@ -2531,6 +2535,7 @@ impl App {
             composer,
             terms: Default::default(),
             aide: Default::default(),
+            carrying: None,
             dictation: None,
             proxy: post.clone(),
             panel,

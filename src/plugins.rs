@@ -210,7 +210,7 @@ impl State {
                 let params = self.hooks_at(json!({ "key": h["key"], "enabled": h["enabled"] == false }));
                 self.aide.ask("hooks.setBuiltin", params, Ask::Hooks);
             }
-            _ => return self.press_bring(hit),
+            _ => return false,
         }
         true
     }
