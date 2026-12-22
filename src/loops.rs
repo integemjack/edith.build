@@ -69,6 +69,7 @@ impl State {
             return self.say("先在这里说一句话，再给这段会话定时".into());
         };
         self.composer.take();
+        self.retry_aide();
         self.aide.looping = Some((id, text));
         self.chat.at_bottom = true;
     }

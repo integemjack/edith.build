@@ -357,6 +357,7 @@ const PAGE: usize = 24;
 
 /// 图片最多读这么大
 const READ_MAX: usize = 40 << 20;
+pub const TOO_BIG: &str = "太大了";
 
 pub struct Conv {
     pub id: String,
@@ -1207,7 +1208,7 @@ impl Brain {
 
     /// 存档在别处记了一笔：开着的那段重新取
     pub fn reread(&mut self, id: &str) {
-        if self.current() == Some(id) && !self.busy(id) {
+        if self.current() == Some(id) {
             self.fetch(id);
         }
     }
@@ -1820,7 +1821,7 @@ impl Brain {
                 let size = r["size"].as_u64().unwrap_or(0) as usize;
                 if size > if is_image(&path) { READ_MAX } else { crate::viewer::MOST } {
                     self.reading.remove(&path);
-                    self.read.push((path, Err("太大了".into())));
+                    self.read.push((path, Err(TOO_BIG.into())));
                 } else if !bytes.is_empty() && all.len() < size {
                     self.read_on(&path);
                 } else {

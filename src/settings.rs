@@ -84,6 +84,7 @@ impl State {
         self.brain.page_error.clear();
         self.brain.def = None;
         self.brain.look_defs();
+        self.retry_aide();
         self.sheet(Page::new(Kind::Agents));
     }
 

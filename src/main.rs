@@ -855,6 +855,7 @@ impl State {
             }
         }
         self.follow_aide(o);
+        self.check_confirm();
         self.follow_brain();
         // 没发成的放回输入框；已经又写了别的就接在前面
         if let Some(text) = self.brain.returned.take() {
@@ -2679,6 +2680,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
                                 let sel = Some(st.choices(pref).1).filter(|i| *i != usize::MAX).unwrap_or(0);
                                 st.menu = Some(Menu { pref, from, sel, scroll: 0.0 });
+                                st.retry_aide();
                                 st.menu_go(0);
                             }
                             Some(Hit::DropFile(i)) => {

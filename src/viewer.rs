@@ -28,6 +28,7 @@ struct Laid {
     colors: Colors,
 }
 
+#[derive(Default)]
 pub struct Viewer {
     /// 要的那个（可能是相对路径）、跳到第几行
     path: String,
@@ -85,8 +86,11 @@ pub fn file_ref(text: &str) -> Option<(&str, usize)> {
 
 /// 一行按多少列折开：等宽字，汉字算两个；颜色跟着切
 fn fold(at: usize, text: &str, colors: &Colors, columns: usize, out: &mut Vec<Laid>) {
+    // 颜色是从左到右排的：切过去的不再看（一行几兆的文件，每次从头找要卡几秒）
+    let mut passed = 0;
     let mut cut = |from: usize, to: usize| {
-        let colors = colors.iter().filter(|(r, _)| r.start < to && r.end > from).map(|(r, tok)| (r.start.max(from) - from..r.end.min(to) - from, *tok)).collect();
+        passed += colors[passed..].iter().take_while(|(r, _)| r.end <= from).count();
+        let colors = colors[passed..].iter().take_while(|(r, _)| r.start < to).map(|(r, tok)| (r.start.max(from) - from..r.end.min(to) - from, *tok)).collect();
         out.push(Laid { line: at, from, text: text[from..to].to_string(), colors });
     };
     let (mut from, mut used) = (0, 0);
@@ -188,7 +192,7 @@ impl State {
         };
         self.brain.sought = None;
         self.brain.read_file(path);
-        self.page = Some(Page::new(Kind::File(Box::new(Viewer { path: path.into(), line, lines: Vec::new(), note: "正在读…".into(), laid: (0.0, Vec::new()), rect: [0.0; 4], origin: (0.0, 0.0), sel: None, found: Vec::new(), here: 0, sought: false, missing: false, from }))));
+        self.page = Some(Page::new(Kind::File(Box::new(Viewer { path: path.into(), line, note: "正在读…".into(), from, ..Default::default() }))));
         self.close_find();
     }
 
@@ -312,7 +316,7 @@ impl State {
     pub fn viewer_takes(&mut self, path: &str, got: Result<Vec<u8>, String>) -> Option<Result<Vec<u8>, String>> {
         let Some(v) = self.viewer().filter(|v| v.path == path) else { return Some(got) };
         // 那里没有：多半只写了名字、少写了前面的目录，照名字找找
-        if got.is_err() && !std::mem::replace(&mut v.sought, true) && !path.starts_with('/') {
+        if got.as_ref().is_err_and(|e| e != brain::TOO_BIG) && !std::mem::replace(&mut v.sought, true) && !path.starts_with('/') {
             v.note = "正在找…".into();
             let path = path.to_string();
             self.brain.seek_file(&path);
@@ -471,8 +475,21 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_single_line_is_quick() {
+        let one = r#"{"id":1,"name":"项目","ok":true,"tags":["a","b"]},"#;
+        let mut v = Viewer { path: "a.json".into(), ..Default::default() };
+        let t = std::time::Instant::now();
+        v.take(Ok(one.repeat(40_000).into()));
+        let read = t.elapsed();
+        v.lay(900.0);
+        eprintln!("读 {read:?} 折 {:?}", t.elapsed() - read);
+        assert!((t.elapsed() - read).as_millis() < 500);
+        assert_eq!(v.laid.1.iter().map(|l| l.text.len()).sum::<usize>(), one.len() * 40_000);
+    }
+
+    #[test]
     fn jumps_to_the_line_once() {
-        let mut v = Viewer { path: "a.rs".into(), line: 3, lines: Vec::new(), note: String::new(), laid: (0.0, Vec::new()), rect: [0.0; 4], origin: (0.0, 0.0), sel: None, found: Vec::new(), here: 0, sought: false, missing: false, from: None };
+        let mut v = Viewer { path: "a.rs".into(), line: 3, ..Default::default() };
         assert_eq!(v.lay(500.0), None, "还没读到");
         v.take(Ok("fn a() {\r\n\tlet x = 1;\n}\n".into()));
         assert_eq!((v.lines.len(), v.lines[1].0.as_str()), (3, "    let x = 1;"));

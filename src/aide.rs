@@ -190,6 +190,8 @@ impl Aide {
     fn attach(&mut self, conn: std::io::Result<Conn>) {
         self.asked.clear();
         self.missing = false;
+        // 重连的：该问的、该报的再来一遍
+        (self.looped, self.powered, self.seen) = (false, false, None);
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -417,6 +419,13 @@ impl State {
         self.reach_aide(o);
     }
 
+    /// 断开过（它升级了、重启了）、又用得着：把断开那句清掉，下一帧就重连
+    pub fn retry_aide(&mut self) {
+        if self.aide.conn.is_none() && !self.aide.missing && self.aide.installing.is_none() {
+            self.aide.status.clear();
+        }
+    }
+
     /// 没连着就连
     pub fn reach_aide(&mut self, o: &Opts) {
         if self.aide.conn.is_some() || self.aide.missing || self.aide.installing.is_some() {
@@ -574,7 +583,8 @@ impl State {
                 self.composer.set(&text);
             }
         }
-        if let Some(id) = self.aide.noted.take() {
+        // 正在干的等它干完（新建的「多久一次」马上就跑第一次）
+        if let Some(id) = self.aide.noted.take_if(|id| !self.brain.busy(id)) {
             self.brain.reread(&id);
         }
     }

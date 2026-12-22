@@ -56,13 +56,14 @@ pub struct Page {
     pub fields: Vec<Composer>,
     pub focus: usize,
     pub scroll: f32,
-    /// 第几项等着再点一下确认
+    /// 第几项等着再点一下确认、那项是谁（列表会自己变，序号对不上人就不算）
     pub confirm: Option<usize>,
+    asked: String,
 }
 
 impl Page {
     pub fn new(kind: Kind) -> Page {
-        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, confirm: None }
+        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, confirm: None, asked: String::new() }
     }
 
     /// 设置里的（弹窗），不是占着对话那块的
@@ -163,6 +164,11 @@ fn lay(rows: &[Row], columns: usize) -> Vec<Laid> {
 fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     let k = (max_w / w).min(max_h / h).min(1.0);
     ((w * k).max(1.0), (h * k).max(1.0))
+}
+
+/// 再点一下就真做的那些
+fn removes(hit: Hit) -> bool {
+    matches!(hit, Hit::RemoveServer(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
 }
 
 impl State {
@@ -333,12 +339,17 @@ impl State {
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
-        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll))
+        if !hit.is_some_and(removes)
             && let Some(p) = self.page.as_mut()
         {
             p.confirm = None;
         }
         let Some(hit) = hit else { return false };
+        // 点「删掉」的当口列表变了：宁可不动
+        self.check_confirm();
+        if removes(hit) && self.page.as_ref().is_none_or(|p| p.confirm.is_none()) {
+            return true;
+        }
         let model = |st: &State, i: usize| st.brain.models.get(i).map(|m| m.id.clone());
         let session = |st: &State, i: usize| st.brain.summaries.get(i).map(|s| (s.id.clone(), s.title.clone()));
         match hit {
@@ -431,8 +442,9 @@ impl State {
                 }
             }
             Hit::Confirm(i) => {
+                let asked = self.nth_name(i);
                 if let Some(p) = self.page.as_mut() {
-                    p.confirm = Some(i);
+                    (p.confirm, p.asked) = (Some(i), asked);
                 }
             }
             Hit::RemoveModel(i) => {
@@ -476,6 +488,31 @@ impl State {
             hit => return self.press_settings(hit),
         }
         true
+    }
+
+    /// 这页的第几项是谁
+    fn nth_name(&self, i: usize) -> String {
+        let b = &self.brain;
+        let id = |v: &serde_json::Value| v["id"].to_string();
+        let name = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Models { .. }) => b.models.get(i).map(|m| m.id.clone()),
+            Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
+            Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
+            Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
+            Some(Kind::AideSettings) => self.aide.channels.get(i).map(id),
+            Some(Kind::Changes { .. }) if i != ALL => b.changes.get(i).map(|c| c.path.clone()),
+            _ => None,
+        };
+        name.unwrap_or_default()
+    }
+
+    /// 问着的那项还是不是原来那个：不是就不问了
+    pub fn check_confirm(&mut self) {
+        if let Some(i) = self.page.as_ref().and_then(|p| p.confirm)
+            && self.nth_name(i) != self.page.as_ref().unwrap().asked
+        {
+            self.page.as_mut().unwrap().confirm = None;
+        }
     }
 
     pub fn unconfirm(&mut self) {
