@@ -125,6 +125,9 @@ pub enum Ask {
     /// 提示词的历史（prompts.rs，回的都是整份）；哪一版改了什么
     Prompts,
     PromptChanges(String),
+    /// 数据放在哪（store.rs，回的都是整份）；开始搬
+    Storage,
+    Restart,
     /// 只看成没成
     Do(&'static str),
 }
@@ -202,6 +205,13 @@ pub struct Aide {
     pub improve: Value,
     pub improve_old: bool,
     pub prompts: Value,
+    /// 数据放在哪；问过了；正在搬（它搬完就退，再连上才算完）
+    pub storage: Value,
+    pub stored: bool,
+    pub sized: bool,
+    /// 不让搬的原因
+    pub unmoved: Option<String>,
+    pub moving: bool,
     pub prompt_changes: Option<(String, Value)>,
     pub looping: Option<(String, String)>,
     /// 各家服务还剩多少
@@ -260,6 +270,7 @@ impl Aide {
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
         (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.seen) = (false, false, false, false, false, None);
+        (self.stored, self.sized) = (false, false);
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -306,7 +317,9 @@ impl Aide {
                     self.stop_talk();
                     self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
                     self.missing = why.contains("没装 edith-friday");
-                    self.status = if self.missing {
+                    self.status = if self.moving {
+                        String::new()
+                    } else if self.missing {
                         "这台机器还没有助手".into()
                     } else if why.contains("[install <工具>") {
                         "那台的 edith 太旧，没有助手：等它升级了再开".into()
@@ -317,6 +330,14 @@ impl Aide {
                 }
             }
         }
+    }
+
+    /// 路上推来的不带「默认缓存里还剩几个」，留着上次问的
+    fn keep_storage(&mut self, mut state: Value) {
+        if state["leftoverModels"].is_null() {
+            state["leftoverModels"] = self.storage["leftoverModels"].take();
+        }
+        self.storage = state;
     }
 
     fn answered(&mut self, what: Ask, result: Result<Value, (i64, String)>) {
@@ -356,6 +377,14 @@ impl Aide {
             (Ask::PromptChanges(id), Ok(v)) => self.prompt_changes = Some((id, v["changes"].clone())),
             (Ask::PromptChanges(_), Err((-32601, _))) => self.note = Some("那台的助手程序太旧，看不了，等它自己升级".into()),
             (Ask::Prompts | Ask::PromptChanges(_), Err((_, e))) => self.note = Some(e),
+            (Ask::Storage, Ok(v)) => {
+                if std::mem::take(&mut self.moving) && v["error"].is_null() {
+                    self.note = Some(format!("搬好了：{}", v["dataDir"].as_str().unwrap_or("")));
+                }
+                self.keep_storage(v);
+            }
+            (Ask::Restart, Ok(_)) => self.moving = true,
+            (Ask::Storage | Ask::Restart, Err((_, e))) => self.unmoved = Some(e),
             (Ask::Hunt(n), r) => self.hunted = Some((n, r)),
             (Ask::VoicePut, Ok(v)) => self.send_voice(v["path"].as_str()),
             (Ask::VoiceAdd, Ok(v)) => self.added = Some(Ok(v["voice"].as_str().unwrap_or("").into())),
@@ -461,6 +490,7 @@ impl Aide {
             "loops" => self.loops = params["tasks"].as_array().cloned(),
             "improve" => self.improve = params,
             "prompts" => self.prompts = params,
+            "storage" => self.keep_storage(params),
             "voice.state" => {
                 if params["active"] != true {
                     self.stop_talk();
@@ -635,6 +665,7 @@ impl State {
             }
         }
         self.follow_loops(o);
+        self.follow_store(o);
         self.follow_plugins(o);
         self.follow_local(o);
         self.follow_abilities();
@@ -777,7 +808,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {

@@ -159,7 +159,7 @@ impl State {
             Some(Kind::Channel(_)) => self.list_aide(),
             Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. }) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
-            Some(Kind::Bring { .. }) => self.sheet(Page::new(Kind::General)),
+            Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),
             _ => {}
         }
         self.brain.page_error.clear();
@@ -214,6 +214,10 @@ impl State {
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Improve(_))) {
             return self.save_improve();
+        }
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Store)) {
+            self.press_store(Hit::Store(crate::store::Do::All));
+            return;
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Timbre(_))) {
             return self.save_timbre();
@@ -527,7 +531,7 @@ impl State {
 
     fn space_height(&self) -> f32 {
         let shown = self.brain.space.as_ref().filter(|_| self.reachable());
-        shown.map_or(0.0, |s| 40.0 + 24.0 + s.items.iter().filter(|item| item.1 > 0).count() as f32 * 52.0) + if self.brain.page_error.is_empty() { 0.0 } else { 24.0 }
+        shown.map_or(0.0, |s| 40.0 + (1 + s.items.iter().filter(|item| item.1 > 0).count()) as f32 * 52.0) + if self.brain.page_error.is_empty() { 0.0 } else { 24.0 }
     }
 
     /// 大脑那台的数据目录里各样东西占多少，没用的能清
@@ -536,13 +540,13 @@ impl State {
         let row = 52.0;
         let rows: Vec<_> = space.items.iter().enumerate().filter(|(_, item)| item.1 > 0).collect();
         let host = self.place.as_ref().and_then(|p| p.host.clone());
-        let title = format!("存储 · {}", bytes(space.items.iter().map(|item| item.1).sum()));
+        let title = format!("存储 · {}", bytes(space.total()));
         self.words(&title, 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         if let Some(free) = space.free {
             self.text_right(&format!("{}所在的盘还剩 {}", host.map_or(String::new(), |h| format!("{h} 上")), bytes(free)), x + w, y + 15.0, clip, look::FAINT);
         }
         y += 40.0;
-        self.card([x, y, w, rows.len() as f32 * row], row, clip, quads);
+        self.card([x, y, w, (rows.len() + 1) as f32 * row], row, clip, quads);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         for (n, (i, (id, size, spare))) in rows.iter().enumerate() {
             let ry = y + n as f32 * row;
@@ -568,8 +572,8 @@ impl State {
             self.words(about, 11.5, false, x + 14.0, ry + 28.0, right - x - 28.0, clip, look::FAINT);
         }
         y += rows.len() as f32 * row;
-        let (note, color) = if self.brain.page_error.is_empty() { (space.path, look::FAINT) } else { (self.brain.page_error.clone(), look::RED) };
-        self.words(&note, 11.5, false, x, y + 8.0, w, clip, color);
+        self.draw_row(x, y, w, "放在哪", ("", look::DIM), (&space.path, look::FAINT), false, true, &[("换个地方", look::FILL3, Hit::Store(crate::store::Do::Open))], clip, quads);
+        self.words(&self.brain.page_error.clone(), 11.5, false, x, y + row + 8.0, w, clip, look::RED);
     }
 
     /// 列表里的一行：名字、小标记、说明，按钮移上去才有（keep：一直有）

@@ -48,6 +48,8 @@ pub enum Kind {
     Abilities { open: Option<usize>, fill: crate::abilities::Fill },
     /// 自我改进（improve.rs）
     Improve(crate::improve::Shown),
+    /// 数据放在哪（store.rs）
+    Store,
     /// 提示词的历史（prompts.rs）
     Prompts(crate::prompts::Shown),
     /// adding：在填加服务的那张表（settings.rs）
@@ -322,7 +324,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -350,7 +352,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -742,6 +744,7 @@ impl State {
             Some(Kind::Abilities { .. }) => self.draw_abilities(area, quads),
             Some(Kind::Improve(_)) => self.draw_improve(area, quads),
             Some(Kind::Prompts(_)) => self.draw_prompts(area, quads),
+            Some(Kind::Store) => self.draw_store(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),

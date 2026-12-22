@@ -189,6 +189,12 @@ pub struct Space {
     pub items: Vec<(String, u64, u64)>,
 }
 
+impl Space {
+    pub fn total(&self) -> u64 {
+        self.items.iter().map(|item| item.1).sum()
+    }
+}
+
 /// 这段会话改过的一个文件（changes.list）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {

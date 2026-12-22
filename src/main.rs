@@ -28,6 +28,7 @@ mod gfx;
 mod icon;
 mod improve;
 mod prompts;
+mod store;
 mod kept;
 mod keys;
 mod local;
@@ -378,6 +379,7 @@ enum Hit {
     AbilityVoiceId,
     /// 自我改进那页（improve.rs）
     Improve(improve::Do),
+    Store(store::Do),
     /// 提示词那页（prompts.rs）
     Prompts(prompts::Do),
     /// 第几项能力的选项；第几个选项改成第几样
@@ -2739,6 +2741,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 Some(UserEvent::Setup(text)) if st.setup.is_some() => st.setup = Some(text),
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
+                Some(UserEvent::Picked(dir)) if st.picked_store(&dir) => {}
                 Some(UserEvent::Picked(dir)) => st.go_to(local(&dir), &o, &post),
                 _ => {}
             }
