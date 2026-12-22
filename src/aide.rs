@@ -107,6 +107,8 @@ pub struct Aide {
     entries: Vec<Entry>,
     older: bool,
     changed: Changed,
+    /// 问过能装哪些了（本地语音装没装）
+    powered: bool,
     /// 看过有没有新版了
     checked: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
@@ -458,6 +460,14 @@ impl State {
         if installing && self.aide.installing.is_none() && self.at_aide() {
             self.reach_aide(o);
         }
+        // 从设置直接点进来的：没连过就连；连上了问一次能装哪些
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::AideSettings)) {
+            if self.aide.conn.is_none() && self.aide.status.is_empty() {
+                self.reach_aide(o);
+            } else if self.aide.connected() && !std::mem::replace(&mut self.aide.powered, true) {
+                self.aide.ask("powers.subscribe", json!({}), Ask::Powers);
+            }
+        }
         self.swap_chat();
         if let Some(note) = self.aide.note.take() {
             self.say(note);
@@ -786,8 +796,11 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let config = self.aide.state["config"].clone();
         let channels = self.aide.channels.clone();
-        let engines: Vec<String> = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| e["title"].as_str().unwrap_or("").to_string()).collect();
-        let total = 540.0 + channels.len() as f32 * 50.0 + engines.len() as f32 * 12.0;
+        let engines: Vec<String> = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| match self.brain.models.iter().find(|m| e["id"] == json!(m.id)) {
+            Some(m) => self.brain.model_name(m),
+            None => e["title"].as_str().unwrap_or("").to_string(),
+        }).collect();
+        let total = 540.0 + channels.len() as f32 * 50.0 + engines.len() as f32 * 18.0;
         let mut ry = top - self.scrolled(top, bottom, total);
 
         let on = |key: &str| config[key] == true;
@@ -883,7 +896,7 @@ impl State {
     pub fn list_aide(&mut self) {
         self.aide.code = None;
         self.page = Some(Page::new(Kind::AideSettings));
-        self.aide.ask("powers.subscribe", json!({}), Ask::Powers);
+        self.aide.powered = false;
     }
 
     pub fn draw_channel_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {

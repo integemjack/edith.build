@@ -995,6 +995,12 @@ impl Brain {
 
     // ---------------- 模型设置 ----------------
 
+    /// 菜单里叫什么：一个服务下好几个模型时名字都是服务的，带上模型名才分得清
+    pub fn model_name(&self, m: &Model) -> String {
+        let same = self.models.iter().filter(|other| other.title == m.title).count() > 1;
+        if same && !m.name.is_empty() && m.name != m.title { format!("{} · {}", m.name, m.title) } else { m.title.clone() }
+    }
+
     pub fn look_models(&mut self) {
         self.request("models.list", json!({ "details": true }), Req::Models);
     }

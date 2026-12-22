@@ -185,7 +185,21 @@ fn opts() -> Opts {
                 o.dir = dir.to_string();
                 took = false;
             }
-            _ => took = false,
+            "--version" => {
+                println!("edith-desktop {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            // macOS 从访达打开时带的
+            finder if finder.starts_with("-psn") => took = false,
+            other => {
+                let help = "用法：edith-desktop [目录 | 主机:目录] [--open 会话标题] [--send 一句话] [--edith 那台上的 edith] [--home EDITH_HOME] [--config 配置目录] [--look 配色,深浅]";
+                if other == "--help" || other == "-h" {
+                    println!("{help}");
+                    std::process::exit(0);
+                }
+                eprintln!("不认识 {other}\n{help}");
+                std::process::exit(2);
+            }
         }
         i += if took { 2 } else { 1 };
     }
@@ -967,7 +981,7 @@ impl State {
             ),
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {
-                let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), m.title.clone(), "")).collect();
+                let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), "")).collect();
                 if self.brain.manage {
                     all.push((MANAGE.into(), "加、改模型…".into(), ""));
                 }
@@ -2246,7 +2260,11 @@ impl ApplicationHandler<UserEvent> for App {
         let place = match (&self.o.ssh, self.o.dir.as_str()) {
             (Some(host), dir) => Some(Place { host: Some(host.clone()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
             (None, "") => places.recent.first().cloned(),
-            (None, dir) => Some(local(dir)),
+            // 主机:目录（C:\\ 不是主机）
+            (None, dir) => Some(match dir.split_once(':') {
+                Some((host, dir)) if host.len() > 1 && !host.contains(['/', '\\']) => Place { host: Some(host.into()), dir: if dir.is_empty() { "~".into() } else { dir.into() } },
+                _ => local(dir),
+            }),
         };
         let (scheme, dark) = match self.o.look.as_deref().and_then(|l| l.split_once(',')) {
             Some((name, mode)) => (name.to_string(), mode == "dark"),
