@@ -1,18 +1,20 @@
 //! 设置 › 助手 里它念话的声音：选一个、加自己的（一段录音克隆，或者别处做好的 .gguf 音色）、删。
+//! 每个前面的小三角是试听：那台用它念一句，声音传回来在这台放，不改选的哪个。
 //! 录音、视频在这台解好，取中间 15 秒再传过去：传得少，那台也不用会解视频。克隆、导入是那台的本地语音做的（edith-friday 的 `powers.importVoice`）。
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 
 use base64::prelude::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::aide::{Aide, Ask};
 use crate::composer::Composer;
-use crate::gfx::{Quad, NO_CLIP};
+use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::settings::Tab;
-use crate::{look, proto, Hit, State, UserEvent};
+use crate::voice::{self, Talk, Told};
+use crate::{Hit, State, UserEvent, inside, look, proto};
 
 /// 「删掉…」问着的时候 confirm 里从这里数（前面的是聊天工具）
 pub const VOICES: usize = 1 << 20;
@@ -22,6 +24,8 @@ const KEEP: usize = 15;
 const LEAST: usize = 3;
 const SCAN: usize = 600;
 const CHUNK: usize = 1 << 20;
+/// 名字前面试听的那块多宽
+const TRY: f32 = 20.0;
 
 fn ending(path: &Path) -> String {
     path.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase())
@@ -37,6 +41,13 @@ pub struct Adding {
     file: &'static str,
     name: String,
     text: String,
+}
+
+/// 在试听的那个：名字（默认的是空）、第几次点的、在放的（还没回来的是 None）、放完了 / 放不了
+pub struct Trying {
+    name: String,
+    turn: u64,
+    sound: Option<(Talk, Receiver<Option<String>>)>,
 }
 
 /// 那台要的：.gguf 原样，别的解成 WAV
@@ -155,6 +166,7 @@ impl Aide {
 impl State {
     /// 在加的那个走到哪了
     pub fn follow_timbre(&mut self) {
+        self.follow_trying();
         if let Some(Ok(done)) = self.aide.adding.as_ref().map(|a| a.ready.try_recv()) {
             match done {
                 Ok(bytes) => {
@@ -179,6 +191,45 @@ impl State {
             }
             Err(e) if !here => self.say(format!("声音没加成：{e}")),
             Err(e) => self.brain.page_error = e,
+        }
+    }
+
+    /// 试听的那句回来了就放，放完了、走开了就收
+    fn follow_trying(&mut self) {
+        let here = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::AideSettings));
+        let Some(t) = self.aide.trying.as_mut().filter(|_| here) else {
+            self.aide.trying = None;
+            return;
+        };
+        if let Some((_, result)) = self.aide.tried.take().filter(|r| r.0 == t.turn) {
+            let why = match result {
+                Ok(v) => {
+                    let pcm = BASE64_STANDARD.decode(v["pcm"].as_str().unwrap_or("")).unwrap_or_default();
+                    let pcm = voice::retimed(&pcm, v["sampleRate"].as_u64().map_or(voice::SAID, |r| r as u32));
+                    let ((tx, over), proxy) = (channel(), self.proxy.clone());
+                    let talk = Talk::start(false, true, move |told| {
+                        let _ = tx.send(match told {
+                            Told::Playing(false) => None,
+                            Told::Failed(why) => Some(why),
+                            _ => return,
+                        });
+                        let _ = proxy.send_event(UserEvent::Wake);
+                    });
+                    talk.play(&pcm);
+                    t.sound = Some((talk, over));
+                    return;
+                }
+                Err((-32601, _)) => "那台的助手程序太旧，还不能试听".into(),
+                Err((_, e)) => format!("没念成：{e}"),
+            };
+            self.aide.trying = None;
+            return self.say(why);
+        }
+        if let Some(Ok(why)) = t.sound.as_ref().map(|s| s.1.try_recv()) {
+            self.aide.trying = None;
+            if let Some(why) = why {
+                self.say(why);
+            }
         }
     }
 
@@ -238,6 +289,20 @@ impl State {
                 self.unconfirm();
                 self.aide.ask("assistant.settings.update", json!({ "voice": name }), Ask::Do("换声音"));
             }
+            Hit::TryVoice(i) => {
+                let name = i.checked_sub(1).and_then(|i| voices(self.aide.speech()).get(i).cloned()).unwrap_or_default();
+                if self.aide.trying.take().is_some_and(|t| t.name == name) {
+                    return true;
+                }
+                if self.aide.on_call() {
+                    self.say("正在和它说话，挂断了再试听".into());
+                    return true;
+                }
+                self.aide.tries += 1;
+                let turn = self.aide.tries;
+                self.aide.ask("powers.tryVoice", json!({ "name": name }), Ask::VoiceTry(turn));
+                self.aide.trying = Some(Trying { name, turn, sound: None });
+            }
             Hit::DropVoice(i) => {
                 self.unconfirm();
                 if let Some(name) = voices(self.aide.speech()).get(i).filter(|n| self.aide.mine(n)).cloned() {
@@ -267,16 +332,31 @@ impl State {
             }
         }
         let left = self.buttons(x + w, y, &buttons, clip, quads);
-        self.words("用哪个声音念。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
+        self.words("用哪个声音念，点小三角先听听。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
         y += 38.0;
         let mut bx = x;
         for (i, name) in std::iter::once("默认").chain(all.iter().map(String::as_str)).enumerate() {
-            let lw = self.text.label(name, 13.0, false, None).1 + 22.0;
+            let lw = self.text.label(name, 13.0, false, None).1 + 22.0 + TRY;
             if bx > x && bx + lw > x + w {
                 (bx, y) = (x, y + 34.0);
             }
             let chosen = at.map_or(0, |i| i + 1) == i;
-            bx += self.button_in(bx, y, name, if chosen { look::TINT } else { look::FILL2 }, look::INK, Hit::PickVoice(i), clip, quads)[2] + 6.0;
+            let r = [bx, y, lw, 28.0];
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if chosen { look::TINT } else { look::FILL2 }, 1.0), 6.0, clip));
+            self.hit_in(r, clip, Hit::PickVoice(i));
+            let ear = [bx, y, TRY + 8.0, 28.0];
+            if inside(ear, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(ear[0], ear[1], ear[2], ear[3], rgba(look::FILL3, 1.0), 6.0, clip));
+            }
+            self.hit_in(ear, clip, Hit::TryVoice(i));
+            let sign = match self.aide.trying.as_ref().filter(|t| t.name == if i == 0 { "" } else { name }) {
+                None => "▶",
+                Some(t) if t.sound.is_none() => "…",
+                _ => "■",
+            };
+            self.words(sign, 10.0, false, bx + 11.0, y + 8.0, TRY, clip, look::SOFT);
+            self.words(name, 13.0, false, bx + 11.0 + TRY, y + 5.0, lw, clip, look::INK);
+            bx += lw + 6.0;
         }
         y + 40.0
     }

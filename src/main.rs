@@ -432,6 +432,8 @@ enum Hit {
     /// 念话的声音：加、选第几个（0 是默认）、删第几个
     AddVoice,
     PickVoice(usize),
+    /// 听听第几个（在放的那个是停）
+    TryVoice(usize),
     DropVoice(usize),
     /// 聊天工具：开关第几个、要绑定码、删、加哪种
     ChannelSwitch(usize),

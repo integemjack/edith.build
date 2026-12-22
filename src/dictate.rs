@@ -149,7 +149,7 @@ impl State {
 fn listen(sender: Option<crate::proto::Sender>, post: Post) -> (Option<Talk>, Receiver<String>) {
     let (tx, rx) = channel();
     let talk = sender.map(|sender| {
-        Talk::start(false, move |told| match told {
+        Talk::start(true, false, move |told| match told {
             Told::Heard(pcm) => {
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.dictateFeed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));

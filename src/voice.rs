@@ -53,15 +53,15 @@ pub enum Told<'a> {
 }
 
 impl Talk {
-    /// 开始听；tell 在后台线程里调。speaker：要不要喇叭（只听写的不要）
-    pub fn start(speaker: bool, tell: impl Fn(Told) + Send + 'static) -> Talk {
+    /// 开始；tell 在后台线程里调。只听写的不要喇叭，只放一段的不碰麦克风（免得系统来问给不给用）
+    pub fn start(mic: bool, speaker: bool, tell: impl Fn(Told) + Send + 'static) -> Talk {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         std::thread::Builder::new()
             .name("voice".into())
             .spawn(move || {
                 // 设备的句柄不能换线程：开、关都在这里
-                let _device = match open(&s, speaker) {
+                let _device = match open(&s, mic, speaker) {
                     Ok(device) => device,
                     Err(e) => return tell(Told::Failed(e)),
                 };
@@ -115,13 +115,14 @@ impl Drop for Talk {
     }
 }
 
-fn open(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
-    if let Ok(mic) = std::env::var("EDITH_MIC") {
+fn open(shared: &Arc<Shared>, mic: bool, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
+    let (ear, mouth) = (std::env::var("EDITH_MIC"), std::env::var("EDITH_SPEAKER"));
+    if if mic { ear.is_ok() } else { mouth.is_ok() } {
         let shell = |line: &str| vec!["sh".to_string(), "-c".into(), line.into()];
-        let mouth = std::env::var("EDITH_SPEAKER").unwrap_or("cat > /dev/null".into());
-        return pipes(shared, &shell(&mic), speaker.then(|| shell(&mouth)).as_deref());
+        let mouth = mouth.unwrap_or("cat > /dev/null".into());
+        return pipes(shared, ear.ok().filter(|_| mic).map(|ear| shell(&ear)).as_deref(), speaker.then(|| shell(&mouth)).as_deref());
     }
-    devices(shared, speaker)
+    devices(shared, mic, speaker)
 }
 
 /// 两个子程序当设备，都是原始的 16 位单声道
@@ -136,7 +137,7 @@ impl Drop for Pipes {
     }
 }
 
-fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: Option<&[String]>) -> Result<Box<dyn std::any::Any>, String> {
+fn pipes(shared: &Arc<Shared>, mic: Option<&[String]>, speaker: Option<&[String]>) -> Result<Box<dyn std::any::Any>, String> {
     use std::io::{Read, Write};
     use std::process::Stdio;
     let run = |line: &[String]| {
@@ -145,9 +146,12 @@ fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: Option<&[String]>) -> Re
         c
     };
     let lost = |line: &[String]| format!("没有 {}：装上 pulseaudio-utils 就能用语音", line[0]);
-    let mut ear = run(mic).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| lost(mic))?;
-    let mut from = ear.stdout.take().unwrap();
-    let mut all = Pipes(vec![ear]);
+    let mut all = Pipes(Vec::new());
+    let from = mic.map(|mic| run(mic).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| lost(mic))).transpose()?.map(|mut ear| {
+        let from = ear.stdout.take().unwrap();
+        all.0.push(ear);
+        from
+    });
     let mouth = speaker.map(|speaker| run(speaker).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|_| lost(speaker))).transpose()?;
     let to = mouth.map(|mut mouth| {
         let to = mouth.stdin.take().unwrap();
@@ -156,6 +160,7 @@ fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: Option<&[String]>) -> Re
     });
     let s = shared.clone();
     std::thread::spawn(move || {
+        let Some(mut from) = from else { return };
         let mut bytes = [0u8; HEARD as usize / 25]; // 20 毫秒
         while from.read_exact(&mut bytes).is_ok() {
             s.heard.lock().unwrap().extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
@@ -183,24 +188,21 @@ fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: Option<&[String]>) -> Re
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn devices(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
+fn devices(shared: &Arc<Shared>, mic: bool, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
     let line = |program: &str, rate: u32| [program, "--raw", "--format=s16le", "--channels=1", &format!("--rate={rate}"), "--latency-msec=40"].map(String::from).to_vec();
-    pipes(shared, &line("parec", HEARD), speaker.then(|| line("pacat", SAID)).as_deref())
+    pipes(shared, mic.then(|| line("parec", HEARD)).as_deref(), speaker.then(|| line("pacat", SAID)).as_deref())
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn devices(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
+fn devices(shared: &Arc<Shared>, mic: bool, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
-    let mic = host.default_input_device().ok_or("没有麦克风")?;
     let why = |e: cpal::Error| format!("用不了麦克风或喇叭：{e}");
     // 系统的混音都是浮点数；声道、采样率用设备自己的，这里换
     let known = |c: &cpal::SupportedStreamConfig| match c.sample_format() {
         cpal::SampleFormat::F32 => Ok(()),
         other => Err(format!("不会用这种声音设备（{other:?}）")),
     };
-    let have = mic.default_input_config().map_err(why)?;
-    known(&have)?;
     let failed = |s: &Arc<Shared>| {
         let s = s.clone();
         move |e: cpal::Error| {
@@ -210,21 +212,29 @@ fn devices(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>
             }
         }
     };
-    let (s, channels, mut rate) = (shared.clone(), have.channels() as usize, Rate::new(have.sample_rate(), HEARD));
-    let ear = mic
-        .build_input_stream(
-            have.config(),
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mut heard = s.heard.lock().unwrap();
-                for frame in data.chunks_exact(channels) {
-                    rate.push(frame.iter().sum::<f32>() / channels as f32, |v| heard.push((v.clamp(-1.0, 1.0) * 32767.0) as i16));
-                }
-            },
-            failed(shared),
-            None,
-        )
-        .map_err(why)?;
-    ear.play().map_err(why)?;
+    let ear = if mic {
+        let mic = host.default_input_device().ok_or("没有麦克风")?;
+        let have = mic.default_input_config().map_err(why)?;
+        known(&have)?;
+        let (s, channels, mut rate) = (shared.clone(), have.channels() as usize, Rate::new(have.sample_rate(), HEARD));
+        let ear = mic
+            .build_input_stream(
+                have.config(),
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    let mut heard = s.heard.lock().unwrap();
+                    for frame in data.chunks_exact(channels) {
+                        rate.push(frame.iter().sum::<f32>() / channels as f32, |v| heard.push((v.clamp(-1.0, 1.0) * 32767.0) as i16));
+                    }
+                },
+                failed(shared),
+                None,
+            )
+            .map_err(why)?;
+        ear.play().map_err(why)?;
+        Some(ear)
+    } else {
+        None
+    };
     if !speaker {
         return Ok(Box::new(ear));
     }
@@ -255,8 +265,16 @@ fn devices(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>
     Ok(Box::new((ear, mouth)))
 }
 
+/// 换成喇叭要的采样率
+pub fn retimed(pcm: &[u8], from: u32) -> Vec<u8> {
+    let (mut rate, mut out) = (Rate::new(from, SAID), Vec::new());
+    for b in pcm.chunks_exact(2) {
+        rate.push(i16::from_le_bytes([b[0], b[1]]) as f32, |v| out.extend((v as i16).to_le_bytes()));
+    }
+    out
+}
+
 /// 换采样率：降的时候把跨过的几个平均掉（不然高音会折回来），升的时候两点之间连直线
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 struct Rate {
     step: f64,
     /// 下一个要出的在当前这段里的位置
@@ -266,7 +284,6 @@ struct Rate {
     n: u32,
 }
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 impl Rate {
     fn new(from: u32, to: u32) -> Rate {
         Rate { step: from as f64 / to as f64, at: 0.0, last: 0.0, sum: 0.0, n: 0 }
@@ -295,6 +312,14 @@ impl Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_the_speaker() {
+        let pcm: Vec<u8> = std::iter::repeat_n(500i16, 16000).flat_map(i16::to_le_bytes).collect();
+        let out = retimed(&pcm, 16000);
+        assert!((out.len() / 2).abs_diff(SAID as usize) <= 2 && out[2000..2002] == 500i16.to_le_bytes());
+        assert_eq!(retimed(&pcm, SAID).len(), pcm.len());
+    }
 
     #[test]
     fn changes_the_rate() {

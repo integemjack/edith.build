@@ -103,6 +103,8 @@ pub enum Ask {
     /// 传自己的声音、传好了让它做（timbre.rs）
     VoicePut,
     VoiceAdd,
+    /// 试听：第几次点的
+    VoiceTry(u64),
     /// 接着看哪个后台命令
     Attach(String),
     /// 哪家的额度：地址、密钥名
@@ -151,6 +153,10 @@ pub struct Aide {
     pub engines: bool,
     /// 在加的声音；做成了（叫什么）、没做成
     pub adding: Option<crate::timbre::Adding>,
+    /// 在试听的那个、点到第几次了、回来的那次
+    pub trying: Option<crate::timbre::Trying>,
+    pub tries: u64,
+    pub tried: Option<(u64, Result<Value, (i64, String)>)>,
     pub added: Option<Result<String, String>>,
     /// 找模型问到第几次了、回来的那次
     pub hunts: u64,
@@ -275,6 +281,7 @@ impl Aide {
                 Incoming::Closed(why) => {
                     self.conn = None;
                     self.added = Some(Err("和助手断开了，再试一次".into()));
+                    self.trying = None;
                     self.hunted = Some((self.hunts, Err((0, "和助手断开了，再试一次".into()))));
                     self.terminals.clear();
                     self.stop_talk();
@@ -324,6 +331,7 @@ impl Aide {
             (Ask::VoicePut, Ok(v)) => self.send_voice(v["path"].as_str()),
             (Ask::VoiceAdd, Ok(v)) => self.added = Some(Ok(v["voice"].as_str().unwrap_or("").into())),
             (Ask::VoicePut | Ask::VoiceAdd, Err((_, e))) => self.added = Some(Err(e)),
+            (Ask::VoiceTry(n), r) => self.tried = Some((n, r)),
             (Ask::Code(id), Ok(v)) => self.code = v["code"].as_str().map(|c| (id, c.to_string())),
             (Ask::Do(_), Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
@@ -468,8 +476,9 @@ impl Aide {
         let (tx, rx) = channel();
         self.told = Some(rx);
         self.ask("voice.start", json!({ "inputSampleRate": voice::HEARD, "outputSampleRate": voice::SAID }), Ask::Voice);
+        self.trying = None;
         // 先要设备：没有麦克风、不给用的话马上就知道
-        self.talk = Some(Talk::start(true, move |told| match told {
+        self.talk = Some(Talk::start(true, true, move |told| match told {
             Told::Heard(pcm) => {
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.feed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
