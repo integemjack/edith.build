@@ -511,7 +511,7 @@ impl State {
         if let Some(note) = self.aide.note.take() {
             self.say(note);
         }
-        if std::mem::take(&mut self.aide.alert) && !self.focused {
+        if std::mem::take(&mut self.aide.alert) && !self.front {
             self.brain.alert = true;
         }
         // 没发成的还给输入框

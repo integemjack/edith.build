@@ -1,0 +1,198 @@
+//! 一个程序开着几个窗口：完整的（⇧⌘N），和只有一段会话的（从列表里拖出去、按住 ⌘ 点）。
+//! 每个窗口各连各的大脑、各画各的，互不相干；共用的只有配色、草稿（kept.rs）。
+
+use std::collections::HashSet;
+
+use winit::dpi::PhysicalPosition;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+
+use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::text::Src;
+use crate::{App, Hold, Opts, SIDEBAR_W, State, UserEvent, look};
+
+/// 往某个窗口送事件（后台线程用）
+#[derive(Clone)]
+pub struct Post {
+    pub proxy: EventLoopProxy<(u32, UserEvent)>,
+    /// 第几个开的；0 是都送
+    pub win: u32,
+}
+
+impl Post {
+    pub fn send_event(&self, ev: UserEvent) -> Result<(), ()> {
+        self.proxy.send_event((self.win, ev)).map_err(drop)
+    }
+}
+
+/// 窗口自己办不了、要外面办的
+pub enum Want {
+    /// 这段会话单独开一个窗口（松手的地方，屏幕上的像素）
+    Alone(String, Option<PhysicalPosition<f64>>),
+    /// 已经单独开着的：叫到前面来
+    Front(String),
+    /// 再开一个完整的
+    Another,
+}
+
+impl State {
+    /// 侧边栏多宽：单独一段会话的窗口没有
+    pub fn side(&self) -> f32 {
+        if self.alone.is_some() { 0.0 } else { SIDEBAR_W }
+    }
+
+    /// 在列表的一段上按下：按住 ⌘ 直接单独开；不然等松手，看是点还是拖
+    pub fn press_row(&mut self, i: usize) {
+        let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
+        if if cfg!(target_os = "macos") { self.mods.super_key() } else { self.mods.control_key() } {
+            self.want = Some(Want::Alone(id, None));
+        } else {
+            self.hold = Hold::Row(id, self.mouse);
+        }
+    }
+
+    /// 拖着列表里的一段：挪开了没有、拖出侧边栏了没有
+    pub fn dragging_row(&self) -> Option<(&str, bool)> {
+        let Hold::Row(id, from) = &self.hold else { return None };
+        let (x, y) = self.mouse;
+        ((from.0 - x).abs() + (from.1 - y).abs() > 6.0).then_some((id, x > SIDEBAR_W || x < 0.0 || y < 0.0 || y > self.logical().1))
+    }
+
+    pub fn release_row(&mut self) {
+        let Hold::Row(id, _) = self.hold.clone() else { return };
+        match self.dragging_row().map(|d| d.1) {
+            None => {
+                self.hold = Hold::None;
+                if let Some(i) = self.brain.summaries.iter().position(|s| s.id == id) {
+                    self.open_row(i);
+                }
+            }
+            Some(true) => {
+                // 标题行大概在手底下
+                let s = self.scale() as f64;
+                let at = self.window.inner_position().ok().map(|p| PhysicalPosition::new(p.x as f64 + self.mouse.0 as f64 * s - 160.0 * s, p.y as f64 + self.mouse.1 as f64 * s - 20.0 * s));
+                self.want = Some(Want::Alone(id, at));
+            }
+            Some(false) => {}
+        }
+    }
+
+    /// 跟着鼠标的那一小条
+    pub fn draw_dragged(&mut self, over: &mut Vec<Quad>) {
+        let Some((id, out)) = self.dragging_row() else { return };
+        let title = self.brain.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone());
+        let hint = if out { "松开：单独开一个窗口" } else { "拖出去：单独开一个窗口" };
+        self.text.top = true;
+        let (a, aw, _) = self.text.label(&title, 13.0, true, Some(220.0));
+        let (b, bw, _) = self.text.label(hint, 11.5, false, None);
+        let (w, (x, y)) = (aw.max(bw) + 24.0, (self.mouse.0 + 10.0, self.mouse.1 + 8.0));
+        over.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, 50.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
+        over.push(Quad::new(x, y, w, 48.0, rgba(look::BG, 1.0), 10.0, NO_CLIP));
+        self.text.push(Src::Label(a), x + 12.0, y + 6.0, NO_CLIP, look::INK);
+        self.text.push(Src::Label(b), x + 12.0, y + 26.0, NO_CLIP, if out { look::ACCENT } else { look::DIM });
+        self.text.top = false;
+    }
+
+    /// 单独一段的窗口：那段没了（在别处删了）就该关了
+    fn orphaned(&self) -> bool {
+        self.alone.as_ref().is_some_and(|id| self.picked && self.brain.current() != Some(id))
+    }
+}
+
+impl Opts {
+    /// 后面开的窗口用的：测试用的点击、打字、退出只管第一个；要截图的在旁边另存一张
+    pub fn quiet(&self, win: u32) -> Opts {
+        Opts {
+            shot: self.shot.as_ref().map(|p| p.replace(".png", &format!(".{win}.png"))),
+            shot_after: self.shot_after.max(120),
+            quit_after: None,
+            bench: None,
+            click: Vec::new(),
+            drag: Vec::new(),
+            typing: Vec::new(),
+            attach: Vec::new(),
+            open: None,
+            send: None,
+            at: None,
+            tree: false,
+            ..self.clone()
+        }
+    }
+}
+
+impl App {
+    /// 每批事件之后：该关的关、该开的开，几个窗口共同的对上
+    pub fn settle(&mut self, el: &ActiveEventLoop) {
+        for i in 0..self.windows.len() {
+            for id in std::mem::take(&mut self.windows[i].brain.removed) {
+                let place = self.windows[i].place.clone();
+                for (_, st) in self.windows.iter_mut().enumerate().filter(|(j, s)| *j != i && s.place == place) {
+                    st.brain.gone(&id);
+                    st.window.request_redraw();
+                }
+            }
+        }
+        for st in &mut self.windows {
+            st.closing |= st.orphaned();
+        }
+        if !self.windows.is_empty() && self.windows.iter().all(|s| s.closing) {
+            return el.exit(); // 最后一个：留着它，退之前还要存
+        }
+        let sized = self.o.sized;
+        self.windows.retain_mut(|st| {
+            if st.closing {
+                st.keep(!sized && st.alone.is_none());
+            }
+            !st.closing
+        });
+        let front = self.windows.iter().any(|s| s.focused);
+        self.windows.iter_mut().for_each(|s| s.front = front);
+        // 换了配色、深浅：别的窗口也重画
+        if let Some((scheme, dark)) = self.windows.iter().find(|s| s.dressed).map(|s| (s.scheme.clone(), s.dark)) {
+            for st in &mut self.windows {
+                (st.scheme, st.dark, st.dressed) = (scheme.clone(), dark, false);
+                st.chat.repaint();
+                st.window.request_redraw();
+            }
+        }
+        for i in 0..self.windows.len() {
+            match self.windows[i].want.take() {
+                Some(Want::Alone(id, at)) => {
+                    // 正看着的那段搬出去：草稿跟着走，这边换成新对话
+                    let st = &mut self.windows[i];
+                    if st.brain.current() == Some(id.as_str()) && !st.brain.blank() {
+                        st.new_conversation();
+                        st.window.request_redraw();
+                    }
+                    if !self.front(i, &id) {
+                        self.open_window(el, Some(i), Some(id), at);
+                    }
+                }
+                Some(Want::Front(id)) => drop(self.front(i, &id)),
+                Some(Want::Another) => self.open_window(el, Some(i), None, None),
+                None => {}
+            }
+        }
+        // 哪些会话单独开着：列表里点它是叫到前面；做完了也不算没看过
+        for i in 0..self.windows.len() {
+            let place = self.windows[i].place.clone();
+            let out: HashSet<String> = self.windows.iter().filter(|s| s.place == place).filter_map(|s| s.alone.clone()).collect();
+            let st = &mut self.windows[i];
+            if st.alone.is_none() {
+                st.brain.unseen.retain(|id| !out.contains(id));
+                if st.elsewhere != out {
+                    st.elsewhere = out;
+                    st.window.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// 这段会话单独开着的窗口叫到前面；没有回 false
+    fn front(&self, from: usize, id: &str) -> bool {
+        let place = &self.windows[from].place;
+        let Some(st) = self.windows.iter().find(|s| s.alone.as_deref() == Some(id) && s.place == *place) else { return false };
+        st.window.set_minimized(false);
+        st.window.focus_window();
+        true
+    }
+}

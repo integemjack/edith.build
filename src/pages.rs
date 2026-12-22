@@ -588,7 +588,7 @@ impl State {
             }
             self.pictures.loaded(&path, got.ok());
         }
-        if std::mem::take(&mut self.brain.alert) && !self.focused {
+        if std::mem::take(&mut self.brain.alert) && !self.front {
             eprintln!("提醒：做完了或者等批准");
             self.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
@@ -1090,6 +1090,10 @@ impl State {
         let within = self.found().into_iter().find(|hit| hit.0 == i).is_some_and(|hit| hit.1.is_some());
         let word = self.side.search.text.split_whitespace().next().filter(|_| within).map(str::to_string);
         let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
+        if self.elsewhere.contains(&id) {
+            self.want = Some(crate::windows::Want::Front(id));
+            return;
+        }
         if self.brain.current() != Some(id.as_str()) {
             self.open(&id);
         }
@@ -1207,6 +1211,7 @@ impl State {
             let sub = match () {
                 _ if asked => "删掉不能恢复".to_string(),
                 _ if inside_text.is_some() => inside_text.clone().unwrap_or_default(),
+                _ if self.elsewhere.contains(&s.id) => format!("{} · 单独开着", brain::ago(s.updated, now)),
                 _ if s.dir.is_empty() => brain::ago(s.updated, now),
                 _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
             };

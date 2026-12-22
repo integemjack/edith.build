@@ -44,14 +44,17 @@ mod usage;
 mod viewer;
 mod voice;
 mod when;
+mod windows;
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -60,6 +63,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use agents::{Overview3d, Replay, Timeline2d};
 use chat::{Chat, Pos, Target};
 use composer::{Composer, Go};
+use windows::{Post, Want};
 use gfx::{rgba, Gpu, Quad, QuadRenderer, NO_CLIP};
 use brain::{Attachment, Brain, Changed, Pref};
 use pages::{Page, Side};
@@ -409,6 +413,8 @@ enum Hold {
     Field(usize),
     /// 看着的文件里选字
     Code,
+    /// 按着列表里的一段：哪段、从哪按下
+    Row(String, (f32, f32)),
     /// 终端里选字、拖上边线、鼠标归里面的程序
     Terminal,
     TerminalEdge,
@@ -449,12 +455,22 @@ struct State {
     shaper: Shaper,
     chat: Chat,
     composer: Composer,
-    kept: kept::Kept,
+    kept: Rc<RefCell<kept::Kept>>,
     /// 界面放大了多少
     zoom: f32,
     terms: term::Terminals,
     aide: aide::Aide,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: Post,
+    /// 这个程序有窗口在前面（不一定是这个）
+    front: bool,
+    /// 只有这一段会话的窗口（没有侧边栏）
+    alone: Option<String>,
+    /// 单独开着窗口的那些会话
+    elsewhere: HashSet<String>,
+    want: Option<Want>,
+    closing: bool,
+    /// 刚换了配色、深浅
+    dressed: bool,
     panel: Panel,
     mods: ModifiersState,
     mouse: (f32, f32),
@@ -535,8 +551,10 @@ struct State {
 
 struct App {
     o: Opts,
-    proxy: EventLoopProxy<UserEvent>,
-    st: Option<State>,
+    proxy: EventLoopProxy<(u32, UserEvent)>,
+    windows: Vec<State>,
+    /// 开过几个
+    opened: u32,
 }
 
 /// 窗口的图标（Windows、Linux 的任务栏用；macOS 用 .app 里的）
@@ -683,7 +701,7 @@ impl State {
 
     // ---------------- 连接 ----------------
 
-    fn connect(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+    fn connect(&mut self, o: &Opts, proxy: &Post) {
         let p = proxy.clone();
         let wake = move || {
             let _ = p.send_event(UserEvent::Wake);
@@ -702,7 +720,7 @@ impl State {
     }
 
     /// 那头没有能用的 edith：装一个再连。命令行点名了用哪个的不替它装；装过还不行的不再装
-    fn install_if_missing(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+    fn install_if_missing(&mut self, o: &Opts, proxy: &Post) {
         let Some(place) = self.place.as_ref().filter(|_| self.brain.missing && o.edith.is_none()) else { return };
         if self.setup.is_none() && self.installed.insert((place.host.clone(), install::Want::Install)) {
             self.setup = Some("正在看那边有没有 edith…".into());
@@ -710,7 +728,7 @@ impl State {
         }
     }
 
-    fn install(&self, host: Option<String>, want: install::Want, proxy: &EventLoopProxy<UserEvent>) {
+    fn install(&self, host: Option<String>, want: install::Want, proxy: &Post) {
         let (p, cache) = (proxy.clone(), self.places.dir().join("packages"));
         std::thread::spawn(move || {
             let say = |text| {
@@ -723,7 +741,7 @@ impl State {
         });
     }
 
-    fn installed(&mut self, host: Option<String>, want: install::Want, done: Result<Option<String>, String>, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+    fn installed(&mut self, host: Option<String>, want: install::Want, done: Result<Option<String>, String>, o: &Opts, proxy: &Post) {
         let here = self.place.as_ref().is_some_and(|p| p.host == host);
         if want == install::Want::Install {
             if !here {
@@ -746,7 +764,7 @@ impl State {
     }
 
     /// 换到另一个目录：断开这边的，从头来
-    fn go_to(&mut self, place: Place, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+    fn go_to(&mut self, place: Place, o: &Opts, proxy: &Post) {
         self.park();
         self.drop_aide();
         self.brain = Brain::new();
@@ -765,7 +783,7 @@ impl State {
     }
 
     /// 系统的选文件夹窗口：在主线程起、在别的线程等（在事件处理里等会把窗口的事件卡死）
-    fn browse(&self, proxy: &EventLoopProxy<UserEvent>) {
+    fn browse(&self, proxy: &Post) {
         let mut dialog = rfd::AsyncFileDialog::new().set_title("选一个目录").set_parent(&*self.window);
         if let Some(p) = self.place.as_ref().filter(|p| p.host.is_none()) {
             dialog = dialog.set_directory(&p.dir);
@@ -779,7 +797,7 @@ impl State {
     }
 
     /// 系统的选文件窗口（可以选几个）
-    fn pick_files(&self, proxy: &EventLoopProxy<UserEvent>) {
+    fn pick_files(&self, proxy: &Post) {
         let mut dialog = rfd::AsyncFileDialog::new().set_title("选要附上的文件").set_parent(&*self.window);
         if let Some(p) = self.place.as_ref().filter(|p| p.host.is_none()) {
             dialog = dialog.set_directory(&p.dir);
@@ -843,7 +861,7 @@ impl State {
     }
 
     /// 收大脑说的，对话跟着变
-    fn poll(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+    fn poll(&mut self, o: &Opts, proxy: &Post) {
         let t = Instant::now();
         let was = self.brain.connected();
         // 用着用着断了（断网、大脑换了新版本）：自己重连，越隔越久；一开始就连不上的不重试，点状态那行再连
@@ -876,6 +894,9 @@ impl State {
         if self.brain.listed && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
             self.picked = true;
             let list = &self.brain.summaries;
+            if let Some(id) = self.alone.clone() {
+                return self.open(&id);
+            }
             let pick = match &o.open {
                 _ if !self.autos => None,
                 Some(q) => list.iter().find(|s| s.title.contains(q.as_str())),
@@ -903,7 +924,7 @@ impl State {
         }
     }
 
-    fn retry_later(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+    fn retry_later(&mut self, proxy: &Post) {
         self.retries += 1;
         let (wait, p) = (Duration::from_secs(1 << (self.retries - 1).min(5)), proxy.clone());
         std::thread::spawn(move || {
@@ -1045,7 +1066,7 @@ impl State {
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {
                 let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m).to_string())).collect();
-                if self.brain.manage {
+                if self.brain.manage && self.alone.is_none() {
                     all.push((MANAGE.into(), "加、改模型…".into(), String::new()));
                 }
                 (all, model.map(|m| m.id.clone()).unwrap_or_default())
@@ -1092,6 +1113,7 @@ impl State {
     fn dress(&mut self) {
         let t = Instant::now();
         look::put_on(&self.scheme, self.dark);
+        self.dressed = true;
         self.chat.repaint();
         if std::env::var("EDITH_DEBUGCHAT").is_ok() {
             eprintln!("换配色 {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
@@ -1603,7 +1625,7 @@ impl State {
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
     }
 
-    fn render(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) -> bool {
+    fn render(&mut self, o: &Opts, proxy: &Post) -> bool {
         let t_frame = Instant::now();
         let dt = (t_frame - self.last).as_secs_f32().min(0.1);
         if self.frame_no > 0 && (self.bench_ready || o.bench.is_none()) {
@@ -1625,12 +1647,12 @@ impl State {
         let scale = self.scale();
         let (w, h) = self.logical();
         let panel_w = if self.panel.shown { (w * 0.34).round() } else { 0.0 };
-        let mut cw = w - SIDEBAR_W - panel_w;
+        let mut cw = w - self.side() - panel_w;
         if o.bench.as_deref() == Some("resize") && self.bench_ready {
             cw = (cw * (0.75 + 0.25 * (self.bench_frames as f32 * 0.21).sin())).round();
             self.bench_frames += 1;
         }
-        let cx = SIDEBAR_W;
+        let cx = self.side();
         // 下面开着终端：对话让出来
         let full = h;
         let h = h - self.terminal_height(h);
@@ -1648,7 +1670,9 @@ impl State {
         }
 
         // ---- 左：会话列表 ----
-        self.draw_sidebar(full, &mut under);
+        if self.alone.is_none() {
+            self.draw_sidebar(full, &mut under);
+        }
 
         // ---- 中：对话 ----
         let title = self.brain.title();
@@ -1687,9 +1711,14 @@ impl State {
             self.button(right, HEAD_Y, "停下", look::FILL2, look::ACCENT, Hit::Stop, &mut under);
         }
         if !title.is_empty() {
+            // 单独一段的窗口：系统的三个按钮在这行左边
+            let tx = if self.alone.is_some() { frame::left() / self.zoom + 8.0 } else { cx + 24.0 };
+            if self.alone.is_some() && self.window.title() != title {
+                self.window.set_title(&title);
+            }
             let hud = if o.bench.is_some() || std::env::var("EDITH_HUD").is_ok() { 300.0 } else { f32::MAX };
-            let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - cx - 40.0).clamp(40.0, hud)));
-            self.text.push(Src::Label(k), cx + 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
+            let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - tx - 16.0).clamp(40.0, hud)));
+            self.text.push(Src::Label(k), tx, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
         }
         under.push(Quad::new(cx, HEADER_H - 1.0, cw, 1.0, rgba(look::FILL1, 1.0), 0.0, NO_CLIP));
         self.relayout_composer();
@@ -1811,6 +1840,18 @@ impl State {
             }
             self.text.top = false;
         }
+        // 单独一段的窗口没有左下角那行：断了、连不上写在上面，点了就再连
+        if self.alone.is_some() && !self.brain.connected() && self.brain.conv.is_some() {
+            let status = self.brain.status.clone();
+            let (k, lw, lh) = self.text.label(&status, 12.0, false, Some(cw - 60.0));
+            let r = [cx + (cw - lw) / 2.0 - 12.0, HEADER_H + 8.0, lw + 24.0, lh + 10.0];
+            over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::AMBER_BG, 1.0), 6.0, NO_CLIP));
+            self.text.top = true;
+            self.text.push(Src::Label(k), r[0] + 12.0, r[1] + 5.0, NO_CLIP, look::INK);
+            self.text.top = false;
+            self.hits.push((r, Hit::Connect));
+        }
+        self.draw_dragged(&mut over);
         // 翻上去了：一下回到最下面
         if !self.chat.at_bottom && self.chat.msg_count() > 0 && (self.page.is_none() || self.at_aide() && !self.in_sheet()) {
             let r = [list[0] + list[2] / 2.0 - 17.0, list[1] + list[3] - 44.0, 34.0, 34.0];
@@ -2241,7 +2282,7 @@ impl State {
             self.window.set_cursor(icon);
         }
         match self.hold.clone() {
-            Hold::None => y < HEADER_H || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < SIDEBAR_W || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            Hold::None => y < HEADER_H || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
             Hold::Chat(_) => {
                 let (at, clicks) = (self.clicks.1, self.clicks.2);
                 if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
@@ -2252,6 +2293,12 @@ impl State {
             }
             Hold::Code => {
                 self.drag_code(x, y);
+                true
+            }
+            Hold::Row(..) => {
+                let icon = if self.dragging_row().is_some() { CursorIcon::Grabbing } else { self.cursor };
+                self.cursor = icon;
+                self.window.set_cursor(icon);
                 true
             }
             Hold::Terminal | Hold::TerminalEdge | Hold::TerminalMouse(_) => {
@@ -2290,6 +2337,7 @@ impl State {
     /// 松开：没拖动的点击在这里算
     fn release(&mut self) {
         self.release_terminal();
+        self.release_row();
         let Hold::Chat(Some(target)) = std::mem::replace(&mut self.hold, Hold::None) else { return };
         self.chat.sel = None;
         match target {
@@ -2333,21 +2381,33 @@ impl State {
     }
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.st.is_some() {
-            return;
-        }
+impl App {
+    /// 开一个窗口。from：从哪个窗口开的（没有就是刚启动）；alone：只有这一段会话；at：放在哪
+    fn open_window(&mut self, el: &ActiveEventLoop, from: Option<usize>, alone: Option<String>, at: Option<PhysicalPosition<f64>>) {
         let t0 = Instant::now();
+        self.opened += 1;
+        let post = Post { proxy: self.proxy.clone(), win: self.opened };
         let places = Places::load(self.o.config.as_deref());
-        let kept = kept::Kept::load(&places.dir());
-        if let Some(size) = kept.size().filter(|_| !self.o.sized) {
-            (self.o.width, self.o.height) = size;
+        let kept = from.map_or_else(|| Rc::new(RefCell::new(kept::Kept::load(&places.dir()))), |i| self.windows[i].kept.clone());
+        let mut o = if from.is_some() { self.o.quiet(self.opened) } else { self.o.clone() };
+        if alone.is_some() {
+            (o.width, o.height) = (720.0, 780.0);
+        } else if let Some(size) = kept.borrow().size().filter(|_| !o.sized) {
+            (o.width, o.height) = size;
         }
-        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_inner_size(LogicalSize::new(self.o.width, self.o.height)).with_window_icon(icon());
+        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_inner_size(LogicalSize::new(o.width, o.height)).with_window_icon(icon());
         #[cfg(target_os = "linux")]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
-        let attrs = if self.o.sized { attrs } else { kept.place(attrs, el) };
+        let attrs = match (from, at) {
+            (None, _) if o.sized => attrs,
+            (None, _) => kept.borrow().place(attrs, el),
+            (_, Some(at)) => attrs.with_position(at),
+            // 从哪个窗口开的，就错开一点放
+            (Some(i), None) => match self.windows[i].window.outer_position() {
+                Ok(p) => attrs.with_position(PhysicalPosition::new(p.x + 60, p.y + 60)),
+                Err(_) => attrs,
+            },
+        };
         let window = Arc::new(el.create_window(attrs).expect("window"));
         frame::seat(&window);
         window.set_ime_allowed(true);
@@ -2355,7 +2415,7 @@ impl ApplicationHandler<UserEvent> for App {
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
         let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format);
-        let p = self.proxy.clone();
+        let p = post.clone();
         let shaper = Shaper::new(&text.fs, move || {
             let _ = p.send_event(UserEvent::Wake);
         });
@@ -2364,27 +2424,28 @@ impl ApplicationHandler<UserEvent> for App {
         let find = find::Find::new(&mut text.fs);
         let tell = Composer::new(&mut text.fs, 13.0);
         let sink = Composer::new(&mut text.fs, 14.0);
-        let p = self.proxy.clone();
+        let p = post.clone();
         let pictures = Pictures::new(&gpu.device, gpu.config.format, move || {
             let _ = p.send_event(UserEvent::Wake);
         });
         let mut scene = Scene3d::new(&gpu.device, gpu.config.format);
-        let real = !self.o.replay;
-        let sessions = if real { vec![brain::Brain::new().session()] } else { agents::load(&self.o.data) };
-        let mut replay = Replay { cur: self.o.session % sessions.len(), sessions, now: 0.0, playing: !real, speed: 30.0, sel: 0, follow: true };
+        let real = !o.replay;
+        let sessions = if real { vec![brain::Brain::new().session()] } else { agents::load(&o.data) };
+        let mut replay = Replay { cur: o.session % sessions.len(), sessions, now: 0.0, playing: !real, speed: 30.0, sel: 0, follow: true };
         look::put_on("", true); // 3D 的底图先画上；用哪套下面再定
         let mut ov = Overview3d::new();
         scene.set_statics(&gpu.device, &gpu.queue, &look::at_night(|| ov.setup(replay.s())));
         let mut tl = Timeline2d::new();
-        tl.reset(self.o.width as f32 * 0.34, replay.s().end);
-        if let Some(t) = self.o.t {
+        tl.reset(o.width as f32 * 0.34, replay.s().end);
+        if let Some(t) = o.t {
             replay.now = replay.s().end * t;
             replay.playing = false;
         }
-        let shown = !real || self.o.tree;
-        let panel = Panel { replay, tl, ov, scene, panel3d: self.o.panel3d, view_rect: [0.0; 4], shown, real, conv: None, version: u64::MAX };
+        let shown = !real || o.tree;
+        let panel = Panel { replay, tl, ov, scene, panel3d: o.panel3d, view_rect: [0.0; 4], shown, real, conv: None, version: u64::MAX };
         // 命令行给了就开那个；没给就接着开上次的
-        let place = match (&self.o.ssh, self.o.dir.as_str()) {
+        let place = match (&o.ssh, o.dir.as_str()) {
+            _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()),
             (Some(host), dir) => Some(Place { host: Some(host.clone()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
             (None, "") => places.recent.first().cloned(),
             // 主机:目录（C:\\ 不是主机）
@@ -2393,7 +2454,9 @@ impl ApplicationHandler<UserEvent> for App {
                 _ => local(dir),
             }),
         };
-        let (scheme, dark) = match self.o.look.as_deref().and_then(|l| l.split_once(',')) {
+        let zoom = from.map_or_else(|| kept.borrow().zoom(), |i| self.windows[i].zoom);
+        let (scheme, dark) = match o.look.as_deref().and_then(|l| l.split_once(',')) {
+            _ if from.is_some() => from.map(|i| (self.windows[i].scheme.clone(), self.windows[i].dark)).unwrap(),
             Some((name, mode)) => (name.to_string(), mode == "dark"),
             None => (places.scheme(), window.theme() != Some(winit::window::Theme::Light)),
         };
@@ -2410,7 +2473,7 @@ impl ApplicationHandler<UserEvent> for App {
             composer,
             terms: Default::default(),
             aide: Default::default(),
-            proxy: self.proxy.clone(),
+            proxy: post.clone(),
             panel,
             mods: ModifiersState::empty(),
             mouse: (0.0, 0.0),
@@ -2450,7 +2513,7 @@ impl ApplicationHandler<UserEvent> for App {
             quiz: quiz::Quiz::default(),
             focused: true,
             asked_model: false,
-            autos: true,
+            autos: from.is_none(),
             open: HashSet::new(),
             hold: Hold::None,
             clicks: (Instant::now(), (-9.0, -9.0), 0),
@@ -2465,9 +2528,15 @@ impl ApplicationHandler<UserEvent> for App {
             dropping: false,
             setup: None,
             installed: HashSet::new(),
-            update: None,
+            update: from.and_then(|i| self.windows[i].update.clone()),
             relaunch: false,
-            zoom: kept.zoom(),
+            zoom,
+            alone,
+            elsewhere: HashSet::new(),
+            want: None,
+            closing: false,
+            dressed: false,
+            front: true,
             kept,
         };
         st.fit_least();
@@ -2475,39 +2544,54 @@ impl ApplicationHandler<UserEvent> for App {
         if st.place.is_none() {
             st.pick_place();
         }
-        st.connect(&self.o, &self.proxy);
-        let p = self.proxy.clone();
-        update::watch(st.places.dir().join("packages"), move |ready| {
-            let _ = p.send_event(UserEvent::Update(ready));
-        });
+        st.connect(&o, &post);
+        if from.is_none() {
+            let p = Post { win: 0, ..post.clone() };
+            update::watch(st.places.dir().join("packages"), move |ready| {
+                let _ = p.send_event(UserEvent::Update(ready));
+            });
+        }
         eprintln!("启动到第一帧前：{:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
         st.window.request_redraw();
-        self.st = Some(st);
+        self.windows.push(st);
+    }
+}
+
+impl ApplicationHandler<(u32, UserEvent)> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.windows.is_empty() {
+            self.open_window(el, None, None, None);
+        }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
-        let o = self.o.clone();
-        if let Some(st) = self.st.as_mut() {
-            match ev {
-                UserEvent::Reconnect if !st.brain.has_conn() => st.connect(&o, &self.proxy),
-                UserEvent::Files(files) => st.attach(files),
-                UserEvent::Update(ready) => st.update = Some(ready),
-                UserEvent::Setup(text) if st.setup.is_some() => st.setup = Some(text),
-                UserEvent::Installed(host, want, done) => st.installed(host, want, done, &o, &self.proxy),
-                UserEvent::Picked(dir) => st.go_to(local(&dir), &o, &self.proxy),
+    fn user_event(&mut self, _el: &ActiveEventLoop, (win, ev): (u32, UserEvent)) {
+        let mut ev = Some(ev);
+        for st in self.windows.iter_mut().filter(|s| win == 0 || s.proxy.win == win) {
+            let (o, post) = (self.o.clone(), st.proxy.clone());
+            match ev.take() {
+                Some(UserEvent::Reconnect) if !st.brain.has_conn() => st.connect(&o, &post),
+                Some(UserEvent::Files(files)) => st.attach(files),
+                Some(UserEvent::Update(ready)) => {
+                    st.update = Some(ready.clone());
+                    ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
+                }
+                Some(UserEvent::Setup(text)) if st.setup.is_some() => st.setup = Some(text),
+                Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
+                Some(UserEvent::Picked(dir)) => st.go_to(local(&dir), &o, &post),
                 _ => {}
             }
-            st.poll(&o, &self.proxy);
+            st.poll(&o, &post);
             st.window.request_redraw();
         }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
-        let o = self.o.clone();
-        let Some(st) = self.st.as_mut() else { return };
+        let Some(st) = self.windows.iter_mut().find(|s| s.window.id() == id) else { return };
+        let (post, first) = (st.proxy.clone(), st.proxy.win == 1);
+        let o = if first { self.o.clone() } else { self.o.quiet(post.win) };
         let mut redraw = true;
         match ev {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => st.closing = true,
             WindowEvent::ThemeChanged(theme) if o.look.is_none() => {
                 st.dark = theme == winit::window::Theme::Dark;
                 st.dress();
@@ -2518,8 +2602,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 redraw = false;
-                if !st.render(&o, &self.proxy) {
+                if !st.render(&o, &post) && first {
                     el.exit();
+                    return;
+                }
+                if !first {
+                    if st.needs_frames(&o) {
+                        st.window.request_redraw();
+                    }
                     return;
                 }
                 let (t, scale) = (st.started.elapsed().as_secs_f32(), st.scale() as f64);
@@ -2658,7 +2748,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 } else if st.words.holds(mx, my) {
                     st.words.wheel(dy);
-                } else if mx < SIDEBAR_W {
+                } else if mx < st.side() {
                     st.side_scroll -= dy;
                 } else if st.wheel_terminal(mx, my, dy) {
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
@@ -2692,7 +2782,7 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                         if hit == Some(Hit::CloseWindow) {
-                            el.exit();
+                            st.closing = true;
                             return;
                         }
                         if st.press_frame(hit, button, mx, my) {
@@ -2717,7 +2807,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 el.exit();
                                 return;
                             }
-                            Some(Hit::Attach) => st.pick_files(&self.proxy),
+                            Some(Hit::Attach) => st.pick_files(&post),
                             Some(Hit::Menu(pref)) => {
                                 let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
                                 let sel = Some(st.choices(pref).1).filter(|i| *i != usize::MAX).unwrap_or(0);
@@ -2757,19 +2847,21 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             Some(Hit::Picker) if !st.picking_place() => st.pick_place(),
                             Some(Hit::Picker | Hit::ClosePicker) => st.close_page(),
-                            Some(Hit::Browse) => st.browse(&self.proxy),
+                            Some(Hit::Browse) => st.browse(&post),
                             Some(Hit::Go) => {
                                 if let Some(place) = st.typed_place() {
-                                    st.go_to(place, &o, &self.proxy);
+                                    st.go_to(place, &o, &post);
                                 }
                             }
                             Some(Hit::Look) => {
-                                let p = self.proxy.clone();
-                                st.look_folders(move || drop(p.send_event(UserEvent::Wake)));
+                                let p = post.clone();
+                                st.look_folders(move || {
+                                    let _ = p.send_event(UserEvent::Wake);
+                                });
                             }
                             Some(Hit::Recent(i)) => {
                                 if let Some(place) = st.places.recent.get(i).cloned() {
-                                    st.go_to(place, &o, &self.proxy);
+                                    st.go_to(place, &o, &post);
                                 }
                             }
                             Some(Hit::Forget(i)) => st.places.forget(i),
@@ -2790,9 +2882,9 @@ impl ApplicationHandler<UserEvent> for App {
                                 // 上次没装成的，再点就再试
                                 let host = st.place.as_ref().and_then(|p| p.host.clone());
                                 st.installed.remove(&(host, install::Want::Install));
-                                st.connect(&o, &self.proxy);
+                                st.connect(&o, &post);
                             }
-                            Some(Hit::Row(i)) => st.open_row(i),
+                            Some(Hit::Row(i)) => st.press_row(i),
                             Some(Hit::Word(i)) => st.take_word(i, false),
                             Some(Hit::Seek(step)) => st.seek(step),
                             Some(Hit::Bottom) => st.chat.at_bottom = true,
@@ -2935,7 +3027,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Enter) if st.in_body() && cmd => st.save_page(),
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.enter() {
-                            st.go_to(place, &o, &self.proxy);
+                            st.go_to(place, &o, &post);
                         }
                     }
                     Key::Named(NamedKey::Enter) if shift => st.composer.insert("\n"),
@@ -2993,22 +3085,28 @@ impl ApplicationHandler<UserEvent> for App {
                         "=" | "+" => st.zoom_by(1),
                         "-" | "_" => st.zoom_by(-1),
                         "0" => st.zoom_by(0),
-                        "n" if st.place.is_some() => {
+                        "n" if shift => {
+                            if !event.repeat {
+                                st.want = Some(Want::Another);
+                            }
+                        }
+                        "n" if st.place.is_some() && st.alone.is_none() => {
                             st.new_conversation();
                         }
-                        "o" if !st.picking_place() => st.pick_place(),
+                        "o" if !st.picking_place() && st.alone.is_none() => st.pick_place(),
                         // ⌘F 在打开的对话里找，⇧⌘F 搜会话（没打开对话时 ⌘F 也是）
                         "f" if !shift && st.findable() => st.open_find(None),
-                        "f" if st.place.is_some() => st.search(),
+                        "f" if st.place.is_some() && st.alone.is_none() => st.search(),
                         "g" => st.seek(if shift { -1 } else { 1 }),
-                        "," => st.open_settings(),
+                        "," if st.alone.is_none() => st.open_settings(),
                         // ⌘1–9：列表里从上往下第几段
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if st.place.is_some() => st.open_nth(c.parse::<usize>().unwrap() - 1),
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if st.place.is_some() && st.alone.is_none() => st.open_nth(c.parse::<usize>().unwrap() - 1),
                         "t" => {
                             st.panel.shown = !st.panel.shown;
                             st.panel.version = u64::MAX;
                         }
-                        "w" | "q" => el.exit(),
+                        "w" if !event.repeat => st.closing = true,
+                        "q" => el.exit(),
                         _ => {}
                     },
                     _ => {
@@ -3030,28 +3128,31 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// 要退了：有准备好的新版本就换上
     fn exiting(&mut self, _el: &ActiveEventLoop) {
-        let Some(st) = self.st.as_mut() else { return };
-        st.keep(!self.o.sized);
-        let Some(ready) = st.update.take() else { return };
+        for st in &mut self.windows {
+            st.keep(!self.o.sized && st.alone.is_none());
+        }
+        let Some(ready) = self.windows.iter_mut().find_map(|s| s.update.take()) else { return };
         if let Err(e) = ready.apply() {
             eprintln!("更新没成功：{e}");
         }
-        if st.relaunch {
+        if self.windows.iter().any(|s| s.relaunch) {
             ready.relaunch();
         }
     }
 
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. })
-            && let Some(st) = self.st.as_mut()
-        {
-            st.wake_at = None;
-            st.window.request_redraw();
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            let now = Instant::now();
+            for st in self.windows.iter_mut().filter(|s| s.wake_at.is_some_and(|at| at <= now)) {
+                st.wake_at = None;
+                st.window.request_redraw();
+            }
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        el.set_control_flow(self.st.as_ref().and_then(|s| s.wake_at).map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        self.settle(el);
+        el.set_control_flow(self.windows.iter().filter_map(|s| s.wake_at).min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -3061,9 +3162,9 @@ fn main() {
         return;
     }
     let o = opts();
-    let el = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
+    let el = EventLoop::<(u32, UserEvent)>::with_user_event().build().expect("event loop");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
-    let mut app = App { o, proxy, st: None };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0 };
     el.run_app(&mut app).expect("run");
 }

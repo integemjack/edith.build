@@ -551,6 +551,8 @@ pub struct Brain {
     pub alert: bool,
     /// 做完了还没看过的会话
     pub unseen: HashSet<String>,
+    /// 刚删掉的：别的窗口也要知道
+    pub removed: Vec<String>,
     /// 读着的文件、读完的（没读成的写着原因）
     reading: HashMap<String, Vec<u8>>,
     pub read: Vec<(String, Result<Vec<u8>, String>)>,
@@ -619,6 +621,7 @@ impl Brain {
             diff: None,
             alert: false,
             unseen: HashSet::new(),
+            removed: Vec::new(),
             reading: HashMap::new(),
             read: Vec::new(),
             sought: None,
@@ -1011,6 +1014,24 @@ impl Brain {
         let (text, files) = split_files(&text);
         let say = Say { text: text.into(), files, later: false };
         self.request("sessions.dequeue", json!({ "id": id, "turn": turn }), Req::Unqueue { say });
+    }
+
+    /// 这段删掉了（这里删的，或者这个程序别的窗口里删的）
+    pub fn gone(&mut self, id: &str) {
+        self.summaries.retain(|s| s.id != id);
+        self.unseen.remove(id);
+        self.approvals.retain(|a| a.session != id);
+        self.questions.retain(|q| q.session != id);
+        self.live.remove(id);
+        if self.current() == Some(id) {
+            self.conv = None;
+            self.agents.clear();
+            self.changes.clear();
+            self.hint.clear();
+            self.timeline += 1;
+            self.mark(Changed::Reset);
+        }
+        self.list();
     }
 
     /// 发一句；没连上就不收（话留在输入框里）
@@ -1771,20 +1792,8 @@ impl Brain {
             }
             Req::Rename => self.list(),
             Req::Remove { id } => {
-                self.summaries.retain(|s| s.id != id);
-                self.unseen.remove(&id);
-                self.approvals.retain(|a| a.session != id);
-                self.questions.retain(|q| q.session != id);
-                self.live.remove(&id);
-                if self.current() == Some(&id) {
-                    self.conv = None;
-                    self.agents.clear();
-                    self.changes.clear();
-                    self.hint.clear();
-                    self.timeline += 1;
-                    self.mark(Changed::Reset);
-                }
-                self.list();
+                self.gone(&id);
+                self.removed.push(id);
             }
             Req::Changes { id } => {
                 if self.current() == Some(&id) {

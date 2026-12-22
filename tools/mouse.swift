@@ -1,5 +1,5 @@
 // 往指定进程发真的鼠标事件（不动用户的光标），看窗口怎么响应：mouse <pid> 步骤…
-// 步骤：click:x,y / double:x,y / drag:x0,y0,x1,y1（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ id（窗口号，截图用）
+// 步骤：click:x,y / cmdclick:x,y / double:x,y / drag:x0,y0,x1,y1（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ id（窗口号，截图用）
 import AppKit
 import Foundation
 
@@ -14,10 +14,10 @@ func window() -> (Int, CGRect) {
 }
 typealias Place = @convention(c) (CGEvent, CGPoint) -> Void
 let place = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")!, to: Place.self)
-func post(_ type: NSEvent.EventType, _ x: Double, _ y: Double, _ clicks: Int = 1) {
+func post(_ type: NSEvent.EventType, _ x: Double, _ y: Double, _ clicks: Int = 1, _ keys: NSEvent.ModifierFlags = []) {
     let (number, r) = window()
     let flipped = NSPoint(x: x, y: r.height - y)
-    let e = NSEvent.mouseEvent(with: type, location: flipped, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+    let e = NSEvent.mouseEvent(with: type, location: flipped, modifierFlags: keys, timestamp: ProcessInfo.processInfo.systemUptime,
                                windowNumber: number, context: nil, eventNumber: 0, clickCount: clicks, pressure: type == .leftMouseUp ? 0 : 1)!.cgEvent!
     e.location = CGPoint(x: r.minX + x, y: r.minY + y)
     // 收的那边按窗口里的位置算，得另外写上（系统没公开的函数）
@@ -32,6 +32,8 @@ for step in args[2...] {
     case "sleep": usleep(useconds_t(n[0] * 1000))
     case "id": print(window().0)
     case "rect": let r = window().1; print("窗口 \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))")
+    case "cmdclick":
+        for type: NSEvent.EventType in [.mouseMoved, .leftMouseDown, .leftMouseUp] { post(type, n[0], n[1], 1, .command) }
     case "click", "double":
         post(.mouseMoved, n[0], n[1])
         for i in 1...(parts[0] == "double" ? 2 : 1) {

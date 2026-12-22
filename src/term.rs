@@ -468,7 +468,9 @@ impl State {
         let Some(place) = self.place.clone() else { return };
         self.terms.all.retain(|(p, _)| *p != place);
         let proxy = self.proxy.clone();
-        match Terminal::open(&place, move || drop(proxy.send_event(crate::UserEvent::Wake))) {
+        match Terminal::open(&place, move || {
+            let _ = proxy.send_event(crate::UserEvent::Wake);
+        }) {
             Ok(t) => {
                 self.terms.all.push((place, t));
                 self.terms.since = Some(Instant::now());

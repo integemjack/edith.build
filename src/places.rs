@@ -54,6 +54,13 @@ impl Places {
         Places { file, recent }
     }
 
+    /// 别的窗口可能也记过了：改之前先读一遍
+    fn reread(&mut self) {
+        if let Some(now) = std::fs::read_to_string(&self.file).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            self.recent = now;
+        }
+    }
+
     /// 配置放哪（下载的包也放这）
     pub fn dir(&self) -> PathBuf {
         self.file.parent().map(PathBuf::from).unwrap_or_default()
@@ -64,6 +71,7 @@ impl Places {
         if self.recent.first() == Some(place) {
             return;
         }
+        self.reread();
         self.recent.retain(|p| p != place);
         self.recent.insert(0, place.clone());
         self.recent.truncate(20);
@@ -72,7 +80,9 @@ impl Places {
 
     pub fn forget(&mut self, i: usize) {
         if i < self.recent.len() {
-            self.recent.remove(i);
+            let gone = self.recent.remove(i);
+            self.reread();
+            self.recent.retain(|p| *p != gone);
             self.save();
         }
     }
@@ -147,5 +157,19 @@ mod tests {
     #[test]
     fn reads_ssh_hosts() {
         assert_eq!(hosts_in("Host a b # 说明\n  HostName 1.2.3.4\nHost *\nhost=c\nHost !d web-?\nHost a"), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn windows_do_not_undo_each_other() {
+        let dir = std::env::temp_dir().join(format!("edith-places-{}", std::process::id()));
+        let (mut a, mut b) = (Places::load(dir.to_str()), Places::load(dir.to_str()));
+        let place = |dir: &str| Place { host: None, dir: dir.into() };
+        a.opened(&place("/甲"));
+        b.opened(&place("/乙"));
+        assert_eq!(b.recent.iter().map(|p| p.dir.as_str()).collect::<Vec<_>>(), ["/乙", "/甲"]);
+        // 甲那边还是老样子，删一个也不把乙那边记的冲掉
+        a.forget(0);
+        assert_eq!(Places::load(dir.to_str()).recent, [place("/乙")]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

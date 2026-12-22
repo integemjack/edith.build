@@ -17,6 +17,8 @@ const MOST: usize = 100;
 const ZOOMS: [f32; 7] = [0.85, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
 /// 窗口最小多大（没放大时）
 pub const LEAST: (f64, f64) = (760.0, 480.0);
+/// 只有一段会话的窗口最小多大
+const ALONE: (f64, f64) = (480.0, 400.0);
 
 #[derive(Serialize, Deserialize, Default, PartialEq, Clone)]
 #[serde(default)]
@@ -131,20 +133,20 @@ impl State {
     pub fn park(&mut self) {
         self.cancel_edit();
         let (key, text) = (self.draft_key(), self.composer.take());
-        self.kept.put(&key, &text);
+        self.kept.borrow_mut().put(&key, &text);
         let mut files = std::mem::take(&mut self.brain.files);
         files.retain(|f| f.path.is_some()); // 没传完的接不上
-        self.kept.files.insert(key, files);
+        self.kept.borrow_mut().files.insert(key, files);
     }
 
     /// 换过来了：上次写了一半的放回去
     pub fn unpark(&mut self) {
         let key = self.draft_key();
-        let text = self.kept.draft(&key).to_string();
+        let text = self.kept.borrow().draft(&key).to_string();
         if !text.is_empty() {
             self.composer.set(&text);
         }
-        self.brain.files = self.kept.files.remove(&key).unwrap_or_default();
+        self.brain.files = self.kept.borrow_mut().files.remove(&key).unwrap_or_default();
     }
 
     /// 离开窗口、要退了：存一次（whole：窗口的样子也记）
@@ -152,26 +154,27 @@ impl State {
         // 正在改以前的一句：草稿是改之前的那些字
         let text = self.editing.as_ref().map_or(&self.composer.text, |e| &e.1).clone();
         let key = self.draft_key();
-        self.kept.put(&key, &text);
+        self.kept.borrow_mut().put(&key, &text);
         if whole {
-            self.kept.see(&self.window);
+            self.kept.borrow_mut().see(&self.window);
         }
-        self.kept.save();
+        self.kept.borrow_mut().save();
     }
 
     /// 放大（1）、缩小（-1）、原样（0）
     pub fn zoom_by(&mut self, step: isize) {
         let at = ZOOMS.iter().position(|z| *z >= self.zoom - 0.01).unwrap_or(2) as isize;
         self.zoom = if step == 0 { 1.0 } else { ZOOMS[(at + step).clamp(0, 6) as usize] };
-        self.kept.data.zoom = Some(self.zoom);
-        self.kept.save();
+        self.kept.borrow_mut().data.zoom = Some(self.zoom);
+        self.kept.borrow_mut().save();
         self.fit_least();
         self.say(format!("界面大小 {}%", (self.zoom * 100.0).round()));
     }
 
     pub fn fit_least(&self) {
         let z = self.zoom.max(1.0) as f64;
-        self.window.set_min_inner_size(Some(LogicalSize::new(LEAST.0 * z, LEAST.1 * z)));
+        let least = if self.alone.is_some() { ALONE } else { LEAST };
+        self.window.set_min_inner_size(Some(LogicalSize::new(least.0 * z, least.1 * z)));
     }
 }
 
