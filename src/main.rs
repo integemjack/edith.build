@@ -1,25 +1,22 @@
 //! EDITH 桌面端技术验证。
 //! 第 0 步：winit + wgpu + glyphon 画中文长对话、拼音输入框、Agent 树 2D / 3D（--replay 打开回放面板）。
-//! 第 1 步：只接 EDITH——经 edith-friday 网关（说 qt/docs/REMOTE.md 的协议）：本机起 edith-friday --attach，
-//! 或经 ssh 跑那台的 ~/.edith/bin/edith-friday --attach；不接 Friday 的 friday-server；
-//! 左边会话列表，中间打开的会话（按消息增量更新、后台排版），可以新建、发话、看流式回复。
+//! 第 1 步：直接连 EDITH 的大脑——本机 `edith attach --stdio 目录`，远程前面加上 ssh（proto.rs、brain.rs）；
+//! 一个窗口 = 一个目录 = 一个大脑。左边会话列表，中间打开的会话（增量更新、后台排版），可以新建、发话、停下、批准。
 //! 不动时不重画；--bench 跑脚本量帧耗时，--shot 截图。
 
 mod agents;
+mod brain;
 mod chat;
 mod composer;
 mod gfx;
 mod proto;
-mod remote;
 mod scene3d;
 mod shaper;
 mod text;
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -31,8 +28,8 @@ use agents::{Overview3d, Replay, Timeline2d};
 use chat::Chat;
 use composer::Composer;
 use gfx::{rgba, Gpu, Quad, QuadRenderer, NO_CLIP};
-use proto::{Conn, Incoming};
-use remote::{Conv, Summary};
+use brain::{Brain, Changed};
+use proto::Conn;
 use scene3d::Scene3d;
 use shaper::Shaper;
 use text::{Src, TextSys};
@@ -48,6 +45,7 @@ const WAIT_MS: u64 = 8;
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     Wake,
+    Reconnect,
 }
 
 #[derive(Clone, Default)]
@@ -57,14 +55,15 @@ struct Opts {
     shot: Option<String>,
     shot_after: usize,
     quit_after: Option<f32>,
+    /// 到第几秒在哪点一下：x,y,秒（测试用，和真的点击走同一个入口）
+    click: Vec<(f64, f64, f32)>,
     width: f64,
     height: f64,
     // 连接
+    dir: String,
     ssh: Option<String>,
-    remote_cmd: String,
-    attach: String,
-    home: String,
-    edith_bin: String,
+    edith: Option<String>,
+    home: Option<String>,
     open: Option<String>,
     send: Option<String>,
     at: Option<f32>,
@@ -77,16 +76,12 @@ struct Opts {
 }
 
 fn opts() -> Opts {
-    let cwd = std::env::current_dir().unwrap_or_default();
     let mut o = Opts {
         frames: 600,
         shot_after: 30,
         width: 1440.0,
         height: 900.0,
-        remote_cmd: r#"exec "$HOME/.edith/bin/edith-friday" --attach"#.into(), // Friday 连远程 EDITH 时装的位置（RemoteEdith.swift）
-        attach: "/Volumes/My Disk/edith.tools/tools/friday/target/release/edith-friday".into(),
-        home: cwd.join("data/edith-home").to_string_lossy().into(),
-        edith_bin: "/Volumes/My Disk/edith/target/release/edith".into(),
+        dir: String::new(),
         data: "data/sessions.json".into(),
         ..Default::default()
     };
@@ -101,15 +96,20 @@ fn opts() -> Opts {
             "--shot" => o.shot = Some(v),
             "--shot-after" => o.shot_after = v.parse().unwrap_or(30),
             "--quit-after" => o.quit_after = v.parse().ok(),
+            "--click" => {
+                let p: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                if let [x, y, t] = p[..] {
+                    o.click.push((x, y, t as f32));
+                }
+            }
             "--size" => {
                 let mut p = v.split('x');
                 o.width = p.next().and_then(|x| x.parse().ok()).unwrap_or(1440.0);
                 o.height = p.next().and_then(|x| x.parse().ok()).unwrap_or(900.0);
             }
             "--ssh" => o.ssh = Some(v),
-            "--remote-cmd" => o.remote_cmd = v,
-            "--attach" => o.attach = v,
-            "--home" => o.home = v,
+            "--edith" => o.edith = Some(v),
+            "--home" => o.home = Some(v),
             "--open" => o.open = Some(v),
             "--send" => o.send = Some(v),
             "--at" => o.at = v.parse().ok(),
@@ -119,6 +119,10 @@ fn opts() -> Opts {
             "--t" => o.t = v.parse().ok(),
             "--replay" => {
                 o.replay = true;
+                took = false;
+            }
+            dir if !dir.starts_with('-') => {
+                o.dir = dir.to_string();
                 took = false;
             }
             _ => took = false,
@@ -160,21 +164,15 @@ enum Hit {
     Session,
     New,
     Row(usize),
-}
-
-enum Req {
-    Hello,
-    Subscribe { id: String, t: Instant },
-    Create { id: String, text: String },
-    Submit,
-    Other,
+    Stop,
+    Answer(&'static str),
+    Connect,
 }
 
 /// 打开一段会话的计时（--bench open）
 #[derive(Default, Clone, Copy)]
 struct OpenTiming {
     req: Option<Instant>,
-    reply_ms: f64,
     build_ms: f64,
     full_ms: Option<f64>,
 }
@@ -207,19 +205,10 @@ struct State {
     bench_frames: usize,
     chat_rect: [f32; 4],
     side_scroll: f32,
-    // 协议
-    conn: Option<Conn>,
-    pending: HashMap<u64, Req>,
-    status: String,
-    server: String,
-    summaries: Vec<Summary>,
-    generating: HashSet<String>,
-    current: Option<String>,
-    conv: Option<Conv>,
-    blank: Option<String>,
+    brain: Brain,
+    retries: u32,
+    picked: bool,
     opened: OpenTiming,
-    events: usize,
-    message_events: usize,
     sent_at: Option<Instant>,
     stream_done_frames: usize,
     bench_ready: bool,
@@ -234,8 +223,52 @@ struct App {
     st: Option<State>,
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+/// 给远程 shell 的一个词；开头的 ~/ 留给它展开
+fn quoted(word: &str) -> String {
+    let quote = |w: &str| format!("'{}'", w.replace('\'', r"'\''"));
+    match word.strip_prefix("~/") {
+        Some(rest) => format!("~/{}", quote(rest)),
+        None if word == "~" => word.to_string(),
+        None => quote(word),
+    }
+}
+
+/// 起连接的命令。--stdio 写在 attach 前面：老的 edith 不认识会直接报错，写在后面会被它当成一句话发出去
+fn command_of(o: &Opts) -> (String, Vec<String>, Vec<(String, String)>) {
+    match &o.ssh {
+        Some(host) => {
+            let edith = quoted(o.edith.as_deref().unwrap_or("~/.edith/bin/edith"));
+            let home = o.home.as_deref().map(|h| format!("EDITH_HOME={} ", quoted(h))).unwrap_or_default();
+            let dir = quoted(if o.dir.is_empty() { "~" } else { &o.dir });
+            let args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", host, &format!("{home}exec {edith} --stdio attach {dir}")];
+            ("ssh".into(), args.map(str::to_string).to_vec(), Vec::new())
+        }
+        None => {
+            let installed = std::env::home_dir().unwrap_or_default().join(".edith/bin").join(if cfg!(windows) { "edith.exe" } else { "edith" });
+            let edith = o.edith.clone().unwrap_or_else(|| if installed.is_file() { installed.to_string_lossy().into() } else { "edith".into() });
+            let dir = if o.dir.is_empty() { ".".to_string() } else { o.dir.clone() };
+            (edith, vec!["--stdio".into(), "attach".into(), dir], o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
+        }
+    }
+}
+
+/// 要批准的那段话按宽度折行（粗算：汉字一个字宽、别的半个多一点）
+fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let (mut cur, mut w) = (String::new(), 0.0);
+        for c in line.chars() {
+            let cw = if c.is_ascii() { size * 0.62 } else { size };
+            if w + cw > width && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                w = 0.0;
+            }
+            cur.push(c);
+            w += cw;
+        }
+        out.push(cur);
+    }
+    out
 }
 
 impl State {
@@ -248,254 +281,108 @@ impl State {
         (self.gpu.config.width as f32 / s, self.gpu.config.height as f32 / s)
     }
 
-    // ---------------- 协议 ----------------
+    // ---------------- 连接 ----------------
 
     fn connect(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
         let p = proxy.clone();
         let wake = move || {
             let _ = p.send_event(UserEvent::Wake);
         };
-        let r = match &o.ssh {
-            Some(host) => {
-                let args = vec!["-T".into(), "-o".into(), "BatchMode=yes".into(), "-o".into(), "ServerAliveInterval=15".into(), host.clone(), o.remote_cmd.clone()];
-                Conn::spawn("ssh", &args, &[], format!("ssh {host}"), wake)
-            }
-            None => {
-                let work = std::path::Path::new(&o.home).parent().map(|p| p.join("work")).unwrap_or_default();
-                let envs = vec![
-                    ("EDITH_HOME".to_string(), o.home.clone()),
-                    ("EDITH_BIN".to_string(), o.edith_bin.clone()),
-                    ("EDITH_FRIDAY_HUB".to_string(), "off".to_string()),
-                    ("EDITH_FRIDAY_DIRECTORY".to_string(), work.to_string_lossy().to_string()),
-                ];
-                Conn::spawn(&o.attach, &["--attach".to_string()], &envs, "本机 EDITH".into(), wake)
-            }
-        };
-        match r {
-            Ok(mut c) => {
-                let id = c.request(
-                    "hello",
-                    json!({"protocol": 1, "client": {"name": "EDITH", "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS, "kind": "desktop"}, "features": []}),
-                );
-                self.pending.insert(id, Req::Hello);
-                self.status = format!("正在连 {}…", c.label);
-                self.conn = Some(c);
-            }
-            Err(e) => self.status = format!("连不上：{e}"),
-        }
+        let (program, args, envs) = command_of(o);
+        let label = o.ssh.clone().unwrap_or_else(|| "本机".into());
+        self.brain.attach(Conn::spawn(&program, &args, &envs, label, wake));
     }
 
-    fn request(&mut self, method: &str, params: Value, req: Req) {
-        if let Some(c) = self.conn.as_mut() {
-            let id = c.request(method, params);
-            self.pending.insert(id, req);
+    /// 收大脑说的，对话跟着变
+    fn poll(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+        let t = Instant::now();
+        let was = self.brain.connected();
+        // 用着用着断了（断网、大脑换了新版本）：自己重连，越隔越久；一开始就连不上的不重试，点状态那行再连
+        if self.brain.poll() && (was || (1..8).contains(&self.retries)) {
+            self.retry_later(proxy);
+        } else if self.brain.connected() {
+            self.retries = 0;
         }
-    }
-
-    /// 把收到的都处理掉
-    fn poll(&mut self, o: &Opts) {
-        let mut got = Vec::new();
-        if let Some(c) = &self.conn {
-            while let Ok(m) = c.rx.try_recv() {
-                got.push(m);
-            }
+        if let Some(text) = self.brain.returned.take().filter(|_| self.composer.text.is_empty()) {
+            self.composer.insert(&text);
         }
-        for m in got {
-            match m {
-                Incoming::Reply { id, result } => {
-                    let req = self.pending.remove(&id).unwrap_or(Req::Other);
-                    self.on_reply(req, result, o);
-                }
-                Incoming::Event { method, params } => {
-                    self.events += 1;
-                    let t = Instant::now();
-                    self.on_event(&method, &params);
-                    let ms = t.elapsed().as_secs_f64() * 1000.0;
-                    if ms > 2.0 && std::env::var("EDITH_DEBUGCHAT").is_ok() {
-                        eprintln!("事件 {method} 处理 {ms:.1} ms");
+        if self.brain.listed && !self.picked {
+            self.picked = true;
+            let list = &self.brain.summaries;
+            let pick = match &o.open {
+                Some(q) => list.iter().find(|s| s.title.contains(q.as_str())),
+                None if o.bench.is_some() => list.first(),
+                None => None,
+            };
+            match pick.map(|s| s.id.clone()) {
+                Some(id) => self.open(&id),
+                None if o.bench.is_none() => {
+                    if let Some(t) = o.send.clone() {
+                        self.send(t); // 没指定会话：开新对话发
                     }
                 }
-                Incoming::Closed(why) => {
-                    self.status = why;
-                    self.conn = None;
-                }
+                None => {}
             }
+        }
+        self.sync_chat();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if ms > 2.0 && std::env::var("EDITH_DEBUGCHAT").is_ok() {
+            eprintln!("收事件 {ms:.1} ms");
         }
     }
 
-    fn on_reply(&mut self, req: Req, result: Result<Value, (i64, String)>, o: &Opts) {
-        let r = match result {
-            Ok(r) => r,
-            Err((code, msg)) => {
-                self.status = format!("出错（{code}）：{msg}");
-                return;
-            }
-        };
-        match req {
-            Req::Hello => {
-                let s = &r["server"];
-                // 只接 EDITH（经 edith-friday 网关）：不是 EDITH 的服务端（Friday 的 friday-server）不连
-                let Some(edith) = s["edith"].as_str() else {
-                    self.status = format!("连上的不是 EDITH（{} {}），这个客户端只接 EDITH", s["name"].as_str().unwrap_or("服务端"), s["version"].as_str().unwrap_or(""));
-                    self.conn = None;
-                    return;
-                };
-                self.server = format!("EDITH {edith} · {}@{}", s["user"].as_str().unwrap_or(""), s["hostname"].as_str().unwrap_or(""));
-                self.status = String::new();
-                self.summaries = remote::summaries(&r["state"]["summaries"]);
-                self.set_runner(&r["state"]["runner"]);
-                let pick = match &o.open {
-                    Some(q) => self.summaries.iter().find(|s| s.title.contains(q.as_str())).map(|s| s.id.clone()),
-                    None if o.bench.is_some() => self.summaries.first().map(|s| s.id.clone()),
-                    None => None,
-                };
-                match pick {
-                    Some(id) => self.open(&id),
-                    None if o.bench.is_none() => {
-                        if let Some(t) = o.send.clone() {
-                            self.send(t); // 没指定会话：开新对话发
-                        }
-                    }
-                    None => {}
-                }
-            }
-            Req::Subscribe { id, t } => {
-                if self.current.as_deref().is_some_and(|c| same(c, &id)) {
-                    let t1 = Instant::now();
-                    self.opened.reply_ms = (t1 - t).as_secs_f64() * 1000.0;
-                    self.conv = Some(Conv::from_json(&r["conversation"]));
-                    self.chat.clear();
-                    self.sync_chat(None);
-                    self.opened.build_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                }
-            }
-            Req::Create { id, text } => {
-                self.blank = None;
-                self.request("conversation.subscribe", json!({"id": id}), Req::Subscribe { id: id.clone(), t: Instant::now() });
-                self.request("runner.submit", json!({"conversationID": id, "text": text, "attachments": []}), Req::Submit);
-            }
-            Req::Submit | Req::Other => {}
-        }
+    fn retry_later(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        self.retries += 1;
+        let (wait, p) = (Duration::from_secs(1 << (self.retries - 1).min(5)), proxy.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let _ = p.send_event(UserEvent::Reconnect);
+        });
     }
 
-    fn set_runner(&mut self, r: &Value) {
-        let was = self.is_generating();
-        self.generating = r["generating"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        if was && !self.is_generating() {
+    /// 让画着的对话和会话一致：共同的开头只换内容变了的，后面的去掉重建
+    fn sync_chat(&mut self) {
+        let changed = std::mem::take(&mut self.brain.changed);
+        if changed == Changed::No {
+            return;
+        }
+        if changed == Changed::Reset {
+            self.chat.clear();
+        }
+        let t = Instant::now();
+        let live = self.brain.generating();
+        let (msgs, from) = self.brain.messages();
+        let same = self.chat.msg_ids().iter().zip(&msgs).take_while(|(a, m)| **a == m.id).count();
+        self.chat.truncate_messages(same);
+        for (i, m) in msgs.iter().enumerate() {
+            let writing = live && i + 1 == msgs.len();
+            if i >= same {
+                self.chat.push_message(brain::view(m), writing);
+            } else if i >= from || changed != Changed::Live || i + 1 == msgs.len() {
+                self.chat.update_message(i, brain::view(m), writing);
+            }
+        }
+        if !live {
             self.chat.settle();
         }
-    }
-
-    fn on_event(&mut self, method: &str, p: &Value) {
-        match method {
-            "summaries" => self.summaries = remote::summaries(&p["summaries"]),
-            "runner" => self.set_runner(p),
-            "conversation" => {
-                let c = &p["conversation"];
-                let id = c["id"].as_str().unwrap_or("");
-                if self.current.as_deref().is_some_and(|cur| same(cur, id)) {
-                    let changed = match self.conv.as_mut() {
-                        Some(conv) => conv.replace(c),
-                        None => {
-                            self.conv = Some(Conv::from_json(c));
-                            HashSet::new()
-                        }
-                    };
-                    self.sync_chat(Some(&changed));
-                }
-            }
-            "message" => {
-                self.message_events += 1;
-                let cid = p["conversationID"].as_str().unwrap_or("");
-                if !self.current.as_deref().is_some_and(|cur| same(cur, cid)) {
-                    return;
-                }
-                let m = &p["message"];
-                let Some(conv) = self.conv.as_mut() else { return };
-                let fresh = conv.set_message(m);
-                let mid = m["id"].as_str().unwrap_or("").to_string();
-                if std::env::var("EDITH_DEBUGCHAT").is_ok() {
-                    eprintln!("message {} fresh={} found={:?} msgs={} path_len={} gen={}", &mid[..8], fresh, self.chat.find_msg(&mid), self.chat.msg_count(), conv.path().len(), self.generating.len());
-                }
-                if fresh {
-                    let mut ch = HashSet::new();
-                    ch.insert(mid);
-                    self.sync_chat(Some(&ch));
-                } else if let Some(i) = self.chat.find_msg(&mid) {
-                    let live = self.is_generating();
-                    self.chat.update_message(i, remote::view(m), live);
-                }
-            }
-            _ => {}
+        if changed == Changed::All && self.opened.full_ms.is_none() {
+            self.opened.build_ms = t.elapsed().as_secs_f64() * 1000.0;
         }
-    }
-
-    fn is_generating(&self) -> bool {
-        self.current.as_ref().is_some_and(|c| self.generating.iter().any(|g| same(g, c)))
-    }
-
-    /// 让对话和会话的当前分支一致：共同的开头只换内容变了的，后面的去掉重建
-    fn sync_chat(&mut self, changed: Option<&HashSet<String>>) {
-        let Some(conv) = self.conv.as_ref() else { return };
-        let path = conv.path();
-        let live = self.is_generating();
-        let have: Vec<String> = self.chat.msg_ids().iter().map(|s| s.to_string()).collect();
-        let p = have.iter().zip(path.iter()).take_while(|(a, b)| same(a, b)).count();
-        for (i, id) in path.iter().enumerate().take(p) {
-            if changed.is_none_or(|c| c.contains(id)) {
-                let v = remote::view(&conv.nodes[id]);
-                self.chat.update_message(i, v, live && i + 1 == path.len());
-            }
-        }
-        self.chat.truncate_messages(p);
-        for (i, id) in path.iter().enumerate().skip(p) {
-            let v = remote::view(&conv.nodes[id]);
-            self.chat.push_message(v, live && i + 1 == path.len());
-        }
-    }
-
-    fn leave_current(&mut self) {
-        if let Some(old) = self.current.take() {
-            if self.blank.as_deref() != Some(old.as_str()) {
-                self.request("conversation.unsubscribe", json!({"id": old}), Req::Other);
-            }
-        }
-        self.blank = None;
-        self.chat.clear();
-        self.conv = None;
     }
 
     fn open(&mut self, id: &str) {
-        self.leave_current();
-        self.current = Some(id.to_string());
-        let t = Instant::now();
-        self.opened = OpenTiming { req: Some(t), ..Default::default() };
-        self.request("conversation.subscribe", json!({"id": id}), Req::Subscribe { id: id.to_string(), t });
+        self.opened = OpenTiming { req: Some(Instant::now()), ..Default::default() };
+        self.brain.open(id);
     }
 
-    fn new_conversation(&mut self) {
-        self.leave_current();
-        let id = proto::new_id();
-        self.conv = Some(Conv::from_json(&json!({"id": id, "nodes": []})));
-        self.current = Some(id.clone());
-        self.blank = Some(id);
-    }
-
-    fn send(&mut self, text: String) {
-        if text.trim().is_empty() || self.conn.is_none() {
-            return;
+    /// 发出去了回 true；没连上就不收
+    fn send(&mut self, text: String) -> bool {
+        let sent = self.brain.send(text);
+        if sent {
+            self.chat.at_bottom = true;
+            self.sent_at = Some(Instant::now());
         }
-        if self.current.is_none() {
-            self.new_conversation();
-        }
-        let id = self.current.clone().unwrap();
-        self.chat.at_bottom = true;
-        self.sent_at = Some(Instant::now());
-        if self.blank.as_deref() == Some(id.as_str()) {
-            self.request("conversation.create", json!({"id": id}), Req::Create { id: id.clone(), text });
-        } else {
-            self.request("runner.submit", json!({"conversationID": id, "text": text, "attachments": []}), Req::Submit);
-        }
+        sent
     }
 
     // ---------------- 界面 ----------------
@@ -550,6 +437,42 @@ impl State {
         }
     }
 
+    /// 输入框上面：等批准的事（说明 + 三个按钮）、补充交过去了的提示。返回它们的上沿
+    fn draw_above(&mut self, cr: [f32; 4], under: &mut Vec<Quad>) -> f32 {
+        let Some(a) = self.brain.asking() else {
+            if self.brain.hint.is_empty() {
+                return cr[1];
+            }
+            let hint = self.brain.hint.clone();
+            let (k, _, lh) = self.text.label(&hint, 12.0, false, Some(cr[2] - 32.0));
+            self.text.push(Src::Label(k), cr[0] + 16.0, cr[1] - lh - 6.0, NO_CLIP, 0x8D9098);
+            return cr[1] - lh - 6.0;
+        };
+        let mut lines = wrap(&a.summary, 13.5, cr[2] - 36.0);
+        let more = lines.len().saturating_sub(10);
+        if more > 0 {
+            lines.truncate(10);
+            lines.push(format!("……还有 {more} 行没显示"));
+        }
+        let h = lines.len() as f32 * 21.0 + 66.0;
+        let y = cr[1] - h - 8.0;
+        under.push(Quad::new(cr[0], y, cr[2], h, rgba(0x2E2A22, 1.0), 16.0, NO_CLIP));
+        for (i, line) in lines.iter().enumerate() {
+            let (k, _, _) = self.text.label(line, 13.5, false, Some(cr[2] - 32.0));
+            self.text.push(Src::Label(k), cr[0] + 16.0, y + 14.0 + i as f32 * 21.0, NO_CLIP, 0xEBDDC2);
+        }
+        let mut x = cr[0] + 14.0;
+        for (label, decision, bg) in [("允许", "allow", 0x3D6B4A), ("这个会话里都行", "always", 0x3A3D43), ("拒绝", "deny", 0x3A3D43)] {
+            let (k, lw, lh) = self.text.label(label, 13.0, false, None);
+            let r = [x, y + h - 40.0, lw + 24.0, 28.0];
+            under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
+            self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, 0xF2EFE8);
+            self.hits.push((r, Hit::Answer(decision)));
+            x += r[2] + 8.0;
+        }
+        y
+    }
+
     fn draw_sidebar(&mut self, h: f32, quads: &mut Vec<Quad>) {
         let clip = [0.0, 0.0, SIDEBAR_W, h];
         quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(SIDE, 1.0), 0.0, NO_CLIP));
@@ -565,39 +488,43 @@ impl State {
         let top = HEADER_H + 4.0;
         let bottom = h - 36.0;
         let list = [0.0, top, SIDEBAR_W, bottom];
-        let max_scroll = (self.summaries.len() as f32 * ROW_H - (bottom - top)).max(0.0);
+        let max_scroll = (self.brain.summaries.len() as f32 * ROW_H - (bottom - top)).max(0.0);
         self.side_scroll = self.side_scroll.clamp(0.0, max_scroll);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let first = (self.side_scroll / ROW_H).floor() as usize;
         let rows = ((bottom - top) / ROW_H).ceil() as usize + 1;
-        for i in first..(first + rows).min(self.summaries.len()) {
+        for i in first..(first + rows).min(self.brain.summaries.len()) {
             let y = top + i as f32 * ROW_H - self.side_scroll;
-            let s = self.summaries[i].clone();
-            let sel = self.current.as_deref().is_some_and(|c| same(c, &s.id));
+            let s = self.brain.summaries[i].clone();
+            let sel = self.brain.current() == Some(s.id.as_str());
             if sel {
                 quads.push(Quad::new(8.0, y + 2.0, SIDEBAR_W - 16.0, ROW_H - 4.0, rgba(0x2A2E35, 1.0), 10.0, list));
             }
-            let busy = self.generating.iter().any(|g| same(g, &s.id));
+            let asks = self.brain.approvals.iter().any(|a| a.session == s.id);
+            let busy = asks || self.brain.busy(&s.id);
             let tw = SIDEBAR_W - 36.0 - if busy { 14.0 } else { 0.0 };
             let (k, _, _) = self.text.label(&s.title, 13.5, sel, Some(tw));
             self.text.push(Src::Label(k), 18.0, y + 9.0, list, if sel { 0xF2EFE8 } else { 0xCFCCC5 });
-            let sub = if s.dir.is_empty() { remote::ago(s.updated, now) } else { format!("{} · {}", s.dir, remote::ago(s.updated, now)) };
+            let sub = if s.dir.is_empty() { brain::ago(s.updated, now) } else { format!("{} · {}", s.dir, brain::ago(s.updated, now)) };
             let (k, _, _) = self.text.label(&sub, 11.5, false, Some(tw));
             self.text.push(Src::Label(k), 18.0, y + 30.0, list, 0x7A7E86);
             if busy {
-                quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(0x5AA9FF, 1.0), 3.5, list));
+                quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(if asks { 0xE0A050 } else { 0x5AA9FF }, 1.0), 3.5, list));
             }
             self.hits.push(([8.0, y, SIDEBAR_W - 16.0, ROW_H], Hit::Row(i)));
         }
         // 底部：连接状态
-        let line = if self.status.is_empty() { format!("● {}", self.server) } else { self.status.clone() };
+        let line = if !self.brain.status.is_empty() { self.brain.status.clone() } else { format!("● {}", self.brain.server) };
         let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 28.0));
         quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(0x2C2F35, 1.0), 0.0, clip));
-        let color = if self.conn.is_some() && self.status.is_empty() { 0x7FB98A } else { 0xD9A35B };
+        let color = if self.brain.connected() && self.brain.status.is_empty() { 0x7FB98A } else { 0xD9A35B };
+        if !self.brain.has_conn() {
+            self.hits.push(([0.0, h - 36.0, SIDEBAR_W, 36.0], Hit::Connect));
+        }
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
     }
 
-    fn render(&mut self, o: &Opts) -> bool {
+    fn render(&mut self, o: &Opts, proxy: &EventLoopProxy<UserEvent>) -> bool {
         let t_frame = Instant::now();
         let dt = (t_frame - self.last).as_secs_f32().min(0.1);
         if self.frame_no > 0 && (self.bench_ready || o.bench.is_none()) {
@@ -605,7 +532,7 @@ impl State {
         }
         self.last = t_frame;
         let tp = Instant::now();
-        self.poll(o);
+        self.poll(o, proxy);
         self.dbg_poll_ms = tp.elapsed().as_secs_f64() * 1000.0;
         if let Some(b) = o.bench.clone() {
             self.bench_step(&b, o);
@@ -632,19 +559,23 @@ impl State {
         self.draw_sidebar(h, &mut under);
 
         // ---- 中：对话 ----
-        let title = self.conv.as_ref().map(|c| c.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| if self.current.is_some() { "新对话".into() } else { String::new() });
+        let title = self.brain.title();
         if !title.is_empty() {
             let (k, _, lh) = self.text.label(&title, 15.0, true, Some(300.0));
             self.text.push(Src::Label(k), cx + 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, 0xE9E6DF);
         }
-        if self.is_generating() {
-            let (k, lw, lh) = self.text.label("正在回复…", 12.5, false, None);
-            self.text.push(Src::Label(k), cx + cw - lw - 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, 0x5AA9FF);
+        if self.brain.generating() {
+            let (k, lw, lh) = self.text.label("停下", 13.0, false, None);
+            let r = [cx + cw - lw - 42.0, 9.0, lw + 22.0, 28.0];
+            under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 6.0, NO_CLIP));
+            self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, 0x5AA9FF);
+            self.hits.push((r, Hit::Stop));
         }
         under.push(Quad::new(cx, HEADER_H - 1.0, cw, 1.0, rgba(0x24272C, 1.0), 0.0, NO_CLIP));
         self.relayout_composer();
         let cr = self.composer_rect();
-        let list = [cx, HEADER_H, cw, cr[1] - 6.0 - HEADER_H];
+        let above = self.draw_above(cr, &mut under);
+        let list = [cx, HEADER_H, cw, above - 6.0 - HEADER_H];
         // 后台排好的先换上
         while let Some(d) = self.shaper.try_recv() {
             self.chat.apply(d);
@@ -669,7 +600,7 @@ impl State {
             placed = self.chat.layout(list, &mut self.text.fs, &self.shaper);
         }
         if std::env::var("EDITH_DEBUGCHAT").is_ok() && self.frame_no % 30 == 0 {
-            eprintln!("f{} at_bottom={} gen={} {}", self.frame_no, self.chat.at_bottom, self.is_generating(), self.chat.debug_tail(&placed));
+            eprintln!("f{} at_bottom={} gen={} {}", self.frame_no, self.chat.at_bottom, self.brain.generating(), self.chat.debug_tail(&placed));
         }
         self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
         self.chat.stats.wait_ms = waited;
@@ -677,7 +608,7 @@ impl State {
         if self.chat.stats.waiting > 0 && self.bench_ready {
             self.stats.waiting_frames += 1;
         }
-        if self.opened.full_ms.is_none() && self.conv.is_some() && self.opened.req.is_some() && self.chat.stats.waiting == 0 && self.chat.msg_count() > 0 {
+        if self.opened.full_ms.is_none() && self.brain.conv.as_ref().is_some_and(|c| c.loaded) && self.opened.req.is_some() && self.chat.stats.waiting == 0 && self.chat.msg_count() > 0 {
             self.opened.full_ms = Some(self.opened.req.unwrap().elapsed().as_secs_f64() * 1000.0);
             self.bench_ready = true;
             if let Some(f) = o.at {
@@ -690,7 +621,15 @@ impl State {
                 }
             }
         }
-        if self.current.is_none() && self.conn.is_some() && self.status.is_empty() {
+        // 连不上：原因整段写在中间（左下角那行放不下）
+        if self.brain.conv.is_none() && !self.brain.has_conn() {
+            let text = format!("{}\n\n点左下角那行重新连", self.brain.status);
+            for (i, line) in wrap(&text, 14.0, (cw - 80.0).min(620.0)).iter().enumerate() {
+                let (k, lw, _) = self.text.label(line, 14.0, false, None);
+                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, 0xD9A35B);
+            }
+        }
+        if self.brain.conv.is_none() && self.brain.connected() {
             let (k, lw, _) = self.text.label("左边选一段会话，或者直接在下面说话开始新对话", 14.0, false, None);
             self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, 0x6B6F77);
         }
@@ -765,7 +704,7 @@ impl State {
             self.chat.total_chars() as f64 / 1e6
         );
         let (k, lw, lh) = self.text.label(&hud, 11.0, false, None);
-        let right = if self.is_generating() { 110.0 } else { 20.0 };
+        let right = if self.brain.generating() { 110.0 } else { 20.0 };
         let (hx, hy2) = (cx + cw - lw - right, (HEADER_H - lh) / 2.0);
         if hx > cx + 340.0 {
             self.text.push(Src::Label(k), hx, hy2, NO_CLIP, 0x5F636B);
@@ -890,7 +829,7 @@ impl State {
         match b {
             "open" => self.opened.full_ms.is_some(),
             "stream" => {
-                if self.bench_frames > 1 && self.sent_at.is_some() && !self.is_generating() && self.message_events > 0 {
+                if self.bench_frames > 1 && self.sent_at.is_some() && !self.brain.generating() && self.brain.events > 2 {
                     self.stream_done_frames += 1;
                 }
                 self.stream_done_frames > 30 || self.bench_frames >= o.frames * 10
@@ -907,9 +846,9 @@ impl State {
         let lay = &s.layout[skip..];
         let iv = &s.interval[skip.min(s.interval.len())..];
         println!(
-            "{{\"bench\":\"{}\",\"open_reply_ms\":{:.0},\"open_build_ms\":{:.1},\"open_full_ms\":{:.0},\"frames\":{},\"cpu_p50\":{:.2},\"cpu_p95\":{:.2},\"cpu_max\":{:.2},\"frame_p95\":{:.2},\"frame_max\":{:.2},\"layout_p95\":{:.2},\"interval_p50\":{:.2},\"interval_p95\":{:.2},\"over_16ms\":{},\"placeholder_frames\":{},\"bg_shaped\":{},\"bg_ms_avg\":{:.2},\"msgs\":{},\"segs\":{},\"chars\":{},\"events\":{},\"message_events\":{},\"in_kb\":{}}}",
+            "{{\"bench\":\"{}\",\"open_reply_ms\":{:.0},\"open_build_ms\":{:.1},\"open_full_ms\":{:.0},\"frames\":{},\"cpu_p50\":{:.2},\"cpu_p95\":{:.2},\"cpu_max\":{:.2},\"frame_p95\":{:.2},\"frame_max\":{:.2},\"layout_p95\":{:.2},\"interval_p50\":{:.2},\"interval_p95\":{:.2},\"over_16ms\":{},\"placeholder_frames\":{},\"bg_shaped\":{},\"bg_ms_avg\":{:.2},\"msgs\":{},\"segs\":{},\"chars\":{},\"events\":{},\"in_kb\":{}}}",
             o.bench.as_deref().unwrap_or(""),
-            self.opened.reply_ms,
+            self.brain.reply_ms,
             self.opened.build_ms,
             self.opened.full_ms.unwrap_or(-1.0),
             cpu.len(),
@@ -928,9 +867,8 @@ impl State {
             self.chat.msg_count(),
             self.chat.segs.len(),
             self.chat.total_chars(),
-            self.events,
-            self.message_events,
-            self.conn.as_ref().map(|c| c.bytes_in.load(std::sync::atomic::Ordering::Relaxed) / 1024).unwrap_or(0)
+            self.brain.events,
+            self.brain.bytes_in() / 1024
         );
     }
 
@@ -994,18 +932,10 @@ impl ApplicationHandler<UserEvent> for App {
             bench_frames: 0,
             chat_rect: [0.0; 4],
             side_scroll: 0.0,
-            conn: None,
-            pending: HashMap::new(),
-            status: String::new(),
-            server: String::new(),
-            summaries: Vec::new(),
-            generating: HashSet::new(),
-            current: None,
-            conv: None,
-            blank: None,
+            brain: Brain::new(),
+            retries: 0,
+            picked: false,
             opened: OpenTiming::default(),
-            events: 0,
-            message_events: 0,
             sent_at: None,
             stream_done_frames: 0,
             bench_ready: false,
@@ -1019,15 +949,18 @@ impl ApplicationHandler<UserEvent> for App {
         self.st = Some(st);
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, _ev: UserEvent) {
+    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         let o = self.o.clone();
         if let Some(st) = self.st.as_mut() {
-            st.poll(&o);
+            if matches!(ev, UserEvent::Reconnect) && !st.brain.has_conn() {
+                st.connect(&o, &self.proxy);
+            }
+            st.poll(&o, &self.proxy);
             st.window.request_redraw();
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
         let o = self.o.clone();
         let Some(st) = self.st.as_mut() else { return };
         let mut redraw = true;
@@ -1036,8 +969,18 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(s) => st.gpu.resize(s.width, s.height),
             WindowEvent::RedrawRequested => {
                 redraw = false;
-                if !st.render(&o) {
+                if !st.render(&o, &self.proxy) {
                     el.exit();
+                    return;
+                }
+                let (t, scale) = (st.started.elapsed().as_secs_f32(), st.scale() as f64);
+                if let Some(i) = self.o.click.iter().position(|c| t >= c.2) {
+                    let (x, y, _) = self.o.click.remove(i);
+                    let device_id = winit::event::DeviceId::dummy();
+                    self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() });
+                    for state in [ElementState::Pressed, ElementState::Released] {
+                        self.window_event(el, id, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+                    }
                     return;
                 }
                 if st.needs_frames(&o) {
@@ -1105,10 +1048,13 @@ impl ApplicationHandler<UserEvent> for App {
                     ElementState::Pressed => {
                         let hit = st.hits.iter().rev().find(|(r, _)| mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3]).map(|h| h.1);
                         match hit {
-                            Some(Hit::New) => st.new_conversation(),
+                            Some(Hit::New) => st.brain.new_conversation(),
+                            Some(Hit::Stop) => st.brain.stop(),
+                            Some(Hit::Answer(decision)) => st.brain.answer(decision),
+                            Some(Hit::Connect) => st.connect(&o, &self.proxy),
                             Some(Hit::Row(i)) => {
-                                if let Some(id) = st.summaries.get(i).map(|s| s.id.clone()) {
-                                    if !st.current.as_deref().is_some_and(|c| same(c, &id)) {
+                                if let Some(id) = st.brain.summaries.get(i).map(|s| s.id.clone()) {
+                                    if st.brain.current() != Some(id.as_str()) {
                                         st.open(&id);
                                     }
                                 }
@@ -1198,10 +1144,13 @@ impl ApplicationHandler<UserEvent> for App {
                         if st.mods.shift_key() {
                             st.composer.insert("\n");
                         } else {
-                            let t = st.composer.take();
-                            st.send(t);
+                            let t = st.composer.text.clone();
+                            if st.send(t) {
+                                st.composer.take();
+                            }
                         }
                     }
+                    Key::Named(NamedKey::Escape) => st.brain.stop(),
                     Key::Named(NamedKey::Backspace) => st.composer.backspace(),
                     Key::Named(NamedKey::Delete) => st.composer.delete(),
                     Key::Named(NamedKey::ArrowLeft) => st.composer.left(),
@@ -1214,7 +1163,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.composer.insert(&t);
                             }
                         }
-                        "n" => st.new_conversation(),
+                        "n" => st.brain.new_conversation(),
                         "q" => el.exit(),
                         _ => {}
                     },

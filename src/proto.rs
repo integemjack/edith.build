@@ -1,18 +1,22 @@
-//! 和 EDITH 网关（edith-friday --attach）的连接，协议是 Friday 仓库 qt/docs/REMOTE.md 那套：一条双向字节流，每行一条 JSON-RPC。
-//! 传输是一个子进程的标准输入 / 输出——本机直接起 `edith-friday --attach`，远程是 `ssh … ~/.edith/bin/edith-friday --attach`，两者一样。
+//! 和大脑的连接：EDITH 能力协议（edith 仓库 docs/CAPABILITY-PROTOCOL.md），一条双向字节流，每行一条 JSON-RPC。
+//! 传输只有一种——子进程的标准输入 / 输出：本机 `edith attach --stdio 目录`，远程前面加上 ssh。找大脑、起大脑、报令牌都在那头做。
 //! 读在后台线程（解析好的 JSON 经通道交给主线程、顺便叫醒事件循环），写在主线程（请求都很小）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 pub enum Incoming {
     Reply { id: u64, result: Result<Value, (i64, String)> },
+    /// 大脑问的，要回（reply）
+    Request { id: Value, method: String, params: Value },
     Event { method: String, params: Value },
+    /// 断了：原因（那头最后说的一句，如「目录不存在」）
     Closed(String),
 }
 
@@ -41,6 +45,8 @@ impl Conn {
         let bytes_in = Arc::new(AtomicU64::new(0));
         let counter = bytes_in.clone();
         let trace = std::env::var("EDITH_TRACE").is_ok();
+        let said = Arc::new(Mutex::new(String::new()));
+        let last_said = said.clone();
         std::thread::Builder::new()
             .name("proto-read".into())
             .spawn(move || {
@@ -50,7 +56,8 @@ impl Conn {
                     line.clear();
                     match r.read_line(&mut line) {
                         Ok(0) => {
-                            let _ = tx.send(Incoming::Closed("连接断开了".into()));
+                            std::thread::sleep(Duration::from_millis(100)); // 等它把原因说完（标准错误在另一个线程读）
+                            let _ = tx.send(Incoming::Closed(last_said.lock().unwrap().clone()));
                             wake();
                             return;
                         }
@@ -66,14 +73,17 @@ impl Conn {
                             if trace {
                                 if std::env::var("EDITH_TRACE").as_deref() == Ok("full") { eprintln!("← {}", line.trim_end()) } else { eprintln!("← {}", line.chars().take(300).collect::<String>().trim_end()) }
                             }
-                            let msg = if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                            let params = || v.get("params").cloned().unwrap_or(Value::Null);
+                            let msg = if let (Some(method), Some(id)) = (v["method"].as_str(), v.get("id")) {
+                                Incoming::Request { id: id.clone(), method: method.to_string(), params: params() }
+                            } else if let Some(id) = v.get("id").and_then(Value::as_u64) {
                                 let result = match v.get("error") {
                                     Some(e) => Err((e["code"].as_i64().unwrap_or(0), e["message"].as_str().unwrap_or("").to_string())),
                                     None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                                 };
                                 Incoming::Reply { id, result }
                             } else {
-                                Incoming::Event { method: v["method"].as_str().unwrap_or("").to_string(), params: v.get("params").cloned().unwrap_or(Value::Null) }
+                                Incoming::Event { method: v["method"].as_str().unwrap_or("").to_string(), params: params() }
                             };
                             if tx.send(msg).is_err() {
                                 return;
@@ -90,9 +100,14 @@ impl Conn {
             })?;
         std::thread::Builder::new().name("proto-stderr".into()).spawn(move || {
             let show = std::env::var("EDITH_TRACE").is_ok();
-            for l in BufReader::new(stderr).lines().map_while(Result::ok) {
+            // 不是 UTF-8 的（shell 报错里截断的汉字）照样要
+            for l in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let l = String::from_utf8_lossy(&l).trim_end().to_string();
                 if show {
-                    eprintln!("[服务端] {l}");
+                    eprintln!("[那头] {l}");
+                }
+                if !l.trim().is_empty() {
+                    *said.lock().unwrap() = l;
                 }
             }
         })?;
@@ -103,12 +118,25 @@ impl Conn {
     pub fn request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
-        let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    /// 回大脑问的
+    pub fn reply(&mut self, id: Value, result: Result<Value, (i64, &str)>) {
+        self.write(match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+        });
+    }
+
+    fn write(&mut self, message: Value) {
+        let line = message.to_string();
         if std::env::var("EDITH_TRACE").is_ok() {
             eprintln!("→ {}", line.chars().take(300).collect::<String>());
         }
+        // 写不进去就是断了：读的那头会报
         let _ = self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.write_all(b"\n")).and_then(|_| self.stdin.flush());
-        id
     }
 }
 
@@ -119,21 +147,14 @@ impl Drop for Conn {
     }
 }
 
-/// 新的 UUID（大写，协议里的 id 都这样）
+/// 新会话的 UUID
 pub fn new_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let mut x = n ^ ((std::process::id() as u128) << 64);
-    let mut b = [0u8; 16];
-    for v in b.iter_mut() {
-        // xorshift 混一下，够用（只是给新会话编号）
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *v = (x >> 40) as u8;
-    }
+    use std::hash::{BuildHasher, RandomState};
+    // RandomState 的种子来自系统随机数，每次 new 都不一样
+    let n = ((RandomState::new().hash_one(1u8) as u128) << 64) | RandomState::new().hash_one(2u8) as u128;
+    let mut b = n.to_le_bytes();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|v| format!("{v:02X}")).collect();
+    let h: String = b.iter().map(|v| format!("{v:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }

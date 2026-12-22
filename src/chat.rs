@@ -594,10 +594,6 @@ impl Chat {
             .collect::<Vec<_>>()
             .join(" ")
     }
-
-    pub fn find_msg(&self, id: &str) -> Option<usize> {
-        self.msgs.iter().position(|m| m.id == id)
-    }
 }
 
 /// 直接改了 buffer.lines 以后让 shape_until_scroll 真去排：新行的缓存是「空」不是「失效」，
