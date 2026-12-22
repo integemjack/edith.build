@@ -671,7 +671,7 @@ impl State {
         self.follow_abilities();
         self.follow_timbre();
         self.follow_bring(o);
-        self.follow_give();
+        self.follow_give(o);
         self.follow_sweep();
         self.follow_usage(o);
         self.follow_terminals(o);

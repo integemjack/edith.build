@@ -2,14 +2,17 @@
 //! 带是大脑的程序做的：这头的 `edith --give` 接到那头的 `edith --take` 上（和带配置一样，见 bring.rs），东西不经过界面。
 //! 选地方就是「打开一个目录」那页（pages.rs），多一段要带的。
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::bring::pipe;
+use crate::bring::{Flow, STOPPED, pipe};
 use crate::composer::Composer;
 use crate::files::bytes;
-use crate::gfx::{NO_CLIP, Quad};
+use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::places::{Place, ssh_hosts};
 use crate::{Hit, Opts, State, UserEvent, edith_command, look};
@@ -24,6 +27,7 @@ pub enum Do {
     Newer,
     Back,
     Take,
+    Stop,
     /// 去那边接着聊
     Follow,
 }
@@ -38,7 +42,20 @@ pub struct Give {
     done: Option<Value>,
     files: bool,
     newer: bool,
-    working: Option<Receiver<Result<Value, String>>>,
+    /// 正在看那边有什么；正在带（那一趟在 State.over，关了这页也接着带）
+    looking: Option<Receiver<Result<Value, String>>>,
+    taking: bool,
+}
+
+/// 在带的那一趟：一次只带一段
+pub struct Over {
+    /// 关了又点「带走」，照它接着显示
+    give: Give,
+    flow: Arc<Flow>,
+    since: Instant,
+    /// 一共多少字节；旧的那头不报，是 0
+    total: u64,
+    came: Receiver<Result<Value, String>>,
 }
 
 impl Give {
@@ -50,7 +67,15 @@ impl Give {
     }
 
     pub fn looked(&self) -> bool {
-        self.working.is_none() && self.done.is_none() && self.found.is_some()
+        !self.working() && self.done.is_none() && self.found.is_some()
+    }
+
+    fn working(&self) -> bool {
+        self.taking || self.looking.is_some()
+    }
+
+    fn again(&self) -> Give {
+        Give { id: self.id.clone(), title: self.title.clone(), to: self.to.clone(), found: self.found.clone(), files: self.files, newer: self.newer, taking: self.taking, ..Give::default() }
     }
 }
 
@@ -78,6 +103,30 @@ fn files(found: &Value) -> (String, bool) {
         _ if n == 0 => ("没有要带的".into(), false),
         _ => (format!("{n} 个，{}；git 忽略的、.git 不带", bytes(found["count"]["bytes"].as_u64().unwrap_or(0))), true),
     }
+}
+
+/// 传到哪了：几分之几、一句话
+fn progress(sent: u64, total: u64, secs: f64) -> (Option<f32>, String) {
+    if total == 0 || sent == 0 {
+        return (None, if sent == 0 { "正在接上…".into() } else { format!("过去了 {}", bytes(sent)) });
+    }
+    let sent = sent.min(total);
+    let speed = sent as f64 / secs.max(0.1);
+    let left = match ((total - sent) as f64 / speed.max(1.0)).round() as u64 {
+        _ if sent == total => "快好了".to_string(),
+        _ if secs < 2.0 => String::new(),
+        s @ 0..60 => format!("还要 {} 秒", s.max(1)),
+        s => format!("还要 {} 分钟", s.div_ceil(60)),
+    };
+    let said = [format!("{} / {}", bytes(sent), bytes(total)), if secs < 2.0 { String::new() } else { format!("每秒 {}", bytes(speed as u64)) }, left];
+    (Some((sent as f64 / total as f64) as f32), said.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "))
+}
+
+/// 要的那些文件一共多大
+fn size(found: &Value, files: bool, newer: bool) -> u64 {
+    let ids = picked(found, files, newer);
+    let need = found["need"].as_array().into_iter().flatten();
+    need.filter(|f| f["id"].as_str().is_some_and(|id| ids.contains(&id))).filter_map(|f| f["size"].as_u64()).sum()
 }
 
 /// 要的那些文件
@@ -120,15 +169,21 @@ impl State {
         match what {
             Do::Open(i) => {
                 let Some(s) = self.brain.summaries.get(i) else { return true };
-                let give = Give { id: s.id.clone(), title: s.title.clone(), ..Give::default() };
+                let over = self.over.as_ref().filter(|over| over.give.id == s.id);
+                let give = over.map_or_else(|| Give { id: s.id.clone(), title: s.title.clone(), ..Give::default() }, |over| over.give.again());
                 self.close_page();
                 let mut p = Page::new(Kind::Place { hosts: ssh_hosts(), folders: None, give: Some(Box::new(give)) });
                 p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
                 self.page = Some(p);
             }
             Do::Take => self.hand_over(o, true),
+            Do::Stop => {
+                if let Some(over) = &self.over {
+                    over.flow.stop.store(true, Ordering::Relaxed);
+                }
+            }
             _ => {
-                let Some(g) = self.giving().filter(|g| g.working.is_none()) else { return true };
+                let Some(g) = self.giving().filter(|g| !g.working()) else { return true };
                 match what {
                     Do::Files => g.files = !g.files,
                     Do::Newer => g.newer = !g.newer,
@@ -160,29 +215,60 @@ impl State {
     fn hand_over(&mut self, o: &Opts, take: bool) {
         let Some(from) = self.place.clone() else { return };
         let proxy = self.proxy.clone();
-        let Some(g) = self.giving().filter(|g| g.working.is_none()) else { return };
+        if let Some(over) = self.over.as_ref().filter(|_| take) {
+            self.brain.page_error = format!("「{}」还在带，等它带完", over.give.title);
+            return;
+        }
+        let Some(g) = self.giving().filter(|g| !g.working()) else { return };
         let ids = g.found.as_ref().filter(|_| take).map(|f| json!(picked(f, g.files, g.newer)));
         let mut there = vec!["--take", g.to.dir.as_str()];
         there.extend(if !take { Some("--list") } else { (g.files && g.newer).then_some("--over") });
         let here = edith_command(o, &from, &["--give", &from.dir, &g.id, if take { "--pick" } else { "--list" }]);
         let there = edith_command(o, &g.to, &there);
         let (tx, rx) = channel();
-        g.working = Some(rx);
+        let flow: Arc<Flow> = Arc::default();
+        let (counted, wake) = (flow.clone(), move || _ = proxy.send_event(UserEvent::Wake));
         std::thread::spawn(move || {
-            let _ = tx.send(pipe(here, ids, there));
-            let _ = proxy.send_event(UserEvent::Wake);
+            let _ = tx.send(pipe(here, ids, there, &counted, &wake));
+            wake();
         });
+        if !take {
+            g.looking = Some(rx);
+            return;
+        }
+        g.taking = true;
+        let total = g.found.as_ref().map_or(0, |found| size(found, g.files, g.newer));
+        let give = g.again();
+        self.over = Some(Over { give, flow, since: Instant::now(), total, came: rx });
     }
 
-    pub fn follow_give(&mut self) {
+    pub fn follow_give(&mut self, o: &Opts) {
+        self.taken(o);
         let Some(g) = self.giving() else { return };
-        let Some(result) = g.working.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
-        g.working = None;
+        let Some(result) = g.looking.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        g.looking = None;
         match result {
-            Ok(v) if v["count"].is_object() => {
+            Ok(v) => {
                 (g.files, g.newer) = (files(&v).1, false);
                 g.found = Some(v);
             }
+            Err(e) => self.brain.page_error = e,
+        }
+    }
+
+    /// 带的那一趟完了：那页还开着写在页上，关了说一句
+    fn taken(&mut self, o: &Opts) {
+        let Some(result) = self.over.as_ref().and_then(|over| over.came.try_recv().ok()) else { return };
+        let give = self.over.take().unwrap().give;
+        let Some(g) = self.giving().filter(|g| g.taking && g.id == give.id) else {
+            self.say(match result {
+                Ok(v) => format!("「{}」{}", give.title, said(&v)),
+                Err(e) => format!("「{}」没带成：{e}", give.title),
+            });
+            return;
+        };
+        g.taking = false;
+        match result {
             Ok(v) => {
                 let failed: Vec<&str> = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let failed = if failed.is_empty() { String::new() } else { format!("{} 个文件没写成：{}", failed.len(), failed[..failed.len().min(3)].join("；")) };
@@ -191,7 +277,11 @@ impl State {
                 self.say(said);
                 self.brain.page_error = failed;
             }
-            Err(e) => self.brain.page_error = e,
+            // 到了的不用再带：重新看一遍还缺什么
+            Err(e) => {
+                self.hand_over(o, false);
+                self.brain.page_error = if e == STOPPED { "停下了。到了的文件留着，再带一次接着带".into() } else { e };
+            }
         }
     }
 
@@ -205,8 +295,8 @@ impl State {
     /// 要带的那几行
     pub fn draw_give(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let Some(g) = self.giving() else { return };
-        let (title, to, working, found, done) = (g.title.clone(), g.to.clone(), g.working.is_some(), g.found.clone().unwrap_or_default(), g.done.clone());
-        let (with, newer) = (g.files, g.newer);
+        let (title, to, working, found, done) = (g.title.clone(), g.to.clone(), g.working(), g.found.clone().unwrap_or_default(), g.done.clone());
+        let (with, newer, taking) = (g.files, g.newer, g.taking);
         let (x, w, mut y) = self.draw_head(area, 600.0, &format!("带走「{title}」"), "拷一份到那边接着聊，这边的还在；里面写着的路径换成那边的", quads);
         let (about_files, can) = files(&found);
         let later = if can || found["left"] == "" { count(&found, "newer") } else { 0 };
@@ -255,8 +345,21 @@ impl State {
             let r = self.button(x, y, "去那边接着聊", look::TINT, look::INK, Hit::Give(Do::Follow), quads);
             self.button(x + r[2] + 8.0, y, "好", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
         } else {
-            let r = self.button(x, y, if working { "正在带过去…" } else { "带过去" }, look::TINT, look::INK, Hit::Give(Do::Take), quads);
-            if !working {
+            if let Some(over) = self.over.as_ref().filter(|_| taking) {
+                let stopping = over.flow.stop.load(Ordering::Relaxed);
+                let (part, note) = progress(over.flow.sent.load(Ordering::Relaxed), over.total, over.since.elapsed().as_secs_f64());
+                quads.push(Quad::new(x, y + 2.0, w, 6.0, rgba(look::FILL3, 1.0), 3.0, NO_CLIP));
+                if let Some(part) = part {
+                    quads.push(Quad::new(x, y + 2.0, (w * part).max(6.0), 6.0, rgba(look::ACCENT, 1.0), 3.0, NO_CLIP));
+                }
+                let left = if stopping { x + w } else { self.buttons(x + w, y + 20.0, &[("停下", look::FILL2, Hit::Give(Do::Stop))], NO_CLIP, quads) };
+                let note = if stopping { "正在停…".into() } else { format!("{note}　关掉这页也接着带") };
+                self.words(&note, 12.5, false, x, y + 26.0, left - x - 12.0, NO_CLIP, look::DIM);
+                y += 20.0;
+            } else if working {
+                self.button(x, y, "正在看还缺什么…", look::FILL2, look::SOFT, Hit::Keep, quads);
+            } else {
+                let r = self.button(x, y, "带过去", look::TINT, look::INK, Hit::Give(Do::Take), quads);
                 self.button(x + r[2] + 8.0, y, "取消", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
             }
         }
@@ -265,7 +368,7 @@ impl State {
 
     /// 选地方那页下面写的：正在看
     pub fn give_note(&mut self) -> Option<&'static str> {
-        self.giving().map(|g| if g.working.is_some() { "正在看那边有什么…" } else { "" })
+        self.giving().map(|g| if g.working() { "正在看那边有什么…" } else { "" })
     }
 
     pub fn give_found(&mut self) -> bool {
@@ -286,8 +389,39 @@ mod tests {
         assert_eq!(picked(&found, true, false), ["project:a", "uploads:u/x"]);
         assert_eq!(picked(&found, true, true).len(), 3);
         assert!(!files(&json!({ "left": "home", "count": {} })).1 && !files(&json!({ "left": "", "count": {} })).1);
+        let sized = json!({ "need": [{ "id": "project:a", "what": "fresh", "size": 5 }, { "id": "project:b", "what": "newer", "size": 7 }, { "id": "uploads:u/x", "what": "attached", "size": 1 }] });
+        assert_eq!((size(&sized, false, false), size(&sized, true, false), size(&sized, true, true), size(&found, true, true)), (1, 6, 13, 0));
         assert_eq!(said(&json!({ "state": "new", "written": 3 })), "带过去了：会话、3 个文件");
         assert_eq!(said(&json!({ "state": "less", "written": 0 })), "那边都有了");
         assert_eq!(said(&json!({ "state": "apart", "written": 0 })), "带过去了：会话（另存成一段）");
+    }
+
+    #[test]
+    fn says_how_far() {
+        const M: u64 = 1 << 20;
+        assert_eq!(progress(0, 9, 5.0), (None, "正在接上…".into()));
+        assert_eq!(progress(3 * M, 0, 5.0), (None, "过去了 3.0 MB".into()));
+        assert_eq!(progress(M, 4 * M, 1.0), (Some(0.25), "1.0 MB / 4.0 MB".into()));
+        assert_eq!(progress(10 * M, 40 * M, 5.0), (Some(0.25), "10.0 MB / 40.0 MB · 每秒 2.0 MB · 还要 15 秒".into()));
+        assert_eq!(progress(10 * M, 400 * M, 5.0).1, "10.0 MB / 400.0 MB · 每秒 2.0 MB · 还要 4 分钟");
+        // 单子、每个文件前面那行也算在里面，会超一点
+        assert_eq!(progress(41 * M, 40 * M, 5.0), (Some(1.0), "40.0 MB / 40.0 MB · 每秒 8.0 MB · 快好了".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn counts_and_stops() {
+        let sh = |script: &str| ("sh".to_string(), vec!["-c".to_string(), script.to_string()], Vec::new());
+        let flow: Arc<Flow> = Arc::default();
+        let got = pipe(sh("head -c 1000000 /dev/zero"), None, sh("n=$(wc -c); echo {\\\"n\\\": $n}"), &flow, &|| ());
+        assert_eq!((got, flow.sent.load(Ordering::Relaxed)), (Ok(json!({ "n": 1000000 })), 1000000));
+        // 后面那头说的错
+        let got = pipe(sh("echo x"), None, sh("cat >/dev/null; echo edith：满了 >&2; exit 1"), &Arc::default(), &|| ());
+        assert_eq!(got, Err("那台：满了".into()));
+        // 停：送的停了，收的那头读到头自己收拾
+        let (flow, t) = (Arc::new(Flow::default()), Instant::now());
+        let stop = || flow.stop.store(true, Ordering::Relaxed);
+        let got = pipe(sh("exec sleep 30"), None, sh("cat >/dev/null; exit 1"), &flow, &stop);
+        assert!(got == Err(STOPPED.into()) && t.elapsed().as_secs() < 3, "{got:?}");
     }
 }

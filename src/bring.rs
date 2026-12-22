@@ -3,9 +3,13 @@
 //! 看着远程时还能把这台电脑上的配置带过去：同一张单子，本机的 `edith --pack` 接到那台的 `edith --unpack` 上，密钥不经过这里。
 
 use std::collections::HashSet;
-use std::io::Write;
-use std::process::{Child, Stdio};
+use std::io::{Read, Write};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -102,12 +106,11 @@ impl Bring {
 }
 
 /// 说错的那行；太旧的不认识这两个选项
-fn why(child: Child, whose: &str) -> Result<Vec<u8>, String> {
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        return Ok(out.stdout);
+fn why((ok, stdout, stderr): (bool, Vec<u8>, Vec<u8>), whose: &str) -> Result<Vec<u8>, String> {
+    if ok {
+        return Ok(stdout);
     }
-    let said = String::from_utf8_lossy(&out.stderr);
+    let said = String::from_utf8_lossy(&stderr);
     let said = said.trim().lines().last().unwrap_or("什么都没说").trim_start_matches("edith：").to_string();
     if said.contains("edith") && ["No such file", "not found", "没有那个文件"].iter().any(|w| said.contains(w)) {
         return Err(format!("{whose}还没装 EDITH：先打开一次那台上的目录，会自己装"));
@@ -115,18 +118,74 @@ fn why(child: Child, whose: &str) -> Result<Vec<u8>, String> {
     Err(if said.contains("不认识的选项") { format!("{whose}的 edith 旧了，还不会这个：等它更新") } else { format!("{whose}：{said}") })
 }
 
-/// 一头的 edith 接到另一头的 edith 上；ids 给前面那头的标准输入。回的是后面那头说的
-pub fn pipe(from: Command, ids: Option<Value>, to: Command) -> Result<Value, String> {
+/// 传着的那一趟：过去了多少字节；要停下
+#[derive(Default)]
+pub struct Flow {
+    pub sent: AtomicU64,
+    pub stop: AtomicBool,
+}
+
+pub const STOPPED: &str = "停下了";
+
+/// 在另一个线程里读完
+fn drain(from: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = from.map(|mut from| from.read_to_end(&mut all));
+        all
+    })
+}
+
+/// 一头的 edith 接到另一头的 edith 上，从这里过一道，数过去了多少；ids 给前面那头的标准输入，tick 隔一会儿叫一次。回的是后面那头说的
+pub fn pipe(from: Command, ids: Option<Value>, to: Command, flow: &Arc<Flow>, tick: &dyn Fn()) -> Result<Value, String> {
     let ((program, args, envs), (there, there_args, there_envs)) = (from, to);
     let mut here = net::command(program).args(args).envs(envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("起不了这台的 edith：{e}"))?;
+    let there = net::command(there).args(there_args).envs(there_envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut there = there.map_err(|e| {
+        let _ = here.kill();
+        format!("跑不了 ssh：{e}")
+    })?;
+    let (mut read, mut write, count) = (here.stdout.take().unwrap(), there.stdin.take().unwrap(), flow.clone());
+    let (mine, said, wrong) = (drain(here.stderr.take()), drain(there.stdout.take()), drain(there.stderr.take()));
+    // 写不过去就松手：前面那头跟着写不出去
+    std::thread::spawn(move || {
+        let mut some = vec![0; 256 << 10];
+        while let Ok(n @ 1..) = read.read(&mut some) {
+            if write.write_all(&some[..n]).is_err() {
+                break;
+            }
+            count.sent.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    });
     if let (Some(mut input), Some(ids)) = (here.stdin.take(), ids) {
         let _ = input.write_all(ids.to_string().as_bytes());
     }
-    let pipe = Stdio::from(here.stdout.take().unwrap());
-    let there = net::command(there).args(there_args).envs(there_envs).stdin(pipe).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("跑不了 ssh：{e}"))?;
-    // 那台先说：它断了，这台跟着写不出去
-    let said = why(there, "那台");
-    let sent = why(here, "这台");
+    let (mut ended, mut arrived, mut stopped, mut told) = (None, None, None::<Instant>, Instant::now());
+    while ended.is_none() || arrived.is_none() {
+        ended = ended.or(here.try_wait().map_err(|e| e.to_string())?);
+        arrived = arrived.or(there.try_wait().map_err(|e| e.to_string())?);
+        // 停：先停送的，收的那头自己收拾写到一半的；它不理再停它
+        match stopped {
+            None if flow.stop.load(Ordering::Relaxed) => {
+                let _ = here.kill();
+                stopped = Some(Instant::now());
+            }
+            Some(at) if at.elapsed() > Duration::from_secs(5) => drop(there.kill()),
+            _ => {}
+        }
+        if told.elapsed() > Duration::from_millis(250) {
+            tick();
+            told = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let ok = |status: Option<ExitStatus>| status.is_some_and(|s| s.success());
+    // 收完了才点的停：当没点
+    if stopped.is_some() && !ok(arrived) {
+        return Err(STOPPED.into());
+    }
+    let said = why((ok(arrived), said.join().unwrap_or_default(), wrong.join().unwrap_or_default()), "那台");
+    let sent = why((ok(ended) || stopped.is_some(), Vec::new(), mine.join().unwrap_or_default()), "这台");
     match (said, sent) {
         (Ok(said), Ok(_)) => serde_json::from_slice(&said).map_err(|_| "那台回的看不懂".into()),
         (Err(e), Ok(_)) => Err(e),
@@ -159,7 +218,7 @@ impl State {
         let take = ids.is_some();
         std::thread::spawn(move || {
             let here = (edith.to_string_lossy().into_owned(), from, Vec::new());
-            let _ = tx.send((take, pipe(here, ids, (program, args, envs))));
+            let _ = tx.send((take, pipe(here, ids, (program, args, envs), &Arc::default(), &|| ())));
             let _ = proxy.send_event(UserEvent::Wake);
         });
         self.brain.waiting = take;

@@ -567,6 +567,8 @@ struct State {
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
+    /// 会话正在带到别处的那一趟（give.rs）
+    over: Option<give::Over>,
     /// 连上以后打开哪段（带过去的）
     wanted: Option<String>,
     dictation: Option<dictate::Dictation>,
@@ -2639,6 +2641,7 @@ impl App {
             terms: Default::default(),
             aide: Default::default(),
             carrying: None,
+            over: None,
             wanted: None,
             dictation: None,
             reading: None,
