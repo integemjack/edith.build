@@ -7,7 +7,7 @@ use crate::aide::Ask;
 use crate::composer::Composer;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
-use crate::{Hit, Opts, State, inside, look};
+use crate::{Hit, Opts, State, inside, look, wrap};
 
 /// 「删掉…」问着的时候 confirm 里从这里数：本地模型、本地能力（前面的是在线模型）
 pub const LOCAL: usize = 1 << 20;
@@ -154,6 +154,16 @@ fn powers(all: &Value) -> Vec<Value> {
     all
 }
 
+/// 选着的是第几样
+fn chosen(option: &Value) -> Option<usize> {
+    let same = |a: &Value, b: &Value| a == b || a.as_f64().is_some_and(|a| b.as_f64() == Some(a));
+    option["choices"].as_array()?.iter().position(|c| same(&c["value"], &option["value"]))
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
 /// 一项能力：小标记、第二行、是不是出错了
 fn power(p: &Value) -> (String, String, bool) {
     let s = |key: &str| p[key].as_str().unwrap_or("");
@@ -183,7 +193,7 @@ impl State {
 
     /// 连上了问一遍，之后那头变了会推过来
     pub fn follow_local(&mut self, o: &Opts) {
-        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { .. } | Kind::Fetch(_)));
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { .. } | Kind::Fetch(_) | Kind::Tune(..)));
         self.follow_hunt();
         if looking && self.aide.sender().is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);
@@ -299,6 +309,17 @@ impl State {
                 self.sheet(p);
                 self.hunt();
                 return true;
+            }
+            Hit::TunePower(i) => {
+                if let Some(id) = self.local_list("powers").get(i).and_then(|p| p["id"].as_str()) {
+                    self.sheet(Page::new(Kind::Tune(id.into(), 0.0)));
+                }
+                return true;
+            }
+            Hit::Tune(i, k) => {
+                let Some(p) = self.tuned() else { return true };
+                let Some(o) = list(&p, "options").get(i).filter(|o| chosen(o) != Some(k)) else { return true };
+                ("powers.setOption", json!({ "id": p["id"], "key": o["key"], "value": o["choices"][k]["value"] }), "改选项")
             }
             Hit::HuntFrom(ms) => {
                 if let Some(h) = self.hunting() {
@@ -436,12 +457,63 @@ impl State {
                     if p["updateAvailable"] == true {
                         all.push(("更新", look::TINT, Hit::GetPower(i)));
                     }
+                    if !off && !list(p, "options").is_empty() {
+                        all.push(("选项", look::FILL3, Hit::TunePower(i)));
+                    }
                     all.extend([(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPower(i)), ("删掉…", look::FILL3, Hit::Confirm(POWERS + i))]);
                 }
                 let name = p["title"].as_str().unwrap_or("").to_string();
                 self.draw_row(x, y, w, &name, (&tag, look::DIM), (&line, if bad { look::RED } else { look::FAINT }), off, sure || getting || !installed, &all, clip, quads);
             }
             y += ROW;
+        }
+    }
+
+    /// 在改选项的那项能力
+    fn tuned(&self) -> Option<Value> {
+        let Some(Kind::Tune(id, _)) = self.page.as_ref().map(|p| &p.kind) else { return None };
+        self.local_list("powers").into_iter().find(|p| p["id"] == json!(id))
+    }
+
+    pub fn draw_tune(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let p = self.tuned().unwrap_or_default();
+        let title = format!("{}的选项", p["title"].as_str().unwrap_or("这项能力"));
+        let (x, w, top) = self.draw_head(area, 640.0, &title, "存在那台机器上，和 Friday 用的是同一份", quads);
+        let bottom = area[1] + area[3] - 12.0;
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let options = list(&p, "options");
+        if options.is_empty() {
+            let note = if self.aide.connected() { "没有能改的了".into() } else { self.aide_note() };
+            self.words(&note, 13.0, false, x, top, w, clip, look::FAINT);
+        }
+        // 上回画了多高，按它滚
+        let high = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Tune(_, high)) => *high,
+            _ => 0.0,
+        };
+        let from = top - self.scrolled(top, bottom, high);
+        let mut y = from;
+        for (i, o) in options.iter().enumerate() {
+            self.words(o["title"].as_str().unwrap_or(""), 14.0, true, x, y, w, clip, look::INK);
+            y += 26.0;
+            for line in wrap(o["detail"].as_str().unwrap_or(""), 12.5, w) {
+                self.words(&line, 12.5, false, x, y, w, clip, look::DIM);
+                y += 19.0;
+            }
+            y += 8.0;
+            let (now, mut bx) = (chosen(o), x);
+            for (k, c) in list(o, "choices").iter().enumerate() {
+                let label = c["title"].as_str().map_or_else(|| c["value"].to_string(), str::to_string);
+                let lw = self.text.label(&label, 13.0, false, None).1 + 22.0;
+                if bx > x && bx + lw > x + w {
+                    (bx, y) = (x, y + 34.0);
+                }
+                bx += self.button_in(bx, y, &label, if now == Some(k) { look::TINT } else { look::FILL2 }, look::INK, Hit::Tune(i, k), clip, quads)[2] + 6.0;
+            }
+            y += 56.0;
+        }
+        if let Some(Kind::Tune(_, high)) = self.page.as_mut().map(|p| &mut p.kind) {
+            *high = y - from;
         }
     }
 
@@ -578,6 +650,8 @@ mod tests {
         assert_eq!(going(&json!({ "running": false, "error": "没有这一档" })), ("没下成：没有这一档".into(), true));
         let order = powers(&json!([{ "id": "devices" }, { "id": "x", "detail": "d" }, { "id": "llm", "detail": "很长" }]));
         assert_eq!(order.iter().map(|p| p["detail"].as_str().unwrap()).collect::<Vec<_>>(), ["用那台机器的显卡跑下好的模型", "d"]);
+        let o = json!({ "value": 4, "choices": [{ "value": 0 }, { "value": 4.0 }] });
+        assert_eq!((chosen(&o), chosen(&json!({ "value": "x", "choices": [{ "value": "off" }] })), chosen(&json!({}))), (Some(1), None, None));
         let p = json!({ "title": "本地语音", "detail": "听写", "status": "installed", "installedVersion": "0.4", "latestVersion": "0.5", "updateAvailable": true });
         assert_eq!(power(&p), ("0.4，有 0.5".into(), "听写".into(), false));
         assert_eq!(power(&json!({ "status": "notInstalled", "installedVersion": "", "downloadSizeText": "1.2 GB", "detail": "听写" })).1, "1.2 GB · 听写");

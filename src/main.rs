@@ -351,6 +351,9 @@ enum Hit {
     HuntFrom(bool),
     HuntOpen(usize),
     HuntGet(usize),
+    /// 第几项能力的选项；第几个选项改成第几样
+    TunePower(usize),
+    Tune(usize, usize),
     StopFetch(usize),
     RetryFetch(usize),
     UseLocal(usize),
@@ -739,18 +742,25 @@ fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
 
 /// 要批准的那段话按宽度折行（粗算：汉字一个字宽、别的半个多一点）
 fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
+    let wide = |c: char| if c.is_ascii() { size * 0.62 } else { size };
     let mut out = Vec::new();
     for line in text.lines() {
         let (mut cur, mut w) = (String::new(), 0.0);
         for c in line.chars() {
-            let cw = if c.is_ascii() { size * 0.62 } else { size };
+            let cw = wide(c);
             if w + cw > width && !cur.is_empty() {
                 // 英文单词不劈开：连同前半截挪到下一行（太长的一串照劈）
                 let whole = |c: char| c.is_ascii() && c != ' ';
-                let at = if whole(c) { cur.trim_end_matches(whole).len() } else { cur.len() };
+                let ends = |c: char| "，。、；：？！）」』》”…".contains(c);
+                let at = match () {
+                    _ if whole(c) => cur.trim_end_matches(whole).len(),
+                    // 标点不放在行首：带上前面那个字
+                    _ if ends(c) => cur.trim_end_matches(ends).char_indices().next_back().map_or(cur.len(), |l| l.0),
+                    _ => cur.len(),
+                };
                 let rest = if at * 2 > cur.len() { cur.split_off(at) } else { String::new() };
                 out.push(std::mem::replace(&mut cur, rest));
-                w = cur.len() as f32 * size * 0.62;
+                w = cur.chars().map(wide).sum();
             }
             cur.push(c);
             w += cw;

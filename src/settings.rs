@@ -138,7 +138,7 @@ impl State {
             }
             Some(Kind::Def { .. }) => self.list_defs(),
             Some(Kind::Channel(_)) => self.list_aide(),
-            Some(Kind::Fetch(_)) => self.list_models(),
+            Some(Kind::Fetch(_) | Kind::Tune(..)) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
             Some(Kind::Bring { .. }) => self.sheet(Page::new(Kind::General)),
             _ => {}

@@ -1,5 +1,5 @@
 // 往指定进程发真的鼠标事件（不动用户的光标），看窗口怎么响应：mouse <pid> 步骤…
-// 步骤：click:x,y / cmdclick:x,y / double:x,y / drag:x0,y0,x1,y1（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ id（窗口号，截图用）
+// 步骤：click:x,y / cmdclick:x,y / double:x,y / drag:x0,y0,x1,y1 / wheel:x,y,dy（往下滚是负的）（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ id（窗口号，截图用）
 import AppKit
 import Foundation
 
@@ -40,6 +40,15 @@ for step in args[2...] {
             post(.leftMouseDown, n[0], n[1], i)
             post(.leftMouseUp, n[0], n[1], i)
         }
+    case "wheel":
+        let (number, r) = window()
+        let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(n[2]), wheel2: 0, wheel3: 0)!
+        e.location = CGPoint(x: r.minX + n[0], y: r.minY + n[1])
+        // 51：发给哪个窗口（系统没公开名字）
+        for field: UInt32 in [51, 91, 92] { e.setIntegerValueField(CGEventField(rawValue: field)!, value: Int64(number)) }
+        place(e, CGPoint(x: n[0], y: n[1]))
+        e.postToPid(pid)
+        usleep(40_000)
     case "drag":
         let from = window().1.origin
         let to = { (x: Double, y: Double) in let now = window().1.origin; return (from.x + x - now.x, from.y + y - now.y) }

@@ -39,6 +39,8 @@ pub enum Kind {
     Models { editing: bool, id: Option<String>, secret: &'static str },
     /// 找一个本地模型来下（local.rs）
     Fetch(crate::local::Hunt),
+    /// 改哪项本地能力的选项、里面一共多高（local.rs）
+    Tune(String, f32),
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
     /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）
@@ -321,7 +323,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -696,6 +698,7 @@ impl State {
             Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch(_)) => self.draw_fetch(area, quads),
+            Some(Kind::Tune(..)) => self.draw_tune(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),

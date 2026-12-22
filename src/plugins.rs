@@ -382,6 +382,7 @@ mod tests {
         assert_eq!(wrap("creating pull requests", 10.0, 124.0), ["creating pull ", "requests"]);
         assert_eq!(wrap("看看 https://github.com/x", 10.0, 80.0), ["看看 https://", "github.com/x"]);
         assert_eq!(wrap("一二三四五", 10.0, 30.0), ["一二三", "四五"]);
+        assert_eq!(wrap("一二三四）。五", 10.0, 40.0), ["一二三", "四）。五"]);
     }
 
     #[test]
