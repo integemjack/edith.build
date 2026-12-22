@@ -88,6 +88,14 @@ impl Msg {
     }
 }
 
+/// 打「/」能用的一条命令、技能（commands.list）
+pub struct Command {
+    pub name: String,
+    pub about: String,
+    /// 参数写什么
+    pub hint: String,
+}
+
 /// 能选的一个模型（models.list）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -338,6 +346,9 @@ enum Req {
     List,
     /// 按内容找会话
     Search { query: String },
+    /// 能打的「/」、按名字找的文件
+    Commands,
+    Named { query: String },
     Get { id: String, t: Instant },
     /// 存档里更前面的：第 before 条之前
     Older { id: String, before: usize },
@@ -393,6 +404,11 @@ pub struct Brain {
     /// 内容里有要找的词的会话（id、那一段）；问的是什么、问到了没有
     pub inside: Vec<(String, String)>,
     looked: (String, bool),
+    /// 能打的「/」；按名字找到的文件，问的是什么、问到了没有。completes：那边的 edith 会不会这两样
+    pub completes: bool,
+    pub commands: Vec<Command>,
+    pub named: Vec<String>,
+    naming: (Option<String>, bool, Instant),
     /// 打开着的会话派出去的子智能体
     pub agents: Vec<Rec>,
     /// 时间线变过几次（画的那边按它决定要不要重算）
@@ -455,6 +471,10 @@ impl Brain {
             questions: Vec::new(),
             inside: Vec::new(),
             looked: (String::new(), true),
+            completes: false,
+            commands: Vec::new(),
+            named: Vec::new(),
+            naming: (None, true, Instant::now()),
             agents: Vec::new(),
             timeline: 0,
             clock: None,
@@ -893,6 +913,9 @@ impl Brain {
                 }
             }
         }
+        if self.completes {
+            params["commands"] = json!(true);
+        }
         self.request("sense", params, Req::Sense { say });
     }
 
@@ -1025,6 +1048,20 @@ impl Brain {
         }
     }
 
+    pub fn look_commands(&mut self) {
+        self.request("commands.list", json!({}), Req::Commands);
+    }
+
+    /// 按名字找工作目录里的文件；上一次的还没回来就先等着。同一个词隔几秒再问（可能刚有了新文件）
+    pub fn find_files(&mut self, query: &str) {
+        let (asked, back, at) = &self.naming;
+        if !back || !self.connected() || (asked.as_deref() == Some(query) && at.elapsed().as_secs() < 5) {
+            return;
+        }
+        self.naming = (Some(query.to_string()), false, Instant::now());
+        self.request("files.find", json!({ "query": query }), Req::Named { query: query.to_string() });
+    }
+
     pub fn looking(&self) -> bool {
         !self.looked.1
     }
@@ -1059,6 +1096,7 @@ impl Brain {
                         self.status.clear();
                         self.list();
                         self.look_models();
+                        self.look_commands();
                         // 断了重连的：打开着的那段重新取
                         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
                             self.look_changes(&id);
@@ -1152,8 +1190,12 @@ impl Brain {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
             Err(_) if matches!(req, Req::Models | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
-            Err(_) if matches!(req, Req::Search { .. }) => {
-                self.looked.1 = true;
+            Err(_) if matches!(req, Req::Search { .. } | Req::Commands | Req::Named { .. }) => {
+                match req {
+                    Req::Search { .. } => self.looked.1 = true,
+                    Req::Named { .. } => self.naming.1 = true,
+                    _ => {} // 旧的 edith 不会
+                }
                 return;
             }
             // 各写在自己那页上
@@ -1331,6 +1373,17 @@ impl Brain {
                 if self.looked.0 == query {
                     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                     self.inside = r.as_array().into_iter().flatten().map(|h| (text(&h["id"]), text(&h["text"]))).collect();
+                }
+            }
+            Req::Commands => {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                self.completes = true;
+                self.commands = r.as_array().into_iter().flatten().map(|c| Command { name: text(&c["name"]), about: text(&c["description"]), hint: text(&c["hint"]) }).collect();
+            }
+            Req::Named { query } => {
+                self.naming.1 = true;
+                if self.naming.0.as_ref() == Some(&query) {
+                    self.named = r.as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(str::to_string).collect();
                 }
             }
             Req::Offered => {
@@ -1738,7 +1791,9 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     reply(&mut out, base + i).blocks.push(Block::Note(note));
                 } else {
                     let at = item["x_edith_at"].as_i64().unwrap_or(0);
-                    out.push(Msg { at, index: Some(base + i), ..Msg::said(format!("h{}", base + i), &shown(&text)) });
+                    // 打的是「/命令」：存的是展开的，给人看打的那句
+                    let said = item["x_edith_typed"].as_str().map_or_else(|| shown(&text), str::to_string);
+                    out.push(Msg { at, index: Some(base + i), ..Msg::said(format!("h{}", base + i), &said) });
                 }
             }
             "assistant" => {
@@ -2067,10 +2122,11 @@ mod tests {
             json!({ "role": "tool", "tool_call_id": "c1", "content": "用户没批准：不行" }),
             json!({ "role": "user", "content": "（Friday 交付检查：……）" }),
             json!({ "role": "assistant", "content": "好了\n" }),
+            json!({ "role": "user", "content": "用户用了命令 /发版……", "x_edith_typed": "/发版 1.2", "x_edith_at": 1 }),
         ];
         let got: Vec<_> = history(&items, 0).iter().map(|m| (m.user, lines(m, &[]))).collect();
         let want = vec!["思考 · 2 字", "read_file a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
-        assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect())]);
+        assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()])]);
     }
 
     // ---- 对着真的大脑（edith 仓库的假模型）：cargo test --release -- --ignored ----
@@ -2486,6 +2542,32 @@ mod tests {
 
     fn requests(w: &World) -> Vec<Value> {
         std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    /// 「/」列得出来、展开了交给模型、对话里还是打的那句；「@」按名字找
+    #[test]
+    #[ignore]
+    fn uses_commands_and_finds_files() {
+        let w = World::new("slash");
+        std::fs::create_dir_all(w.root.join("home/commands")).unwrap();
+        std::fs::write(w.root.join("home/commands/发版.md"), "---\ndescription: 打标签\nargument-hint: 版本号\n---\n只聊天：给 $1 打标签").unwrap();
+        std::fs::write(w.root.join("work/说明.md"), "").unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "报命令", |d| d[0].completes);
+        let c = b.commands.iter().find(|c| c.name == "发版").expect("有这条命令");
+        assert_eq!((c.about.as_str(), c.hint.as_str()), ("打标签", "版本号"));
+        b.find_files("说");
+        until(&mut [&mut b], "找文件", |d| d[0].named == ["说明.md"]);
+        say(&mut b, "/发版 1.2");
+        assert_eq!(said(&b), ["/发版 1.2"]);
+        let sent = requests(&w).iter().any(|r| r.to_string().contains("给 1.2 打标签"));
+        assert!(sent, "没展开");
+        // 重新打开读存档：还是打的那句
+        let id = b.current().unwrap().to_string();
+        let mut again = w.client();
+        again.open(&id);
+        until(&mut [&mut again], "打开", |d| d[0].conv.as_ref().is_some_and(|c| c.loaded));
+        assert_eq!(said(&again), ["/发版 1.2"]);
     }
 
     fn said(b: &Brain) -> Vec<String> {

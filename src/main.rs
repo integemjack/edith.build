@@ -15,6 +15,7 @@ mod code;
 mod composer;
 mod diff;
 mod doc;
+mod find;
 mod gfx;
 mod install;
 mod look;
@@ -276,6 +277,10 @@ enum Hit {
     Chosen,
     SkipAsk,
     BackAsk,
+    /// 「/」「@」弹的单子里的第几个；查找：上 / 下一处、关掉
+    Word(usize),
+    Seek(isize),
+    CloseFind,
     /// 放大看的图：关掉、在访达里看
     CloseView,
     RevealView,
@@ -365,6 +370,8 @@ struct State {
     /// 盖在对话上的一页：选目录、模型、文件改动
     page: Option<Page>,
     side: Side,
+    words: find::Words,
+    find: find::Find,
     /// 页上没有输入框时打的字落在这里，不要
     sink: Composer,
     pictures: Pictures,
@@ -615,6 +622,7 @@ impl State {
         (self.viewing, self.asked_model) = (None, false);
         self.side.leave();
         self.side.search.take();
+        self.close_find();
         self.pictures.clear();
         self.place = Some(place);
         self.connect(o, proxy);
@@ -803,9 +811,17 @@ impl State {
 
     fn open(&mut self, id: &str) {
         self.cancel_edit();
+        self.close_find();
         self.brain.files.clear();
         self.opened = OpenTiming { req: Some(Instant::now()), ..Default::default() };
         self.brain.open(id);
+    }
+
+    fn new_conversation(&mut self) {
+        self.page = None;
+        self.cancel_edit();
+        self.close_find();
+        self.brain.new_conversation();
     }
 
     /// 发一句；没连上、附件没传完就不收，话留在输入框里
@@ -1171,9 +1187,10 @@ impl State {
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().flat_map(|p| &mut p.fields);
-        for f in page.chain([&mut self.side.search]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
+        for f in page.chain([&mut self.side.search, &mut self.find.field]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
             f.layout(&mut self.text.fs, 4000.0); // 单行，不折
         }
+        self.update_words();
         self.update_ime_area();
     }
 
@@ -1491,6 +1508,7 @@ impl State {
             self.chat.apply(d);
         }
         let t_layout = Instant::now();
+        self.refind();
         self.chat.stats.sync_shaped = 0;
         let mut placed = self.chat.layout(list, &mut self.text.fs, &self.shaper);
         let mut waited = 0.0;
@@ -1522,7 +1540,7 @@ impl State {
         }
         // 快翻到头了、Agent 树要从头画：把前面的取来
         if self.brain.has_older() {
-            let all = self.panel.shown && self.panel.real;
+            let all = (self.panel.shown && self.panel.real) || self.find.wants_all();
             if all || self.chat.near_top(list[3] * 2.0) {
                 self.brain.load_older(all);
             }
@@ -1569,6 +1587,7 @@ impl State {
                 true => "点上面的选项，或者在这里写你的回答",
                 false if self.brain.generating() && cfg!(target_os = "macos") => "补充一句…  Enter 这就告诉它，⌘Enter 排到这一轮后面",
                 false if self.brain.generating() => "补充一句…  Enter 这就告诉它，Ctrl+Enter 排到这一轮后面",
+                false if self.brain.completes => "给 EDITH 发消息…  / 用命令，@ 引用文件，Shift+Enter 换行",
                 false => "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行",
             };
             self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
@@ -1576,6 +1595,8 @@ impl State {
             self.draw_options(cr, &mut under);
             self.text.top = true;
             self.draw_menu(&mut over);
+            self.draw_words(cr, &mut over);
+            self.draw_find(cx + cw, &mut over);
             if self.dropping {
                 let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
                 let r = [cr[0], cr[1], cr[2], cr[3]];
@@ -1715,11 +1736,11 @@ impl State {
         {
             let chat = &self.chat;
             let composer = &self.composer;
-            let (page, side) = (&self.page, &self.side);
+            let (page, side, find) = (&self.page, &self.side, &self.find);
             let res = (self.gpu.config.width, self.gpu.config.height);
             self.text.prepare(&self.gpu.device, &self.gpu.queue, res, scale, |s| match s {
                 Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| &p.buffer),
-                Src::Field(i) => pages::field_of(page, side, i).map(|f| &f.buffer),
+                Src::Field(i) => pages::field_of(page, side, find, i).map(|f| &f.buffer),
                 Src::Composer => Some(&composer.buffer),
                 Src::Label(_) => None,
             });
@@ -1998,6 +2019,12 @@ impl State {
             }
             return true;
         }
+        if self.words.holds(x, y) {
+            if let Some(Hit::Word(i)) = self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
+                self.words.point(i);
+            }
+            return true;
+        }
         let over = self.chat.bubble_at(x, y);
         over.is_some() || over != self.over_msg
     }
@@ -2056,6 +2083,7 @@ impl ApplicationHandler<UserEvent> for App {
         });
         let composer = Composer::new(&mut text.fs, chat::FONT);
         let side = Side::new(&mut text.fs);
+        let find = find::Find::new(&mut text.fs);
         let sink = Composer::new(&mut text.fs, 14.0);
         let p = self.proxy.clone();
         let pictures = Pictures::new(&gpu.device, gpu.config.format, move || {
@@ -2123,6 +2151,8 @@ impl ApplicationHandler<UserEvent> for App {
             places,
             page: None,
             side,
+            words: Default::default(),
+            find,
             sink,
             pictures,
             viewing: None,
@@ -2216,8 +2246,17 @@ impl ApplicationHandler<UserEvent> for App {
                     if text == "\\q" {
                         let text = st.composer.text.clone();
                         st.send_as(text, true);
+                    } else if let Some(key) = [("\\t", NamedKey::Tab), ("\\d", NamedKey::ArrowDown), ("\\e", NamedKey::Escape)].iter().find(|k| k.0 == text) {
+                        if !st.word_key(key.1) && key.1 == NamedKey::Escape {
+                            st.leave();
+                        }
+                    } else if text == "\\f" {
+                        st.open_find(None);
+                    } else if text == "\\g" {
+                        st.chat.seek(1);
                     } else if text == "\\n" {
-                        if st.focus_id().is_some() {
+                        if st.word_key(NamedKey::Enter) {
+                        } else if st.focus_id().is_some() {
                             let _ = st.enter();
                         } else {
                             let text = st.composer.text.clone();
@@ -2298,6 +2337,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let (mx, my) = st.mouse;
                 if let Some(m) = st.menu.as_mut() {
                     m.scroll -= dy;
+                } else if st.words.holds(mx, my) {
+                    st.words.wheel(dy);
                 } else if mx < SIDEBAR_W {
                     st.side_scroll -= dy;
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
@@ -2370,9 +2411,7 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Hit::CancelEdit) => st.cancel_edit(),
                             Some(Hit::New) if st.place.is_none() => {}
                             Some(Hit::New) => {
-                                st.page = None;
-                                st.cancel_edit();
-                                st.brain.new_conversation();
+                                st.new_conversation();
                             }
                             Some(Hit::Picker) if !st.picking_place() => st.pick_place(),
                             Some(Hit::Picker | Hit::ClosePicker) => {
@@ -2411,14 +2450,10 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.installed.remove(&(host, install::Want::Install));
                                 st.connect(&o, &self.proxy);
                             }
-                            Some(Hit::Row(i)) => {
-                                st.page = None;
-                                if let Some(id) = st.brain.summaries.get(i).map(|s| s.id.clone()) {
-                                    if st.brain.current() != Some(id.as_str()) {
-                                        st.open(&id);
-                                    }
-                                }
-                            }
+                            Some(Hit::Row(i)) => st.open_row(i),
+                            Some(Hit::Word(i)) => st.take_word(i, false),
+                            Some(Hit::Seek(step)) => st.chat.seek(step),
+                            Some(Hit::CloseFind) => st.close_find(),
                             other => {
                                 let shift = st.mods.shift_key();
                                 if other.is_none() && button == MouseButton::Left && st.page.is_none() && mx > SIDEBAR_W && mx < st.chat_rect[0] + st.chat_rect[2] {
@@ -2516,6 +2551,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
+                    Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
+                    Key::Named(NamedKey::Enter) if st.focus_id() == Some(find::FIND) => st.chat.seek(if shift { -1 } else { 1 }),
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.enter() {
                             st.go_to(place, &o, &self.proxy);
@@ -2568,12 +2605,13 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         "z" => st.field().undo(),
                         "n" if st.place.is_some() => {
-                            st.page = None;
-                            st.cancel_edit();
-                            st.brain.new_conversation();
+                            st.new_conversation();
                         }
                         "o" if !st.picking_place() => st.pick_place(),
+                        // ⌘F 在打开的对话里找，⇧⌘F 搜会话（没打开对话时 ⌘F 也是）
+                        "f" if !shift && st.page.is_none() && st.chat.msg_count() > 0 => st.open_find(None),
                         "f" if st.place.is_some() => st.search(),
+                        "g" => st.chat.seek(if shift { -1 } else { 1 }),
                         "," if st.brain.manage => st.open_models(),
                         "t" => {
                             st.panel.shown = !st.panel.shown;

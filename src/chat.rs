@@ -81,6 +81,16 @@ impl Pos {
     }
 }
 
+/// 查找找到的一处：第几段、第几块、块里第几行的哪一截
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+pub struct Spot {
+    seg: usize,
+    piece: usize,
+    line: usize,
+    from: usize,
+    to: usize,
+}
+
 /// 点中了对话里的什么
 #[derive(Clone, PartialEq, Debug)]
 pub enum Target {
@@ -125,6 +135,13 @@ pub struct Chat {
     pub pictures: Vec<(String, [f32; 4])>,
     /// 选中的：按下的那头、现在的那头
     pub sel: Option<(Pos, Pos)>,
+    /// 上次查找之后内容动过
+    pub edited: bool,
+    /// 查找找到的（按次序）、现在在哪一处（它那段的编号：段前面加了别的也认得）
+    pub found: Vec<Spot>,
+    here: Option<(u64, Spot)>,
+    /// 要滚到现在这一处
+    reveal: bool,
 }
 
 impl Chat {
@@ -148,6 +165,10 @@ impl Chat {
             bubbles: Vec::new(),
             pictures: Vec::new(),
             sel: None,
+            edited: false,
+            found: Vec::new(),
+            here: None,
+            reveal: false,
         }
     }
 
@@ -157,7 +178,7 @@ impl Chat {
         self.anchor = 0;
         self.off = 0.0;
         self.at_bottom = true;
-        self.idx_dirty = true;
+        (self.idx_dirty, self.edited) = (true, true);
         self.sel = None;
         self.shown.clear();
     }
@@ -207,7 +228,7 @@ impl Chat {
             a.seg += n;
             b.seg += n;
         }
-        self.idx_dirty = true;
+        (self.idx_dirty, self.edited) = (true, true);
     }
 
     /// 看着的地方上面还有不到这么高（没排过的按估的算）
@@ -248,7 +269,7 @@ impl Chat {
             self.anchor = self.segs.len().saturating_sub(1);
             self.off = 0.0;
         }
-        self.idx_dirty = true;
+        (self.idx_dirty, self.edited) = (true, true);
         self.forget_after(self.segs.len());
     }
 
@@ -312,7 +333,7 @@ impl Chat {
         }
         // 正在写的最后一段是往后接的，选中的位置还对得上；别的换了就不算了
         self.forget_after(if live && s + 1 == self.segs.len() { s + 1 } else { s });
-        self.idx_dirty = true;
+        (self.idx_dirty, self.edited) = (true, true);
     }
 
     /// 换了配色：颜色记在排好的字上，全部重排（看着的地方不动）
@@ -490,6 +511,9 @@ impl Chat {
             return placed;
         }
         let prio = VISIBLE + self.seq;
+        if self.reveal {
+            self.go_reveal(fs, shaper, prio);
+        }
         if !self.at_bottom {
             let mut y = top - self.off;
             let mut i = self.anchor.min(n - 1);
@@ -541,6 +565,77 @@ impl Chat {
             }
         }
         placed
+    }
+
+    // ---------------- 查找 ----------------
+
+    /// 找看得见的字（收着的思考、工具不算）。原来在的那一处还在就不动，否则到它后面最近的；头一次从看着的地方起，贴着底时要最后一处
+    pub fn find(&mut self, what: &str) {
+        self.edited = false;
+        let before = self.here.take();
+        self.found.clear();
+        if what.is_empty() {
+            return;
+        }
+        for (seg, s) in self.segs.iter().enumerate() {
+            for (piece, p) in s.pieces.iter().enumerate() {
+                for (line, l) in p.buffer.lines.iter().enumerate() {
+                    self.found.extend(crate::find::places(l.text(), what).into_iter().map(|(from, to)| Spot { seg, piece, line, from, to }));
+                }
+            }
+        }
+        let was = before.and_then(|(key, s)| Some(Spot { seg: self.segs.iter().position(|x| x.key == key)?, to: 0, ..s }));
+        let next = match was {
+            Some(was) => self.found.iter().find(|s| **s >= was),
+            None if self.at_bottom => None,
+            None => self.found.iter().find(|s| s.seg > self.anchor || (s.seg == self.anchor && self.spot_y(s).is_none_or(|y| y >= self.off))),
+        };
+        self.here = next.or(self.found.last()).map(|s| (self.segs[s.seg].key, *s));
+        // 换了地方才滚过去：正在写的时候重新找，人可能已经翻到别处了
+        let at = |h: Option<(u64, Spot)>| h.map(|(key, s)| (key, s.piece, s.line, s.from));
+        self.reveal |= at(before) != at(self.here);
+    }
+
+    /// 现在是第几处
+    pub fn at_found(&self) -> Option<usize> {
+        let here = self.here?.1;
+        self.found.iter().position(|s| *s == here)
+    }
+
+    /// 下一处 / 上一处，到头了绕回来
+    pub fn seek(&mut self, step: isize) {
+        let Some(at) = self.at_found() else { return };
+        let s = self.found[(at as isize + step).rem_euclid(self.found.len() as isize) as usize];
+        (self.here, self.reveal) = (Some((self.segs[s.seg].key, s)), true);
+    }
+
+    /// 这一处离它那段的顶多远（没排好的不知道）
+    fn spot_y(&self, s: &Spot) -> Option<f32> {
+        let seg = self.segs.get(s.seg).filter(|seg| seg.st == St::Done)?;
+        let p = seg.pieces.get(s.piece)?;
+        let run = p.buffer.layout_runs().find(|r| r.line_i == s.line && r.glyphs.last().is_none_or(|g| g.end > s.from))?;
+        Some(Self::pads(seg).0 + p.y + run.line_top)
+    }
+
+    /// 滚到现在这一处：已经看得见就不动，否则放到上面三分之一处。那一段还没排好就先滚到段顶，排好了再对准
+    fn go_reveal(&mut self, fs: &mut FontSystem, shaper: &Shaper, prio: u64) {
+        let Some((_, s)) = self.here.filter(|h| self.segs.get(h.1.seg).is_some_and(|seg| seg.key == h.0)) else {
+            self.reveal = false;
+            return;
+        };
+        if !self.ensure(s.seg, fs, shaper, prio) {
+            (self.anchor, self.off, self.at_bottom) = (s.seg, 0.0, false);
+            return;
+        }
+        self.reveal = false;
+        let Some(y) = self.spot_y(&s) else { return };
+        let near = s.seg >= self.anchor && s.seg - self.anchor < 40;
+        let at = near.then(|| (self.anchor..s.seg).map(|i| self.h(i)).sum::<f32>() - self.off + y);
+        if at.is_some_and(|at| at > 56.0 && at < self.view_h - 60.0) {
+            return;
+        }
+        (self.anchor, self.off, self.at_bottom) = (s.seg, 0.0, false);
+        self.scroll_by(y - self.view_h * 0.33);
     }
 
     /// 看得见的前后几段先排着（低优先级）；滚走了的预排不要了
@@ -598,7 +693,9 @@ impl Chat {
             };
             if ready {
                 self.shown.push((i, tx, body_y));
-                draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, text, quads);
+                let from = self.found.partition_point(|s| s.seg < i);
+                let found = &self.found[from..from + self.found[from..].partition_point(|s| s.seg == i)];
+                draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, found, self.here.map(|h| h.1), text, quads);
                 for p in &seg.pieces {
                     let y = body_y + p.y - doc::PIC_H - 6.0;
                     if let Kind::Picture(path) = &p.kind
@@ -829,7 +926,8 @@ pub fn word_at(t: &str, index: usize) -> Range<usize> {
 
 /// 一段的底板、记号、选中的底色和文字
 #[allow(clippy::too_many_arguments)]
-fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: Option<(Pos, Pos)>, text: &mut TextSys, quads: &mut Vec<Quad>) {
+#[allow(clippy::too_many_arguments)]
+fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: Option<(Pos, Pos)>, found: &[Spot], here: Option<Spot>, text: &mut TextSys, quads: &mut Vec<Quad>) {
     let line = rgba(look::FILL3, 1.0);
     for (k, p) in seg.pieces.iter().enumerate() {
         let (x, y) = (tx + p.x, ty + p.y);
@@ -872,7 +970,9 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
             _ => {}
         }
         let picked = sel.and_then(|range| part(i, k, range));
-        if p.marks || picked.is_some() {
+        let from = found.partition_point(|s| s.piece < k);
+        let spots = &found[from..from + found[from..].partition_point(|s| s.piece == k)];
+        if p.marks || picked.is_some() || !spots.is_empty() {
             for r in p.buffer.layout_runs() {
                 let ry = y + r.line_top;
                 if ry > clip[3] || ry + r.line_height < clip[1] {
@@ -880,6 +980,12 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
                 }
                 if p.marks {
                     marks(&r, x, ry, clip, quads);
+                }
+                for s in spots.iter().filter(|s| s.line == r.line_i) {
+                    let color = if here == Some(*s) { rgba(look::AMBER, 0.55) } else { rgba(look::AMBER, 0.22) };
+                    for (sx, sw) in r.highlight(Cursor::new(s.line, s.from), Cursor::new(s.line, s.to)) {
+                        quads.push(Quad::new(x + sx, ry + 2.0, sw, r.line_height - 4.0, color, 3.0, clip));
+                    }
                 }
                 if let Some((from, to)) = picked
                     && r.line_i >= from.line
@@ -933,6 +1039,35 @@ pub fn mark_dirty(b: &mut cosmic_text::Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finding_stays_put_while_things_change() {
+        let view = |i: usize| MsgView { id: format!("h{i}"), user: false, lines: (0..200).map(|n| Line::Body(format!("第 {i} 条第 {n} 行{}", if n == 150 { " Wgpu wgpu" } else { "" }))).collect() };
+        let mut chat = Chat::new();
+        (2..5).for_each(|i| chat.push_message(view(i), false));
+        // 贴着底：要最后一处；上一处、下一处绕着走
+        chat.find("WGPU");
+        assert_eq!((chat.found.len(), chat.at_found(), chat.reveal), (6, Some(5), true));
+        chat.seek(1);
+        assert_eq!(chat.at_found(), Some(0));
+        chat.seek(1);
+        chat.reveal = false;
+        // 前面补了两条、后面又写了一条：还在原来那一处，不滚
+        chat.prepend_messages((0..2).map(view).collect());
+        chat.push_message(view(5), false);
+        assert!(chat.edited);
+        chat.find("WGPU");
+        assert_eq!((chat.found.len(), chat.at_found(), chat.reveal), (12, Some(5), false));
+        // 不在底下：从看着的地方往后
+        let last = chat.segs.len() - 1;
+        (chat.anchor, chat.at_bottom) = (last, false);
+        chat.find("");
+        assert_eq!((chat.found.len(), chat.at_found()), (0, None));
+        chat.find("第 5 条第 199 行");
+        assert_eq!(chat.at_found(), Some(0));
+        chat.find("没有的");
+        assert_eq!(chat.at_found(), None);
+    }
 
     #[test]
     fn prepending_keeps_the_place() {

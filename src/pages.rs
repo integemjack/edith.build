@@ -6,6 +6,7 @@ use crate::brain::{self, Change};
 use crate::chat;
 use crate::composer::Composer;
 use crate::diff::{self, Row};
+use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
@@ -70,9 +71,10 @@ impl Side {
     }
 }
 
-pub fn field_of<'a>(page: &'a Option<Page>, side: &'a Side, i: usize) -> Option<&'a Composer> {
+pub fn field_of<'a>(page: &'a Option<Page>, side: &'a Side, find: &'a Find, i: usize) -> Option<&'a Composer> {
     match i {
         SEARCH => Some(&side.search),
+        FIND => Some(&find.field),
         RENAME => side.rename.as_ref().map(|r| &r.1),
         _ => page.as_ref()?.fields.get(i),
     }
@@ -141,17 +143,21 @@ impl State {
         if self.side.searching {
             return Some(SEARCH);
         }
+        if self.find.typing && self.page.is_none() {
+            return Some(FIND);
+        }
         self.page.as_ref().filter(|p| !p.fields.is_empty()).map(|p| p.focus)
     }
 
     pub fn field_at(&self, i: usize) -> Option<&Composer> {
-        field_of(&self.page, &self.side, i)
+        field_of(&self.page, &self.side, &self.find, i)
     }
 
     pub fn field(&mut self) -> &mut Composer {
         match (self.focus_id(), &mut self.page) {
             (Some(RENAME), _) => &mut self.side.rename.as_mut().unwrap().1,
             (Some(SEARCH), _) => &mut self.side.search,
+            (Some(FIND), _) => &mut self.find.field,
             (Some(i), Some(p)) => &mut p.fields[i],
             (None, Some(_)) => &mut self.sink,
             _ => &mut self.composer,
@@ -186,11 +192,10 @@ impl State {
             return None;
         }
         if self.side.searching {
-            let first = self.found().first().map(|hit| self.brain.summaries[hit.0].id.clone());
+            let first = self.found().first().map(|hit| hit.0);
             self.side.leave();
-            if let Some(id) = first {
-                self.page = None;
-                self.open(&id);
+            if let Some(i) = first {
+                self.open_row(i);
             }
             return None;
         }
@@ -206,11 +211,13 @@ impl State {
     pub fn leave(&mut self) -> bool {
         if self.viewing.take().is_some() {
             self.pictures.drop_full();
-        } else if self.focus_id().is_some_and(|i| i >= SEARCH) || self.side.confirm.is_some() {
+        } else if matches!(self.focus_id(), Some(SEARCH | RENAME)) || self.side.confirm.is_some() {
             if self.side.searching {
                 self.side.search.take();
             }
             self.side.leave();
+        } else if self.find.open && self.page.is_none() {
+            self.close_find();
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {
                 _ if p.confirm.is_some() => p.confirm = None,
@@ -242,6 +249,7 @@ impl State {
         if !matches!(hit, Some(Hit::Field(SEARCH | RENAME) | Hit::Remove(_))) {
             self.side.leave();
         }
+        self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         if !matches!(hit, Some(Hit::RemoveModel(_) | Hit::Revert(_) | Hit::RevertAll))
             && let Some(p) = self.page.as_mut()
         {
@@ -254,6 +262,8 @@ impl State {
             Hit::Field(i) => {
                 if i == SEARCH {
                     self.side.searching = true;
+                } else if i == FIND {
+                    self.find.typing = true;
                 } else if i != RENAME
                     && let Some(p) = self.page.as_mut()
                 {
@@ -438,15 +448,16 @@ impl State {
     // ---------------- 画的零件 ----------------
 
     /// 单行的输入框：长了往左挪，光标总看得见
-    fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let on = self.focus_id() == Some(i);
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 8.0, clip));
         quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(look::FILL1, 1.0), 7.0, clip));
         self.hit_in(r, clip, Hit::Field(i));
         let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
-        let State { page, side, text, .. } = self;
+        let State { page, side, find, text, .. } = self;
         let field = match i {
             SEARCH => &mut side.search,
+            FIND => &mut find.field,
             RENAME => &mut side.rename.as_mut().unwrap().1,
             _ => &mut page.as_mut().unwrap().fields[i],
         };
@@ -872,6 +883,20 @@ impl State {
             }
         }
         out
+    }
+
+    /// 打开列表里的第几段；是按内容搜到的就直接翻到那几个字
+    pub fn open_row(&mut self, i: usize) {
+        self.page = None;
+        let within = self.found().into_iter().find(|hit| hit.0 == i).is_some_and(|hit| hit.1.is_some());
+        let word = self.side.search.text.split_whitespace().next().filter(|_| within).map(str::to_string);
+        let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
+        if self.brain.current() != Some(id.as_str()) {
+            self.open(&id);
+        }
+        if let Some(word) = word {
+            self.open_find(Some(&word));
+        }
     }
 
     pub fn draw_conversations(&mut self, bottom: f32, quads: &mut Vec<Quad>) {
