@@ -1,0 +1,353 @@
+//! 设置 › 助手 里它念话的声音：选一个、加自己的（一段录音克隆，或者别处做好的 .gguf 音色）、删。
+//! 录音、视频在这台解好，取中间 15 秒再传过去：传得少，那台也不用会解视频。克隆、导入是那台的本地语音做的（edith-friday 的 `powers.importVoice`）。
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+
+use base64::prelude::*;
+use serde_json::{json, Value};
+
+use crate::aide::{Aide, Ask};
+use crate::composer::Composer;
+use crate::gfx::{Quad, NO_CLIP};
+use crate::pages::{Kind, Page};
+use crate::settings::Tab;
+use crate::{look, proto, Hit, State, UserEvent};
+
+/// 「删掉…」问着的时候 confirm 里从这里数（前面的是聊天工具）
+pub const VOICES: usize = 1 << 20;
+const KINDS: [&str; 14] = ["gguf", "wav", "mp3", "m4a", "m4b", "aac", "flac", "ogg", "aif", "aiff", "caf", "mp4", "mov", "mkv"];
+/// 留多长、至少多长、最多往下找多长（秒）
+const KEEP: usize = 15;
+const LEAST: usize = 3;
+const SCAN: usize = 600;
+const CHUNK: usize = 1 << 20;
+
+fn ending(path: &Path) -> String {
+    path.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase())
+}
+
+/// 正在加的那个：先解出来，再一块一块传，传完让那台做
+pub struct Adding {
+    ready: Receiver<Result<Vec<u8>, String>>,
+    bytes: Vec<u8>,
+    at: usize,
+    /// 传到哪个文件夹、叫什么文件
+    id: String,
+    file: &'static str,
+    name: String,
+    text: String,
+}
+
+/// 那台要的：.gguf 原样，别的解成 WAV
+fn prepare(path: &Path) -> Result<Vec<u8>, String> {
+    if ending(path) != "gguf" {
+        return clip(path);
+    }
+    let size = std::fs::metadata(path).map_err(|e| format!("打不开：{e}"))?.len();
+    if size > 64 << 20 {
+        return Err("这么大的不会是音色文件（一般不到 1 MB）".into());
+    }
+    std::fs::read(path).map_err(|e| format!("打不开：{e}"))
+}
+
+/// 录音、视频里的声音：单声道，太长的取中间一段
+fn clip(path: &Path) -> Result<Vec<u8>, String> {
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::{probe::Hint, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+
+    let bad = |e: Error| format!("解不开这个文件里的声音：{e}");
+    let file = std::fs::File::open(path).map_err(|e| format!("打不开：{e}"))?;
+    let mut hint = Hint::new();
+    hint.with_extension(&ending(path));
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, MediaSourceStream::new(Box::new(file), Default::default()), Default::default(), Default::default())
+        .map_err(bad)?;
+    let track = format.default_track(TrackType::Audio).ok_or("这个文件里没有声音")?;
+    let id = track.id;
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("这个文件里没有声音")?;
+    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &Default::default()).map_err(bad)?;
+    let (mut rate, mut mono, mut part) = (0, Vec::<i16>::new(), Vec::<f32>::new());
+    // 后面坏了的，用前面解出来的
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != id {
+            continue;
+        }
+        let Ok(sound) = decoder.decode(&packet) else { continue };
+        let (now, n) = (sound.spec().rate() as usize, sound.spec().channels().count().max(1));
+        if rate != 0 && now != rate {
+            break;
+        }
+        rate = now;
+        sound.copy_to_vec_interleaved(&mut part);
+        mono.extend(part.chunks_exact(n).map(|c| (c.iter().sum::<f32>() / n as f32 * 32767.0) as i16));
+        if mono.len() > SCAN * rate {
+            break;
+        }
+    }
+    if mono.is_empty() {
+        return Err("这个文件里没解出声音".into());
+    }
+    if mono.len() < LEAST * rate {
+        return Err(format!("太短了：至少要 {LEAST} 秒，8～15 秒最好"));
+    }
+    let keep = mono.len().min(KEEP * rate);
+    let from = (mono.len() - keep) / 2;
+    Ok(wav(&mono[from..from + keep], rate as u32))
+}
+
+fn wav(pcm: &[i16], rate: u32) -> Vec<u8> {
+    let size = pcm.len() as u32 * 2;
+    let mut out = Vec::with_capacity(44 + size as usize);
+    out.extend(b"RIFF");
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1, 0, 1, 0]);
+    out.extend(rate.to_le_bytes());
+    out.extend((rate * 2).to_le_bytes());
+    out.extend([2, 0, 16, 0]);
+    out.extend(b"data");
+    out.extend(size.to_le_bytes());
+    out.extend(pcm.iter().flat_map(|v| v.to_le_bytes()));
+    out
+}
+
+/// 名字能不能用（和那台的规矩一样，早点说）
+fn named(name: &str) -> Result<(), &'static str> {
+    match () {
+        _ if name.is_empty() => Err("给它起个名字"),
+        _ if name.chars().count() > 40 => Err("名字太长了，最多 40 个字"),
+        _ if name.starts_with('.') || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) => Err("名字里不能有 \\ / : * ? \" < > |，也不能以点开头"),
+        _ => Ok(()),
+    }
+}
+
+/// 能选的：默认之外的
+fn voices(speech: &Value) -> Vec<String> {
+    speech["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|v| *v != "default").map(str::to_string).collect()
+}
+
+impl Aide {
+    fn mine(&self, name: &str) -> bool {
+        self.speech()["userVoices"].as_array().is_some_and(|l| l.iter().any(|v| v == name))
+    }
+
+    fn has_speech(&self) -> bool {
+        self.speech()["installedVersion"].as_str().is_some_and(|v| !v.is_empty())
+    }
+
+    /// 传下一块；传完了让它做
+    pub fn send_voice(&mut self, path: Option<&str>) {
+        let Some(a) = self.adding.as_mut() else { return };
+        if let Some(path) = path {
+            let params = json!({ "path": path, "name": a.name, "text": a.text });
+            return self.ask("powers.importVoice", params, Ask::VoiceAdd);
+        }
+        let end = (a.at + CHUNK).min(a.bytes.len());
+        let params = json!({ "uploadID": a.id, "name": a.file, "offset": a.at, "data": BASE64_STANDARD.encode(&a.bytes[a.at..end]), "last": end == a.bytes.len() });
+        a.at = end;
+        self.ask("file.upload", params, Ask::VoicePut);
+    }
+}
+
+impl State {
+    /// 在加的那个走到哪了
+    pub fn follow_timbre(&mut self) {
+        if let Some(Ok(done)) = self.aide.adding.as_ref().map(|a| a.ready.try_recv()) {
+            match done {
+                Ok(bytes) => {
+                    self.aide.adding.as_mut().unwrap().bytes = bytes;
+                    self.aide.send_voice(None);
+                }
+                Err(e) => self.aide.added = Some(Err(e)),
+            }
+        }
+        let Some(done) = self.aide.added.take() else { return };
+        if self.aide.adding.take().is_none() {
+            return; // 不要了的
+        }
+        let here = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Timbre(_)));
+        match done {
+            Ok(name) => {
+                self.aide.ask("assistant.settings.update", json!({ "voice": name }), Ask::Do("换声音"));
+                self.say(format!("加好了，以后用「{name}」念"));
+                if here {
+                    self.back_to_list();
+                }
+            }
+            Err(e) if !here => self.say(format!("声音没加成：{e}")),
+            Err(e) => self.brain.page_error = e,
+        }
+    }
+
+    /// 选好了、拖进来了一个文件：填名字
+    pub fn new_timbre(&mut self, path: PathBuf) {
+        if !matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::AideSettings | Kind::Timbre(_))) || !self.aide.has_speech() || self.aide.adding.is_some() {
+            return;
+        }
+        if !KINDS.contains(&ending(&path).as_str()) {
+            return self.say("要录音、视频，或者 .gguf 音色文件".into());
+        }
+        self.brain.page_error.clear();
+        let name = path.file_stem().map_or(String::new(), |n| n.to_string_lossy().chars().take(40).collect());
+        let mut p = Page::new(Kind::Timbre(path));
+        p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        p.fields[0].set(&name);
+        self.sheet(p);
+    }
+
+    pub fn save_timbre(&mut self) {
+        let Some(Page { kind: Kind::Timbre(path), fields, .. }) = self.page.as_ref().filter(|_| self.aide.adding.is_none()) else { return };
+        let (path, name, text) = (path.clone(), fields[0].text.trim().to_string(), fields[1].text.trim().to_string());
+        let taken = voices(self.aide.speech()).contains(&name);
+        if let Err(e) = named(&name).and(if taken { Err("已经有叫这个的了，换个名字") } else { Ok(()) }) {
+            self.brain.page_error = e.into();
+            return;
+        }
+        self.brain.page_error.clear();
+        let file = if ending(&path) == "gguf" { "voice.gguf" } else { "audio.wav" };
+        let (tx, ready) = channel();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(prepare(&path));
+            let _ = proxy.send_event(UserEvent::Wake);
+        });
+        self.aide.adding = Some(Adding { ready, bytes: Vec::new(), at: 0, id: proto::new_id(), file, name, text });
+    }
+
+    pub fn press_timbre(&mut self, hit: Hit) -> bool {
+        match hit {
+            Hit::AddVoice => {
+                // 测试时代替系统的选文件窗口
+                if let Some(file) = std::env::var_os("EDITH_PICK") {
+                    self.new_timbre(file.into());
+                    return true;
+                }
+                let dialog = rfd::AsyncFileDialog::new().set_title("选一段录音，或者音色文件").add_filter("录音、视频、音色", &KINDS).set_parent(&*self.window);
+                let (picked, proxy) = (dialog.pick_file(), self.proxy.clone());
+                std::thread::spawn(move || {
+                    if let Some(file) = pollster::block_on(picked) {
+                        let _ = proxy.send_event(UserEvent::Voice(file.path().to_path_buf()));
+                    }
+                });
+            }
+            Hit::PickVoice(i) => {
+                let name = i.checked_sub(1).and_then(|i| voices(self.aide.speech()).get(i).cloned()).unwrap_or_default();
+                self.unconfirm();
+                self.aide.ask("assistant.settings.update", json!({ "voice": name }), Ask::Do("换声音"));
+            }
+            Hit::DropVoice(i) => {
+                self.unconfirm();
+                if let Some(name) = voices(self.aide.speech()).get(i).filter(|n| self.aide.mine(n)).cloned() {
+                    self.aide.ask("powers.deleteVoice", json!({ "name": name }), Ask::Do("删声音"));
+                    self.aide.ask("assistant.settings.update", json!({ "voice": "" }), Ask::Do("换声音"));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// 语音那段下面：用哪个声音念。回画到哪了
+    pub fn draw_voices(&mut self, x: f32, mut y: f32, w: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        if !self.aide.has_speech() {
+            return y;
+        }
+        let all = voices(self.aide.speech());
+        let now = self.aide.state["config"]["voice"].as_str().unwrap_or("").to_string();
+        let at = all.iter().position(|v| *v == now);
+        let mut buttons = vec![("加一个", look::FILL2, Hit::AddVoice)];
+        if let Some(i) = at.filter(|_| self.aide.mine(&now)) {
+            if confirm == Some(VOICES + i) {
+                buttons = vec![("删掉", look::RED_BG, Hit::DropVoice(i)), ("留着", look::FILL3, Hit::Unconfirm)];
+            } else {
+                buttons.insert(0, ("删掉选着的…", look::FILL2, Hit::Confirm(VOICES + i)));
+            }
+        }
+        let left = self.buttons(x + w, y, &buttons, clip, quads);
+        self.words("用哪个声音念。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
+        y += 38.0;
+        let mut bx = x;
+        for (i, name) in std::iter::once("默认").chain(all.iter().map(String::as_str)).enumerate() {
+            let lw = self.text.label(name, 13.0, false, None).1 + 22.0;
+            if bx > x && bx + lw > x + w {
+                (bx, y) = (x, y + 34.0);
+            }
+            let chosen = at.map_or(0, |i| i + 1) == i;
+            bx += self.button_in(bx, y, name, if chosen { look::TINT } else { look::FILL2 }, look::INK, Hit::PickVoice(i), clip, quads)[2] + 6.0;
+        }
+        y + 40.0
+    }
+
+    pub fn voice_name(&self, i: usize) -> Option<String> {
+        voices(self.aide.speech()).get(i).cloned()
+    }
+
+    pub fn draw_timbre(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(Kind::Timbre(path)) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let made = ending(path) == "gguf";
+        let file = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let note = if made { "别处做好的音色，直接导入" } else { "照这段录音学它的声音，在那台机器上做。只有一个人、安静的 8～15 秒最好；长的取中间 15 秒" };
+        let (x, w, mut y) = self.draw_head(area, 640.0, "加一个声音", note, quads);
+        self.words(&file, 13.0, false, x, y, w, NO_CLIP, look::DIM);
+        y += 28.0;
+        self.words("名字", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
+        self.draw_field(0, [x + 60.0, y, w - 60.0, 36.0], "", NO_CLIP, quads);
+        y += 46.0;
+        if !made {
+            self.words("说的话", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
+            self.draw_field(1, [x + 60.0, y, w - 60.0, 36.0], "录音里说了什么；空着它自己听", NO_CLIP, quads);
+            y += 46.0;
+            self.words("别人的声音，先问过本人", 12.0, false, x + 60.0, y - 2.0, w - 60.0, NO_CLIP, look::FAINT);
+            y += 26.0;
+        }
+        if self.aide.adding.is_some() {
+            let line = if self.aide.adding.as_ref().is_some_and(|a| a.at > 0 && a.at == a.bytes.len()) { "那台正在做，头一回要先把本地语音跑起来，等一会儿…" } else { "正在传过去…" };
+            self.words(line, 13.0, false, x, y + 10.0, w - 80.0, NO_CLIP, look::DIM);
+            self.buttons(x + w, y + 4.0, &[("不要了", look::FILL2, Hit::BackToList)], NO_CLIP, quads);
+        } else {
+            self.draw_save(x, y + 4.0, w, quads);
+        }
+    }
+
+    /// 从那页走开：在加的不要了
+    pub fn leave_timbre(&mut self) {
+        self.aide.adding = None;
+        self.open_tab(Tab::Aide);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_middle_of_a_recording() {
+        let dir = std::env::temp_dir().join(format!("timbre-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("长.wav");
+        // 20 秒：每秒的数是第几秒
+        let pcm: Vec<i16> = (0..20 * 8000).map(|i| (i / 8000 * 100) as i16).collect();
+        std::fs::write(&path, wav(&pcm, 8000)).unwrap();
+        let out = clip(&path).unwrap();
+        assert_eq!(out.len(), 44 + 15 * 8000 * 2);
+        let first = i16::from_le_bytes([out[44], out[45]]);
+        assert!((195..=200).contains(&first), "{first}"); // 从第 2.5 秒开始
+        std::fs::write(&path, wav(&pcm[..16000], 8000)).unwrap();
+        assert!(clip(&path).unwrap_err().contains("太短"));
+        std::fs::write(&path, b"not audio at all").unwrap();
+        assert!(clip(&path).unwrap_err().contains("解不开"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_and_lists() {
+        assert!(named("小王").is_ok());
+        for bad in ["", ".x", "a/b", "a:b"] {
+            assert!(named(bad).is_err(), "{bad}");
+        }
+        assert_eq!(voices(&json!({ "voices": ["default", "a", "小王"] })), ["a", "小王"]);
+    }
+}

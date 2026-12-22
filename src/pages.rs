@@ -52,6 +52,8 @@ pub enum Kind {
     Aide,
     AideSettings,
     Channel(&'static str),
+    /// 给它加一个声音：哪个文件（timbre.rs）
+    Timbre(std::path::PathBuf),
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>) },
     /// 看一个文件（viewer.rs）
@@ -293,7 +295,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -319,7 +321,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring(_) | Kind::Fetch => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring(_) | Kind::Fetch | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -512,6 +514,7 @@ impl State {
             Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
             Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
             Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
+            Some(Kind::AideSettings) if i >= crate::timbre::VOICES => self.voice_name(i - crate::timbre::VOICES),
             Some(Kind::AideSettings) => self.aide.channels.get(i).map(id),
             Some(Kind::Changes { .. }) if i != ALL => b.changes.get(i).map(|c| c.path.clone()),
             _ => None,
@@ -694,6 +697,7 @@ impl State {
             Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch) => self.draw_fetch(area, quads),
+            Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring(_)) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),

@@ -99,6 +99,9 @@ pub enum Ask {
     HooksSave,
     /// 本地模型（local.rs）
     Stock,
+    /// 传自己的声音、传好了让它做（timbre.rs）
+    VoicePut,
+    VoiceAdd,
     /// 接着看哪个后台命令
     Attach(String),
     /// 哪家的额度：地址、密钥名
@@ -145,6 +148,9 @@ pub struct Aide {
     /// 哪个没下成
     pub unfetched: Option<String>,
     pub engines: bool,
+    /// 在加的声音；做成了（叫什么）、没做成
+    pub adding: Option<crate::timbre::Adding>,
+    pub added: Option<Result<String, String>>,
     working: usize,
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
@@ -264,6 +270,7 @@ impl Aide {
                 }
                 Incoming::Closed(why) => {
                     self.conn = None;
+                    self.added = Some(Err("和助手断开了，再试一次".into()));
                     self.terminals.clear();
                     self.stop_talk();
                     self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
@@ -308,6 +315,9 @@ impl Aide {
             (Ask::Voice, Ok(v)) => self.voice = v,
             (Ask::Powers, Ok(v)) => self.powers = v,
             (Ask::Stock, Ok(v)) => self.stock = v,
+            (Ask::VoicePut, Ok(v)) => self.send_voice(v["path"].as_str()),
+            (Ask::VoiceAdd, Ok(v)) => self.added = Some(Ok(v["voice"].as_str().unwrap_or("").into())),
+            (Ask::VoicePut | Ask::VoiceAdd, Err((_, e))) => self.added = Some(Err(e)),
             (Ask::Code(id), Ok(v)) => self.code = v["code"].as_str().map(|c| (id, c.to_string())),
             (Ask::Do(_), Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
@@ -467,7 +477,7 @@ impl Aide {
     }
 
     /// 本地语音这项能力现在怎么样
-    fn speech(&self) -> &Value {
+    pub fn speech(&self) -> &Value {
         self.powers["powers"].as_array().into_iter().flatten().find(|p| p["id"] == "voice").unwrap_or(&Value::Null)
     }
 }
@@ -578,6 +588,7 @@ impl State {
         self.follow_loops(o);
         self.follow_plugins(o);
         self.follow_local(o);
+        self.follow_timbre();
         self.follow_usage(o);
         self.follow_terminals(o);
         self.swap_chat();
@@ -713,7 +724,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_timbre(hit) || self.press_viewer(hit) {
             return true;
         }
         match hit {
@@ -964,7 +975,7 @@ impl State {
             Some(m) => self.brain.model_name(m),
             None => e["title"].as_str().unwrap_or("").to_string(),
         }).collect();
-        let total = 540.0 + channels.len() as f32 * 50.0 + engines.len() as f32 * 18.0;
+        let total = 580.0 + self.aide.speech()["voices"].as_array().map_or(0, Vec::len) as f32 * 12.0 + channels.len() as f32 * 50.0 + engines.len() as f32 * 18.0;
         let mut ry = top - self.scrolled(top, bottom, total);
 
         let on = |key: &str| config[key] == true;
@@ -1018,6 +1029,8 @@ impl State {
         let left = if install { self.buttons(x + w, ry - 2.0, &[("装上", look::TINT, Hit::AideSpeech)], clip, quads) } else { x + w };
         self.words(&line, 12.5, false, x, ry + 4.0, left - x - 12.0, clip, look::DIM);
         ry += 34.0;
+        let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        ry = self.draw_voices(x, ry, w, confirm, clip, quads);
 
         self.words("聊天工具", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         self.buttons(x + w, ry + 8.0, &[("加 SChat", look::FILL2, Hit::ChannelAdd("schat")), ("加 Telegram", look::FILL2, Hit::ChannelAdd("telegram"))], clip, quads);
@@ -1025,7 +1038,6 @@ impl State {
         if channels.is_empty() {
             self.words("还没有。加上后不在电脑前也能在手机上跟它说话、批准", 12.5, false, x, ry, w, clip, look::FAINT);
         }
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         self.card([x, ry, w, channels.len() as f32 * 50.0], 50.0, clip, quads);
         let (x, w) = (x + 14.0, w - 28.0);
         for (i, c) in channels.iter().enumerate() {

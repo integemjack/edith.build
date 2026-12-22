@@ -42,6 +42,7 @@ mod signin;
 mod term;
 mod shaper;
 mod text;
+mod timbre;
 mod timeline;
 mod update;
 mod usage;
@@ -100,6 +101,8 @@ enum UserEvent {
     Picked(String),
     /// 选好了要附上的文件
     Files(Vec<PathBuf>),
+    /// 选好了要学声音的录音
+    Voice(PathBuf),
     /// 装 edith 到哪一步了、装完了：给哪台装的（空的是本机）、装好的版本
     Setup(String),
     Installed(Option<String>, install::Want, Result<Option<String>, String>),
@@ -416,6 +419,10 @@ enum Hit {
     AideChoose(usize),
     AideTalk,
     AideSpeech,
+    /// 念话的声音：加、选第几个（0 是默认）、删第几个
+    AddVoice,
+    PickVoice(usize),
+    DropVoice(usize),
     /// 聊天工具：开关第几个、要绑定码、删、加哪种
     ChannelSwitch(usize),
     ChannelCode(usize),
@@ -2623,6 +2630,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             match ev.take() {
                 Some(UserEvent::Reconnect) if !st.brain.has_conn() => st.connect(&o, &post),
                 Some(UserEvent::Files(files)) => st.attach(files),
+                Some(UserEvent::Voice(file)) => st.new_timbre(file),
                 Some(UserEvent::Update(ready)) => {
                     st.update = Some(ready.clone());
                     ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
@@ -2738,6 +2746,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::DroppedFile(path) => {
                 if std::mem::take(&mut st.dropping) || st.page.is_none() {
                     st.attach(vec![path]);
+                } else {
+                    st.new_timbre(path);
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
