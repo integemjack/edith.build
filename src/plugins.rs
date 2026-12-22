@@ -329,8 +329,8 @@ impl State {
         };
         let busy = self.aide.busy;
         let Some(v) = found else {
-            let (x, w, y) = self.draw_head(area, 640.0, "加一个插件", "先看看里面有什么，点了才装", quads);
-            self.draw_field(0, [x, y, w, 36.0], "GitHub 地址，如 https://github.com/主人/仓库", NO_CLIP, quads);
+            let (x, w, y) = self.draw_head(area, 640.0, "从 GitHub 装", "插件，或者带 SKILL.md 的技能文件夹都行；先看看里面有什么，点了才装", quads);
+            self.draw_field(0, [x, y, w, 36.0], "如 https://github.com/主人/仓库，或者点进那个技能的文件夹再复制地址", NO_CLIP, quads);
             let label = if busy { "正在下载…" } else { "看看有什么" };
             let r = self.button(x, y + 50.0, label, look::TINT, look::INK, Hit::SavePage, quads);
             self.button(x + r[2] + 8.0, y + 50.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);

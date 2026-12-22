@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
-use crate::brain::Secret;
+use crate::brain::{Made, Secret};
 use crate::files::bytes;
 use crate::look;
 use crate::when;
@@ -20,6 +20,8 @@ pub const TELL: usize = 103;
 pub const ROW: f32 = 50.0;
 /// 问「删掉」时，密钥从这里数（plugins.rs 的插件也接着服务数）
 pub const SECRETS: usize = 5000;
+/// 技能从这里数
+pub const SKILLS: usize = 10000;
 /// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
 const SIGN_IN: &str = "要登录";
 
@@ -37,8 +39,6 @@ pub enum Tab {
 const TABS: [(Tab, &str, Icon); 6] =
     [(Tab::General, "通用", Icon::Gear), (Tab::Models, "模型", Icon::Chip), (Tab::Agents, "智能体", Icon::Robot),
      (Tab::Memory, "记忆", Icon::Brain), (Tab::Tools, "扩展", Icon::Puzzle), (Tab::Aide, "助手", Icon::Sparkles)];
-/// 子智能体、命令的表里正文是第几个框
-const BODY: usize = 3;
 /// 左栏多宽、标题行多高（同 Friday 的）
 const LEFT: f32 = 200.0;
 const HEAD: f32 = 52.0;
@@ -103,36 +103,44 @@ impl State {
         self.sheet(Page::new(Kind::Agents));
     }
 
-    /// 填一个子智能体、命令；old 是原来的样子，没有是新加
-    fn edit_def(&mut self, agent: bool, old: Option<&Value>) {
+    /// 填一个子智能体、命令、技能；old 是原来的样子，没有是新加。最后一个框是内容
+    fn edit_def(&mut self, made: Made, old: Option<&Value>) {
         self.brain.page_error.clear();
         let text = |key: &str| old.map_or("", |old| old[key].as_str().unwrap_or(""));
-        let mut p = Page::new(Kind::Def { agent, old: text("name").into() });
-        p.fields = (0..4).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
-        p.fields[BODY].wide = Some(560.0);
-        for (i, key) in ["name", "description", if agent { "tools" } else { "hint" }, "body"].into_iter().enumerate() {
-            p.fields[i].set(text(key));
+        let mut p = Page::new(Kind::Def { made, old: text("name").into() });
+        let keys: &[&str] = match made {
+            Made::Agent => &["name", "description", "tools", "body"],
+            Made::Command => &["name", "description", "hint", "body"],
+            Made::Skill => &["name", "description", "body"],
+        };
+        p.fields = keys.iter().map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        let body = p.fields.len() - 1;
+        p.fields[body].wide = Some(560.0);
+        for (field, key) in p.fields.iter_mut().zip(keys) {
+            field.set(text(key));
         }
         // 从头看起
-        p.fields[BODY].go(crate::composer::Go::Start, false);
+        p.fields[body].go(crate::composer::Go::Start, false);
         self.sheet(p);
     }
 
     /// 要改的那个读回来了：还在这页就打开
     pub fn follow_def(&mut self) {
-        if let Some(def) = self.brain.def.take()
-            && matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Agents))
-        {
+        let Some(def) = self.brain.def.take() else { return };
+        let made = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Tools { adding: false }) => Made::Skill,
             // 列表里点的是哪种，看它的文件在哪一段
-            let agent = self.brain.defs.iter().find(|d| def["file"] == d.file.as_str()).is_none_or(|d| d.agent);
-            self.edit_def(agent, Some(&def));
-        }
+            Some(Kind::Agents) if self.brain.defs.iter().any(|d| !d.agent && def["file"] == d.file.as_str()) => Made::Command,
+            Some(Kind::Agents) => Made::Agent,
+            _ => return,
+        };
+        self.edit_def(made, Some(&def));
     }
 
     /// 光标在一大段字的框里（回车是换行）
     pub fn in_body(&self) -> bool {
         self.page.as_ref().is_some_and(|p| match p.kind {
-            Kind::Def { .. } => p.focus == BODY && self.focus_id() == Some(BODY),
+            Kind::Def { .. } => p.focus == p.fields.len() - 1 && self.focus_id() == Some(p.focus),
             Kind::Hooks => self.focus_id() == Some(0),
             _ => false,
         })
@@ -142,7 +150,7 @@ impl State {
     pub fn back_to_list(&mut self) {
         self.drop_plugin();
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
+            Some(Kind::Tools { .. } | Kind::Def { made: Made::Skill, .. } | Kind::Secret(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -219,7 +227,7 @@ impl State {
                 }
             }
             Kind::Secret(old) => self.brain.save_secret(old, at(0)),
-            Kind::Def { agent, old } => self.brain.save_def(*agent, old, [at(0), at(1), at(2), at(BODY)]),
+            Kind::Def { made, old } => self.brain.save_def(*made, old, [at(0), at(1), at(2), at(p.fields.len() - 1)]),
             // 列表里一条占一段，换行没有用
             Kind::Memory { editing: Some(id), .. } if !at(0).is_empty() => {
                 let text = at(0).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -294,20 +302,31 @@ impl State {
                     self.view_file(&file);
                 }
             }
+            Hit::EditSkill(i) | Hit::RemoveSkill(i) => {
+                if let Some(name) = self.brain.skills.get(i).map(|s| s.name.clone()) {
+                    if matches!(hit, Hit::RemoveSkill(_)) {
+                        self.brain.remove_def(Made::Skill, &name);
+                        self.unconfirm();
+                    } else if !self.brain.waiting {
+                        self.brain.read_def(Made::Skill, &name);
+                    }
+                }
+            }
             Hit::SwitchTool(i) => {
                 if let Some((name, off)) = self.brain.tools.get(i).map(|t| (t.name.clone(), t.off)) {
                     self.brain.switch_tool(&name, off);
                 }
             }
-            Hit::NewDef(agent) => self.edit_def(agent, None),
+            Hit::NewDef(made) => self.edit_def(made, None),
             Hit::EditDef(i) | Hit::RemoveDef(i) | Hit::DefFile(i) => {
                 if let Some(d) = self.brain.defs.get(i).cloned() {
+                    let made = if d.agent { Made::Agent } else { Made::Command };
                     match hit {
                         Hit::EditDef(_) if self.brain.waiting => {}
-                        Hit::EditDef(_) => self.brain.read_def(d.agent, &d.name),
+                        Hit::EditDef(_) => self.brain.read_def(made, &d.name),
                         Hit::DefFile(_) => self.view_file(&d.file),
                         _ => {
-                            self.brain.remove_def(d.agent, &d.name);
+                            self.brain.remove_def(made, &d.name);
                             self.unconfirm();
                         }
                     }
@@ -642,13 +661,26 @@ impl State {
         }
 
         self.words("技能", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+        let mut ways = vec![("写一个", look::TINT, Hit::NewDef(Made::Skill))];
+        if self.aide.plugins.is_some() {
+            ways.push(("从 GitHub 装", look::FILL2, Hit::AddPlugin));
+        }
+        self.buttons(x + w, ry + 8.0, &ways, clip, quads);
         ry += part;
         if skills.is_empty() {
-            self.words("还没有。放在那台的 ~/.edith/skills 里，一个文件夹一个", 12.5, false, x, ry, w, clip, look::FAINT);
+            self.words("还没有。一类事该怎么做写成一份，用到时模型自己翻出来照着做", 12.5, false, x, ry, w, clip, look::FAINT);
         }
         self.card([x, ry, w, skills.len() as f32 * ROW], ROW, clip, quads);
         for (i, s) in skills.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
-            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, false, &[("看文件", look::FILL3, Hit::Skill(i))], clip, quads);
+            let asked = confirm == Some(SKILLS + i);
+            let all: &[(&str, u32, Hit)] = if asked {
+                &[("删掉", look::RED_BG, Hit::RemoveSkill(i)), ("留着", look::FILL3, Hit::Unconfirm)]
+            } else if s.source == "EDITH" {
+                &[("改", look::FILL3, Hit::EditSkill(i)), ("看文件", look::FILL3, Hit::Skill(i)), ("删掉…", look::FILL3, Hit::Confirm(SKILLS + i))]
+            } else {
+                &[("看文件", look::FILL3, Hit::Skill(i))]
+            };
+            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, asked, all, clip, quads);
         }
         ry += none(skills.len());
 
@@ -687,12 +719,12 @@ impl State {
             self.draw_row(x, ry, w, "默认权限", ("", look::DIM), (MODES[now].2, look::FAINT), false, true, &all, clip, quads);
             ry += ROW;
         }
-        for (agent, title, none, from, n) in [
-            (true, "子智能体", "还没有。主智能体派活时按各自的说明挑人", 0, agents),
-            (false, "命令", "还没有。加上以后在输入框里打「/名字」就能用", agents, defs.len() - agents),
+        for (made, title, none, from, n) in [
+            (Made::Agent, "子智能体", "还没有。主智能体派活时按各自的说明挑人", 0, agents),
+            (Made::Command, "命令", "还没有。加上以后在输入框里打「/名字」就能用", agents, defs.len() - agents),
         ] {
             self.words(title, 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-            self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewDef(agent))], clip, quads);
+            self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewDef(made))], clip, quads);
             ry += part;
             if n == 0 {
                 self.words(none, 12.5, false, x, ry, w, clip, look::FAINT);
@@ -708,7 +740,7 @@ impl State {
                 } else {
                     &[("改", look::FILL3, Hit::EditDef(i)), ("看文件", look::FILL3, Hit::DefFile(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]
                 };
-                let name = if agent { d.name.clone() } else { format!("/{}", d.name) };
+                let name = if made == Made::Agent { d.name.clone() } else { format!("/{}", d.name) };
                 self.draw_row(x, ry + (i - from) as f32 * ROW, w, &name, (&d.source, look::DIM), (&d.about, look::FAINT), false, asked, all, clip, quads);
             }
             ry += tall(n);
@@ -724,18 +756,22 @@ impl State {
     }
 
     pub fn draw_def_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(Kind::Def { agent, old }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let (agent, new) = (*agent, old.is_empty());
-        let title = format!("{}{}", if new { "加一个" } else { "改这个" }, if agent { "子智能体" } else { "命令" });
-        let note = if agent { "主智能体派活时照「什么时候派」挑它；它看不到你们的对话，只看得到派给它的那段话" } else { "在输入框里打「/名字」，就把下面这段交给模型；$1、$2 换成后面打的字，$ARGUMENTS 是全部" };
+        let Some(Kind::Def { made, old }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (made, new) = (*made, old.is_empty());
+        let (what, note) = match made {
+            Made::Agent => ("子智能体", "主智能体派活时照「什么时候派」挑它；它看不到你们的对话，只看得到派给它的那段话"),
+            Made::Command => ("命令", "在输入框里打「/名字」，就把下面这段交给模型；$1、$2 换成后面打的字，$ARGUMENTS 是全部"),
+            Made::Skill => ("技能", "模型平时只看得到名字和「什么时候用」，用到了才读下面的内容；同一个文件夹里还能放脚本、模板"),
+        };
+        let title = format!("{}{what}", if new { "加一个" } else { "改这个" });
         let (x, w, mut y) = self.draw_head(area, 640.0, &title, note, quads);
-        let hints = if agent {
-            [("名字", "如 reviewer"), ("什么时候派", "如：改完代码后，检查有没有问题"), ("能用的工具", "空着就和主智能体一样；如 Read, Grep, Bash")]
-        } else {
-            [("名字", "如 发版；git:发版 会放进 git 文件夹"), ("说明", "打「/」时显示的，可以空着"), ("参数提示", "如 <版本号>，可以空着")]
+        let hints: &[(&str, &str)] = match made {
+            Made::Agent => &[("名字", "如 reviewer"), ("什么时候派", "如：改完代码后，检查有没有问题"), ("能用的工具", "空着就和主智能体一样；如 Read, Grep, Bash")],
+            Made::Command => &[("名字", "如 发版；git:发版 会放进 git 文件夹"), ("说明", "打「/」时显示的，可以空着"), ("参数提示", "如 <版本号>，可以空着")],
+            Made::Skill => &[("名字", "如 写周报"), ("什么时候用", "如：要写、要改周报的时候")],
         };
         let left = 88.0;
-        for (i, (label, hint)) in hints.into_iter().enumerate() {
+        for (i, &(label, hint)) in hints.iter().enumerate() {
             self.words(label, 13.0, false, x, y + 9.0, left, NO_CLIP, look::SOFT);
             self.draw_field(i, [x + left, y, w - left, 36.0], hint, NO_CLIP, quads);
             y += 44.0;
@@ -743,9 +779,13 @@ impl State {
         self.words("内容", 13.0, false, x, y + 9.0, left, NO_CLIP, look::SOFT);
         // 出错的那行也要有地方
         let h = (area[1] + area[3] - y - 92.0).max(72.0);
-        let hint = if agent { "你是谁、按什么步骤做、最后交回什么\n回车换行，⌘Enter 保存" } else { "打了这个命令要它做什么\n回车换行，⌘Enter 保存" };
+        let hint = match made {
+            Made::Agent => "你是谁、按什么步骤做、最后交回什么\n回车换行，⌘Enter 保存",
+            Made::Command => "打了这个命令要它做什么\n回车换行，⌘Enter 保存",
+            Made::Skill => "按什么步骤做、要注意什么、用哪些命令\n回车换行，⌘Enter 保存",
+        };
         let hint = if cfg!(target_os = "macos") { hint.to_string() } else { hint.replace('⌘', "Ctrl+") };
-        self.draw_wide(BODY, x + left, y, w - left, h, &hint, quads);
+        self.draw_wide(hints.len(), x + left, y, w - left, h, &hint, quads);
         self.draw_save(x + left, y + h + 10.0, w - left, quads);
     }
 

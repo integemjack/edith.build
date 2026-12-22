@@ -99,8 +99,20 @@ pub struct Command {
     pub hint: String,
 }
 
-fn kind(agent: bool) -> &'static str {
-    if agent { "agent" } else { "command" }
+/// 一个 .md 一个、能在设置里写的
+#[derive(Clone, Copy, PartialEq)]
+pub enum Made {
+    Agent,
+    Command,
+    Skill,
+}
+
+fn kind(made: Made) -> &'static str {
+    match made {
+        Made::Agent => "agent",
+        Made::Command => "command",
+        Made::Skill => "skill",
+    }
 }
 
 /// 现成的子智能体、命令（defs.list）
@@ -1282,18 +1294,19 @@ impl Brain {
         }
     }
 
-    pub fn read_def(&mut self, agent: bool, name: &str) {
-        self.ask_models("defs.get", json!({ "kind": kind(agent), "name": name }), Req::Def);
+    pub fn read_def(&mut self, made: Made, name: &str) {
+        self.ask_models("defs.get", json!({ "kind": kind(made), "name": name }), Req::Def);
     }
 
-    /// 存一个；old 空的是新加的。第三项：子智能体是能用的工具，命令是参数写什么
-    pub fn save_def(&mut self, agent: bool, old: &str, [name, about, more, body]: [&str; 4]) {
-        let key = if agent { "tools" } else { "hint" };
-        self.ask_models("defs.save", json!({ "kind": kind(agent), "old": old, "name": name, "description": about, key: more, "body": body }), Req::SaveDef { gone: false });
+    /// 存一个；old 空的是新加的。第三项：子智能体是能用的工具，命令是参数写什么，技能没有
+    pub fn save_def(&mut self, made: Made, old: &str, [name, about, more, body]: [&str; 4]) {
+        let key = if made == Made::Command { "hint" } else { "tools" };
+        let more = if made == Made::Skill { Value::Null } else { json!(more) };
+        self.ask_models("defs.save", json!({ "kind": kind(made), "old": old, "name": name, "description": about, key: more, "body": body }), Req::SaveDef { gone: false });
     }
 
-    pub fn remove_def(&mut self, agent: bool, name: &str) {
-        self.ask_models("defs.remove", json!({ "kind": kind(agent), "name": name }), Req::SaveDef { gone: true });
+    pub fn remove_def(&mut self, made: Made, name: &str) {
+        self.ask_models("defs.remove", json!({ "kind": kind(made), "name": name }), Req::SaveDef { gone: true });
     }
 
     pub fn add_server(&mut self, name: &str, what: &str) {
@@ -1679,7 +1692,7 @@ impl Brain {
             Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
-                self.page_error = if code == -32601 { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
+                self.page_error = if code == -32601 || msg.starts_with("kind 要是") { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
                 return;
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
@@ -1975,6 +1988,7 @@ impl Brain {
                 self.waiting = false;
                 self.saved = !gone;
                 self.look_defs();
+                self.look_tools();
                 self.look_commands();
             }
             Req::Bring => self.bring = Some(r),
@@ -3764,22 +3778,37 @@ mod tests {
         assert_eq!((b.usual.as_str(), b.conv.as_ref().unwrap().prefs.mode.as_str()), ("plan", "plan"));
 
         // 子智能体、命令：加、改名、删；名字撞了说清楚
-        b.save_def(true, "", ["reviewer", "改完代码看一遍", "Read, Grep", "你只看\n不改"]);
+        b.save_def(Made::Agent, "", ["reviewer", "改完代码看一遍", "Read, Grep", "你只看\n不改"]);
         done(&mut b, "加子智能体");
         assert!(std::mem::take(&mut b.saved));
-        b.save_def(false, "", ["发版", "", "<版本>", "发 $1"]);
+        b.save_def(Made::Command, "", ["发版", "", "<版本>", "发 $1"]);
         done(&mut b, "加命令");
         assert!(b.commands.iter().any(|c| c.name == "发版" && c.hint == "<版本>"), "打「/」马上就有");
-        b.read_def(true, "reviewer");
+        b.read_def(Made::Agent, "reviewer");
         done(&mut b, "读一个");
         assert_eq!(b.def.take().unwrap()["body"], "你只看\n不改");
-        b.save_def(false, "发版", ["发布", "发一版", "", "发 $1"]);
+        b.save_def(Made::Command, "发版", ["发布", "发一版", "", "发 $1"]);
         done(&mut b, "改名");
         assert_eq!(b.defs.iter().map(|d| (d.agent, d.name.as_str(), d.fixed)).collect::<Vec<_>>(), [(true, "reviewer", false), (false, "发布", false)]);
-        b.remove_def(true, "reviewer");
+        // 技能也是这一套，列在扩展那页
+        let skill = |b: &Brain| b.skills.iter().find(|s| s.name.ends_with("周报")).map(|s| (s.name.clone(), s.about.clone(), s.source.clone()));
+        b.save_def(Made::Skill, "", ["写周报", "要写周报时", "", "先列做完的"]);
+        done(&mut b, "加技能");
+        assert_eq!(skill(&b), Some(("写周报".into(), "要写周报时".into(), "EDITH".into())));
+        b.read_def(Made::Skill, "写周报");
+        done(&mut b, "读技能");
+        assert_eq!(b.def.take().unwrap()["body"], "先列做完的");
+        b.save_def(Made::Skill, "写周报", ["改周报", "要改周报时", "", "先列做完的"]);
+        done(&mut b, "改技能");
+        assert_eq!(skill(&b).unwrap().0, "改周报");
+        b.remove_def(Made::Skill, "改周报");
+        done(&mut b, "删技能");
+        assert_eq!(skill(&b), None);
+
+        b.remove_def(Made::Agent, "reviewer");
         done(&mut b, "删子智能体");
         assert_eq!(b.defs.len(), 1);
-        b.save_def(false, "", ["发布", "", "", "x"]);
+        b.save_def(Made::Command, "", ["发布", "", "", "x"]);
         until(&mut [&mut b], "重名的", |b| b[0].pending.is_empty());
         assert!(b.page_error.contains("已经有"), "{}", b.page_error);
         b.saved = false;

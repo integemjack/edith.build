@@ -36,8 +36,8 @@ pub enum Kind {
     Place { hosts: Vec<String>, folders: Option<crate::folders::Folders> },
     /// 子智能体和命令（settings.rs）
     Agents,
-    /// 在填的那个：是不是子智能体、原来叫什么（空的是新加）
-    Def { agent: bool, old: String },
+    /// 在填的那个子智能体、命令、技能：哪一样、原来叫什么（空的是新加）
+    Def { made: brain::Made, old: String },
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
     Models { editing: bool, id: Option<String>, secret: &'static str },
     /// 找一个本地模型来下（local.rs）
@@ -192,7 +192,7 @@ fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
 
 /// 再点一下就真做的那些
 fn removes(hit: Hit) -> bool {
-    matches!(hit, Hit::Clear(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
+    matches!(hit, Hit::Clear(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::RemoveSkill(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
 }
 
 impl State {
@@ -540,6 +540,7 @@ impl State {
             Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
                 self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
             }
+            Some(Kind::Tools { .. }) if i >= crate::settings::SKILLS => b.skills.get(i - crate::settings::SKILLS).map(|s| s.file.clone()),
             Some(Kind::Tools { .. }) if i >= crate::settings::SECRETS => b.secrets.as_ref().and_then(|l| l.get(i - crate::settings::SECRETS)).map(|s| s.name.clone()),
             Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
             Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),

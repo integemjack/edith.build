@@ -426,10 +426,13 @@ enum Hit {
     SwapSecret(usize),
     RemoveSecret(usize),
     ReleaseSecret(usize),
+    /// 技能：看文件、改、删
     Skill(usize),
+    EditSkill(usize),
+    RemoveSkill(usize),
     SwitchTool(usize),
-    /// 子智能体、命令：加一个（是不是子智能体）、改第几个、看它的文件、删
-    NewDef(bool),
+    /// 子智能体、命令、技能：加一个；前两样：改第几个、看它的文件、删
+    NewDef(brain::Made),
     EditDef(usize),
     DefFile(usize),
     RemoveDef(usize),
