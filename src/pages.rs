@@ -6,6 +6,7 @@ use crate::brain::{self, Change};
 use crate::chat;
 use crate::composer::Composer;
 use crate::diff::{self, Row};
+use crate::files::PART;
 use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
@@ -62,8 +63,8 @@ pub enum Kind {
     Channel(&'static str),
     /// 给它加一个声音：哪个文件（timbre.rs）
     Timbre(std::path::PathBuf),
-    /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行
-    Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>) },
+    /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
+    Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
     /// 看一个文件（viewer.rs）
     File(Box<crate::viewer::Viewer>),
 }
@@ -494,12 +495,12 @@ impl State {
                 if self.page.as_ref().is_some_and(Page::is_changes) {
                     self.page = None;
                 } else {
-                    self.page = Some(Page::new(Kind::Changes { open: None, rows: Vec::new(), note: String::new(), laid: Default::default() }));
+                    self.open_files();
                 }
             }
             Hit::File(i) => {
                 let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) else { return true };
-                if let Some(Page { kind: Kind::Changes { open, rows, note, laid }, .. }) = self.page.as_mut() {
+                if let Some(Page { kind: Kind::Changes { open, rows, note, laid, .. }, .. }) = self.page.as_mut() {
                     if open.as_ref() == Some(&path) {
                         *open = None;
                     } else {
@@ -522,6 +523,7 @@ impl State {
                 }
                 self.unconfirm();
             }
+            hit if self.press_files(hit) => {}
             hit => return self.press_settings(hit),
         }
         true
@@ -610,7 +612,7 @@ impl State {
             self.open_models();
         }
         if let Some((path, got)) = self.brain.diff.take()
-            && let Some(Page { kind: Kind::Changes { open, rows, note, laid }, .. }) = self.page.as_mut()
+            && let Some(Page { kind: Kind::Changes { open, rows, note, laid, .. }, .. }) = self.page.as_mut()
             && open.as_ref() == Some(&path)
         {
             *laid = Default::default();
@@ -1000,19 +1002,12 @@ impl State {
     fn draw_changes(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let changes = self.brain.changes.clone();
         let sum = |f: fn(&Change) -> u64| changes.iter().map(f).sum::<u64>();
-        let note = format!("这段会话改了 {} 个文件，+{} −{}", changes.len(), sum(|c| c.added), sum(|c| c.removed));
-        let (x, w, y) = self.draw_head(area, 980.0, "文件改动", if changes.is_empty() { "这段会话没有改动文件" } else { &note }, quads);
+        let root = self.brain.root();
+        let (x, w, y) = self.draw_head(area, 980.0, "文件", &root, quads);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let can = !self.brain.generating();
-        if can && changes.iter().filter(|c| c.known).count() > 1 {
-            let (right, by) = (x + w - 54.0, y - 72.0);
-            if confirm == Some(ALL) {
-                let left = self.buttons(right, by, &[("撤回", look::RED_BG, Hit::RevertAll), ("不了", look::FILL3, Hit::Unconfirm)], NO_CLIP, quads);
-                self.text_right("都回到这段会话改之前的样子？", left - 6.0, by + 6.0, NO_CLIP, look::RED);
-            } else {
-                self.buttons(right, by, &[("全部撤回…", look::FILL3, Hit::Confirm(ALL))], NO_CLIP, quads);
-            }
-        }
+        let tall = self.lay_files();
+        let part = if changes.is_empty() { 0.0 } else { PART };
         const FILE_H: f32 = 36.0;
         const LINE_H: f32 = 18.0;
         const SIZE: f32 = 12.0;
@@ -1020,7 +1015,7 @@ impl State {
         let text_w = w - NUMBER_W - 26.0;
         // 点开的那个：按现在的宽度折好
         let (mut open, mut note, mut lines) = (None, String::new(), Vec::new());
-        if let Some(Page { kind: Kind::Changes { open: at, rows, note: why, laid }, .. }) = self.page.as_mut() {
+        if let Some(Page { kind: Kind::Changes { open: at, rows, note: why, laid, .. }, .. }) = self.page.as_mut() {
             if laid.0 != text_w {
                 *laid = (text_w, lay(rows, (text_w / (SIZE * 0.602)).floor().max(10.0) as usize));
             }
@@ -1031,8 +1026,19 @@ impl State {
         let body = if open.is_none() { 0.0 } else { (lines.len().max(1)) as f32 * LINE_H + 16.0 };
         let (top, bottom) = (y, area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
-        let scroll = self.scrolled(top, bottom, changes.len() as f32 * FILE_H + body + 20.0);
+        let scroll = self.scrolled(top, bottom, part + changes.len() as f32 * FILE_H + body + part / 4.0 + tall + 20.0);
         let mut ry = top - scroll;
+        if part > 0.0 {
+            let title = format!("这段会话改了 {} 个，+{} −{}", changes.len(), sum(|c| c.added), sum(|c| c.removed));
+            self.words(&title, 13.0, true, x, ry + 12.0, w, clip, look::SOFT);
+            if can && confirm == Some(ALL) {
+                let left = self.buttons(x + w, ry + 5.0, &[("撤回", look::RED_BG, Hit::RevertAll), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads);
+                self.text_right("都回到这段会话改之前的样子？", left - 6.0, ry + 11.0, clip, look::RED);
+            } else if can && changes.iter().filter(|c| c.known).count() > 1 {
+                self.buttons(x + w, ry + 5.0, &[("全部撤回…", look::FILL2, Hit::Confirm(ALL))], clip, quads);
+            }
+            ry += part;
+        }
         for (i, c) in changes.iter().enumerate() {
             if ry + FILE_H > top && ry < bottom {
                 let r = [x - 10.0, ry, w + 20.0, FILE_H - 2.0];
@@ -1101,6 +1107,7 @@ impl State {
             }
             ry += body;
         }
+        self.draw_files(x, ry + part / 4.0, w, clip, quads);
         if let Some(Page { kind: Kind::Changes { laid, .. }, .. }) = self.page.as_mut() {
             laid.1 = lines;
         }

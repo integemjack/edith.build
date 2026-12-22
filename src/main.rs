@@ -19,6 +19,7 @@ mod composer;
 mod dictate;
 mod diff;
 mod doc;
+mod files;
 mod find;
 mod folders;
 mod frame;
@@ -327,6 +328,10 @@ enum Hit {
     /// 文件改动那页：打开、展开第几个、撤回第几个、全部撤回
     Changes,
     File(usize),
+    /// 下面的目录：第几行、把它写进话里、藏着的列不列
+    Leaf(usize),
+    Quote(usize),
+    Hidden,
     WholeFile(usize),
     /// 看文件那页
     CopyFile,
@@ -1790,8 +1795,9 @@ impl State {
             self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Tree, &mut under);
             right -= 8.0;
         }
-        if self.brain.conv.is_some() && !self.brain.changes.is_empty() {
-            let label = format!("改动 {}", self.brain.changes.len());
+        if self.brain.connected() && self.brain.manage {
+            let n = if self.brain.conv.is_some() { self.brain.changes.len() } else { 0 };
+            let label = if n > 0 { format!("文件 · 改了 {n}") } else { "文件".into() };
             let (_, lw, _) = self.text.label(&label, 13.0, false, None);
             right -= lw + 22.0;
             let bg = if self.page.as_ref().is_some_and(Page::is_changes) { look::FILL3 } else { look::FILL2 };

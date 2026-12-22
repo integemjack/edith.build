@@ -34,6 +34,8 @@ pub struct Summary {
     pub id: String,
     pub title: String,
     pub updated: i64,
+    /// 工作目录、它最后一段的名字
+    pub cwd: String,
     pub dir: String,
     pub working: bool,
     pub pinned: bool,
@@ -473,6 +475,8 @@ enum Req {
     Tools,
     /// 密钥库里有哪些
     Secrets,
+    /// 目录里的一层
+    Level { path: String },
     /// 子智能体和命令：列表、要改的一个、存好 / 删掉了
     Defs,
     /// 默认权限；是不是刚改的
@@ -545,6 +549,10 @@ pub struct Brain {
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
+    /// 看过的目录（files.rs）、正在看的、里面的东西可能变了
+    pub levels: HashMap<String, crate::files::Level>,
+    leveling: HashSet<String>,
+    pub stale: bool,
     /// 密钥库里有哪些（那台的 edith 旧了不会列是 None）；刚才那句话里贴着的收成了哪几个
     pub secrets: Option<Vec<Secret>>,
     pub kept: Option<String>,
@@ -646,6 +654,9 @@ impl Brain {
             conv: None,
             approvals: Vec::new(),
             questions: Vec::new(),
+            levels: HashMap::new(),
+            leveling: HashSet::new(),
+            stale: false,
             secrets: None,
             kept: None,
             inside: Vec::new(),
@@ -1374,6 +1385,25 @@ impl Brain {
         path.strip_prefix(self.workspace.as_str()).and_then(|rest| rest.strip_prefix(['/', '\\'])).unwrap_or(path)
     }
 
+    /// 打开着的会话在哪个目录干活
+    pub fn root(&self) -> String {
+        let of = self.current().and_then(|id| self.summaries.iter().find(|s| s.id == id)).map(|s| s.cwd.clone());
+        of.filter(|cwd| !cwd.is_empty()).unwrap_or_else(|| self.workspace.clone())
+    }
+
+    /// 这几层目录里有什么：没看过的去看；变过了（stale）就都重新看
+    pub fn look_levels(&mut self, dirs: Vec<String>) {
+        if !self.connected() {
+            return;
+        }
+        let stale = std::mem::take(&mut self.stale);
+        for path in dirs {
+            if (stale || !self.levels.contains_key(&path)) && self.leveling.insert(path.clone()) {
+                self.request("files.list", json!({ "path": path }), Req::Level { path });
+            }
+        }
+    }
+
     pub fn look_diff(&mut self, path: &str) {
         self.diff = None;
         if let Some(id) = self.current().map(str::to_string) {
@@ -1546,6 +1576,8 @@ impl Brain {
                     self.server.clear();
                     self.approvals.clear();
                     self.questions.clear();
+                    self.leveling.clear();
+                    self.stale = true;
                     let why = why.trim_start_matches("edith：");
                     self.status = match (was, why.is_empty()) {
                         (true, _) => "断开了，正在重连…".into(),
@@ -1626,6 +1658,12 @@ impl Brain {
                 return;
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
+            Err((code, msg)) if matches!(req, Req::Level { .. }) => {
+                let Req::Level { path } = req else { return };
+                self.leveling.remove(&path);
+                self.levels.insert(path, Err(if code == -32601 { "那台机器上的 edith 旧了，还不会列目录：等它更新".into() } else { msg }));
+                return;
+            }
             Err(_) if matches!(req, Req::Secrets) => return self.secrets = None,
             Err((_, msg)) if matches!(req, Req::Check { .. } | Req::Tell { .. } | Req::Login { .. } | Req::LoggedIn { .. }) => {
                 if matches!(req, Req::Login { .. }) {
@@ -1960,6 +1998,10 @@ impl Brain {
                     self.changes = r["files"].as_array().into_iter().flatten().map(change).collect();
                 }
             }
+            Req::Level { path } => {
+                self.leveling.remove(&path);
+                self.levels.insert(path, crate::files::level(&r));
+            }
             Req::Diff { id, path } => {
                 if self.current() == Some(&id) {
                     self.diff = Some((path, Ok(r)));
@@ -2090,6 +2132,9 @@ impl Brain {
                 }
                 self.mark(Changed::Live);
             }
+        }
+        if matches!(kind, "result" | "done") {
+            self.stale = true; // 文件可能变了
         }
         match kind {
             "turn.started" => {
@@ -2523,6 +2568,7 @@ fn summary(s: &Value) -> Summary {
         title,
         updated: parse_iso(s["updated"].as_str().unwrap_or("")),
         dir: cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string(),
+        cwd,
         working: s["working"] == true,
         pinned: s["pinned"] == true,
         queue: s["queue"].as_array().into_iter().flatten().map(|q| (text(&q["turn"]), text(&q["text"]))).collect(),
