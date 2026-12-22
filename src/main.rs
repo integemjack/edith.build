@@ -24,6 +24,7 @@ mod frame;
 mod gfx;
 mod icon;
 mod kept;
+mod local;
 mod loops;
 mod install;
 mod look;
@@ -337,6 +338,16 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    /// 本地模型、本地能力（local.rs）：下一个、不下了、再试、用、删；装（更新）、取消、开关、删
+    Fetch,
+    StopFetch(usize),
+    RetryFetch(usize),
+    UseLocal(usize),
+    DropLocal(usize),
+    GetPower(usize),
+    StopPower(usize),
+    SwitchPower(usize),
+    DropPower(usize),
     /// 从别的工具导入（bring.rs）：看看有什么、勾一组、展开一组、勾第几组的第几条、导入
     Bring,
     BringGroup(usize),

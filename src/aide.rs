@@ -97,6 +97,8 @@ pub enum Ask {
     PluginInstall,
     Hooks,
     HooksSave,
+    /// 本地模型（local.rs）
+    Stock,
     /// 接着看哪个后台命令
     Attach(String),
     /// 哪家的额度：地址、密钥名
@@ -136,7 +138,13 @@ pub struct Aide {
     /// 助手的状态、设置，聊天工具，本地能力
     pub state: Value,
     pub channels: Vec<Value>,
-    powers: Value,
+    pub powers: Value,
+    /// 那台的本地模型、在下的；问过了没有；模型列表该重新问了
+    pub stock: Value,
+    pub stocked: bool,
+    /// 哪个没下成
+    pub unfetched: Option<String>,
+    pub engines: bool,
     working: usize,
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
@@ -217,7 +225,7 @@ impl Aide {
         self.asked.clear();
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
-        (self.looped, self.powered, self.plugged, self.busy, self.seen) = (false, false, false, false, None);
+        (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.seen) = (false, false, false, false, false, None);
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -299,6 +307,7 @@ impl Aide {
             }
             (Ask::Voice, Ok(v)) => self.voice = v,
             (Ask::Powers, Ok(v)) => self.powers = v,
+            (Ask::Stock, Ok(v)) => self.stock = v,
             (Ask::Code(id), Ok(v)) => self.code = v["code"].as_str().map(|c| (id, c.to_string())),
             (Ask::Do(_), Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
@@ -361,7 +370,7 @@ impl Aide {
             (Ask::HooksSave, Err((_, e))) => self.news = Some(News::Saved(e)),
             (Ask::Do(what), Err((_, e))) => self.note = Some(format!("{what}没成：{e}")),
             (Ask::History, Err(_)) => self.older = false,
-            (Ask::Powers | Ask::Code(_), Err((_, e))) => self.note = Some(e),
+            (Ask::Powers | Ask::Stock | Ask::Code(_), Err((_, e))) => self.note = Some(e),
         }
     }
 
@@ -390,6 +399,9 @@ impl Aide {
             "assistant.push" => self.alert |= params["targets"].as_array().is_none_or(Vec::is_empty),
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
             "powers" => self.powers = params,
+            "models" => self.stock = params,
+            "modelsFailed" => self.unfetched = Some(format!("{} 没下成：{}", params["id"].as_str().unwrap_or(""), params["message"].as_str().unwrap_or(""))),
+            "engines" => self.engines = true,
             "terminals" => self.terminals = params["terminals"].as_array().cloned().unwrap_or_default(),
             "term.output" => self.streams.push((String::new(), params)),
             "loops" => self.loops = params["tasks"].as_array().cloned(),
@@ -565,6 +577,7 @@ impl State {
         }
         self.follow_loops(o);
         self.follow_plugins(o);
+        self.follow_local(o);
         self.follow_usage(o);
         self.follow_terminals(o);
         self.swap_chat();
@@ -700,7 +713,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_viewer(hit) {
             return true;
         }
         match hit {

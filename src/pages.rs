@@ -37,6 +37,8 @@ pub enum Kind {
     Def { agent: bool, old: String },
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
     Models { editing: bool, id: Option<String>, secret: &'static str },
+    /// 填下哪个本地模型（local.rs）
+    Fetch,
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
     /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）
@@ -291,7 +293,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. }) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -317,7 +319,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring(_) | Kind::Fetch => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -501,6 +503,8 @@ impl State {
         let b = &self.brain;
         let id = |v: &serde_json::Value| v["id"].to_string();
         let name = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Models { .. }) if i >= crate::local::POWERS => self.local_list("powers").get(i - crate::local::POWERS).map(id),
+            Some(Kind::Models { .. }) if i >= crate::local::LOCAL => self.aide.stock["local"].get(i - crate::local::LOCAL).map(id),
             Some(Kind::Models { .. }) => b.models.get(i).map(|m| m.id.clone()),
             Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
                 self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
@@ -689,6 +693,7 @@ impl State {
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
             Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
+            Some(Kind::Fetch) => self.draw_fetch(area, quads),
             Some(Kind::Bring(_)) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
@@ -789,7 +794,7 @@ impl State {
         }
     }
 
-    fn list_models(&mut self) {
+    pub fn list_models(&mut self) {
         self.brain.page_error.clear();
         self.sheet(Page::new(Kind::Models { editing: false, id: None, secret: "" }));
     }
@@ -838,9 +843,10 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let models = self.brain.models.clone();
         let row = 52.0;
-        let scroll = self.scrolled(top, bottom, models.len() as f32 * row + 20.0);
+        let scroll = self.scrolled(top, bottom, models.len() as f32 * row + self.local_height());
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         self.card([x, top - scroll, w, models.len() as f32 * row], row, clip, quads);
+        self.draw_local(x, top - scroll + models.len() as f32 * row, w, confirm, clip, quads);
         let (x, w) = (x + 14.0, w - 28.0);
         for (i, m) in models.iter().enumerate() {
             let ry = top + i as f32 * row - scroll;
@@ -859,8 +865,9 @@ impl State {
             let (right, by) = (x + w, ry + 10.0);
             let left = if confirm == Some(i) {
                 self.buttons(right, by, &[("删掉", look::RED_BG, Hit::RemoveModel(i)), ("留着", look::FILL3, Hit::Unconfirm)], clip, quads)
-            } else if over && !m.fixed {
-                let mut all = vec![("删掉…", look::FILL3, Hit::Confirm(i))];
+            } else if over && (!m.fixed || m.url.starts_with("power://")) {
+                // 本地能力带来的在下面删
+                let mut all = if m.fixed { Vec::new() } else { vec![("删掉…", look::FILL3, Hit::Confirm(i))] };
                 if !default {
                     all.insert(0, ("设为默认", look::FILL3, Hit::DefaultModel(i)));
                 }
@@ -874,7 +881,9 @@ impl State {
                 self.words("默认", 11.5, false, x + lw + 10.0, ry + 8.0, 40.0, clip, look::ACCENT);
             }
             let mut detail = if m.url.is_empty() { m.name.clone() } else { format!("{} · {}", m.name, host(&m.url)) };
-            if m.fixed {
+            if m.url.starts_with("power://") {
+                detail = format!("{} · 在那台机器上跑", m.name);
+            } else if m.fixed {
                 detail.push_str(" · 不在这里改");
             } else if !m.key {
                 detail.push_str(" · 没有密钥");
