@@ -109,8 +109,35 @@ fn why(child: Child, whose: &str) -> Result<Vec<u8>, String> {
     }
     let said = String::from_utf8_lossy(&out.stderr);
     let said = said.trim().lines().last().unwrap_or("什么都没说").trim_start_matches("edith：").to_string();
+    if said.contains("edith") && ["No such file", "not found", "没有那个文件"].iter().any(|w| said.contains(w)) {
+        return Err(format!("{whose}还没装 EDITH：先打开一次那台上的目录，会自己装"));
+    }
     Err(if said.contains("不认识的选项") { format!("{whose}的 edith 旧了，还不会这个：等它更新") } else { format!("{whose}：{said}") })
 }
+
+/// 一头的 edith 接到另一头的 edith 上；ids 给前面那头的标准输入。回的是后面那头说的
+pub fn pipe(from: Command, ids: Option<Value>, to: Command) -> Result<Value, String> {
+    let ((program, args, envs), (there, there_args, there_envs)) = (from, to);
+    let mut here = net::command(program).args(args).envs(envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("起不了这台的 edith：{e}"))?;
+    if let (Some(mut input), Some(ids)) = (here.stdin.take(), ids) {
+        let _ = input.write_all(ids.to_string().as_bytes());
+    }
+    let pipe = Stdio::from(here.stdout.take().unwrap());
+    let there = net::command(there).args(there_args).envs(there_envs).stdin(pipe).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("跑不了 ssh：{e}"))?;
+    // 那台先说：它断了，这台跟着写不出去
+    let said = why(there, "那台");
+    let sent = why(here, "这台");
+    match (said, sent) {
+        (Ok(said), Ok(_)) => serde_json::from_slice(&said).map_err(|_| "那台回的看不懂".into()),
+        (Err(e), Ok(_)) => Err(e),
+        // 两头都没成：没收到东西是这台没给
+        (Err(e), Err(mine)) => Err(if e.contains("没有收") { mine } else { e }),
+        (Ok(_), Err(mine)) => Err(mine),
+    }
+}
+
+/// 程序、参数、环境变量
+type Command = (String, Vec<String>, Vec<(String, String)>);
 
 /// 在途的那一趟：回来的是单子、带完了的数
 pub type Carrying = Receiver<(bool, Result<Value, String>)>;
@@ -131,25 +158,8 @@ impl State {
         let proxy = self.proxy.clone();
         let take = ids.is_some();
         std::thread::spawn(move || {
-            let run = || -> Result<Value, String> {
-                let mut here = net::command(edith).args(from).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("起不了这台的 edith：{e}"))?;
-                if let (Some(mut input), Some(ids)) = (here.stdin.take(), ids) {
-                    let _ = input.write_all(ids.to_string().as_bytes());
-                }
-                let pipe = Stdio::from(here.stdout.take().unwrap());
-                let there = net::command(program).args(args).envs(envs).stdin(pipe).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("跑不了 ssh：{e}"))?;
-                // 那台先说：它断了，这台跟着写不出去
-                let said = why(there, "那台");
-                let sent = why(here, "这台");
-                match (said, sent) {
-                    (Ok(said), Ok(_)) => serde_json::from_slice(&said).map_err(|_| "那台回的看不懂".into()),
-                    (Err(e), Ok(_)) => Err(e),
-                    // 两头都没成：没收到东西是这台没给
-                    (Err(e), Err(mine)) => Err(if e.contains("没有收到东西") { mine } else { e }),
-                    (Ok(_), Err(mine)) => Err(mine),
-                }
-            };
-            let _ = tx.send((take, run()));
+            let here = (edith.to_string_lossy().into_owned(), from, Vec::new());
+            let _ = tx.send((take, pipe(here, ids, (program, args, envs))));
             let _ = proxy.send_event(UserEvent::Wake);
         });
         self.brain.waiting = take;

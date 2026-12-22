@@ -152,6 +152,7 @@ impl State {
 
     /// 主机下面的目录：现在在哪、上一层、里面有哪些
     pub fn draw_folders(&mut self, x: f32, y: f32, w: f32, bottom: f32, quads: &mut Vec<Quad>) {
+        let go = if self.give_note().is_some() { "看看" } else { "连接" };
         let Some(f) = self.folders() else { return };
         let moved = f.listen();
         let (at, dirs, waiting) = (f.at.clone(), f.dirs.clone(), f.waiting);
@@ -160,9 +161,9 @@ impl State {
         } else if waiting {
             (if at.is_empty() { format!("正在连 {}…", f.host) } else { "正在读…".into() }, look::DIM)
         } else if dirs.is_empty() {
-            ("里面没有子目录，点「连接」就用这个".into(), look::DIM)
+            (format!("里面没有子目录，点「{go}」就用这个"), look::DIM)
         } else {
-            ("点进要用的那个，再点「连接」".into(), look::DIM)
+            (format!("点进要用的那个，再点「{go}」"), look::DIM)
         };
         if moved && let Some(p) = self.page.as_mut() {
             p.scroll = 0.0;

@@ -33,7 +33,8 @@ pub enum Kind {
     /// 设置：通用
     General,
     /// 下面列着谁的目录（folders.rs）
-    Place { hosts: Vec<String>, folders: Option<crate::folders::Folders> },
+    /// 要带走一段会话时 give 里是它（give.rs）
+    Place { hosts: Vec<String>, folders: Option<crate::folders::Folders>, give: Option<Box<crate::give::Give>> },
     /// 子智能体和命令（settings.rs）
     Agents,
     /// 在填的那个子智能体、命令、技能：哪一样、原来叫什么（空的是新加）
@@ -351,6 +352,7 @@ impl State {
                 _ if p.confirm.is_some() => p.confirm = None,
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
+                Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
                 Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
@@ -414,7 +416,7 @@ impl State {
             }
             Hit::Folder(i) => self.step_folder((i < usize::MAX).then_some(i)),
             Hit::Host(i) => {
-                if let Some(Page { kind: Kind::Place { hosts, folders }, fields, focus, .. }) = self.page.as_mut() {
+                if let Some(Page { kind: Kind::Place { hosts, folders, .. }, fields, focus, .. }) = self.page.as_mut() {
                     fields[0].set(&hosts[i].clone());
                     fields[1].take();
                     *folders = None;
@@ -762,7 +764,7 @@ impl State {
     // ---------------- 选目录 ----------------
 
     pub fn pick_place(&mut self) {
-        let mut p = Page::new(Kind::Place { hosts: places::ssh_hosts(), folders: None });
+        let mut p = Page::new(Kind::Place { hosts: places::ssh_hosts(), folders: None, give: None });
         p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         self.page = Some(p);
     }
@@ -779,8 +781,21 @@ impl State {
     }
 
     fn draw_places(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        if self.give_found() {
+            return self.draw_give(area, quads);
+        }
         let clip = [area[0], area[1], area[0] + area[2], area[1] + area[3]];
-        let (x, w, mut y) = self.draw_head(area, 600.0, "打开一个目录", "一个目录一个大脑，会话存在那台机器上，和 Friday 看到的是同一批", quads);
+        let give = self.give_note();
+        let (title, note, go) = match give {
+            Some(_) => ("带到哪里", "选那边的目录，没有的会建一个；带之前先看要带什么", "看看"),
+            None => ("打开一个目录", "一个目录一个大脑，会话存在那台机器上，和 Friday 看到的是同一批", "连接"),
+        };
+        let (x, w, y) = self.draw_head(area, 600.0, title, note, quads);
+        let mut y = self.draw_page_error(x, y, w) + if self.brain.page_error.is_empty() { 0.0 } else { 14.0 };
+        if let Some(note) = give.filter(|note| !note.is_empty()) {
+            self.words(note, 13.0, false, x, y, w, clip, look::DIM);
+            return;
+        }
         self.words("这台电脑", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
         self.button(x, y, "选文件夹…", look::TINT, look::INK, Hit::Browse, quads);
@@ -792,7 +807,7 @@ impl State {
         self.draw_field(0, [x, y, first, 36.0], "主机，如 user@1.2.3.4", clip, quads);
         self.draw_field(1, [x + first + 8.0, y, w - first - look_w - go_w - 20.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
         self.button(x + w - go_w - look_w - 4.0, y + 4.0, "浏览", look::FILL2, look::SOFT, Hit::Look, quads);
-        self.button(x + w - go_w, y + 4.0, "连接", look::TINT, look::INK, Hit::Go, quads);
+        self.button(x + w - go_w, y + 4.0, go, look::TINT, look::INK, Hit::Go, quads);
         y += 46.0;
         let hosts = match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { hosts, .. }) => hosts.clone(),
@@ -816,6 +831,9 @@ impl State {
         self.words("最近", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
         for (i, p) in self.places.recent.clone().iter().enumerate() {
+            if give.is_some() && self.place.as_ref() == Some(p) {
+                continue;
+            }
             if y + 46.0 > clip[3] - 12.0 {
                 break;
             }
@@ -1276,6 +1294,9 @@ impl State {
                 }
                 if self.brain.manage && !busy {
                     links.push(("改名", look::DIM, Hit::Rename(i)));
+                }
+                if self.brain.manage && !busy && self.alone.is_none() {
+                    links.push(("带走", look::DIM, Hit::Give(crate::give::Do::Open(i))));
                 }
                 links.push(("删除", look::DIM, Hit::AskRemove(i)));
             }

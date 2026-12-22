@@ -25,6 +25,7 @@ mod find;
 mod folders;
 mod frame;
 mod gfx;
+mod give;
 mod icon;
 mod improve;
 mod prompts;
@@ -397,6 +398,7 @@ enum Hit {
     Bring,
     /// 把这台电脑的配置带到看着的那台
     Carry,
+    Give(give::Do),
     BringGroup(usize),
     BringOpen(usize),
     BringOne(usize, usize),
@@ -563,6 +565,8 @@ struct State {
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
+    /// 连上以后打开哪段（带过去的）
+    wanted: Option<String>,
     dictation: Option<dictate::Dictation>,
     reading: Option<aloud::Reading>,
     /// 按着说话；正给第几个快捷键按新的（keys.rs）
@@ -887,6 +891,11 @@ impl State {
         }
     }
 
+    /// 选好了一个目录：打开它；在带会话的，看看要带什么
+    fn choose_place(&mut self, place: Place, o: &Opts, proxy: &Post) {
+        if self.give_note().is_some() { self.give_to(place, o) } else { self.go_to(place, o, proxy) }
+    }
+
     /// 换到另一个目录：断开这边的，从头来
     fn go_to(&mut self, place: Place, o: &Opts, proxy: &Post) {
         self.park();
@@ -1022,7 +1031,7 @@ impl State {
         if self.brain.listed && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
             self.picked = true;
             let list = &self.brain.summaries;
-            if let Some(id) = self.alone.clone() {
+            if let Some(id) = self.alone.clone().or(self.wanted.take()) {
                 return self.open(&id);
             }
             let pick = match &o.open {
@@ -2628,6 +2637,7 @@ impl App {
             terms: Default::default(),
             aide: Default::default(),
             carrying: None,
+            wanted: None,
             dictation: None,
             reading: None,
             talking: None,
@@ -2742,7 +2752,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 Some(UserEvent::Setup(text)) if st.setup.is_some() => st.setup = Some(text),
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
                 Some(UserEvent::Picked(dir)) if st.picked_store(&dir) => {}
-                Some(UserEvent::Picked(dir)) => st.go_to(local(&dir), &o, &post),
+                Some(UserEvent::Picked(dir)) => st.choose_place(local(&dir), &o, &post),
                 _ => {}
             }
             st.poll(&o, &post);
@@ -3030,9 +3040,15 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Picker) if !st.picking_place() => st.pick_place(),
                             Some(Hit::Picker | Hit::ClosePicker) => st.close_page(),
                             Some(Hit::Browse) => st.browse(&post),
+                            Some(Hit::Give(give::Do::Follow)) => {
+                                if let Some((place, id)) = st.given_place() {
+                                    st.go_to(place, &o, &post);
+                                    st.wanted = Some(id);
+                                }
+                            }
                             Some(Hit::Go) => {
                                 if let Some(place) = st.typed_place() {
-                                    st.go_to(place, &o, &post);
+                                    st.choose_place(place, &o, &post);
                                 }
                             }
                             Some(Hit::Look) => {
@@ -3043,7 +3059,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             }
                             Some(Hit::Recent(i)) => {
                                 if let Some(place) = st.places.recent.get(i).cloned() {
-                                    st.go_to(place, &o, &post);
+                                    st.choose_place(place, &o, &post);
                                 }
                             }
                             Some(Hit::Forget(i)) => st.places.forget(i),
@@ -3224,7 +3240,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::Enter) if st.in_body() && cmd => st.save_page(),
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.enter() {
-                            st.go_to(place, &o, &post);
+                            st.choose_place(place, &o, &post);
                         }
                     }
                     Key::Named(NamedKey::Enter) if shift => st.composer.insert("\n"),
