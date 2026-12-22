@@ -26,6 +26,7 @@ mod places;
 mod proto;
 mod quiz;
 mod scene3d;
+mod settings;
 mod shaper;
 mod text;
 mod timeline;
@@ -281,6 +282,22 @@ enum Hit {
     Word(usize),
     Seek(isize),
     CloseFind,
+    /// 设置：换到哪页、存、不存了；MCP 服务：加、连一下、开关、删；看技能的文件、开关工具
+    Settings(settings::Tab),
+    SavePage,
+    BackToList,
+    AddServer,
+    CheckServer(usize),
+    SwitchServer(usize),
+    RemoveServer(usize),
+    Skill(usize),
+    SwitchTool(usize),
+    /// 记忆：点开第几条、记一条、改 / 常驻 / 删点开的那条
+    Memo(usize),
+    NewMemo,
+    EditMemo,
+    PinMemo,
+    RemoveMemo,
     /// 放大看的图：关掉、在访达里看
     CloseView,
     RevealView,
@@ -372,6 +389,9 @@ struct State {
     side: Side,
     words: find::Words,
     find: find::Find,
+    /// 给子智能体补的那句、正在那里打字
+    tell: Composer,
+    telling: bool,
     /// 页上没有输入框时打的字落在这里，不要
     sink: Composer,
     pictures: Pictures,
@@ -668,8 +688,9 @@ impl State {
     /// 粘贴：复制的文件、图片当附件，别的当字
     fn paste(&mut self) {
         let Ok(mut board) = arboard::Clipboard::new() else { return };
-        let single = self.page.is_some() || self.focus_id().is_some();
-        if !single {
+        let field = self.page.is_some() || self.focus_id().is_some();
+        let single = field && self.field().wide.is_none();
+        if !field {
             if let Ok(files) = board.get().file_list()
                 && !files.is_empty()
             {
@@ -1177,7 +1198,7 @@ impl State {
             None => (self.composer_rect(), &self.composer, (16.0, 12.0)),
         };
         // 单行的长了往左挪过（draw_field）
-        let off = if field.is_some() { (c.caret.0 - (r[2] - 24.0)).max(0.0) } else { 0.0 };
+        let off = if field.is_some() && c.wide.is_none() { (c.caret.0 - (r[2] - 24.0)).max(0.0) } else { 0.0 };
         let (x, y) = (r[0] + pad.0 + c.caret.0 - off, r[1] + pad.1 + c.caret.1 - c.scroll);
         self.window.set_ime_cursor_area(LogicalPosition::new(x as f64, y as f64), LogicalSize::new(2.0, chat::LINE as f64));
     }
@@ -1187,8 +1208,8 @@ impl State {
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().flat_map(|p| &mut p.fields);
-        for f in page.chain([&mut self.side.search, &mut self.find.field]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
-            f.layout(&mut self.text.fs, 4000.0); // 单行，不折
+        for f in page.chain([&mut self.side.search, &mut self.find.field, &mut self.tell]).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
+            f.layout(&mut self.text.fs, f.wide.unwrap_or(4000.0)); // 单行的不折
         }
         self.update_words();
         self.update_ime_area();
@@ -1342,6 +1363,7 @@ impl State {
         self.text.push(Src::Label(k), p[0] + 28.0, p[1] + 11.0, clip, look::INK);
         if can_stop {
             self.button(p[0] + p[2] - 58.0, p[1] + 7.0, "停掉", look::FILL3, look::INK, Hit::StopAgent, quads);
+            self.draw_tell([p[0] + 10.0, p[1] + p[3] - 40.0, p[2] - 20.0, 30.0], quads);
         }
         let mut y = p[1] + 38.0;
         for (text, rows, color) in [(&task, 2, look::DIM), (&last, 3, look::SOFT)] {
@@ -1404,7 +1426,7 @@ impl State {
             Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
             _ => format!("● {}", self.brain.server),
         };
-        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 74.0));
+        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - if self.brain.manage { 112.0 } else { 74.0 }));
         quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
         let color = if self.brain.connected() && self.brain.status.is_empty() { look::GREEN } else { look::AMBER };
         if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
@@ -1417,6 +1439,14 @@ impl State {
             }
             self.words("配色", 11.5, false, r[0] + 7.0, r[1] + 5.0, 40.0, clip, look::DIM);
             self.hits.push((r, Hit::Menu(Pref::Look)));
+            if self.brain.manage && self.brain.connected() {
+                let r = [r[0] - 40.0, r[1], r[2], r[3]];
+                if inside(r, self.mouse.0, self.mouse.1) {
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                }
+                self.words("设置", 11.5, false, r[0] + 7.0, r[1] + 5.0, 40.0, clip, look::DIM);
+                self.hits.push((r, Hit::Models));
+            }
         }
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
     }
@@ -1624,6 +1654,7 @@ impl State {
         let mut scene_u = None;
         let mut card = None;
         if self.panel.shown {
+            let telling = self.running_agent().is_some();
             let pn = &mut self.panel;
             let p = [cx + cw, 0.0, w - cx - cw, h];
             under.push(Quad::new(p[0], p[1], p[2], p[3], rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
@@ -1660,7 +1691,7 @@ impl State {
                     self.hits.push(([x + 14.0, hy, lw + 8.0, 28.0], Hit::Session));
                 }
             }
-            let card_h = if pn.real { 160.0 } else { 0.0 };
+            let card_h = if pn.real { 160.0 } else { 0.0 } + if telling { 40.0 } else { 0.0 };
             let view = [p[0] + 1.0, 48.0, p[2] - 1.0, p[3] - 48.0 - card_h];
             if pn.real {
                 card = Some([p[0] + 12.0, p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
@@ -1736,11 +1767,11 @@ impl State {
         {
             let chat = &self.chat;
             let composer = &self.composer;
-            let (page, side, find) = (&self.page, &self.side, &self.find);
+            let (page, side, find, tell) = (&self.page, &self.side, &self.find, &self.tell);
             let res = (self.gpu.config.width, self.gpu.config.height);
             self.text.prepare(&self.gpu.device, &self.gpu.queue, res, scale, |s| match s {
                 Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| &p.buffer),
-                Src::Field(i) => pages::field_of(page, side, find, i).map(|f| &f.buffer),
+                Src::Field(i) => pages::field_of(page, side, find, tell, i).map(|f| &f.buffer),
                 Src::Composer => Some(&composer.buffer),
                 Src::Label(_) => None,
             });
@@ -1938,6 +1969,9 @@ impl State {
             Hold::Field(i) if self.field_at(*i).is_some() => {
                 let f = self.field_at(*i).unwrap();
                 let r = self.hits.iter().find(|h| h.1 == Hit::Field(*i)).map_or([0.0; 4], |h| h.0);
+                if f.wide.is_some() {
+                    return f.index_at(x - r[0] - 10.0, y - r[1] - 8.0 + f.scroll);
+                }
                 let off = (f.caret.0 - (r[2] - 24.0)).max(0.0);
                 f.index_at(x - r[0] - 10.0 + off, 1.0)
             }
@@ -2084,6 +2118,7 @@ impl ApplicationHandler<UserEvent> for App {
         let composer = Composer::new(&mut text.fs, chat::FONT);
         let side = Side::new(&mut text.fs);
         let find = find::Find::new(&mut text.fs);
+        let tell = Composer::new(&mut text.fs, 13.0);
         let sink = Composer::new(&mut text.fs, 14.0);
         let p = self.proxy.clone();
         let pictures = Pictures::new(&gpu.device, gpu.config.format, move || {
@@ -2153,6 +2188,8 @@ impl ApplicationHandler<UserEvent> for App {
             side,
             words: Default::default(),
             find,
+            tell,
+            telling: false,
             sink,
             pictures,
             viewing: None,

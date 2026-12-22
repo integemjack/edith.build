@@ -10,6 +10,7 @@ use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
+use crate::settings::{Tab, TELL};
 use crate::text::Src;
 use crate::{inside, local, reveal, wrap, Hit, Hold, State, HEADER_H, ROW_H, SIDEBAR_W};
 
@@ -24,21 +25,25 @@ pub enum Kind {
     Place { hosts: Vec<String> },
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
     Models { editing: bool, id: Option<String>, secret: &'static str },
+    /// adding：在填加服务的那张表（settings.rs）
+    Tools { adding: bool },
+    /// 点开的那条、在改哪条（空的是新记）、搜的什么
+    Memory { open: Option<String>, editing: Option<String>, query: String },
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>) },
 }
 
 pub struct Page {
-    kind: Kind,
+    pub kind: Kind,
     pub fields: Vec<Composer>,
     pub focus: usize,
     pub scroll: f32,
     /// 第几项等着再点一下确认
-    confirm: Option<usize>,
+    pub confirm: Option<usize>,
 }
 
 impl Page {
-    fn new(kind: Kind) -> Page {
+    pub fn new(kind: Kind) -> Page {
         Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, confirm: None }
     }
 
@@ -71,10 +76,11 @@ impl Side {
     }
 }
 
-pub fn field_of<'a>(page: &'a Option<Page>, side: &'a Side, find: &'a Find, i: usize) -> Option<&'a Composer> {
+pub fn field_of<'a>(page: &'a Option<Page>, side: &'a Side, find: &'a Find, tell: &'a Composer, i: usize) -> Option<&'a Composer> {
     match i {
         SEARCH => Some(&side.search),
         FIND => Some(&find.field),
+        TELL => Some(tell),
         RENAME => side.rename.as_ref().map(|r| &r.1),
         _ => page.as_ref()?.fields.get(i),
     }
@@ -143,6 +149,9 @@ impl State {
         if self.side.searching {
             return Some(SEARCH);
         }
+        if self.telling && self.running_agent().is_some() {
+            return Some(TELL);
+        }
         if self.find.typing && self.page.is_none() {
             return Some(FIND);
         }
@@ -150,7 +159,7 @@ impl State {
     }
 
     pub fn field_at(&self, i: usize) -> Option<&Composer> {
-        field_of(&self.page, &self.side, &self.find, i)
+        field_of(&self.page, &self.side, &self.find, &self.tell, i)
     }
 
     pub fn field(&mut self) -> &mut Composer {
@@ -158,6 +167,7 @@ impl State {
             (Some(RENAME), _) => &mut self.side.rename.as_mut().unwrap().1,
             (Some(SEARCH), _) => &mut self.side.search,
             (Some(FIND), _) => &mut self.find.field,
+            (Some(TELL), _) => &mut self.tell,
             (Some(i), Some(p)) => &mut p.fields[i],
             (None, Some(_)) => &mut self.sink,
             _ => &mut self.composer,
@@ -184,6 +194,10 @@ impl State {
 
     /// 在小输入框、页上按回车；要去哪个目录就回它
     pub fn enter(&mut self) -> Option<Place> {
+        if self.focus_id() == Some(TELL) {
+            self.tell_agent();
+            return None;
+        }
         if let Some((id, name)) = self.side.rename.take() {
             let name = name.text.trim();
             if !name.is_empty() {
@@ -202,6 +216,7 @@ impl State {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
+            Some(Kind::Tools { .. } | Kind::Memory { .. }) => self.save_page(),
             _ => {}
         }
         None
@@ -216,13 +231,16 @@ impl State {
                 self.side.search.take();
             }
             self.side.leave();
+        } else if self.focus_id() == Some(TELL) {
+            self.telling = false;
         } else if self.find.open && self.page.is_none() {
             self.close_find();
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {
                 _ if p.confirm.is_some() => p.confirm = None,
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
-                Kind::Changes { open, .. } if open.is_some() => *open = None,
+                Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } => self.back_to_list(),
                 _ if self.place.is_some() => self.page = None,
                 _ => {}
             }
@@ -250,7 +268,8 @@ impl State {
             self.side.leave();
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
-        if !matches!(hit, Some(Hit::RemoveModel(_) | Hit::Revert(_) | Hit::RevertAll))
+        self.telling &= hit == Some(Hit::Field(TELL));
+        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::Revert(_) | Hit::RevertAll))
             && let Some(p) = self.page.as_mut()
         {
             p.confirm = None;
@@ -264,6 +283,8 @@ impl State {
                     self.side.searching = true;
                 } else if i == FIND {
                     self.find.typing = true;
+                } else if i == TELL {
+                    self.telling = true;
                 } else if i != RENAME
                     && let Some(p) = self.page.as_mut()
                 {
@@ -306,7 +327,7 @@ impl State {
             Hit::Preset(i) => {
                 let (name, url, key) = SERVICES[i];
                 self.brain.offered.clear();
-                self.brain.model_error.clear();
+                self.brain.page_error.clear();
                 if let Some(Page { kind: Kind::Models { secret, .. }, fields, focus, .. }) = self.page.as_mut() {
                     *secret = key;
                     fields[0].set(url);
@@ -375,12 +396,12 @@ impl State {
                 }
                 self.unconfirm();
             }
-            _ => return false,
+            hit => return self.press_settings(hit),
         }
         true
     }
 
-    fn unconfirm(&mut self) {
+    pub fn unconfirm(&mut self) {
         if let Some(p) = self.page.as_mut() {
             p.confirm = None;
             if let Kind::Changes { open, .. } = &mut p.kind {
@@ -403,13 +424,17 @@ impl State {
     /// 大脑回了话：页跟着变，该叫人看的叫一声
     pub fn follow_brain(&mut self) {
         if std::mem::take(&mut self.brain.saved) {
-            if self.brain.unset {
+            let models = self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models { .. }));
+            if !models {
+                self.back_to_list();
+            } else if self.brain.unset {
                 self.page = None;
                 self.say("配好了，可以开始了".into());
-            } else if self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models { .. })) {
+            } else {
                 self.list_models();
             }
         }
+        self.follow_told();
         if self.brain.unset && !self.asked_model && self.page.is_none() {
             self.asked_model = true;
             self.open_models();
@@ -454,13 +479,18 @@ impl State {
         quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(look::FILL1, 1.0), 7.0, clip));
         self.hit_in(r, clip, Hit::Field(i));
         let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
-        let State { page, side, find, text, .. } = self;
+        let State { page, side, find, tell, text, .. } = self;
         let field = match i {
             SEARCH => &mut side.search,
             FIND => &mut find.field,
+            TELL => tell,
             RENAME => &mut side.rename.as_mut().unwrap().1,
             _ => &mut page.as_mut().unwrap().fields[i],
         };
+        if field.wide.is_some() {
+            field.draw(Src::Field(i), r[0] + 10.0, r[1] + 8.0, r[3] - 16.0, inner, text, quads, hint, on);
+            return;
+        }
         let off = (field.caret.0 - (r[2] - 24.0)).max(0.0);
         field.draw(Src::Field(i), r[0] + 10.0 - off, r[1] + (r[3] - chat::LINE) / 2.0, chat::LINE, inner, text, quads, hint, on);
     }
@@ -484,7 +514,7 @@ impl State {
     }
 
     /// 标题、说明、「关闭」；返回（左边、宽、下面从哪开始）
-    fn draw_head(&mut self, area: [f32; 4], wide: f32, title: &str, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
+    pub fn draw_head(&mut self, area: [f32; 4], wide: f32, title: &str, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
         let w = (area[2] - 64.0).min(wide);
         let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
         self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, look::INK);
@@ -496,7 +526,7 @@ impl State {
     }
 
     /// 能滚的一块：total 是里面一共多高，返回滚了多少
-    fn scrolled(&mut self, top: f32, bottom: f32, total: f32) -> f32 {
+    pub fn scrolled(&mut self, top: f32, bottom: f32, total: f32) -> f32 {
         let Some(p) = self.page.as_mut() else { return 0.0 };
         p.scroll = p.scroll.clamp(0.0, (total - (bottom - top)).max(0.0));
         p.scroll
@@ -508,6 +538,10 @@ impl State {
             Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
             Some(Kind::Models { .. }) => self.draw_models(area, quads),
             Some(Kind::Changes { .. }) => self.draw_changes(area, quads),
+            Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
+            Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
+            Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),
+            Some(Kind::Memory { .. }) => self.draw_memos(area, quads),
             None => {}
         }
     }
@@ -596,13 +630,13 @@ impl State {
     }
 
     fn list_models(&mut self) {
-        self.brain.model_error.clear();
+        self.brain.page_error.clear();
         self.page = Some(Page::new(Kind::Models { editing: false, id: None, secret: "" }));
     }
 
     fn edit_model(&mut self, id: Option<String>) {
         self.brain.offered.clear();
-        self.brain.model_error.clear();
+        self.brain.page_error.clear();
         let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
         let mut p = Page::new(Kind::Models { editing: true, id, secret: "" });
         p.fields = (0..4).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
@@ -628,8 +662,8 @@ impl State {
         }
     }
 
-    fn draw_model_error(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
-        for line in wrap(&self.brain.model_error.clone(), 13.0, w).iter().take(4) {
+    pub fn draw_page_error(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+        for line in wrap(&self.brain.page_error.clone(), 13.0, w).iter().take(4) {
             self.words(line, 13.0, false, x, y, w, NO_CLIP, look::RED);
             y += 20.0;
         }
@@ -637,9 +671,9 @@ impl State {
     }
 
     fn draw_models(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "模型", "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
+        let (x, w, y) = self.draw_tabs(area, Tab::Models, "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
         self.button(x, y, "加一个", look::TINT, look::INK, Hit::NewModel, quads);
-        let top = self.draw_model_error(x, y + 40.0, w) + 4.0;
+        let top = self.draw_page_error(x, y + 40.0, w) + 4.0;
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
         let models = self.brain.models.clone();
@@ -726,7 +760,7 @@ impl State {
         if self.brain.waiting {
             self.words("正在问…", 12.5, false, bx + 140.0, y + 6.0, 200.0, NO_CLIP, look::DIM);
         }
-        y = self.draw_model_error(bx, y + 38.0, w - label_w);
+        y = self.draw_page_error(bx, y + 38.0, w - label_w);
         // 接口报的：按填了的字筛，填的正好是其中一个就全列着
         let typed = self.page.as_ref().map_or(String::new(), |p| p.fields[2].text.trim().to_lowercase());
         let whole = self.brain.offered.iter().any(|m| m.to_lowercase() == typed);

@@ -121,7 +121,7 @@ pub struct Rec {
     parent: Option<String>,
     state: String,
     task: String,
-    reply: String,
+    pub reply: String,
     pub started: i64,
     finished: i64,
     pub track: Track,

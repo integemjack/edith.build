@@ -96,6 +96,44 @@ pub struct Command {
     pub hint: String,
 }
 
+/// 工具页的（tools.list）：MCP 服务、技能、别的工具
+#[derive(Clone)]
+pub struct Server {
+    pub name: String,
+    /// 启动它的命令 / 网址
+    pub what: String,
+    /// 写在项目里的
+    pub project: bool,
+    pub off: bool,
+    /// 连过的才知道有几个工具
+    pub tools: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct Skill {
+    pub name: String,
+    pub about: String,
+    pub source: String,
+    pub file: String,
+}
+
+#[derive(Clone)]
+pub struct ToolItem {
+    pub name: String,
+    pub about: String,
+    pub off: bool,
+}
+
+/// 记忆页的一条（memory.list）
+#[derive(Clone)]
+pub struct Memo {
+    pub id: String,
+    pub text: String,
+    /// 哪天、哪个项目的
+    pub note: String,
+    pub pinned: bool,
+}
+
 /// 能选的一个模型（models.list）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -349,6 +387,15 @@ enum Req {
     /// 能打的「/」、按名字找的文件
     Commands,
     Named { query: String },
+    /// 工具页、记忆页：读、改（改完重读）、加服务、连一下
+    Tools,
+    Memos { query: String },
+    Change,
+    AddServer,
+    SaveMemo,
+    Check { name: String },
+    /// 给子智能体补一句
+    Tell { text: String },
     Get { id: String, t: Instant },
     /// 存档里更前面的：第 before 条之前
     Older { id: String, before: usize },
@@ -409,6 +456,17 @@ pub struct Brain {
     pub commands: Vec<Command>,
     pub named: Vec<String>,
     naming: (Option<String>, bool, Instant),
+    /// 工具页；checked：连一下的结果（None 是正在连）
+    pub servers: Vec<Server>,
+    pub skills: Vec<Skill>,
+    pub tools: Vec<ToolItem>,
+    pub checked: HashMap<String, Option<Result<usize, String>>>,
+    /// 记忆页；memoing：问的是什么、问到了没有
+    pub memos: Vec<Memo>,
+    pub memo_total: usize,
+    memoing: (Option<String>, bool),
+    /// 补的那句交到了谁那里；没交到的把话还回来
+    pub told: Option<Result<String, (String, String)>>,
     /// 打开着的会话派出去的子智能体
     pub agents: Vec<Rec>,
     /// 时间线变过几次（画的那边按它决定要不要重算）
@@ -429,7 +487,7 @@ pub struct Brain {
     pub unset: bool,
     /// 设置页在等回话、出的错、接口报了哪些、刚存好
     pub waiting: bool,
-    pub model_error: String,
+    pub page_error: String,
     pub offered: Vec<String>,
     pub saved: bool,
     /// 打开着的会话改过哪些文件、点开的那个的差异（没看成的写着原因）
@@ -475,6 +533,14 @@ impl Brain {
             commands: Vec::new(),
             named: Vec::new(),
             naming: (None, true, Instant::now()),
+            servers: Vec::new(),
+            skills: Vec::new(),
+            tools: Vec::new(),
+            checked: HashMap::new(),
+            memos: Vec::new(),
+            memo_total: 0,
+            memoing: (None, true),
+            told: None,
             agents: Vec::new(),
             timeline: 0,
             clock: None,
@@ -486,7 +552,7 @@ impl Brain {
             manage: false,
             unset: false,
             waiting: false,
-            model_error: String::new(),
+            page_error: String::new(),
             offered: Vec::new(),
             saved: false,
             changes: Vec::new(),
@@ -951,9 +1017,77 @@ impl Brain {
     }
 
     fn ask_models(&mut self, method: &str, params: Value, req: Req) {
-        self.model_error.clear();
+        self.page_error.clear();
         self.waiting = self.connected();
         self.request(method, params, req);
+    }
+
+    // ---------------- 工具、记忆 ----------------
+
+    pub fn look_tools(&mut self) {
+        self.request("tools.list", json!({}), Req::Tools);
+    }
+
+    pub fn add_server(&mut self, name: &str, what: &str) {
+        self.ask_models("mcp.add", json!({ "name": name, "what": what }), Req::AddServer);
+    }
+
+    pub fn check_server(&mut self, name: &str) {
+        self.checked.insert(name.to_string(), None);
+        self.request("mcp.check", json!({ "name": name }), Req::Check { name: name.to_string() });
+    }
+
+    pub fn switch_server(&mut self, name: &str, on: bool) {
+        self.checked.remove(name);
+        self.ask_models("mcp.switch", json!({ "name": name, "on": on }), Req::Change);
+    }
+
+    pub fn remove_server(&mut self, name: &str) {
+        self.checked.remove(name);
+        self.ask_models("mcp.remove", json!({ "name": name }), Req::Change);
+    }
+
+    pub fn switch_tool(&mut self, name: &str, on: bool) {
+        self.ask_models("tools.switch", json!({ "name": name, "on": on }), Req::Change);
+    }
+
+    /// 记忆页的列表；上一次的还没回来就先等着
+    pub fn look_memos(&mut self, query: &str) {
+        if self.memoing.0.as_deref() == Some(query) || !self.memoing.1 || !self.connected() {
+            return;
+        }
+        self.memoing = (Some(query.to_string()), false);
+        self.request("memory.list", json!({ "query": query }), Req::Memos { query: query.to_string() });
+    }
+
+    pub fn asking_memos(&self) -> bool {
+        !self.memoing.1
+    }
+
+    /// 下次要重新问
+    pub fn forget_memos(&mut self) {
+        self.memoing.0 = None;
+    }
+
+    /// 存一条；id 空的是新记的
+    pub fn save_memo(&mut self, id: &str, text: &str) {
+        match id {
+            "" => self.ask_models("memory.add", json!({ "text": text }), Req::SaveMemo),
+            id => self.ask_models("memory.set", json!({ "id": id, "text": text }), Req::SaveMemo),
+        }
+    }
+
+    pub fn pin_memo(&mut self, id: &str, pinned: bool) {
+        self.ask_models("memory.set", json!({ "id": id, "pinned": pinned }), Req::Change);
+    }
+
+    pub fn remove_memo(&mut self, id: &str) {
+        self.ask_models("memory.remove", json!({ "id": id }), Req::Change);
+    }
+
+    /// 给在跑的子智能体补一句
+    pub fn tell_agent(&mut self, id: &str, text: &str) {
+        self.request("agents.send", json!({ "id": id, "text": text }), Req::Tell { text: text.to_string() });
     }
 
     // ---------------- 改名、删除、文件改动、读文件 ----------------
@@ -1199,9 +1333,18 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((_, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Tools | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
-                self.model_error = msg;
+                self.memoing.1 |= matches!(req, Req::Memos { .. });
+                self.page_error = if code == -32601 { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
+                return;
+            }
+            Err((_, msg)) if matches!(req, Req::Check { .. } | Req::Tell { .. }) => {
+                match req {
+                    Req::Check { name } => drop(self.checked.insert(name, Some(Err(msg)))),
+                    Req::Tell { text } => self.told = Some(Err((text, msg))),
+                    _ => {}
+                }
                 return;
             }
             Err((_, msg)) if matches!(req, Req::Diff { .. } | Req::File { .. }) => {
@@ -1386,6 +1529,64 @@ impl Brain {
                     self.named = r.as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(str::to_string).collect();
                 }
             }
+            Req::Tools => {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                let line = |v: &Value| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+                let all = r["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let (off, unknown) = (&r["disabled"], &r["mcp"]["unknown"]);
+                let has = |list: &Value, name: &str| list.as_array().is_some_and(|l| l.iter().any(|x| x == name));
+                self.tools = all
+                    .iter()
+                    // get_current_time 早不给模型了（时间附在话后面），只有以前的对话还认它
+                    .filter(|t| !t["group"].as_str().unwrap_or("").starts_with("mcp:") && t["name"] != "get_current_time")
+                    .map(|t| ToolItem { name: text(&t["name"]), about: line(&t["description"]).chars().take(200).collect(), off: has(off, t["name"].as_str().unwrap_or("")) })
+                    .collect();
+                self.skills =
+                    r["skills"].as_array().into_iter().flatten().map(|s| Skill { name: text(&s["name"]), about: line(&s["description"]), source: text(&s["source"]), file: text(&s["file"]) }).collect();
+                self.servers = r["mcp"]["servers"].as_object().into_iter().flatten().map(|(name, c)| {
+                    let args = c["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str());
+                    let what = c["url"].as_str().map(str::to_string).unwrap_or_else(|| c["command"].as_str().into_iter().chain(args).collect::<Vec<_>>().join(" "));
+                    let group = format!("mcp:{name}");
+                    let count = all.iter().filter(|t| t["group"] == group.as_str()).count();
+                    let off = c["disabled"] == true;
+                    Server { name: name.clone(), what, project: c["scope"] != "全局", off, tools: (!off && !has(unknown, name)).then_some(count) }
+                }).collect();
+            }
+            Req::Memos { query } => {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                self.memoing.1 = true;
+                if self.memoing.0.as_ref().is_none_or(|now| *now == query) {
+                    self.memo_total = r["total"].as_u64().unwrap_or(0) as usize;
+                    self.memos = r["items"].as_array().into_iter().flatten().map(|m| {
+                        let project = text(&m["project"]);
+                        let day: String = text(&m["updated_at"]).chars().take(10).collect();
+                        let of = project.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).map(|name| format!("只在 {name}"));
+                        Memo { id: text(&m["id"]), text: text(&m["text"]), note: [Some(day), of].into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
+                    }).collect();
+                }
+            }
+            Req::Change => {
+                self.waiting = false;
+                self.look_tools();
+                self.forget_memos();
+            }
+            Req::SaveMemo => {
+                self.waiting = false;
+                self.saved = true;
+            }
+            Req::AddServer => {
+                self.waiting = false;
+                self.saved = true;
+                self.look_tools();
+                for name in r["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                    self.check_server(name);
+                }
+            }
+            Req::Check { name } => {
+                self.checked.insert(name, Some(Ok(r["tools"].as_u64().unwrap_or(0) as usize)));
+                self.look_tools();
+            }
+            Req::Tell { .. } => self.told = Some(Ok(r["name"].as_str().unwrap_or("").to_string())),
             Req::Offered => {
                 self.waiting = false;
                 self.offered = r["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(str::to_string).collect();
@@ -2253,10 +2454,10 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/v1", w.port);
         b.offered_models(&url, "");
         until(&mut [&mut b], "问完", |b| !b[0].waiting);
-        assert!(b.model_error.contains("直接填模型名") && b.offered.is_empty(), "{}", b.model_error);
+        assert!(b.page_error.contains("直接填模型名") && b.offered.is_empty(), "{}", b.page_error);
         b.save_model(None, "127.0.0.1", "", "fake", "", "");
         until(&mut [&mut b], "存完", |b| !b[0].waiting);
-        assert!(b.model_error.contains("http"), "{}", b.model_error);
+        assert!(b.page_error.contains("http"), "{}", b.page_error);
         b.save_model(None, &url, "k", "fake", "假的", "");
         until(&mut [&mut b], "存好", |b| b[0].saved && b[0].models.len() == 1 && b[0].pending.is_empty());
         let m = b.models[0].clone();
@@ -2855,5 +3056,88 @@ mod tests {
     #[ignore]
     fn shares_a_brain_with_friday_coming_later() {
         shares_with_friday(false);
+    }
+
+    #[test]
+    #[ignore]
+    fn manages_tools_and_memories() {
+        let w = World::new("settings");
+        let mut b = w.client();
+        let done = |b: &mut Brain, what: &str| {
+            until(&mut [b], what, |b| b[0].pending.is_empty() && !b[0].waiting);
+            assert_eq!(b.page_error, "", "{what}");
+        };
+        b.look_tools();
+        done(&mut b, "读工具");
+        assert!(b.servers.is_empty() && b.tools.iter().any(|t| t.name == "write_file" && !t.off && !t.about.is_empty()), "{:?}", b.tools.len());
+        b.switch_tool("write_file", false);
+        done(&mut b, "关工具");
+        assert!(b.tools.iter().any(|t| t.name == "write_file" && t.off));
+
+        // 加上就连一下：几个工具自己数出来；连不上的说为什么；加过的不能再加
+        b.add_server("fake", &format!("python3 \"{EDITH}/tests/fake/limb.py\""));
+        done(&mut b, "加服务");
+        assert!(std::mem::take(&mut b.saved));
+        let s = b.servers[0].clone();
+        assert!(s.name == "fake" && s.tools > Some(0) && !s.off && !s.project && matches!(b.checked["fake"], Some(Ok(n)) if Some(n) == s.tools));
+        assert!(!b.tools.iter().any(|t| t.name.starts_with("fake__")), "它带来的不在别的工具里");
+        b.switch_server("fake", false);
+        done(&mut b, "关服务");
+        assert!(b.servers[0].off && b.servers[0].tools.is_none());
+        b.add_server("gone", "http://127.0.0.1:1/");
+        done(&mut b, "加连不上的");
+        assert!(matches!(&b.checked["gone"], Some(Err(e)) if !e.is_empty()));
+        b.remove_server("gone");
+        done(&mut b, "删服务");
+        assert_eq!(b.servers.len(), 1);
+        b.add_server("fake", "x");
+        until(&mut [&mut b], "加重名的", |b| b[0].pending.is_empty());
+        assert!(b.page_error.contains("已经有"), "{}", b.page_error);
+        // 旧的大脑没有这些方法
+        b.ask_models("tools.none", json!({}), Req::Change);
+        until(&mut [&mut b], "旧的", |b| b[0].pending.is_empty());
+        assert!(b.page_error.contains("旧了"), "{}", b.page_error);
+
+        b.save_memo("", "提交不加署名");
+        done(&mut b, "记一条");
+        b.save_memo("", "回复用中文");
+        done(&mut b, "再记一条");
+        b.look_memos("署名");
+        done(&mut b, "搜");
+        assert_eq!((b.memos.len(), b.memo_total, b.memos[0].pinned), (1, 1, false));
+        let id = b.memos[0].id.clone();
+        b.pin_memo(&id, true);
+        done(&mut b, "常驻");
+        b.save_memo(&id, "提交说明不加署名");
+        done(&mut b, "改");
+        b.forget_memos();
+        b.look_memos("");
+        done(&mut b, "重读");
+        assert_eq!(b.memos.len(), 2);
+        assert!(b.memos.iter().any(|m| m.id == id && m.pinned && m.text == "提交说明不加署名"));
+        b.remove_memo(&id);
+        done(&mut b, "删");
+        b.look_memos("");
+        done(&mut b, "删完重读");
+        assert_eq!(b.memos.len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn tells_a_running_sub_agent() {
+        let w = World::new("tell");
+        let mut b = w.client();
+        b.send("派活测试，慢一点".into(), false);
+        until(&mut [&mut b], "派出去", |b| b[0].agents.iter().any(Rec::running));
+        let id = b.agents[0].id.clone();
+        b.tell_agent(&id, "顺便看看乙");
+        until(&mut [&mut b], "交到", |b| b[0].told.is_some());
+        assert_eq!(b.told.take(), Some(Ok("小助手".into())));
+        until(&mut [&mut b], "做完", |b| idle(b[0]) && !b[0].agents[0].running());
+        assert!(b.agents[0].reply.contains("看到补的话了"), "{}", b.agents[0].reply);
+        // 交回了就补不了，话还回来
+        b.tell_agent(&id, "再看看");
+        until(&mut [&mut b], "交不到", |b| b[0].told.is_some());
+        assert!(matches!(b.told.take(), Some(Err((text, _))) if text == "再看看"));
     }
 }

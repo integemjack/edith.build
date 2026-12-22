@@ -27,6 +27,8 @@ pub struct Composer {
     /// 比框高时往上滚了多少
     pub scroll: f32,
     size: f32,
+    /// 小输入框里能写好几行的：多宽折一行（平时一行不折）
+    pub wide: Option<f32>,
     /// 密钥：画成星号、不让复制，只收看得见的 ASCII 字
     pub secret: bool,
 }
@@ -63,6 +65,7 @@ impl Composer {
             typing: false,
             scroll: 0.0,
             size,
+            wide: None,
             secret: false,
         }
     }
