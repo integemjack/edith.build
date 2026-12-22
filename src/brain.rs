@@ -502,6 +502,8 @@ enum Req {
     Tools,
     /// 密钥库里有哪些
     Secrets,
+    Scan,
+    Sweep,
     /// 目录里的一层
     Level { path: String },
     /// 占多少地方、清掉一样
@@ -608,6 +610,9 @@ pub struct Brain {
     pub def: Option<Value>,
     /// 别的工具里找到的、导入完的（bring.rs 拿走）
     pub bring: Option<Value>,
+    /// 旧对话里找到的密钥、收完的结果（sweep.rs）
+    pub found: Option<Value>,
+    pub swept: Option<Value>,
     pub brought: Option<Value>,
     pub tools: Vec<ToolItem>,
     pub checked: HashMap<String, Option<Result<usize, String>>>,
@@ -705,6 +710,8 @@ impl Brain {
             eased: false,
             def: None,
             bring: None,
+            found: None,
+            swept: None,
             brought: None,
             tools: Vec::new(),
             checked: HashMap::new(),
@@ -1281,6 +1288,17 @@ impl Brain {
         self.request("import.list", json!({}), Req::Bring);
     }
 
+    /// 旧对话里有没有明文写着的密钥；挑了的收起来
+    pub fn look_sweep(&mut self) {
+        self.page_error.clear();
+        self.found = None;
+        self.request("secrets.scan", json!({}), Req::Scan);
+    }
+
+    pub fn sweep(&mut self, ids: Value) {
+        self.ask_models("secrets.sweep", json!({ "ids": ids }), Req::Sweep);
+    }
+
     pub fn take_bring(&mut self, ids: Value) {
         self.ask_models("import.take", json!({ "ids": ids }), Req::Take);
     }
@@ -1695,7 +1713,7 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
                 self.page_error = if code == -32601 || msg.starts_with("kind 要是") { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
@@ -1998,6 +2016,11 @@ impl Brain {
                 self.look_commands();
             }
             Req::Bring => self.bring = Some(r),
+            Req::Scan => self.found = Some(r),
+            Req::Sweep => {
+                (self.waiting, self.swept) = (false, Some(r));
+                self.look_tools();
+            }
             Req::Take => {
                 (self.waiting, self.brought) = (false, Some(r));
                 self.look_tools();

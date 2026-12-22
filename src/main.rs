@@ -30,6 +30,7 @@ mod icon;
 mod improve;
 mod prompts;
 mod store;
+mod sweep;
 mod kept;
 mod keys;
 mod local;
@@ -439,6 +440,7 @@ enum Hit {
     /// 密钥：加一个、换掉第几个的、删
     NewSecret,
     SwapSecret(usize),
+    Sweep(sweep::Do),
     RemoveSecret(usize),
     ReleaseSecret(usize),
     /// 技能：看文件、改、删

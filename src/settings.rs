@@ -150,7 +150,7 @@ impl State {
     pub fn back_to_list(&mut self) {
         self.drop_plugin();
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. } | Kind::Def { made: Made::Skill, .. } | Kind::Secret(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
+            Some(Kind::Tools { .. } | Kind::Def { made: Made::Skill, .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -647,7 +647,7 @@ impl State {
 
         if let Some(secrets) = secrets {
             self.words("密钥", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-            self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewSecret)], clip, quads);
+            self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewSecret), ("查旧对话", look::FILL2, Hit::Sweep(crate::sweep::Do::Open))], clip, quads);
             ry += part;
             if secrets.is_empty() {
                 self.words("还没有。智能体缺哪个会来问你要；你贴在话里的、命令输出里的会自动收进来", 12.5, false, x, ry, w, clip, look::FAINT);

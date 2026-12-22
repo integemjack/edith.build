@@ -258,7 +258,7 @@ impl State {
     }
 
     /// 打勾的框：全勾、勾了几条、没勾
-    fn tick(&mut self, x: f32, y: f32, all: bool, some: bool, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn tick(&mut self, x: f32, y: f32, all: bool, some: bool, clip: [f32; 4], quads: &mut Vec<Quad>) {
         quads.push(Quad::new(x, y, 18.0, 18.0, rgba(if some { look::TINT } else { look::FILL3 }, 1.0), 5.0, clip));
         if some {
             self.words(if all { "✓" } else { "–" }, 13.0, true, x + if all { 3.5 } else { 5.0 }, y + 1.0, 18.0, clip, look::INK);

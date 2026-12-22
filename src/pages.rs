@@ -62,6 +62,8 @@ pub enum Kind {
     Hooks,
     /// 从别的工具导入：找到的（还没回来的是 None）
     Bring { carry: bool, found: Option<crate::bring::Bring> },
+    /// 旧对话里明文写着的密钥（sweep.rs）：找到的（还没回来的是 None）
+    Sweep(Option<crate::sweep::Sweep>),
     /// 点开的那条、在改哪条（空的是新记）、搜的什么
     Memory { open: Option<String>, editing: Option<String>, query: String },
     /// 助手、设置里它的那页、给它加一个聊天工具（aide.rs）
@@ -354,7 +356,7 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -749,6 +751,7 @@ impl State {
             Some(Kind::Store) => self.draw_store(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
+            Some(Kind::Sweep(_)) => self.draw_sweep(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
             Some(Kind::Secret(_)) => self.draw_secret_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
