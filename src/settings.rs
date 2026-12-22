@@ -340,7 +340,7 @@ impl State {
         let (x, w, top, bottom) = (area[0] + 24.0, area[2] - 48.0, area[1], area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
-        let mut y = top - self.scrolled(top, bottom, part * 2.0 + row * 5.0 + 30.0);
+        let mut y = top - self.scrolled(top, bottom, part * 3.0 + row * 6.0 + 30.0);
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -359,6 +359,15 @@ impl State {
             self.words(&detail, 11.5, false, x + 14.0, ry + 28.0, room, clip, look::FAINT);
         }
         y += row * 2.0;
+
+        self.words("大小", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        y += part;
+        self.card([x, y, w, row], row, clip, quads);
+        let keys = if cfg!(target_os = "macos") { "⌘+ 放大，⌘- 缩小，⌘0 原样" } else { "Ctrl+加号 放大，Ctrl+减号 缩小，Ctrl+0 原样" };
+        self.words(&format!("界面大小 {}%", (self.zoom * 100.0).round()), 14.0, false, x + 14.0, y + 7.0, w * 0.6, clip, look::INK);
+        self.words(keys, 11.5, false, x + 14.0, y + 28.0, w * 0.6, clip, look::FAINT);
+        self.buttons(x + w - 14.0, y + 12.0, &[("原样", look::FILL3, Hit::Zoom(0)), ("小一点", look::FILL3, Hit::Zoom(-1)), ("大一点", look::FILL3, Hit::Zoom(1))], clip, quads);
+        y += row;
 
         self.words("配色", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         self.text_right("深浅跟着系统", x + w, y + 15.0, look::FAINT);

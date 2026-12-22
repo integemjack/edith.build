@@ -23,6 +23,7 @@ pub struct Composer {
     anchor: Option<usize>,
     /// 撤销：改之前的（文字、光标）；连着打字算一次
     undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
     typing: bool,
     /// 比框高时往上滚了多少
     pub scroll: f32,
@@ -63,6 +64,7 @@ impl Composer {
             pre_range: None,
             anchor: None,
             undo: Vec::new(),
+            redo: Vec::new(),
             typing: false,
             scroll: 0.0,
             free: false,
@@ -96,13 +98,25 @@ impl Composer {
                 self.undo.remove(0);
             }
         }
+        self.redo.clear();
         self.typing = typing;
         self.dirty = true;
     }
 
     pub fn undo(&mut self) {
-        if let Some((text, cursor)) = self.undo.pop() {
-            (self.text, self.cursor) = (text, cursor);
+        let last = self.undo.pop();
+        self.swap(last, true);
+    }
+
+    pub fn redo(&mut self) {
+        let next = self.redo.pop();
+        self.swap(next, false);
+    }
+
+    fn swap(&mut self, to: Option<(String, usize)>, undoing: bool) {
+        if let Some((text, cursor)) = to {
+            let now = (std::mem::replace(&mut self.text, text), std::mem::replace(&mut self.cursor, cursor));
+            if undoing { self.redo.push(now) } else { self.undo.push(now) }
             self.anchor = None;
             self.typing = false;
             self.dirty = true;
@@ -223,6 +237,7 @@ impl Composer {
         self.cursor = 0;
         self.anchor = None;
         self.undo.clear();
+        self.redo.clear();
         self.scroll = 0.0;
         self.dirty = true;
         std::mem::take(&mut self.text)
@@ -355,6 +370,19 @@ mod tests {
         assert_eq!((c.text.as_str(), c.selection()), ("你好 world", None));
         c.undo();
         assert_eq!(c.text, "");
+        // 重做一步步回来；又改了就没得重做
+        for want in ["你好 world", "你好 世界", "你好 世界"] {
+            c.redo();
+            assert_eq!(c.text, want);
+        }
+        c.undo();
+        c.insert("！");
+        let now = c.text.clone();
+        c.redo();
+        assert_eq!(c.text, now);
+        while !c.text.is_empty() {
+            c.undo();
+        }
         c.insert("一\n二二二");
         c.layout(&mut fs, 400.0);
         c.go(Go::Up, false);

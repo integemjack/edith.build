@@ -668,6 +668,11 @@ impl Brain {
         self.conv.as_ref().map(|c| c.id.as_str())
     }
 
+    /// 新对话，还没发过话
+    pub fn blank(&self) -> bool {
+        self.conv.as_ref().is_none_or(|c| c.blank)
+    }
+
     pub fn title(&self) -> String {
         let Some(id) = self.current() else { return String::new() };
         self.summaries.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_else(|| "新对话".into())

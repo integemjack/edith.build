@@ -21,6 +21,7 @@ mod folders;
 mod frame;
 mod gfx;
 mod icon;
+mod kept;
 mod loops;
 mod install;
 mod look;
@@ -114,6 +115,8 @@ struct Opts {
     tree: bool,
     width: f64,
     height: f64,
+    /// 命令行定了多大（测试用）：不照上次的，也不记
+    sized: bool,
     // 连接
     dir: String,
     ssh: Option<String>,
@@ -172,6 +175,7 @@ fn opts() -> Opts {
                 took = false;
             }
             "--size" => {
+                o.sized = true;
                 let mut p = v.split('x');
                 o.width = p.next().and_then(|x| x.parse().ok()).unwrap_or(1440.0);
                 o.height = p.next().and_then(|x| x.parse().ok()).unwrap_or(900.0);
@@ -320,6 +324,9 @@ enum Hit {
     /// 「/」「@」弹的单子里的第几个；查找：上 / 下一处、关掉
     Word(usize),
     Seek(isize),
+    /// 回到对话最下面
+    Bottom,
+    Zoom(isize),
     CloseFind,
     /// 设置：打开（停在上次那页）、弹窗自己（挡住后面的）、换配色；换到哪页、存、不存了；MCP 服务：加、连一下、开关、删；看技能的文件、开关工具
     OpenSettings,
@@ -442,6 +449,9 @@ struct State {
     shaper: Shaper,
     chat: Chat,
     composer: Composer,
+    kept: kept::Kept,
+    /// 界面放大了多少
+    zoom: f32,
     terms: term::Terminals,
     aide: aide::Aide,
     proxy: EventLoopProxy<UserEvent>,
@@ -663,7 +673,7 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
 
 impl State {
     fn scale(&self) -> f32 {
-        self.window.scale_factor() as f32
+        self.window.scale_factor() as f32 * self.zoom
     }
 
     fn logical(&self) -> (f32, f32) {
@@ -737,12 +747,12 @@ impl State {
 
     /// 换到另一个目录：断开这边的，从头来
     fn go_to(&mut self, place: Place, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+        self.park();
         self.drop_aide();
         self.brain = Brain::new();
         self.chat.clear();
         self.open.clear();
-        self.composer.take();
-        (self.menu, self.editing, self.setup) = (None, None, None);
+        (self.menu, self.setup) = (None, None);
         (self.retries, self.picked, self.autos, self.page, self.back, self.side_scroll) = (0, false, false, None, None, 0.0);
         (self.viewing, self.asked_model) = (None, false);
         self.side.leave();
@@ -750,6 +760,7 @@ impl State {
         self.close_find();
         self.pictures.clear();
         self.place = Some(place);
+        self.unpark();
         self.connect(o, proxy);
     }
 
@@ -941,18 +952,19 @@ impl State {
     }
 
     fn open(&mut self, id: &str) {
-        self.cancel_edit();
+        self.park();
         self.close_find();
-        self.brain.files.clear();
         self.opened = OpenTiming { req: Some(Instant::now()), ..Default::default() };
         self.brain.open(id);
+        self.unpark();
     }
 
     fn new_conversation(&mut self) {
         (self.page, self.back) = (None, None);
-        self.cancel_edit();
+        self.park();
         self.close_find();
         self.brain.new_conversation();
+        self.unpark();
     }
 
     /// 发一句；没连上、附件没传完就不收，话留在输入框里
@@ -1329,7 +1341,7 @@ impl State {
         }
         if self.in_terminal() {
             let [x, y] = self.terminal_cursor();
-            self.window.set_ime_cursor_area(LogicalPosition::new(x as f64, y as f64), LogicalSize::new(2.0, 18.0));
+            self.ime_at(x, y, 18.0);
             return;
         }
         let field = self.focus_id();
@@ -1340,7 +1352,13 @@ impl State {
         // 单行的长了往左挪过（draw_field）
         let off = if field.is_some() && c.wide.is_none() { (c.caret.0 - (r[2] - 24.0)).max(0.0) } else { 0.0 };
         let (x, y) = (r[0] + pad.0 + c.caret.0 - off, r[1] + pad.1 + c.caret.1 - c.scroll);
-        self.window.set_ime_cursor_area(LogicalPosition::new(x as f64, y as f64), LogicalSize::new(2.0, chat::LINE as f64));
+        self.ime_at(x, y, chat::LINE);
+    }
+
+    /// 候选框跟着光标；窗口的坐标不算放大
+    fn ime_at(&self, x: f32, y: f32, h: f32) {
+        let z = self.zoom as f64;
+        self.window.set_ime_cursor_area(LogicalPosition::new(x as f64 * z, y as f64 * z), LogicalSize::new(2.0, h as f64 * z));
     }
 
     fn relayout_composer(&mut self) {
@@ -1538,7 +1556,7 @@ impl State {
         quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
         quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
         let name = self.place.as_ref().map_or("选一个目录".into(), Place::name);
-        let left = frame::left();
+        let left = frame::left() / self.zoom;
         let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - left - 62.0));
         let r = [left, HEAD_Y, lw + 18.0, 28.0];
         if self.picking_place() || inside(r, self.mouse.0, self.mouse.1) {
@@ -1792,6 +1810,18 @@ impl State {
                 self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::INK);
             }
             self.text.top = false;
+        }
+        // 翻上去了：一下回到最下面
+        if !self.chat.at_bottom && self.chat.msg_count() > 0 && (self.page.is_none() || self.at_aide() && !self.in_sheet()) {
+            let r = [list[0] + list[2] / 2.0 - 17.0, list[1] + list[3] - 44.0, 34.0, 34.0];
+            let over_it = inside(r, self.mouse.0, self.mouse.1);
+            over.push(Quad::new(r[0] - 1.0, r[1] - 1.0, 36.0, 36.0, rgba(look::FILL3, 1.0), 18.0, NO_CLIP));
+            over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over_it { look::FILL2 } else { look::BG }, 1.0), 17.0, NO_CLIP));
+            self.text.top = true;
+            let (k, lw, lh) = self.text.label("↓", 16.0, false, None);
+            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::SOFT);
+            self.text.top = false;
+            self.hits.push((r, Hit::Bottom));
         }
         self.draw_terminal([cx, h, cw, full - h], &mut under);
         let h = full;
@@ -2309,9 +2339,15 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let t0 = Instant::now();
-        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_min_inner_size(LogicalSize::new(760.0, 480.0)).with_inner_size(LogicalSize::new(self.o.width, self.o.height)).with_window_icon(icon());
+        let places = Places::load(self.o.config.as_deref());
+        let kept = kept::Kept::load(&places.dir());
+        if let Some(size) = kept.size().filter(|_| !self.o.sized) {
+            (self.o.width, self.o.height) = size;
+        }
+        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_inner_size(LogicalSize::new(self.o.width, self.o.height)).with_window_icon(icon());
         #[cfg(target_os = "linux")]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
+        let attrs = if self.o.sized { attrs } else { kept.place(attrs, el) };
         let window = Arc::new(el.create_window(attrs).expect("window"));
         frame::seat(&window);
         window.set_ime_allowed(true);
@@ -2347,7 +2383,6 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let shown = !real || self.o.tree;
         let panel = Panel { replay, tl, ov, scene, panel3d: self.o.panel3d, view_rect: [0.0; 4], shown, real, conv: None, version: u64::MAX };
-        let places = Places::load(self.o.config.as_deref());
         // 命令行给了就开那个；没给就接着开上次的
         let place = match (&self.o.ssh, self.o.dir.as_str()) {
             (Some(host), dir) => Some(Place { host: Some(host.clone()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
@@ -2432,7 +2467,11 @@ impl ApplicationHandler<UserEvent> for App {
             installed: HashSet::new(),
             update: None,
             relaunch: false,
+            zoom: kept.zoom(),
+            kept,
         };
+        st.fit_least();
+        st.unpark();
         if st.place.is_none() {
             st.pick_place();
         }
@@ -2548,6 +2587,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::HoveredFile(_) => st.dropping = st.page.is_none(),
             WindowEvent::Focused(on) => {
                 st.focused = on;
+                if !on {
+                    st.keep(false);
+                }
                 redraw = false;
             }
             WindowEvent::HoveredFileCancelled => st.dropping = false,
@@ -2753,6 +2795,8 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Hit::Row(i)) => st.open_row(i),
                             Some(Hit::Word(i)) => st.take_word(i, false),
                             Some(Hit::Seek(step)) => st.seek(step),
+                            Some(Hit::Bottom) => st.chat.at_bottom = true,
+                            Some(Hit::Zoom(step)) => st.zoom_by(step),
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {
                                 let shift = st.mods.shift_key();
@@ -2943,7 +2987,12 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.field().select(0, end);
                             }
                         }
+                        "z" if shift => st.field().redo(),
                         "z" => st.field().undo(),
+                        "y" if !cfg!(target_os = "macos") => st.field().redo(),
+                        "=" | "+" => st.zoom_by(1),
+                        "-" | "_" => st.zoom_by(-1),
+                        "0" => st.zoom_by(0),
                         "n" if st.place.is_some() => {
                             st.new_conversation();
                         }
@@ -2982,6 +3031,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// 要退了：有准备好的新版本就换上
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         let Some(st) = self.st.as_mut() else { return };
+        st.keep(!self.o.sized);
         let Some(ready) = st.update.take() else { return };
         if let Err(e) = ready.apply() {
             eprintln!("更新没成功：{e}");
