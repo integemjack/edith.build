@@ -26,7 +26,12 @@ const ALL: usize = usize::MAX;
 pub enum Kind {
     /// 设置：通用
     General,
-    Place { hosts: Vec<String> },
+    /// 下面列着谁的目录（folders.rs）
+    Place { hosts: Vec<String>, folders: Option<crate::folders::Folders> },
+    /// 子智能体和命令（settings.rs）
+    Agents,
+    /// 在填的那个：是不是子智能体、原来叫什么（空的是新加）
+    Def { agent: bool, old: String },
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
     Models { editing: bool, id: Option<String>, secret: &'static str },
     /// adding：在填加服务的那张表（settings.rs）
@@ -260,7 +265,8 @@ impl State {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
-            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_)) => self.save_page(),
+            _ if self.in_body() => self.field().insert("\n"),
+            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. }) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -284,8 +290,9 @@ impl State {
             match &mut p.kind {
                 _ if p.confirm.is_some() => p.confirm = None,
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
+                Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -313,7 +320,7 @@ impl State {
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
-        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll))
+        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveDef(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll))
             && let Some(p) = self.page.as_mut()
         {
             p.confirm = None;
@@ -337,9 +344,12 @@ impl State {
                 let (x, y) = self.mouse;
                 self.press_text(Hold::Field(i), x, y);
             }
+            Hit::Folder(i) => self.step_folder((i < usize::MAX).then_some(i)),
             Hit::Host(i) => {
-                if let Some(Page { kind: Kind::Place { hosts }, fields, focus, .. }) = self.page.as_mut() {
+                if let Some(Page { kind: Kind::Place { hosts, folders }, fields, focus, .. }) = self.page.as_mut() {
                     fields[0].set(&hosts[i].clone());
+                    fields[1].take();
+                    *folders = None;
                     *focus = 1;
                 }
             }
@@ -479,6 +489,7 @@ impl State {
             }
         }
         self.follow_told();
+        self.follow_def();
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
         }
@@ -601,6 +612,8 @@ impl State {
             Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
             Some(Kind::Models { .. }) => self.draw_models(area, quads),
             Some(Kind::Changes { .. }) => self.draw_changes(area, quads),
+            Some(Kind::Agents) => self.draw_agents(area, quads),
+            Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),
@@ -615,7 +628,7 @@ impl State {
     // ---------------- 选目录 ----------------
 
     pub fn pick_place(&mut self) {
-        let mut p = Page::new(Kind::Place { hosts: places::ssh_hosts() });
+        let mut p = Page::new(Kind::Place { hosts: places::ssh_hosts(), folders: None });
         p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         self.page = Some(p);
     }
@@ -640,14 +653,15 @@ impl State {
         y += 52.0;
         self.words("别的机器（经 SSH）", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
-        let go_w = 58.0;
-        let first = w * 0.34;
+        let (go_w, look_w) = (58.0, 58.0);
+        let first = w * 0.32;
         self.draw_field(0, [x, y, first, 36.0], "主机，如 user@1.2.3.4", clip, quads);
-        self.draw_field(1, [x + first + 8.0, y, w - first - go_w - 16.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
+        self.draw_field(1, [x + first + 8.0, y, w - first - look_w - go_w - 20.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
+        self.button(x + w - go_w - look_w - 4.0, y + 4.0, "浏览", look::FILL2, look::SOFT, Hit::Look, quads);
         self.button(x + w - go_w, y + 4.0, "连接", look::TINT, look::INK, Hit::Go, quads);
         y += 46.0;
         let hosts = match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Place { hosts }) => hosts.clone(),
+            Some(Kind::Place { hosts, .. }) => hosts.clone(),
             _ => Vec::new(),
         };
         let mut hx = x;
@@ -659,6 +673,9 @@ impl State {
             hx += self.button(hx, y, host, look::FILL1, look::DIM, Hit::Host(i), quads)[2] + 6.0;
         }
         y += if hosts.is_empty() { 14.0 } else { 48.0 };
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Place { folders: Some(_), .. })) {
+            return self.draw_folders(x, y, w, area[1] + area[3], quads);
+        }
         if self.places.recent.is_empty() {
             return;
         }

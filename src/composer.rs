@@ -26,6 +26,7 @@ pub struct Composer {
     typing: bool,
     /// 比框高时往上滚了多少
     pub scroll: f32,
+    free: bool,
     size: f32,
     /// 小输入框里能写好几行的：多宽折一行（平时一行不折）
     pub wide: Option<f32>,
@@ -64,6 +65,7 @@ impl Composer {
             undo: Vec::new(),
             typing: false,
             scroll: 0.0,
+            free: false,
             size,
             wide: None,
             secret: false,
@@ -231,6 +233,7 @@ impl Composer {
         if !self.dirty && self.laid_w == w {
             return;
         }
+        self.free = false;
         let (pre, pre_cur) = match &self.preedit {
             Some((p, r)) => (p.as_str(), r.map(|r| r.1).unwrap_or(p.len())),
             None => ("", 0),
@@ -260,10 +263,19 @@ impl Composer {
     }
 
     /// 画在 (x, y) 处（文字区左上角，高 h）；focused 才画光标
+    /// 滚轮：先不管光标在哪，接着打字、挪光标时再跟回去
+    pub fn wheel(&mut self, dy: f32) {
+        self.scroll -= dy;
+        self.free = true;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, src: Src, x: f32, y: f32, h: f32, clip: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, placeholder: &str, focused: bool) {
         // 光标总在看得见的地方
-        self.scroll = self.scroll.clamp((self.caret.1 + LINE - h).max(0.0), self.caret.1.max(0.0)).min((self.lines_h - h).max(0.0));
+        if !self.free {
+            self.scroll = self.scroll.clamp((self.caret.1 + LINE - h).max(0.0), self.caret.1.max(0.0));
+        }
+        self.scroll = self.scroll.clamp(0.0, (self.lines_h - h).max(0.0));
         let y = y - self.scroll;
         if self.text.is_empty() && self.preedit.is_none() {
             let (k, _, _) = text.label(placeholder, self.size, false, None);

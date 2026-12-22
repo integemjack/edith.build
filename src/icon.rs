@@ -5,6 +5,7 @@ use swash::zeno::{Cap, Join, Mask, PathData, Stroke, Transform};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Icon {
     Gear,
+    Robot,
     Chip,
     Brain,
     Puzzle,
@@ -16,8 +17,8 @@ pub enum Icon {
     Restore,
 }
 
-pub const ALL: [Icon; 10] =
-    [Icon::Gear, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize, Icon::Restore];
+pub const ALL: [Icon; 11] =
+    [Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize, Icon::Restore];
 
 impl Icon {
     /// 在字形图集里的编号：公式从 0 往上排，这里从最大的往下
@@ -31,6 +32,7 @@ impl Icon {
                 "M18.5 12A6.5 6.5 0 1 1 5.5 12A6.5 6.5 0 1 1 18.5 12Z M14.6 12A2.6 2.6 0 1 1 9.4 12A2.6 2.6 0 1 1 14.6 12Z \
                  M12 2.6V5.5 M12 18.5V21.4 M2.6 12H5.5 M18.5 12H21.4 M5.4 5.4L7.4 7.4 M16.6 16.6L18.6 18.6 M5.4 18.6L7.4 16.6 M16.6 7.4L18.6 5.4"
             }
+            Icon::Robot => "M7 8H17A2.5 2.5 0 0 1 19.5 10.5V16.5A2.5 2.5 0 0 1 17 19H7A2.5 2.5 0 0 1 4.5 16.5V10.5A2.5 2.5 0 0 1 7 8Z M12 4.4V8 M9.3 12V14 M14.7 12V14 M2.4 12.4V15 M21.6 12.4V15",
             Icon::Chip => {
                 "M8 6H16A2 2 0 0 1 18 8V16A2 2 0 0 1 16 18H8A2 2 0 0 1 6 16V8A2 2 0 0 1 8 6Z M10 10H14V14H10Z \
                  M9.5 3V6 M14.5 3V6 M9.5 18V21 M14.5 18V21 M3 9.5H6 M3 14.5H6 M18 9.5H21 M18 14.5H21"

@@ -96,6 +96,22 @@ pub struct Command {
     pub hint: String,
 }
 
+fn kind(agent: bool) -> &'static str {
+    if agent { "agent" } else { "command" }
+}
+
+/// 现成的子智能体、命令（defs.list）
+#[derive(Clone)]
+pub struct Def {
+    pub agent: bool,
+    pub name: String,
+    pub about: String,
+    pub source: String,
+    pub file: String,
+    /// 插件带的，改不了
+    pub fixed: bool,
+}
+
 /// 工具页的（tools.list）：MCP 服务、技能、别的工具
 #[derive(Clone)]
 pub struct Server {
@@ -405,6 +421,10 @@ enum Req {
     Named { query: String },
     /// 工具页、记忆页：读、改（改完重读）、加服务、连一下
     Tools,
+    /// 子智能体和命令：列表、要改的一个、存好 / 删掉了
+    Defs,
+    Def,
+    SaveDef { gone: bool },
     Memos { query: String },
     Change,
     AddServer,
@@ -480,6 +500,9 @@ pub struct Brain {
     /// 工具页；checked：连一下的结果（None 是正在连）
     pub servers: Vec<Server>,
     pub skills: Vec<Skill>,
+    pub defs: Vec<Def>,
+    /// 要改的那个读回来了
+    pub def: Option<Value>,
     pub tools: Vec<ToolItem>,
     pub checked: HashMap<String, Option<Result<usize, String>>>,
     /// 正在登录的服务、等浏览器跳回来；要在浏览器里打开的
@@ -559,6 +582,8 @@ impl Brain {
             naming: (None, true, Instant::now()),
             servers: Vec::new(),
             skills: Vec::new(),
+            defs: Vec::new(),
+            def: None,
             tools: Vec::new(),
             checked: HashMap::new(),
             signing: None,
@@ -1069,6 +1094,24 @@ impl Brain {
         self.request("tools.list", json!({}), Req::Tools);
     }
 
+    pub fn look_defs(&mut self) {
+        self.request("defs.list", json!({}), Req::Defs);
+    }
+
+    pub fn read_def(&mut self, agent: bool, name: &str) {
+        self.ask_models("defs.get", json!({ "kind": kind(agent), "name": name }), Req::Def);
+    }
+
+    /// 存一个；old 空的是新加的。第三项：子智能体是能用的工具，命令是参数写什么
+    pub fn save_def(&mut self, agent: bool, old: &str, [name, about, more, body]: [&str; 4]) {
+        let key = if agent { "tools" } else { "hint" };
+        self.ask_models("defs.save", json!({ "kind": kind(agent), "old": old, "name": name, "description": about, key: more, "body": body }), Req::SaveDef { gone: false });
+    }
+
+    pub fn remove_def(&mut self, agent: bool, name: &str) {
+        self.ask_models("defs.remove", json!({ "kind": kind(agent), "name": name }), Req::SaveDef { gone: true });
+    }
+
     pub fn add_server(&mut self, name: &str, what: &str) {
         self.ask_models("mcp.add", json!({ "name": name, "what": what }), Req::AddServer);
     }
@@ -1395,7 +1438,7 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Tools | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Tools | Req::Defs | Req::Def | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
                 self.page_error = if code == -32601 { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
@@ -1637,6 +1680,24 @@ impl Brain {
                         Memo { id: text(&m["id"]), text: text(&m["text"]), note: [Some(day), of].into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
                     }).collect();
                 }
+            }
+            Req::Defs => {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                let read = |agent: bool| {
+                    let all = r[if agent { "agents" } else { "commands" }].as_array().into_iter().flatten();
+                    all.map(move |d| Def { agent, name: text(&d["name"]), about: text(&d["description"]), source: text(&d["source"]), file: text(&d["file"]), fixed: d["fixed"] == true })
+                };
+                self.defs = read(true).chain(read(false)).collect();
+            }
+            Req::Def => {
+                self.waiting = false;
+                self.def = Some(r);
+            }
+            Req::SaveDef { gone } => {
+                self.waiting = false;
+                self.saved = !gone;
+                self.look_defs();
+                self.look_commands();
             }
             Req::Change => {
                 self.waiting = false;
@@ -3194,6 +3255,27 @@ mod tests {
         assert!(browser.wait().unwrap().success() && std::fs::read_to_string(w.root.join("page")).unwrap().contains("登录好了"));
         assert!(matches!(&b.checked["s"], Some(Ok(1))), "{:?}", b.checked["s"]);
         let _ = server.kill();
+
+        // 子智能体、命令：加、改名、删；名字撞了说清楚
+        b.save_def(true, "", ["reviewer", "改完代码看一遍", "Read, Grep", "你只看\n不改"]);
+        done(&mut b, "加子智能体");
+        assert!(std::mem::take(&mut b.saved));
+        b.save_def(false, "", ["发版", "", "<版本>", "发 $1"]);
+        done(&mut b, "加命令");
+        assert!(b.commands.iter().any(|c| c.name == "发版" && c.hint == "<版本>"), "打「/」马上就有");
+        b.read_def(true, "reviewer");
+        done(&mut b, "读一个");
+        assert_eq!(b.def.take().unwrap()["body"], "你只看\n不改");
+        b.save_def(false, "发版", ["发布", "发一版", "", "发 $1"]);
+        done(&mut b, "改名");
+        assert_eq!(b.defs.iter().map(|d| (d.agent, d.name.as_str(), d.fixed)).collect::<Vec<_>>(), [(true, "reviewer", false), (false, "发布", false)]);
+        b.remove_def(true, "reviewer");
+        done(&mut b, "删子智能体");
+        assert_eq!(b.defs.len(), 1);
+        b.save_def(false, "", ["发布", "", "", "x"]);
+        until(&mut [&mut b], "重名的", |b| b[0].pending.is_empty());
+        assert!(b.page_error.contains("已经有"), "{}", b.page_error);
+        b.saved = false;
 
         b.save_memo("", "提交不加署名");
         done(&mut b, "记一条");

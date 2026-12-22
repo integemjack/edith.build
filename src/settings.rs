@@ -2,6 +2,8 @@
 //! 这里画弹窗自己和通用、扩展（MCP 服务、技能、自带的工具）、记忆几页；模型那页在 pages.rs，助手那页在 aide.rs。还有给正在跑的子智能体补一句。
 //! 都存在大脑那台机器上，和 Friday 的设置是同一份文件。
 
+use serde_json::Value;
+
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::look;
@@ -20,14 +22,18 @@ const SIGN_IN: &str = "要登录";
 pub enum Tab {
     General,
     Models,
+    Agents,
     Tools,
     Memory,
     Aide,
 }
 
 /// 左栏的几组，名字、图标同 Friday 的
-const TABS: [(Tab, &str, Icon); 5] =
-    [(Tab::General, "通用", Icon::Gear), (Tab::Models, "模型", Icon::Chip), (Tab::Memory, "记忆", Icon::Brain), (Tab::Tools, "扩展", Icon::Puzzle), (Tab::Aide, "助手", Icon::Sparkles)];
+const TABS: [(Tab, &str, Icon); 6] =
+    [(Tab::General, "通用", Icon::Gear), (Tab::Models, "模型", Icon::Chip), (Tab::Agents, "智能体", Icon::Robot),
+     (Tab::Memory, "记忆", Icon::Brain), (Tab::Tools, "扩展", Icon::Puzzle), (Tab::Aide, "助手", Icon::Sparkles)];
+/// 子智能体、命令的表里正文是第几个框
+const BODY: usize = 3;
 /// 左栏多宽、标题行多高（同 Friday 的）
 const LEFT: f32 = 200.0;
 const HEAD: f32 = 52.0;
@@ -53,6 +59,7 @@ impl State {
         match tab {
             Tab::General => self.sheet(Page::new(Kind::General)),
             Tab::Models => self.open_models(),
+            Tab::Agents => self.list_defs(),
             Tab::Tools => {
                 self.brain.page_error.clear();
                 self.brain.look_tools();
@@ -73,6 +80,44 @@ impl State {
         self.sheet(p);
     }
 
+    fn list_defs(&mut self) {
+        self.brain.page_error.clear();
+        self.brain.def = None;
+        self.brain.look_defs();
+        self.sheet(Page::new(Kind::Agents));
+    }
+
+    /// 填一个子智能体、命令；old 是原来的样子，没有是新加
+    fn edit_def(&mut self, agent: bool, old: Option<&Value>) {
+        self.brain.page_error.clear();
+        let text = |key: &str| old.map_or("", |old| old[key].as_str().unwrap_or(""));
+        let mut p = Page::new(Kind::Def { agent, old: text("name").into() });
+        p.fields = (0..4).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        p.fields[BODY].wide = Some(560.0);
+        for (i, key) in ["name", "description", if agent { "tools" } else { "hint" }, "body"].into_iter().enumerate() {
+            p.fields[i].set(text(key));
+        }
+        // 从头看起
+        p.fields[BODY].go(crate::composer::Go::Start, false);
+        self.sheet(p);
+    }
+
+    /// 要改的那个读回来了：还在这页就打开
+    pub fn follow_def(&mut self) {
+        if let Some(def) = self.brain.def.take()
+            && matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Agents))
+        {
+            // 列表里点的是哪种，看它的文件在哪一段
+            let agent = self.brain.defs.iter().find(|d| def["file"] == d.file.as_str()).is_none_or(|d| d.agent);
+            self.edit_def(agent, Some(&def));
+        }
+    }
+
+    /// 光标在一大段字的框里（回车是换行）
+    pub fn in_body(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Def { .. }) && p.focus == BODY) && self.focus_id() == Some(BODY)
+    }
+
     /// 存好了、不填了：回到列表
     pub fn back_to_list(&mut self) {
         match self.page.as_ref().map(|p| &p.kind) {
@@ -81,6 +126,7 @@ impl State {
                 let query = query.clone();
                 self.list_memos(query);
             }
+            Some(Kind::Def { .. }) => self.list_defs(),
             Some(Kind::Channel(_)) => self.list_aide(),
             _ => {}
         }
@@ -120,6 +166,7 @@ impl State {
         let at = |i: usize| p.fields.get(i).map_or("", |f| f.text.trim());
         match &p.kind {
             Kind::Tools { adding: true } if !at(0).is_empty() => self.brain.add_server(at(1), at(0)),
+            Kind::Def { agent, old } => self.brain.save_def(*agent, old, [at(0), at(1), at(2), at(BODY)]),
             // 列表里一条占一段，换行没有用
             Kind::Memory { editing: Some(id), .. } if !at(0).is_empty() => {
                 let text = at(0).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -177,6 +224,20 @@ impl State {
             Hit::SwitchTool(i) => {
                 if let Some((name, off)) = self.brain.tools.get(i).map(|t| (t.name.clone(), t.off)) {
                     self.brain.switch_tool(&name, off);
+                }
+            }
+            Hit::NewDef(agent) => self.edit_def(agent, None),
+            Hit::EditDef(i) | Hit::RemoveDef(i) | Hit::DefFile(i) => {
+                if let Some(d) = self.brain.defs.get(i).cloned() {
+                    match hit {
+                        Hit::EditDef(_) if self.brain.waiting => {}
+                        Hit::EditDef(_) => self.brain.read_def(d.agent, &d.name),
+                        Hit::DefFile(_) => self.show_file(d.file),
+                        _ => {
+                            self.brain.remove_def(d.agent, &d.name);
+                            self.unconfirm();
+                        }
+                    }
                 }
             }
             Hit::Memo(i) => {
@@ -412,21 +473,87 @@ impl State {
         }
     }
 
+    pub fn draw_agents(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, y) = self.draw_head(area, 640.0, "", "一个 .md 文件一个，存在大脑那台机器上，Claude Code 的也认；下一句话起生效", quads);
+        let top = self.draw_page_error(x, y, w);
+        let bottom = area[1] + area[3];
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let defs = self.brain.defs.clone();
+        let part = 46.0;
+        let agents = defs.iter().filter(|d| d.agent).count();
+        let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
+        let mut ry = top - self.scrolled(top, bottom, part * 2.0 + tall(agents) + tall(defs.len() - agents) + 20.0);
+        let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        for (agent, title, none, from, n) in [
+            (true, "子智能体", "还没有。主智能体派活时按各自的说明挑人", 0, agents),
+            (false, "命令", "还没有。加上以后在输入框里打「/名字」就能用", agents, defs.len() - agents),
+        ] {
+            self.words(title, 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::NewDef(agent))], clip, quads);
+            ry += part;
+            if n == 0 {
+                self.words(none, 12.5, false, x, ry, w, clip, look::FAINT);
+            }
+            self.card([x, ry, w, n as f32 * ROW], ROW, clip, quads);
+            for i in (from..from + n).filter(|i| ry + (*i - from + 1) as f32 * ROW > top && ry + ((*i - from) as f32) * ROW < bottom) {
+                let d = &defs[i];
+                let asked = confirm == Some(i);
+                let all: &[(&str, u32, Hit)] = if asked {
+                    &[("删掉", look::RED_BG, Hit::RemoveDef(i)), ("留着", look::FILL3, Hit::Unconfirm)]
+                } else if d.fixed {
+                    &[("看文件", look::FILL3, Hit::DefFile(i))]
+                } else {
+                    &[("改", look::FILL3, Hit::EditDef(i)), ("看文件", look::FILL3, Hit::DefFile(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]
+                };
+                let name = if agent { d.name.clone() } else { format!("/{}", d.name) };
+                self.draw_row(x, ry + (i - from) as f32 * ROW, w, &name, (&d.source, look::DIM), (&d.about, look::FAINT), false, asked, all, clip, quads);
+            }
+            ry += tall(n);
+        }
+    }
+
+    pub fn draw_def_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(Kind::Def { agent, old }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (agent, new) = (*agent, old.is_empty());
+        let title = format!("{}{}", if new { "加一个" } else { "改这个" }, if agent { "子智能体" } else { "命令" });
+        let note = if agent { "主智能体派活时照「什么时候派」挑它；它看不到你们的对话，只看得到派给它的那段话" } else { "在输入框里打「/名字」，就把下面这段交给模型；$1、$2 换成后面打的字，$ARGUMENTS 是全部" };
+        let (x, w, mut y) = self.draw_head(area, 640.0, &title, note, quads);
+        let hints = if agent {
+            [("名字", "如 reviewer"), ("什么时候派", "如：改完代码后，检查有没有问题"), ("能用的工具", "空着就和主智能体一样；如 Read, Grep, Bash")]
+        } else {
+            [("名字", "如 发版；git:发版 会放进 git 文件夹"), ("说明", "打「/」时显示的，可以空着"), ("参数提示", "如 <版本号>，可以空着")]
+        };
+        let left = 88.0;
+        for (i, (label, hint)) in hints.into_iter().enumerate() {
+            self.words(label, 13.0, false, x, y + 9.0, left, NO_CLIP, look::SOFT);
+            self.draw_field(i, [x + left, y, w - left, 36.0], hint, NO_CLIP, quads);
+            y += 44.0;
+        }
+        self.words("内容", 13.0, false, x, y + 9.0, left, NO_CLIP, look::SOFT);
+        // 出错的那行也要有地方
+        let h = (area[1] + area[3] - y - 92.0).max(72.0);
+        let hint = if agent { "你是谁、按什么步骤做、最后交回什么\n回车换行，⌘Enter 保存" } else { "打了这个命令要它做什么\n回车换行，⌘Enter 保存" };
+        let hint = if cfg!(target_os = "macos") { hint.to_string() } else { hint.replace('⌘', "Ctrl+") };
+        self.draw_wide(BODY, x + left, y, w - left, h, &hint, quads);
+        self.draw_save(x + left, y + h + 10.0, w - left, quads);
+    }
+
     pub fn draw_server_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, y) = self.draw_head(area, 640.0, "加一个 MCP 服务", "记在大脑那台机器上，哪个目录都能用；存好就连一下看看", quads);
-        self.draw_wide(x, y, w, 132.0, "启动它的命令、网址，或者把说明里的 JSON 整段贴进来\n例：npx -y @modelcontextprotocol/server-filesystem ~/文稿", quads);
+        self.draw_wide(0, x, y, w, 132.0, "启动它的命令、网址，或者把说明里的 JSON 整段贴进来\n例：npx -y @modelcontextprotocol/server-filesystem ~/文稿", quads);
         self.words("名字", 13.0, false, x, y + 153.0, 60.0, NO_CLIP, look::SOFT);
         self.draw_field(1, [x + 50.0, y + 144.0, 240.0, 36.0], "可以空着，字母、数字", NO_CLIP, quads);
         self.draw_save(x, y + 194.0, w, quads);
     }
 
-    /// 填一大段字的框（第 0 个）
-    fn draw_wide(&mut self, x: f32, y: f32, w: f32, h: f32, hint: &str, quads: &mut Vec<Quad>) {
+    /// 填一大段字的框（第 n 个）
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wide(&mut self, n: usize, x: f32, y: f32, w: f32, h: f32, hint: &str, quads: &mut Vec<Quad>) {
         let empty = self.page.as_mut().is_some_and(|p| {
-            p.fields[0].wide = Some(w - 24.0);
-            p.fields[0].text.is_empty() && p.fields[0].preedit.is_none()
+            p.fields[n].wide = Some(w - 24.0);
+            p.fields[n].text.is_empty() && p.fields[n].preedit.is_none()
         });
-        self.draw_field(0, [x, y, w, h], "", NO_CLIP, quads);
+        self.draw_field(n, [x, y, w, h], "", NO_CLIP, quads);
         for (i, line) in hint.split('\n').enumerate().filter(|_| empty) {
             self.words(line, 13.0, false, x + 12.0, y + 11.0 + i as f32 * chat::LINE, w - 24.0, NO_CLIP, look::FAINT);
         }
@@ -514,7 +641,7 @@ impl State {
     pub fn draw_memo_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let new = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Memory { editing: Some(id), .. }) if id.is_empty());
         let (x, w, y) = self.draw_head(area, 640.0, if new { "记一条" } else { "改这一条" }, "一条写一件事，写清楚什么时候用得上", quads);
-        self.draw_wide(x, y, w, 132.0, "例：提交说明用中文，一行说清改了什么", quads);
+        self.draw_wide(0, x, y, w, 132.0, "例：提交说明用中文，一行说清改了什么", quads);
         self.draw_save(x, y + 146.0, w, quads);
     }
 

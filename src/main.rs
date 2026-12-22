@@ -17,6 +17,7 @@ mod composer;
 mod diff;
 mod doc;
 mod find;
+mod folders;
 mod frame;
 mod gfx;
 mod icon;
@@ -252,6 +253,9 @@ enum Hit {
     ClosePicker,
     Browse,
     Go,
+    /// 在那台上看目录、进第几个（MAX 是上一层）
+    Look,
+    Folder(usize),
     Recent(usize),
     Forget(usize),
     Host(usize),
@@ -322,6 +326,11 @@ enum Hit {
     RemoveServer(usize),
     Skill(usize),
     SwitchTool(usize),
+    /// 子智能体、命令：加一个（是不是子智能体）、改第几个、看它的文件、删
+    NewDef(bool),
+    EditDef(usize),
+    DefFile(usize),
+    RemoveDef(usize),
     /// 记忆：点开第几条、记一条、改 / 常驻 / 删点开的那条
     Memo(usize),
     NewMemo,
@@ -2544,7 +2553,11 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(m) = st.menu.as_mut() {
                     m.scroll -= dy;
                 } else if st.in_sheet() {
-                    st.page.as_mut().unwrap().scroll -= dy;
+                    let p = st.page.as_mut().unwrap();
+                    match st.hits.iter().rev().find(|h| inside(h.0, mx, my)).map(|h| h.1) {
+                        Some(Hit::Field(i)) if p.fields.get(i).is_some_and(|f| f.wide.is_some()) => p.fields[i].wheel(dy),
+                        _ => p.scroll -= dy,
+                    }
                 } else if st.words.holds(mx, my) {
                     st.words.wheel(dy);
                 } else if mx < SIDEBAR_W {
@@ -2650,6 +2663,10 @@ impl ApplicationHandler<UserEvent> for App {
                                 if let Some(place) = st.typed_place() {
                                     st.go_to(place, &o, &self.proxy);
                                 }
+                            }
+                            Some(Hit::Look) => {
+                                let p = self.proxy.clone();
+                                st.look_folders(move || drop(p.send_event(UserEvent::Wake)));
                             }
                             Some(Hit::Recent(i)) => {
                                 if let Some(place) = st.places.recent.get(i).cloned() {
@@ -2810,6 +2827,8 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
                     Key::Named(NamedKey::Enter) if st.focus_id() == Some(find::FIND) => st.chat.seek(if shift { -1 } else { 1 }),
                     Key::Named(NamedKey::Enter) if shift && st.focus_id() == Some(0) && st.at_aide() && !st.in_sheet() => st.field().insert("\n"),
+                    // 一大段字的框里回车是换行，⌘Enter 才是存
+                    Key::Named(NamedKey::Enter) if st.in_body() && cmd => st.save_page(),
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.enter() {
                             st.go_to(place, &o, &self.proxy);
