@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::look;
+use crate::math::{self, Formula, Placed};
 use crate::code::{self, Hl, Tok};
 use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
 
@@ -28,6 +29,9 @@ const CELL_GAP: f32 = 6.0;
 pub const META_CODE: usize = 1 << 16;
 pub const META_STRIKE: usize = 1 << 17;
 pub const META_LINK: usize = 0xFFFF;
+/// 公式占的位；再往上是这一块里的第几个
+pub const META_MATH: usize = 1 << 18;
+const MATH_AT: u32 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
@@ -67,6 +71,8 @@ pub enum Ctx {
     Code { fence: char, len: usize, indent: usize, quote: u8, hl: Hl },
     /// 表格从哪一行开始
     Table(usize),
+    /// 独立成段的公式，到哪一行为止（画在头一行）
+    Math(usize),
 }
 
 pub struct Table {
@@ -122,6 +128,8 @@ pub enum Kind {
     Code { indent: f32, first: bool, last: bool, lang: String },
     Cell { col: usize, header: bool, table: Arc<Table> },
     Rule,
+    /// 独立成段的公式
+    Math { indent: f32 },
     /// 图（路径），下面接着名字那行
     Picture(String),
 }
@@ -144,6 +152,9 @@ pub struct Piece {
     pub action: Option<String>,
     /// 有行内代码、删除线、链接：画的时候要按字形找
     pub marks: bool,
+    formulas: Vec<Arc<Formula>>,
+    /// 公式画在哪（排好以后才有）
+    pub maths: Vec<Placed>,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -155,7 +166,7 @@ impl Piece {
     fn frame(&self, w: f32) -> (f32, f32) {
         let q = self.quote as f32 * 16.0;
         let (x, pw) = match &self.kind {
-            Kind::Flow { indent } => (q + indent, w - q - indent),
+            Kind::Flow { indent } | Kind::Math { indent } => (q + indent, w - q - indent),
             Kind::Picture(_) => (q, w - q),
             Kind::Marker { indent, width } => (q + indent, *width),
             Kind::Code { indent, .. } => (q + indent + CODE_PAD, w - q - indent - CODE_PAD * 2.0),
@@ -191,6 +202,21 @@ impl Piece {
         self.new_row
     }
 
+    /// 一行里 a..b 那几个字；公式换回 LaTeX
+    pub fn plain(&self, line: usize, range: std::ops::Range<usize>) -> String {
+        let l = &self.buffer.lines[line];
+        let text = l.text().get(range.clone()).unwrap_or("");
+        if self.formulas.is_empty() {
+            return text.to_string();
+        }
+        let one = |(i, c): (usize, char)| {
+            let meta = l.attrs_list().get_span(range.start + i).metadata;
+            let formula = self.formulas.get(meta >> MATH_AT).filter(|_| meta & META_MATH != 0);
+            formula.map_or(c.to_string(), |f| f.source())
+        };
+        text.char_indices().map(one).collect()
+    }
+
     pub fn text(&self) -> String {
         self.buffer.lines.iter().map(|l| l.text()).collect::<Vec<_>>().join("\n")
     }
@@ -205,9 +231,17 @@ pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
         crate::chat::mark_dirty(&mut p.buffer);
         p.buffer.shape_until_scroll(fs, false);
         let (mut h, mut mw) = (0f32, 0f32);
+        p.maths.clear();
         for r in p.buffer.layout_runs() {
             h = r.line_top + r.line_height;
             mw = mw.max(r.line_w);
+            for g in r.glyphs.iter().filter(|g| g.metadata & META_MATH != 0) {
+                let Some(formula) = p.formulas.get(g.metadata >> MATH_AT).cloned() else { continue };
+                // 比这一栏还宽的缩小一点放下
+                let em = Formula::em(g.font_size).min(pw / formula.w());
+                let x = (g.x + (g.w - formula.w() * em) / 2.0).max(0.0);
+                p.maths.push(Placed { x, y: r.line_y - formula.above() * em, em, formula });
+            }
         }
         if matches!(p.kind, Kind::Picture(_)) {
             mw = mw.max(PIC_W);
@@ -245,6 +279,11 @@ pub fn estimate(pieces: &[Piece], w: f32) -> f32 {
     y + row_h
 }
 
+/// 汉字、全角标点：一个字宽
+pub fn is_wide(c: char) -> bool {
+    matches!(c, '\u{2e80}'..='\u{a4cf}' | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffe6}' | '\u{20000}'..)
+}
+
 /// 不排版粗算宽度：汉字一个字宽，字母数字按常见的宽度
 fn measure(text: &str, size: f32, mono: bool) -> f32 {
     let em: f32 = text
@@ -271,16 +310,19 @@ struct Mark {
     code: bool,
     strike: bool,
     link: usize,
+    /// 第几个公式（1 起）
+    math: usize,
 }
 
 struct Inline {
     text: String,
     spans: Vec<(usize, usize, Mark)>,
     links: Vec<String>,
+    maths: Vec<Arc<Formula>>,
 }
 
 fn inline(src: &str) -> Inline {
-    let mut out = Inline { text: String::with_capacity(src.len()), spans: Vec::new(), links: Vec::new() };
+    let mut out = Inline { text: String::with_capacity(src.len()), spans: Vec::new(), links: Vec::new(), maths: Vec::new() };
     parse(src, Mark::default(), &mut out, 0);
     out
 }
@@ -305,6 +347,17 @@ fn parse(src: &str, mark: Mark, out: &mut Inline, depth: usize) {
         let rest = &src[i..];
         let c = rest.chars().next().unwrap();
         // 认出一个就先把前面的普通字吐掉；(吃掉几个字节)
+        if matches!(c, '$' | '\\')
+            && let Some((latex, display, len)) = math::inline_at(rest, src[..i].chars().next_back())
+            && let Some(f) = math::formula(latex, display)
+        {
+            emit(&src[plain..i], mark, out);
+            out.maths.push(f);
+            emit(math::PLACE, Mark { math: out.maths.len(), ..mark }, out);
+            i += len;
+            plain = i;
+            continue;
+        }
         let eaten = match c {
             '\\' => rest[1..].chars().next().filter(char::is_ascii_punctuation).map(|e| {
                 emit(&src[plain..i], mark, out);
@@ -473,13 +526,29 @@ fn color_of(tok: Tok) -> u32 {
 /// 一行带样式的字
 type Styled = (String, AttrsList, Option<Align>);
 
-fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>) -> (Styled, bool) {
+/// 公式占位的那个字：看不见，撑成公式那么宽、那么高
+fn place(base: &Attrs<'static>, f: &Formula, nth: usize, size: Metrics) -> Attrs<'static> {
+    let em = Formula::em(size.font_size);
+    // 字的正中比基线高这么多（中文字体都差不多）：上下按离正中远的那边留
+    let middle = size.font_size * 0.36;
+    let tall = 2.0 * (f.above() * em - middle).max(f.below() * em + middle) + 4.0;
+    // 字距按 em 算；占位的字自己一个字宽
+    let wide = f.w() * em / size.font_size - 1.0 + 0.1;
+    let clear = Color::rgba(0, 0, 0, 0);
+    base.clone().metrics(Metrics::new(size.font_size, size.line_height.max(tall))).letter_spacing(wide).color(clear).metadata(META_MATH | nth << MATH_AT)
+}
+
+fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>, maths: &mut Vec<Arc<Formula>>) -> (Styled, bool) {
     let parsed = inline(src);
     let mut attrs = AttrsList::new(base);
     let size = base.metrics_opt.map(Metrics::from).unwrap_or(Metrics::new(FONT, LINE));
     let mut marks = false;
     for (a, b, m) in &parsed.spans {
         if *m == Mark::default() {
+            continue;
+        }
+        if let Some(n) = m.math.checked_sub(1) {
+            attrs.add_span(*a..*b, &place(base, &parsed.maths[n], maths.len() + n, size));
             continue;
         }
         let mut s = base.clone();
@@ -506,6 +575,7 @@ fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>) -> (Styled,
         attrs.add_span(*a..*b, &s.metadata(meta));
     }
     links.extend(parsed.links);
+    maths.extend(parsed.maths);
     ((parsed.text, attrs, None), marks)
 }
 
@@ -584,8 +654,21 @@ pub fn restart(lines: &[Line], ctx: &[Ctx], k: usize) -> usize {
     while k > 0 && lines.get(k - 1).and_then(body).is_some_and(|t| t.contains('|')) && !matches!(ctx.get(k - 1), Some(Ctx::Code { .. })) {
         k -= 1;
     }
+    // 前面有公式开了头：等到收尾才认得出来（公式里没有空行，往回看到空行为止）
+    for j in (k.saturating_sub(MATH_LINES)..k).rev() {
+        let Some(t) = lines.get(j).and_then(body).map(|t| t.trim_start_matches(['>', ' '])) else { break };
+        if t.is_empty() || matches!(ctx.get(j), Some(Ctx::Code { .. })) {
+            break;
+        }
+        if math::opens(t).is_some() {
+            k = j;
+        }
+    }
     k
 }
+
+/// 独立成段的公式最多几行
+const MATH_LINES: usize = 80;
 
 /// 边认边攒块；old 是原来这一段的几块，内容没变的行连排好的字形一起拿过来
 pub struct Builder<'a> {
@@ -609,6 +692,7 @@ struct Draft {
     links: Vec<String>,
     action: Option<String>,
     marks: bool,
+    formulas: Vec<Arc<Formula>>,
     lines: Vec<Styled>,
 }
 
@@ -674,6 +758,8 @@ impl<'a> Builder<'a> {
             links: d.links,
             action: d.action,
             marks: d.marks,
+            formulas: d.formulas,
+            maths: Vec::new(),
             x: 0.0,
             y: 0.0,
             w: 0.0,
@@ -684,7 +770,7 @@ impl<'a> Builder<'a> {
 
     fn start(&mut self, kind: Kind, gap: f32, quote: u8) -> &mut Draft {
         self.finish_piece();
-        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, marks: false, lines: Vec::new() })
+        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, marks: false, formulas: Vec::new(), lines: Vec::new() })
     }
 
     /// 接在同样缩进的正文后面；不能接就另起一块
@@ -697,7 +783,7 @@ impl<'a> Builder<'a> {
     }
 
     fn push(d: &mut Draft, src: &str, base: &Attrs<'static>) {
-        let (line, marks) = styled(src, base, &mut d.links);
+        let (line, marks) = styled(src, base, &mut d.links, &mut d.formulas);
         d.lines.push(line);
         d.marks |= marks;
     }
@@ -813,6 +899,38 @@ impl<'a> Builder<'a> {
                 return Ctx::Code { fence, len, indent, quote, hl };
             }
         }
+        // 独立成段的公式：头一行就看到收尾，排好；没收尾（还在写）、看不懂的照普通的字
+        if let Ctx::Math(end) = ctx {
+            return if i < end { ctx } else { Ctx::None };
+        }
+        if let Some((close, skip)) = math::opens(trimmed) {
+            let mut latex = String::new();
+            let end = (i..self.lines.len().min(i + MATH_LINES)).find_map(|j| {
+                let t = if j == i { &trimmed[skip..] } else { unquoted(body(&self.lines[j])?, quote).unwrap_or("") };
+                if let Some(last) = math::closes(t, &close) {
+                    latex.push_str(last);
+                    return Some(Some(j));
+                }
+                latex.push_str(t);
+                latex.push('\n');
+                // 空行：没有收尾
+                (j > i && t.trim().is_empty() || t.contains(&close)).then_some(None)
+            });
+            if let Some(end) = end.flatten()
+                && let Some(f) = math::formula(&latex, true)
+            {
+                let indent = if quote == 0 { level(indent_of(t)) } else { 0.0 };
+                let mut line = place(&sans(FONT, LINE, look::INK), &f, 0, Metrics::new(FONT, LINE));
+                if let Some(m) = line.metrics_opt.map(Metrics::from) {
+                    line = line.metrics(Metrics::new(m.font_size, m.line_height + 10.0));
+                }
+                let d = self.start(Kind::Math { indent }, 2.0, quote);
+                d.formulas.push(f);
+                d.lines.push((math::PLACE.to_string(), AttrsList::new(&line), Some(Align::Center)));
+                self.finish_piece();
+                return if end > i { Ctx::Math(end) } else { Ctx::None };
+            }
+        }
         // 表格
         if let Ctx::Table(start) = ctx
             && quote == 0
@@ -900,7 +1018,11 @@ impl<'a> Builder<'a> {
             }
             for (col, cell) in cells(t).into_iter().enumerate().take(natural.len()) {
                 let parsed = inline(cell);
-                let w: f32 = parsed.spans.iter().map(|(a, b, m)| measure(&parsed.text[*a..*b], CELL_FONT, m.code)).sum();
+                let wide = |(a, b, m): &(usize, usize, Mark)| match m.math {
+                    0 => measure(&parsed.text[*a..*b], CELL_FONT, m.code),
+                    n => parsed.maths[n - 1].w() * Formula::em(CELL_FONT) + 4.0,
+                };
+                let w: f32 = parsed.spans.iter().map(wide).sum();
                 natural[col] = natural[col].max(w * 1.05 + 6.0);
             }
         }
@@ -915,7 +1037,7 @@ impl<'a> Builder<'a> {
             let gap = if header { 6.0 } else { 0.0 };
             let d = self.start(Kind::Cell { col, header, table: table.clone() }, gap, 0);
             d.new_row = col == 0;
-            let (mut line, marks) = styled(have.get(col).copied().unwrap_or(""), &base, &mut d.links);
+            let (mut line, marks) = styled(have.get(col).copied().unwrap_or(""), &base, &mut d.links, &mut d.formulas);
             line.2 = table.aligns[col];
             d.lines.push(line);
             d.marks = marks;
@@ -932,6 +1054,43 @@ fn level(spaces: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formulas_in_prose_blocks_and_tables() {
+        let run = |text: &str| {
+            let lines: Vec<Line> = text.lines().map(|l| Line::Body(l.to_string())).collect();
+            let mut b = Builder::new(&lines, 9000, Vec::new());
+            b.run(0, Ctx::None);
+            (b.segs.into_iter().flat_map(|s| s.1).collect::<Vec<_>>(), b.ctx)
+        };
+        let mut fs = FontSystem::new();
+        let (mut p, _) = run("质能 $E=mc^2$ 和 \\(\\frac{a}{b}\\)，$5 不是。\n$$\n\\int_0^1 x\\,dx\n$$\n然后\n> \\[ x \\]\n\n| 量 | 式 |\n|--|--|\n| 甲 | $\\alpha$ |");
+        layout(&mut p, 600.0, &mut fs);
+        let kinds: Vec<_> = p.iter().map(|p| (matches!(p.kind, Kind::Math { .. }), p.maths.len())).collect();
+        assert_eq!(kinds, [(false, 2), (true, 1), (false, 0), (true, 1), (false, 0), (false, 0), (false, 0), (false, 0), (false, 1)]);
+        assert_eq!(p[0].plain(0, 0..p[0].buffer.lines[0].text().len()), "质能 $E=mc^2$ 和 $\\frac{a}{b}$，$5 不是。");
+        // 占的位正好放下公式，几个不叠着，都在自己那一行里
+        let (a, b) = (&p[0].maths[0], &p[0].maths[1]);
+        assert!(a.x + a.formula.w() * a.em <= b.x && a.x > 30.0, "{} {}", a.x, b.x);
+        for m in p.iter().flat_map(|p| p.maths.iter().map(move |m| (p, m))) {
+            assert!(m.1.y >= 0.0 && m.1.y + (m.1.formula.above() + m.1.formula.below()) * m.1.em <= m.0.h + 1.0);
+        }
+        // 太宽的缩小放下
+        let (mut wide, _) = run(&format!("$${}$$", "a+".repeat(80) + "b"));
+        layout(&mut wide, 300.0, &mut fs);
+        assert!(wide[0].maths[0].formula.w() * wide[0].maths[0].em <= 300.5 && wide[0].maths[0].x >= 0.0);
+        // 还没写完的先照原文，写完了从开头那行重新认
+        let lines: Vec<Line> = ["好", "$$", "x", "$$"].iter().map(|l| Line::Body(l.to_string())).collect();
+        let (half, ctx) = run("好\n$$\nx");
+        assert!(half.iter().all(|p| p.formulas.is_empty()));
+        assert_eq!(restart(&lines, &ctx, 3), 1);
+        let (_, ctx) = run("好\n$$\nx\n$$\n后");
+        assert_eq!((ctx[1], ctx[3], ctx[4]), (Ctx::Math(3), Ctx::None, Ctx::None));
+        // 看不懂的、没收尾的、代码里的不动
+        for no in ["$\\frac{$", "$$\nx\n\ny\n$$", "```\n$x$\n```", "`$x$`"] {
+            assert!(run(no).0.iter().all(|p| p.formulas.is_empty()), "{no}");
+        }
+    }
 
     fn shown(src: &str) -> Vec<(String, Mark)> {
         let p = inline(src);

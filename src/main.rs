@@ -19,6 +19,7 @@ mod find;
 mod gfx;
 mod install;
 mod look;
+mod math;
 mod net;
 mod pages;
 mod pictures;
@@ -1776,9 +1777,9 @@ impl State {
             let (page, side, find, tell) = (&self.page, &self.side, &self.find, &self.tell);
             let res = (self.gpu.config.width, self.gpu.config.height);
             self.text.prepare(&self.gpu.device, &self.gpu.queue, res, scale, |s| match s {
-                Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| &p.buffer),
-                Src::Field(i) => pages::field_of(page, side, find, tell, i).map(|f| &f.buffer),
-                Src::Composer => Some(&composer.buffer),
+                Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| (&p.buffer, &p.maths[..])),
+                Src::Field(i) => pages::field_of(page, side, find, tell, i).map(|f| (&f.buffer, &[][..])),
+                Src::Composer => Some((&composer.buffer, &[])),
                 Src::Label(_) => None,
             });
         }

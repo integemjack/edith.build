@@ -878,7 +878,7 @@ impl Chat {
                     if n > from.line {
                         out.push('\n');
                     }
-                    out.push_str(t.get(start..end.max(start)).unwrap_or(""));
+                    out.push_str(&p.plain(n, start..end.max(start)));
                 }
             }
         }

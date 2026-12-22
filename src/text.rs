@@ -3,7 +3,12 @@
 
 use std::collections::HashMap;
 
-use glyphon::{Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Wrap};
+use glyphon::{
+    Attrs, Buffer, Cache, Color, ContentType, CustomGlyph, Family, FontSystem, Metrics, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, Shaping, SwashCache, TextArea,
+    TextAtlas, TextBounds, TextRenderer, Viewport, Wrap,
+};
+
+use crate::math;
 
 pub const SANS: &str = "PingFang SC";
 pub const MONO: &str = "Menlo";
@@ -130,18 +135,39 @@ impl TextSys {
         queue: &wgpu::Queue,
         res: (u32, u32),
         scale: f32,
-        resolve: impl Fn(Src) -> Option<&'a Buffer>,
+        resolve: impl Fn(Src) -> Option<(&'a Buffer, &'a [math::Placed])>,
     ) {
         self.viewport.update(queue, Resolution { width: res.0, height: res.1 });
+        // 公式：头一次画的先描好，这一帧的编号记下来给图集取
+        let mut formulas = HashMap::new();
+        let maths: Vec<Vec<CustomGlyph>> = self
+            .items
+            .iter()
+            .map(|it| {
+                let placed = if matches!(it.src, Src::Label(_)) { &[] } else { resolve(it.src).map_or(&[][..], |(_, m)| m) };
+                let mut out = Vec::new();
+                for at in placed.iter().filter(|at| it.y + at.y < it.clip[3] + 40.0 && it.y + at.y + at.em * 20.0 > it.clip[1]) {
+                    at.formula.trace(&mut self.fs);
+                    let [left, top, width, height] = at.formula.frame(at);
+                    for (layer, (id, color)) in at.formula.layers().enumerate() {
+                        formulas.insert(id, (at.formula.clone(), layer));
+                        let color = color.map(|[r, g, b]| Color::rgb(r, g, b));
+                        out.push(CustomGlyph { id, left, top, width, height, color, snap_to_physical_pixel: true, metadata: 0 });
+                    }
+                }
+                out
+            })
+            .collect();
         let labels = &self.labels;
         let areas = |top: bool| {
             self.items
             .iter()
-            .filter(move |it| it.top == top)
-            .filter_map(|it| {
+            .zip(&maths)
+            .filter(move |(it, _)| it.top == top)
+            .filter_map(|(it, maths)| {
                 let buffer = match it.src {
                     Src::Label(k) => &labels.get(&k)?.buffer,
-                    other => resolve(other)?,
+                    other => resolve(other)?.0,
                 };
                 let c = it.color;
                 Some(TextArea {
@@ -156,13 +182,18 @@ impl TextSys {
                         bottom: (it.clip[3] * scale).min(1e6) as i32,
                     },
                     default_color: Color::rgba((c >> 16) as u8, (c >> 8) as u8, c as u8, 255),
-                    custom_glyphs: &[],
+                    custom_glyphs: maths,
                 })
             })
             .collect::<Vec<_>>()
         };
         for (renderer, top) in self.renderers.iter_mut().zip([false, true]) {
-            renderer.prepare(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas(top), &mut self.swash).expect("text prepare");
+            let draw = |r: RasterizeCustomGlyphRequest| {
+                let (f, layer) = formulas.get(&r.id)?;
+                Some(RasterizedCustomGlyph { data: f.mask(*layer, r.width as usize, r.height as usize), content_type: ContentType::Mask })
+            };
+            let done = renderer.prepare_with_custom(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, areas(top), &mut self.swash, draw);
+            done.expect("text prepare");
         }
     }
 
