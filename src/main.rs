@@ -332,6 +332,8 @@ enum Hit {
     Leaf(usize),
     Quote(usize),
     Hidden,
+    /// 设置 › 通用 › 存储：清掉第几样里没用的
+    Clear(usize),
     WholeFile(usize),
     /// 看文件那页
     CopyFile,

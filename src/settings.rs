@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::brain::Secret;
+use crate::files::bytes;
 use crate::look;
 use crate::when;
 use crate::icon::Icon;
@@ -62,7 +63,13 @@ impl State {
         self.drop_plugin();
         self.tab = tab;
         match tab {
-            Tab::General => self.sheet(Page::new(Kind::General)),
+            Tab::General => {
+                self.brain.page_error.clear();
+                if self.reachable() {
+                    self.brain.look_space();
+                }
+                self.sheet(Page::new(Kind::General));
+            }
             Tab::Models => self.open_models(),
             Tab::Agents => self.list_defs(),
             Tab::Tools => {
@@ -263,6 +270,12 @@ impl State {
                 }
                 self.unconfirm();
             }
+            Hit::Clear(i) => {
+                if let Some(id) = self.brain.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()) {
+                    self.brain.clear_space(&id);
+                }
+                self.unconfirm();
+            }
             Hit::NewSecret => self.edit_secret(String::new()),
             Hit::SwapSecret(i) | Hit::RemoveSecret(i) | Hit::ReleaseSecret(i) => {
                 if let Some(name) = self.brain.secrets.as_ref().and_then(|all| all.get(i)).map(|s| s.name.clone()) {
@@ -399,7 +412,8 @@ impl State {
         let (x, w, top, bottom) = (area[0] + 24.0, area[2] - 48.0, area[1], area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
-        let mut y = top - self.scrolled(top, bottom, part * 5.0 + row * 9.0 + 30.0);
+        let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
+        let mut y = top - self.scrolled(top, bottom, part * 5.0 + row * if far { 9.0 } else { 8.0 } + 30.0 + self.space_height());
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -480,6 +494,54 @@ impl State {
         };
         self.words("从 Claude Code、Codex、Xcode、Hermes 导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
         self.words("记忆、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
+        self.draw_space(x, y + row, w, clip, quads);
+    }
+
+    fn space_height(&self) -> f32 {
+        let shown = self.brain.space.as_ref().filter(|_| self.reachable());
+        shown.map_or(0.0, |s| 40.0 + 24.0 + s.items.iter().filter(|item| item.1 > 0).count() as f32 * 52.0) + if self.brain.page_error.is_empty() { 0.0 } else { 24.0 }
+    }
+
+    /// 大脑那台的数据目录里各样东西占多少，没用的能清
+    fn draw_space(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(space) = self.brain.space.clone().filter(|_| self.reachable()) else { return };
+        let row = 52.0;
+        let rows: Vec<_> = space.items.iter().enumerate().filter(|(_, item)| item.1 > 0).collect();
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        let title = format!("存储 · {}", bytes(space.items.iter().map(|item| item.1).sum()));
+        self.words(&title, 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        if let Some(free) = space.free {
+            self.text_right(&format!("{}所在的盘还剩 {}", host.map_or(String::new(), |h| format!("{h} 上")), bytes(free)), x + w, y + 15.0, clip, look::FAINT);
+        }
+        y += 40.0;
+        self.card([x, y, w, rows.len() as f32 * row], row, clip, quads);
+        let confirm = self.page.as_ref().and_then(|p| p.confirm);
+        for (n, (i, (id, size, spare))) in rows.iter().enumerate() {
+            let ry = y + n as f32 * row;
+            let (name, about, clears) = match id.as_str() {
+                "talks" => ("对话", "包括子智能体的和改动记录；删对话在左边的列表里", ""),
+                "uploads" => ("发过的图和附件", "哪段对话都没在用、放了 7 天的可以清掉", "清掉没在用的"),
+                "logs" => ("日志", "7 天没再写的可以清掉", "清掉旧的"),
+                "trash" => ("删掉的技能和子智能体", "清掉就找不回来了", "都清掉"),
+                "powers" => ("本地能力和工具", "本地能力在「模型」页删", ""),
+                _ => ("别的", "记忆、配置、助手的记录", ""),
+            };
+            let mut right = x + w - 14.0;
+            if confirm == Some(*i) {
+                right = self.buttons(right, ry + 12.0, &[("清掉", look::RED_BG, Hit::Clear(*i)), ("留着", look::FILL3, Hit::Unconfirm)], clip, quads);
+            } else {
+                self.text_right(&bytes(*size), right, ry + 18.0, clip, look::SOFT);
+                right -= 78.0;
+                if *spare > 0 && !clears.is_empty() {
+                    right = self.buttons(right, ry + 12.0, &[(&format!("{clears} {}", bytes(*spare)), look::FILL3, Hit::Confirm(*i))], clip, quads);
+                }
+            }
+            self.words(name, 14.0, false, x + 14.0, ry + 7.0, right - x - 28.0, clip, look::INK);
+            self.words(about, 11.5, false, x + 14.0, ry + 28.0, right - x - 28.0, clip, look::FAINT);
+        }
+        y += rows.len() as f32 * row;
+        let (note, color) = if self.brain.page_error.is_empty() { (space.path, look::FAINT) } else { (self.brain.page_error.clone(), look::RED) };
+        self.words(&note, 11.5, false, x, y + 8.0, w, clip, color);
     }
 
     /// 列表里的一行：名字、小标记、说明，按钮移上去才有（keep：一直有）

@@ -192,7 +192,7 @@ fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
 
 /// 再点一下就真做的那些
 fn removes(hit: Hit) -> bool {
-    matches!(hit, Hit::RemoveServer(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
+    matches!(hit, Hit::Clear(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
 }
 
 impl State {
@@ -546,6 +546,7 @@ impl State {
             Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
             Some(Kind::AideSettings) if i >= crate::timbre::VOICES => self.voice_name(i - crate::timbre::VOICES),
             Some(Kind::AideSettings) => self.aide.channels.get(i).map(id),
+            Some(Kind::General) => b.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()),
             Some(Kind::Changes { .. }) if i != ALL => b.changes.get(i).map(|c| c.path.clone()),
             _ => None,
         };

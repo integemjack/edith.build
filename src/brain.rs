@@ -168,6 +168,15 @@ pub struct Model {
     pub fixed: bool,
 }
 
+#[derive(Clone)]
+pub struct Space {
+    pub path: String,
+    /// 那个盘还剩多少
+    pub free: Option<u64>,
+    /// 哪一样、占多少、能清掉多少
+    pub items: Vec<(String, u64, u64)>,
+}
+
 /// 这段会话改过的一个文件（changes.list）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -477,6 +486,9 @@ enum Req {
     Secrets,
     /// 目录里的一层
     Level { path: String },
+    /// 占多少地方、清掉一样
+    Space,
+    Cleared,
     /// 子智能体和命令：列表、要改的一个、存好 / 删掉了
     Defs,
     /// 默认权限；是不是刚改的
@@ -553,6 +565,8 @@ pub struct Brain {
     pub levels: HashMap<String, crate::files::Level>,
     leveling: HashSet<String>,
     pub stale: bool,
+    /// 数据目录里各样东西占多少；没有是还没算好、或者那台的 edith 旧了不会
+    pub space: Option<Space>,
     /// 密钥库里有哪些（那台的 edith 旧了不会列是 None）；刚才那句话里贴着的收成了哪几个
     pub secrets: Option<Vec<Secret>>,
     pub kept: Option<String>,
@@ -657,6 +671,7 @@ impl Brain {
             levels: HashMap::new(),
             leveling: HashSet::new(),
             stale: false,
+            space: None,
             secrets: None,
             kept: None,
             inside: Vec::new(),
@@ -1229,6 +1244,15 @@ impl Brain {
         self.ask_models("secrets.release", json!({ "name": name }), Req::Change);
     }
 
+    /// 大脑那台的数据目录里各样东西占多少（设置 › 通用 › 存储）
+    pub fn look_space(&mut self) {
+        self.request("space.list", json!({}), Req::Space);
+    }
+
+    pub fn clear_space(&mut self, id: &str) {
+        self.ask_models("space.clear", json!({ "id": id }), Req::Cleared);
+    }
+
     pub fn look_defs(&mut self) {
         self.request("defs.list", json!({}), Req::Defs);
     }
@@ -1577,6 +1601,7 @@ impl Brain {
                     self.approvals.clear();
                     self.questions.clear();
                     self.leveling.clear();
+                    self.space = None;
                     self.stale = true;
                     let why = why.trim_start_matches("edith：");
                     self.status = match (was, why.is_empty()) {
@@ -1662,6 +1687,12 @@ impl Brain {
                 let Req::Level { path } = req else { return };
                 self.leveling.remove(&path);
                 self.levels.insert(path, Err(if code == -32601 { "那台机器上的 edith 旧了，还不会列目录：等它更新".into() } else { msg }));
+                return;
+            }
+            Err(_) if matches!(req, Req::Space) => return self.space = None,
+            Err((_, msg)) if matches!(req, Req::Cleared) => {
+                self.waiting = false;
+                self.page_error = msg;
                 return;
             }
             Err(_) if matches!(req, Req::Secrets) => return self.secrets = None,
@@ -1997,6 +2028,14 @@ impl Brain {
                     };
                     self.changes = r["files"].as_array().into_iter().flatten().map(change).collect();
                 }
+            }
+            Req::Space => {
+                let one = |v: &Value| (v["id"].as_str().unwrap_or("").to_string(), v["bytes"].as_u64().unwrap_or(0), v["spare"].as_u64().unwrap_or(0));
+                self.space = Some(Space { path: r["path"].as_str().unwrap_or("").into(), free: r["free"].as_u64(), items: r["items"].as_array().into_iter().flatten().map(one).collect() });
+            }
+            Req::Cleared => {
+                self.waiting = false;
+                self.look_space();
             }
             Req::Level { path } => {
                 self.leveling.remove(&path);
