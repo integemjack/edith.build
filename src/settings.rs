@@ -155,7 +155,7 @@ impl State {
                 let query = query.clone();
                 self.list_memos(query);
             }
-            Some(Kind::Def { .. }) => self.list_defs(),
+            Some(Kind::Def { .. } | Kind::Improve(_)) => self.list_defs(),
             Some(Kind::Channel(_)) => self.list_aide(),
             Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. }) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
@@ -211,6 +211,9 @@ impl State {
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Abilities { .. })) {
             return self.save_ability();
+        }
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Improve(_))) {
+            return self.save_improve();
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Timbre(_))) {
             return self.save_timbre();
@@ -714,7 +717,7 @@ impl State {
         let usual = MODES.iter().position(|m| m.0 == self.brain.usual);
         // 定时任务要助手那头的本事（那台的 edith 旧了、管不了设置的就不列）
         let loops = self.loop_count();
-        let mut ry = top - self.scrolled(top, bottom, part * 3.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + 20.0 + if usual.is_some() { part + ROW } else { 0.0 });
+        let mut ry = top - self.scrolled(top, bottom, part * 4.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + ROW + 20.0 + if usual.is_some() { part + ROW } else { 0.0 });
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         if let Some(now) = usual {
             self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
@@ -759,6 +762,11 @@ impl State {
         }
         self.card([x, ry, w, loops as f32 * ROW], ROW, clip, quads);
         self.draw_loops(x, ry, w, ROW, confirm, clip, quads);
+        ry += tall(loops);
+        self.words("自我改进", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+        ry += part;
+        self.card([x, ry, w, ROW], ROW, clip, quads);
+        self.draw_improve_row(x, ry, w, clip, quads);
     }
 
     pub fn draw_def_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {

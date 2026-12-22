@@ -46,6 +46,8 @@ pub enum Kind {
     Tune(String, f32),
     /// 看图、画图、语音用哪个：展开着第几项、在填什么（abilities.rs）
     Abilities { open: Option<usize>, fill: crate::abilities::Fill },
+    /// 自我改进（improve.rs）
+    Improve(crate::improve::Shown),
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
     /// 填一个密钥：换哪个的（空的是新加）
@@ -318,7 +320,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -346,7 +348,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -545,6 +547,7 @@ impl State {
             Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
             Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
             Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
+            Some(Kind::Improve(_)) => self.proposal(i),
             Some(Kind::AideSettings) if i >= crate::timbre::VOICES => self.voice_name(i - crate::timbre::VOICES),
             Some(Kind::AideSettings) => self.aide.channels.get(i).map(id),
             Some(Kind::General) => b.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()),
@@ -734,6 +737,7 @@ impl State {
             Some(Kind::Fetch(_)) => self.draw_fetch(area, quads),
             Some(Kind::Tune(..)) => self.draw_tune(area, quads),
             Some(Kind::Abilities { .. }) => self.draw_abilities(area, quads),
+            Some(Kind::Improve(_)) => self.draw_improve(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),

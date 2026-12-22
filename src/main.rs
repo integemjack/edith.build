@@ -26,6 +26,7 @@ mod folders;
 mod frame;
 mod gfx;
 mod icon;
+mod improve;
 mod kept;
 mod keys;
 mod local;
@@ -374,6 +375,8 @@ enum Hit {
     AbilityVoice(usize),
     AbilityHear(usize),
     AbilityVoiceId,
+    /// 自我改进那页（improve.rs）
+    Improve(improve::Do),
     /// 第几项能力的选项；第几个选项改成第几样
     TunePower(usize),
     Tune(usize, usize),
