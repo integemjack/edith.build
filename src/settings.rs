@@ -10,6 +10,8 @@ use crate::{chat, inside, wrap, Hit, State};
 /// 补一句的输入框（和 find.rs 的接着编号）
 pub const TELL: usize = 103;
 const ROW: f32 = 50.0;
+/// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
+const SIGN_IN: &str = "要登录";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tab {
@@ -113,6 +115,11 @@ impl State {
                     self.brain.check_server(&name);
                 }
             }
+            Hit::SignIn(i) => {
+                if let Some((name, _)) = server(self, i) {
+                    self.brain.sign_in(&name);
+                }
+            }
             Hit::SwitchServer(i) => {
                 if let Some((name, off)) = server(self, i) {
                     self.brain.switch_server(&name, off);
@@ -212,11 +219,14 @@ impl State {
         for (i, s) in servers.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
             let state = match &self.brain.checked.get(&s.name) {
                 _ if s.off => String::new(),
+                Some(None) if self.brain.signing.as_ref().is_some_and(|(name, _)| *name == s.name) => "在浏览器里登录…".into(),
                 Some(None) => "正在连…".into(),
+                Some(Some(Err(e))) if e == SIGN_IN => "要登录".into(),
                 Some(Some(Err(e))) => format!("连不上：{e}"),
                 _ => s.tools.map_or("还没连过".into(), |n| format!("{n} 个工具")),
             };
             let failed = state.starts_with("连不上");
+            let sign = matches!(self.brain.checked.get(&s.name), Some(Some(Err(e))) if e == SIGN_IN || e.starts_with("没登录成") || e.starts_with("等了五分钟"));
             let detail = if failed || state.is_empty() { state.clone() } else { format!("{state} · {}", s.what) };
             let detail = if detail.is_empty() { s.what.clone() } else { detail };
             let turn = if s.off { "打开" } else { "关掉" };
@@ -225,13 +235,15 @@ impl State {
             if asked {
                 all.extend([("删掉", look::RED_BG, Hit::RemoveServer(i)), ("留着", look::FILL3, Hit::Unconfirm)]);
             } else {
-                if !s.off {
+                if sign && !s.off {
+                    all.push(("登录", look::TINT, Hit::SignIn(i)));
+                } else if !s.off {
                     all.push(("连一下", look::FILL3, Hit::CheckServer(i)));
                 }
                 all.extend([(turn, look::FILL3, Hit::SwitchServer(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]);
             }
             let tag = if s.off { "关着" } else if s.project { "这个项目的" } else { "" };
-            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (tag, look::DIM), (&detail, if failed { look::RED } else { look::FAINT }), s.off, asked, &all, clip, quads);
+            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (tag, look::DIM), (&detail, if failed { look::RED } else { look::FAINT }), s.off, asked || sign, &all, clip, quads);
         }
         ry += none(servers.len());
 

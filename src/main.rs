@@ -27,6 +27,7 @@ mod proto;
 mod quiz;
 mod scene3d;
 mod settings;
+mod signin;
 mod shaper;
 mod text;
 mod timeline;
@@ -288,6 +289,7 @@ enum Hit {
     BackToList,
     AddServer,
     CheckServer(usize),
+    SignIn(usize),
     SwitchServer(usize),
     RemoveServer(usize),
     Skill(usize),
@@ -522,7 +524,11 @@ fn open_url(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
-    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+    // 测试用：换个程序开（EDITH_OPEN），不动用户的浏览器
+    let given = std::env::var("EDITH_OPEN").unwrap_or_default();
+    let (program, args): (&str, &[&str]) = if !given.is_empty() {
+        (&given, &[])
+    } else if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(windows) {
         ("rundll32", &["url.dll,FileProtocolHandler"])

@@ -435,6 +435,13 @@ impl State {
             }
         }
         self.follow_told();
+        if let Some(url) = self.brain.to_open.take() {
+            crate::open_url(&url);
+        }
+        if self.brain.signing.is_some() {
+            let soon = crate::Instant::now() + crate::Duration::from_millis(250);
+            self.wake_at = Some(self.wake_at.map_or(soon, |at| at.min(soon)));
+        }
         if self.brain.unset && !self.asked_model && self.page.is_none() {
             self.asked_model = true;
             self.open_models();

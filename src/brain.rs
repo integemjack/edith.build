@@ -394,6 +394,9 @@ enum Req {
     AddServer,
     SaveMemo,
     Check { name: String },
+    /// MCP 登录：要打开的网页；换到令牌了（names 是这几个能用了）
+    Login { name: String },
+    LoggedIn { name: String },
     /// 给子智能体补一句
     Tell { text: String },
     Get { id: String, t: Instant },
@@ -461,6 +464,9 @@ pub struct Brain {
     pub skills: Vec<Skill>,
     pub tools: Vec<ToolItem>,
     pub checked: HashMap<String, Option<Result<usize, String>>>,
+    /// 正在登录的服务、等浏览器跳回来；要在浏览器里打开的
+    pub signing: Option<(String, std::sync::mpsc::Receiver<crate::signin::Back>)>,
+    pub to_open: Option<String>,
     /// 记忆页；memoing：问的是什么、问到了没有
     pub memos: Vec<Memo>,
     pub memo_total: usize,
@@ -537,6 +543,8 @@ impl Brain {
             skills: Vec::new(),
             tools: Vec::new(),
             checked: HashMap::new(),
+            signing: None,
+            to_open: None,
             memos: Vec::new(),
             memo_total: 0,
             memoing: (None, true),
@@ -1037,6 +1045,18 @@ impl Brain {
         self.request("mcp.check", json!({ "name": name }), Req::Check { name: name.to_string() });
     }
 
+    /// 登录：网页在这台打开、跳回这台，换令牌在大脑那边
+    pub fn sign_in(&mut self, name: &str) {
+        match crate::signin::wait() {
+            Ok((redirect, rx)) => {
+                self.checked.insert(name.to_string(), None);
+                self.signing = Some((name.to_string(), rx));
+                self.request("mcp.login", json!({ "name": name, "redirect": redirect }), Req::Login { name: name.to_string() });
+            }
+            Err(e) => drop(self.checked.insert(name.to_string(), Some(Err(e.to_string())))),
+        }
+    }
+
     pub fn switch_server(&mut self, name: &str, on: bool) {
         self.checked.remove(name);
         self.ask_models("mcp.switch", json!({ "name": name, "on": on }), Req::Change);
@@ -1216,6 +1236,13 @@ impl Brain {
                 got.push(m);
             }
         }
+        if let Some(back) = self.signing.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+            let (name, _) = self.signing.take().unwrap();
+            match back {
+                Ok((state, code)) => self.request("mcp.login.finish", json!({ "state": state, "code": code }), Req::LoggedIn { name }),
+                Err(e) => drop(self.checked.insert(name, Some(Err(e)))),
+            }
+        }
         let mut closed = false;
         for m in got {
             match m {
@@ -1339,9 +1366,12 @@ impl Brain {
                 self.page_error = if code == -32601 { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
                 return;
             }
-            Err((_, msg)) if matches!(req, Req::Check { .. } | Req::Tell { .. }) => {
+            Err((_, msg)) if matches!(req, Req::Check { .. } | Req::Tell { .. } | Req::Login { .. } | Req::LoggedIn { .. }) => {
+                if matches!(req, Req::Login { .. }) {
+                    self.signing = None;
+                }
                 match req {
-                    Req::Check { name } => drop(self.checked.insert(name, Some(Err(msg)))),
+                    Req::Check { name } | Req::Login { name } | Req::LoggedIn { name } => drop(self.checked.insert(name, Some(Err(msg)))),
                     Req::Tell { text } => self.told = Some(Err((text, msg))),
                     _ => {}
                 }
@@ -1586,6 +1616,8 @@ impl Brain {
                 self.checked.insert(name, Some(Ok(r["tools"].as_u64().unwrap_or(0) as usize)));
                 self.look_tools();
             }
+            Req::Login { .. } => self.to_open = r["url"].as_str().map(str::to_string),
+            Req::LoggedIn { name } => self.check_server(&name),
             Req::Tell { .. } => self.told = Some(Ok(r["name"].as_str().unwrap_or("").to_string())),
             Req::Offered => {
                 self.waiting = false;
@@ -3097,6 +3129,21 @@ mod tests {
         b.ask_models("tools.none", json!({}), Req::Change);
         until(&mut [&mut b], "旧的", |b| b[0].pending.is_empty());
         assert!(b.page_error.contains("旧了"), "{}", b.page_error);
+
+        // 要登录的：打开网页（这里替浏览器走一遍），跳回来换令牌，登录好就连上
+        let mut server = Command::new("python3").args(["-u", &format!("{EDITH}/tests/fake/signin.py")]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut port = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut port).unwrap();
+        b.add_server("s", &format!("http://127.0.0.1:{}/mcp", port.trim()));
+        done(&mut b, "加要登录的");
+        assert!(matches!(&b.checked["s"], Some(Err(e)) if e == "要登录"), "{:?}", b.checked["s"]);
+        b.sign_in("s");
+        until(&mut [&mut b], "要打开的网页", |b| b[0].to_open.is_some());
+        let mut browser = Command::new("curl").args(["-sL", "--noproxy", "*", "-o"]).arg(w.root.join("page")).arg(b.to_open.take().unwrap()).spawn().unwrap();
+        until(&mut [&mut b], "登录好", |b| b[0].signing.is_none() && b[0].pending.is_empty());
+        assert!(browser.wait().unwrap().success() && std::fs::read_to_string(w.root.join("page")).unwrap().contains("登录好了"));
+        assert!(matches!(&b.checked["s"], Some(Ok(1))), "{:?}", b.checked["s"]);
+        let _ = server.kill();
 
         b.save_memo("", "提交不加署名");
         done(&mut b, "记一条");
