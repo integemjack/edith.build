@@ -53,15 +53,15 @@ pub enum Told<'a> {
 }
 
 impl Talk {
-    /// 开始听；tell 在后台线程里调
-    pub fn start(tell: impl Fn(Told) + Send + 'static) -> Talk {
+    /// 开始听；tell 在后台线程里调。speaker：要不要喇叭（只听写的不要）
+    pub fn start(speaker: bool, tell: impl Fn(Told) + Send + 'static) -> Talk {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         std::thread::Builder::new()
             .name("voice".into())
             .spawn(move || {
                 // 设备的句柄不能换线程：开、关都在这里
-                let _device = match open(&s) {
+                let _device = match open(&s, speaker) {
                     Ok(device) => device,
                     Err(e) => return tell(Told::Failed(e)),
                 };
@@ -115,12 +115,13 @@ impl Drop for Talk {
     }
 }
 
-fn open(shared: &Arc<Shared>) -> Result<Box<dyn std::any::Any>, String> {
-    if let (Ok(mic), Ok(speaker)) = (std::env::var("EDITH_MIC"), std::env::var("EDITH_SPEAKER")) {
+fn open(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
+    if let Ok(mic) = std::env::var("EDITH_MIC") {
         let shell = |line: &str| vec!["sh".to_string(), "-c".into(), line.into()];
-        return pipes(shared, &shell(&mic), &shell(&speaker));
+        let mouth = std::env::var("EDITH_SPEAKER").unwrap_or("cat > /dev/null".into());
+        return pipes(shared, &shell(&mic), speaker.then(|| shell(&mouth)).as_deref());
     }
-    devices(shared)
+    devices(shared, speaker)
 }
 
 /// 两个子程序当设备，都是原始的 16 位单声道
@@ -135,7 +136,7 @@ impl Drop for Pipes {
     }
 }
 
-fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: &[String]) -> Result<Box<dyn std::any::Any>, String> {
+fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: Option<&[String]>) -> Result<Box<dyn std::any::Any>, String> {
     use std::io::{Read, Write};
     use std::process::Stdio;
     let run = |line: &[String]| {
@@ -147,9 +148,12 @@ fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: &[String]) -> Result<Box
     let mut ear = run(mic).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| lost(mic))?;
     let mut from = ear.stdout.take().unwrap();
     let mut all = Pipes(vec![ear]);
-    let mut mouth = run(speaker).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|_| lost(speaker))?;
-    let mut to = mouth.stdin.take().unwrap();
-    all.0.push(mouth);
+    let mouth = speaker.map(|speaker| run(speaker).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|_| lost(speaker))).transpose()?;
+    let to = mouth.map(|mut mouth| {
+        let to = mouth.stdin.take().unwrap();
+        all.0.push(mouth);
+        to
+    });
     let s = shared.clone();
     std::thread::spawn(move || {
         let mut bytes = [0u8; HEARD as usize / 25]; // 20 毫秒
@@ -160,6 +164,7 @@ fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: &[String]) -> Result<Box
             *s.failed.lock().unwrap() = "麦克风断了".into();
         }
     });
+    let Some(mut to) = to else { return Ok(Box::new(all)) };
     let s = shared.clone();
     std::thread::spawn(move || {
         let mut out = [0i16; SAID as usize / 50];
@@ -178,23 +183,24 @@ fn pipes(shared: &Arc<Shared>, mic: &[String], speaker: &[String]) -> Result<Box
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn devices(shared: &Arc<Shared>) -> Result<Box<dyn std::any::Any>, String> {
+fn devices(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
     let line = |program: &str, rate: u32| [program, "--raw", "--format=s16le", "--channels=1", &format!("--rate={rate}"), "--latency-msec=40"].map(String::from).to_vec();
-    pipes(shared, &line("parec", HEARD), &line("pacat", SAID))
+    pipes(shared, &line("parec", HEARD), speaker.then(|| line("pacat", SAID)).as_deref())
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn devices(shared: &Arc<Shared>) -> Result<Box<dyn std::any::Any>, String> {
+fn devices(shared: &Arc<Shared>, speaker: bool) -> Result<Box<dyn std::any::Any>, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let mic = host.default_input_device().ok_or("没有麦克风")?;
-    let speaker = host.default_output_device().ok_or("没有喇叭")?;
     let why = |e: cpal::Error| format!("用不了麦克风或喇叭：{e}");
     // 系统的混音都是浮点数；声道、采样率用设备自己的，这里换
-    let (have, want) = (mic.default_input_config().map_err(why)?, speaker.default_output_config().map_err(why)?);
-    if have.sample_format() != cpal::SampleFormat::F32 || want.sample_format() != cpal::SampleFormat::F32 {
-        return Err(format!("不会用这种声音设备（{:?} / {:?}）", have.sample_format(), want.sample_format()));
-    }
+    let known = |c: &cpal::SupportedStreamConfig| match c.sample_format() {
+        cpal::SampleFormat::F32 => Ok(()),
+        other => Err(format!("不会用这种声音设备（{other:?}）")),
+    };
+    let have = mic.default_input_config().map_err(why)?;
+    known(&have)?;
     let failed = |s: &Arc<Shared>| {
         let s = s.clone();
         move |e: cpal::Error| {
@@ -218,6 +224,13 @@ fn devices(shared: &Arc<Shared>) -> Result<Box<dyn std::any::Any>, String> {
             None,
         )
         .map_err(why)?;
+    ear.play().map_err(why)?;
+    if !speaker {
+        return Ok(Box::new(ear));
+    }
+    let speaker = host.default_output_device().ok_or("没有喇叭")?;
+    let want = speaker.default_output_config().map_err(why)?;
+    known(&want)?;
     let (s, channels, mut rate) = (shared.clone(), want.channels() as usize, Rate::new(SAID, want.sample_rate()));
     let mut ready: VecDeque<f32> = VecDeque::new();
     let mouth = speaker
@@ -238,7 +251,6 @@ fn devices(shared: &Arc<Shared>) -> Result<Box<dyn std::any::Any>, String> {
             None,
         )
         .map_err(why)?;
-    ear.play().map_err(why)?;
     mouth.play().map_err(why)?;
     Ok(Box::new((ear, mouth)))
 }

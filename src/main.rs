@@ -14,6 +14,7 @@ mod brain;
 mod chat;
 mod code;
 mod composer;
+mod dictate;
 mod diff;
 mod doc;
 mod find;
@@ -334,6 +335,8 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    /// 语音输入：开始、说完了
+    Dictate,
     /// 终端那条上：换到哪个、停掉看着的后台命令
     TerminalTab(usize),
     StopJob,
@@ -468,6 +471,7 @@ struct State {
     zoom: f32,
     terms: term::Terminals,
     aide: aide::Aide,
+    dictation: Option<dictate::Dictation>,
     proxy: Post,
     /// 这个程序有窗口在前面（不一定是这个）
     front: bool,
@@ -865,7 +869,9 @@ impl State {
     }
 
     fn say(&mut self, text: String) {
-        self.toast = Some((text, Instant::now() + Duration::from_millis(1400)));
+        // 长的多留一会儿，来得及读
+        let ms = (text.chars().count() as u64 * 130).clamp(1400, 6000);
+        self.toast = Some((text, Instant::now() + Duration::from_millis(ms)));
     }
 
     /// 收大脑说的，对话跟着变
@@ -892,6 +898,7 @@ impl State {
             }
         }
         self.follow_aide(o);
+        self.follow_dictation(o);
         self.check_confirm();
         self.follow_brain();
         // 没发成的放回输入框；已经又写了别的就接在前面
@@ -1003,6 +1010,7 @@ impl State {
 
     /// later：正在干就排在这一轮后面
     fn send_as(&mut self, text: String, later: bool) {
+        self.drop_dictation();
         // 正在问你：打的字是这一题的回答（带着附件的、改以前的话照常发）
         if self.brain.questioned().is_some() && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
             if !text.trim().is_empty() {
@@ -1139,12 +1147,14 @@ impl State {
             if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
             }
-            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+            let color = if matches!(hit, Hit::Dictate) && st.dictation.is_some() { look::RED } else { look::DIM };
+            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, color);
             st.hits.push((r, hit));
             r[2] + 2.0
         };
         let mut x = cr[0] + 6.0;
         x += item(self, x, "＋ 附件", Hit::Attach, false, 80.0);
+        x += item(self, x, self.dictating(), Hit::Dictate, false, 140.0);
         if !self.brain.modern() {
             return;
         }
@@ -2481,6 +2491,7 @@ impl App {
             composer,
             terms: Default::default(),
             aide: Default::default(),
+            dictation: None,
             proxy: post.clone(),
             panel,
             mods: ModifiersState::empty(),
@@ -2836,6 +2847,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.toggle_terminal();
                             }
                             Some(Hit::Reopen) => st.open_terminal(),
+                            Some(Hit::Dictate) => st.dictate(),
                             Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
                             Some(Hit::StopJob) => st.stop_job(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
@@ -3008,6 +3020,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.window.request_redraw();
                     return;
                 }
+                // ⌘D / Ctrl+D 语音输入
+                if (st.mods.super_key() || st.mods.control_key()) && !event.repeat && st.page.is_none() && matches!(&event.logical_key, Key::Character(c) if c == "d") {
+                    st.dictate();
+                    st.window.request_redraw();
+                    return;
+                }
                 // 设置开着：别的快捷键先不管
                 if st.in_sheet()
                     && (st.mods.super_key() || st.mods.control_key())
@@ -3052,6 +3070,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         st.next_field(shift);
                     }
                     Key::Named(NamedKey::Escape) if st.leave() => {}
+                    Key::Named(NamedKey::Escape) if st.dictation.is_some() => st.finish_dictation(),
                     Key::Named(NamedKey::Escape) if st.chat.selected_text().is_some() => st.chat.sel = None,
                     Key::Named(NamedKey::Escape) if st.editing.is_some() => st.cancel_edit(),
                     Key::Named(NamedKey::Escape) => st.brain.stop(),

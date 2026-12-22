@@ -219,6 +219,14 @@ impl Composer {
         self.anchor = None;
     }
 
+    /// 语音输入：换掉这一段。边说边改的算一次，撤销一下就都没了
+    pub fn splice(&mut self, range: std::ops::Range<usize>, s: &str) {
+        self.change(true);
+        self.cursor = range.start + s.len();
+        self.text.replace_range(range, s);
+        self.anchor = None;
+    }
+
     /// 删到 to 走到的地方；有选中的就删选中的
     pub fn erase(&mut self, to: Go) {
         if self.selection().is_none() {

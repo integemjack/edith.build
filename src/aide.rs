@@ -88,6 +88,8 @@ pub enum Ask {
     /// 定时任务（回的都是整份）；「/loop …」记进了哪段会话
     Loops,
     Loop(String),
+    /// 语音输入
+    Dictate,
     /// 接着看哪个后台命令
     Attach(String),
     /// 哪家的额度：地址、密钥名
@@ -137,6 +139,8 @@ pub struct Aide {
     talk: Option<Talk>,
     voice: Value,
     told: Option<Receiver<String>>,
+    /// 语音输入那头最近报的（dictate.rs 来取）
+    pub dictated: Option<Value>,
     /// 绑定码：哪个聊天工具、几位数
     pub code: Option<(String, String)>,
     /// 没打开时来了新的
@@ -179,6 +183,10 @@ impl Aide {
     /// 等着你点头的：最近的先
     fn waiting(&self) -> Option<&Entry> {
         self.entries.iter().rev().take(200).find(|e| e.waiting())
+    }
+
+    pub fn sender(&self) -> Option<crate::proto::Sender> {
+        self.conn.as_ref().map(Conn::sender)
     }
 
     pub fn ask(&mut self, method: &str, params: Value, what: Ask) {
@@ -237,6 +245,7 @@ impl Aide {
                     self.conn = None;
                     self.terminals.clear();
                     self.stop_talk();
+                    self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
                     self.missing = why.contains("没装 edith-friday");
                     self.status = if self.missing {
                         "这台机器还没有助手".into()
@@ -316,6 +325,8 @@ impl Aide {
                 self.stop_talk();
                 self.voice["error"] = json!(e);
             }
+            (Ask::Dictate, Err((code, e))) => self.dictated = Some(json!({ "active": false, "error": if code == -32601 { "那台的助手程序太旧，等它自己升级" } else { &e } })),
+            (Ask::Dictate, Ok(_)) => {}
             (Ask::Do(what), Err((_, e))) => self.note = Some(format!("{what}没成：{e}")),
             (Ask::History, Err(_)) => self.older = false,
             (Ask::Powers | Ask::Code(_), Err((_, e))) => self.note = Some(e),
@@ -356,6 +367,7 @@ impl Aide {
                 }
                 self.voice = params;
             }
+            "voice.dictation" => self.dictated = Some(params),
             "voice.audio" => {
                 if let (Some(talk), Ok(pcm)) = (&self.talk, BASE64_STANDARD.decode(params["pcm"].as_str().unwrap_or(""))) {
                     talk.play(&pcm);
@@ -395,7 +407,7 @@ impl Aide {
         self.told = Some(rx);
         self.ask("voice.start", json!({ "inputSampleRate": voice::HEARD, "outputSampleRate": voice::SAID }), Ask::Voice);
         // 先要设备：没有麦克风、不给用的话马上就知道
-        self.talk = Some(Talk::start(move |told| match told {
+        self.talk = Some(Talk::start(true, move |told| match told {
             Told::Heard(pcm) => {
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.feed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
@@ -1055,6 +1067,10 @@ for line in sys.stdin:
         out({"id": m["id"], "error": {"code": 4, "message": "没有模型"}}); continue
     elif method in ("voice.start", "voice.state"):
         result = state("listening") if method == "voice.start" else {"active": False}
+    elif method == "voice.dictate":
+        event("voice.dictation", {"active": True, "text": "看日志", "error": ""})
+    elif method == "voice.dictateStop":
+        out({"id": m["id"], "error": {"code": -32601, "message": "没有这个方法"}}); continue
     elif method == "voice.feed":
         feeds += 1
         if feeds == 10:
@@ -1130,6 +1146,12 @@ for line in sys.stdin:
         assert!(during.iter().all(|l| !l.starts_with("voice.feed")), "{during:?}");
         let pcm = std::fs::read(&said).unwrap();
         assert_eq!(pcm.chunks_exact(2).filter(|b| b == b"\x10\x20").count(), 12000, "该放的都放了");
+
+        // 语音输入：听到的、旧的那头不认得、断了
+        a.ask("voice.dictate", json!({ "sampleRate": 16000 }), Ask::Dictate);
+        until(&mut a, "听写", |a| a.dictated.as_ref().is_some_and(|v| v["text"] == "看日志"));
+        a.ask("voice.dictateStop", json!({}), Ask::Dictate);
+        until(&mut a, "太旧", |a| a.dictated.as_ref().is_some_and(|v| v["error"].as_str().is_some_and(|e| e.contains("太旧"))));
 
         // 没装的认得出来
         a.attach(Conn::spawn("sh", &["-c".into(), "echo 'edith：没装 edith-friday：edith tools install edith-friday' >&2; exit 1".into()], &[], "测试".into(), || {}));
