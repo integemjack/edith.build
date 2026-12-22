@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use cosmic_text::{Cursor, FontSystem};
 
+use crate::look;
 use crate::doc::{self, Builder, Ctx, Kind, Line, Piece, META_CODE, META_LINK, META_STRIKE};
 use crate::gfx::{rgba, Quad};
 use crate::shaper::{Done, Job, Shaper};
@@ -314,6 +315,16 @@ impl Chat {
         self.idx_dirty = true;
     }
 
+    /// 换了配色：颜色记在排好的字上，全部重排（看着的地方不动）
+    pub fn repaint(&mut self) {
+        for mi in 0..self.msgs.len() {
+            let (seg0, nseg) = (self.msgs[mi].seg0, self.msgs[mi].nseg);
+            let live = nseg > 0 && self.segs[seg0].live;
+            self.segs[seg0..seg0 + nseg].iter_mut().for_each(|s| s.pieces.clear());
+            self.rebuild_tail(mi, 0, live);
+        }
+    }
+
     fn text_w(&self, seg: &Seg) -> f32 {
         let tw = (self.width - 48.0).min(MAX_TEXT_W);
         if seg.user { (tw * 0.82 - BUBBLE_PAD[0] * 2.0).max(80.0) } else { tw }
@@ -571,7 +582,7 @@ impl Chat {
                 let bx = x0 + tw - bw;
                 let by = if seg.first { body_y - BUBBLE_PAD[1] } else { body_y };
                 let bh = body_h + if seg.first { BUBBLE_PAD[1] } else { 0.0 } + pb;
-                quads.push(Quad::new(bx, by, bw, bh, rgba(0x2B2E34, 1.0), if seg.first && seg.last { 16.0 } else { 6.0 }, clip));
+                quads.push(Quad::new(bx, by, bw, bh, rgba(look::FILL2, 1.0), if seg.first && seg.last { 16.0 } else { 6.0 }, clip));
                 // 切成几段的一条：框接起来
                 let mi = self.msgs.partition_point(|m| m.seg0 <= i).saturating_sub(1);
                 match self.bubbles.last_mut() {
@@ -613,7 +624,7 @@ impl Chat {
                     k ^= k >> 7;
                     k ^= k << 17;
                     let f = 0.55 + (k % 400) as f32 / 1000.0;
-                    quads.push(Quad::new(tx, ry, max_w * f, 10.0, rgba(0x2A2D33, 1.0), 5.0, clip));
+                    quads.push(Quad::new(tx, ry, max_w * f, 10.0, rgba(look::FILL2, 1.0), 5.0, clip));
                 }
             }
             self.stats.visible += 1;
@@ -624,7 +635,7 @@ impl Chat {
         if total > rect[3] {
             let th = (rect[3] * rect[3] / total).max(28.0);
             let ty = rect[1] + (rect[3] - th) * (pos / (total - rect[3]).max(1.0)).clamp(0.0, 1.0);
-            quads.push(Quad::new(rect[0] + rect[2] - 7.0, ty, 4.0, th, rgba(0xFFFFFF, 0.14), 2.0, clip));
+            quads.push(Quad::new(rect[0] + rect[2] - 7.0, ty, 4.0, th, rgba(look::INK, 0.14), 2.0, clip));
         }
         self.stats.layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
@@ -819,21 +830,21 @@ pub fn word_at(t: &str, index: usize) -> Range<usize> {
 /// 一段的底板、记号、选中的底色和文字
 #[allow(clippy::too_many_arguments)]
 fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: Option<(Pos, Pos)>, text: &mut TextSys, quads: &mut Vec<Quad>) {
-    let line = rgba(0x34373D, 1.0);
+    let line = rgba(look::FILL3, 1.0);
     for (k, p) in seg.pieces.iter().enumerate() {
         let (x, y) = (tx + p.x, ty + p.y);
         if y > clip[3] || y + p.h + 40.0 < clip[1] {
             continue;
         }
         for q in 0..p.quote {
-            quads.push(Quad::new(tx + q as f32 * 16.0 + 2.0, y, 3.0, p.h, rgba(0x4A4E55, 1.0), 1.5, clip));
+            quads.push(Quad::new(tx + q as f32 * 16.0 + 2.0, y, 3.0, p.h, rgba(look::FILL3, 1.0), 1.5, clip));
         }
         let (px, pw) = p.panel(w);
         match &p.kind {
             Kind::Code { first, last, lang, .. } => {
                 let top = if *first { doc::CODE_HEAD } else { 0.0 };
                 let h = top + p.h + if *last { 10.0 } else { 0.0 };
-                let bg = rgba(0x1F2226, 1.0);
+                let bg = rgba(look::FILL1, 1.0);
                 quads.push(Quad::new(tx + px, y - top, pw, h, bg, if *first || *last { 10.0 } else { 0.0 }, clip));
                 // 切开的一块代码：接缝那头不要圆角
                 if !*last {
@@ -844,18 +855,18 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
                 }
                 if *first {
                     let (key, _, lh) = text.label(if lang.is_empty() { "代码" } else { lang }, 11.5, false, Some(pw - 90.0));
-                    text.push(Src::Label(key), tx + px + 14.0, y - top + (top - lh) / 2.0 + 1.0, clip, 0x7A7E86);
+                    text.push(Src::Label(key), tx + px + 14.0, y - top + (top - lh) / 2.0 + 1.0, clip, look::FAINT);
                     let (key, lw, lh) = text.label("复制", 11.5, false, None);
-                    text.push(Src::Label(key), tx + px + pw - 14.0 - lw, y - top + (top - lh) / 2.0 + 1.0, clip, 0x9DA3AC);
+                    text.push(Src::Label(key), tx + px + pw - 14.0 - lw, y - top + (top - lh) / 2.0 + 1.0, clip, look::DIM);
                 }
             }
             Kind::Cell { col: 0, header, .. } => {
                 let row = seg.pieces[k..].iter().enumerate().take_while(|(n, p)| *n == 0 || !p.starts_row()).fold(0f32, |h, (_, p)| h.max(p.h));
                 let by = y + row + 6.0;
-                quads.push(Quad::new(tx + px, by, pw, if *header { 1.5 } else { 1.0 }, if *header { rgba(0x4A4E55, 1.0) } else { line }, 0.0, clip));
+                quads.push(Quad::new(tx + px, by, pw, if *header { 1.5 } else { 1.0 }, if *header { rgba(look::FILL3, 1.0) } else { line }, 0.0, clip));
             }
             Kind::Rule => {
-                quads.push(Quad::new(tx + px, y + p.h / 2.0, pw, 1.0, rgba(0x3A3D43, 1.0), 0.0, clip));
+                quads.push(Quad::new(tx + px, y + p.h / 2.0, pw, 1.0, rgba(look::FILL3, 1.0), 0.0, clip));
                 continue;
             }
             _ => {}
@@ -875,12 +886,12 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
                     && r.line_i <= to.line
                 {
                     for (sx, sw) in r.highlight(from, to) {
-                        quads.push(Quad::new(x + sx, ry, sw, r.line_height, rgba(0x3E6FA8, 0.62), 0.0, clip));
+                        quads.push(Quad::new(x + sx, ry, sw, r.line_height, rgba(look::SELECT, 0.62), 0.0, clip));
                     }
                 }
             }
         }
-        text.push(Src::Piece(i, k), x, y, clip, 0xE4E1DA);
+        text.push(Src::Piece(i, k), x, y, clip, look::INK);
     }
 }
 
@@ -896,13 +907,13 @@ fn marks(r: &cosmic_text::LayoutRun, x: f32, y: f32, clip: [f32; 4], quads: &mut
         if meta != 0 {
             let (a, b) = (r.glyphs[i].x, r.glyphs[end - 1].x + r.glyphs[end - 1].w);
             if meta & META_CODE != 0 {
-                quads.push(Quad::new(x + a - 2.0, y + 3.0, b - a + 4.0, r.line_height - 6.0, rgba(0x2B2E34, 1.0), 4.0, clip));
+                quads.push(Quad::new(x + a - 2.0, y + 3.0, b - a + 4.0, r.line_height - 6.0, rgba(look::FILL2, 1.0), 4.0, clip));
             }
             if meta & META_STRIKE != 0 {
-                quads.push(Quad::new(x + a, y + r.line_height * 0.52, b - a, 1.0, rgba(0x8D9098, 1.0), 0.0, clip));
+                quads.push(Quad::new(x + a, y + r.line_height * 0.52, b - a, 1.0, rgba(look::DIM, 1.0), 0.0, clip));
             }
             if meta & META_LINK != 0 {
-                quads.push(Quad::new(x + a, y + r.line_height - 4.0, b - a, 1.0, rgba(0x7DB8FF, 0.45), 0.0, clip));
+                quads.push(Quad::new(x + a, y + r.line_height - 4.0, b - a, 1.0, rgba(look::ACCENT, 0.45), 0.0, clip));
             }
         }
         i = end;

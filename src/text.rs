@@ -119,6 +119,7 @@ impl TextSys {
     }
 
     pub fn push(&mut self, src: Src, x: f32, y: f32, clip: [f32; 4], color: u32) {
+        let color = crate::look::hex(color);
         self.items.push(Item { src, x, y, clip, color, top: self.top });
     }
 

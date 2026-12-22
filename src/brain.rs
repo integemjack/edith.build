@@ -36,6 +36,8 @@ pub struct Summary {
     pub updated: i64,
     pub dir: String,
     pub working: bool,
+    /// 排在这一轮后面的：（轮，话）
+    pub queue: Vec<(String, String)>,
 }
 
 pub enum Block {
@@ -127,6 +129,10 @@ pub enum Pref {
     Thinking,
     Engine,
     Team,
+    /// 只看不选：上下文用了多少
+    Context,
+    /// 这台的配色，不归会话管
+    Look,
 }
 
 impl Pref {
@@ -136,6 +142,7 @@ impl Pref {
             Pref::Thinking => "thinking",
             Pref::Engine => "engine",
             Pref::Team => "team",
+            Pref::Context | Pref::Look => "",
         }
     }
 }
@@ -214,6 +221,48 @@ pub fn is_image(path: &str) -> bool {
     ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
 }
 
+/// 上下文用了多少（token；最近一次请求报的）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Usage {
+    pub parts: Vec<(&'static str, u64)>,
+    pub limit: u64,
+    /// 上限是猜的（服务没报）
+    pub guessed: bool,
+    /// 到这么多就把前面的压短
+    pub compact: Option<u64>,
+}
+
+impl Usage {
+    fn new(stats: &Value) -> Option<Usage> {
+        let names = [("system", "系统提示"), ("tools", "工具说明"), ("user", "你说的"), ("replies", "回答"), ("toolUse", "工具的结果")];
+        let parts = names.map(|(key, name)| (name, stats["contextParts"][key].as_u64().unwrap_or(0))).to_vec();
+        let limit = stats["contextLimit"]["tokens"].as_u64().filter(|n| *n > 0)?;
+        let usage = Usage { parts, limit, guessed: stats["contextLimit"]["guessed"] == true, compact: stats["contextCompactAt"].as_u64() };
+        (usage.used() > 0).then_some(usage)
+    }
+
+    pub fn used(&self) -> u64 {
+        self.parts.iter().map(|p| p.1).sum()
+    }
+
+    pub fn percent(&self) -> String {
+        match self.used() as f64 / self.limit as f64 * 100.0 {
+            p if p < 1.0 => "<1%".into(),
+            p => format!("{p:.0}%"),
+        }
+    }
+}
+
+/// 多少 token 写给人看
+pub fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
+        10_000..1_000_000 => format!("{:.0}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
 /// 正在干的一轮
 struct Live {
     turn: String,
@@ -243,11 +292,12 @@ pub struct Conv {
     /// 改了、还没告诉大脑的
     unsaved: Vec<(&'static str, String)>,
     pub forks: Vec<Fork>,
+    pub usage: Option<Usage>,
 }
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), forks: Vec::new() }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), forks: Vec::new(), usage: None }
     }
 }
 
@@ -256,6 +306,8 @@ impl Conv {
 struct Say {
     text: String,
     files: Vec<String>,
+    /// 正在干就排在这一轮后面（平时是补充进这一轮）
+    later: bool,
 }
 
 pub struct Approval {
@@ -292,6 +344,8 @@ enum Req {
     Agents { id: String },
     Create { id: String, say: Say },
     Sense { say: Say },
+    /// 撤回排着的一句
+    Unqueue { say: Say },
     Models,
     Prefs { id: String },
     Forks { id: String },
@@ -646,6 +700,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
+            Pref::Context | Pref::Look => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个
@@ -737,7 +792,7 @@ impl Brain {
     pub fn retry(&mut self, at: usize) {
         let Some(conv) = self.conv.as_ref().filter(|_| !self.generating()) else { return };
         let Some(m) = conv.history.iter().find(|m| m.index == Some(at)) else { return };
-        let (id, say) = (conv.id.clone(), Say { text: m.text().to_string(), files: m.files.clone() });
+        let (id, say) = (conv.id.clone(), Say { text: m.text().to_string(), files: m.files.clone(), later: false });
         self.request("sessions.branch", json!({ "id": id, "at": at }), Req::Branch { id, say });
     }
 
@@ -784,12 +839,28 @@ impl Brain {
             return None;
         }
         let text = if text.trim().is_empty() { "看看附件".to_string() } else { text };
-        Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect() })
+        Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect(), later: false })
+    }
+
+    /// 打开着的会话排着的几句
+    pub fn queued(&self) -> &[(String, String)] {
+        let id = self.current().unwrap_or("");
+        self.summaries.iter().find(|s| s.id == id).map_or(&[], |s| &s.queue)
+    }
+
+    /// 撤回排着的一句：真拿掉了，话才还回输入框
+    pub fn unqueue(&mut self, i: usize) {
+        let Some((turn, text)) = self.queued().get(i).cloned() else { return };
+        let Some(id) = self.current().map(str::to_string) else { return };
+        let (text, files) = split_files(&text);
+        let say = Say { text: text.into(), files, later: false };
+        self.request("sessions.dequeue", json!({ "id": id, "turn": turn }), Req::Unqueue { say });
     }
 
     /// 发一句；没连上就不收（话留在输入框里）
-    pub fn send(&mut self, text: String) -> bool {
+    pub fn send(&mut self, text: String, later: bool) -> bool {
         let Some(say) = self.ready(text) else { return false };
+        let say = Say { later, ..say };
         self.files.clear();
         if self.conv.is_none() {
             self.new_conversation();
@@ -807,7 +878,7 @@ impl Brain {
 
     fn sense(&mut self, id: &str, say: Say) {
         // interject：闲着就开始一轮，正在干就补充进这一轮
-        let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": "interject", "session": id });
+        let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": if say.later { "queue" } else { "interject" }, "session": id });
         let images: Vec<&String> = say.files.iter().filter(|f| is_image(f)).collect();
         if !images.is_empty() {
             params["images"] = json!(images);
@@ -1149,6 +1220,7 @@ impl Brain {
                     return self.fetch(&id);
                 }
                 conv.history = history(items, conv.from);
+                conv.usage = items.iter().rev().find_map(|m| Usage::new(&m["x_edith_stats"])).or(conv.usage.take());
                 conv.loaded = true;
                 conv.refetch = false;
                 if let Some(turn) = r["working"].as_str() {
@@ -1333,9 +1405,18 @@ impl Brain {
             Req::Sense { .. } => {
                 self.hint = match r["disposition"].as_str() {
                     Some("interjected") => "已补充给它，做完手头这一步就看到".into(),
-                    Some("queued") => "已排队，这一轮做完就干".into(),
                     _ => String::new(),
+                };
+                if r["disposition"] == "queued" {
+                    self.list(); // 排着的画在输入框上面，从列表里拿
                 }
+            }
+            Req::Unqueue { say } => {
+                match r["removed"] == true {
+                    true => self.give_back(say),
+                    false => self.hint = "来不及了，它已经在干这句".into(),
+                }
+                self.list();
             }
             Req::Other => {}
         }
@@ -1436,7 +1517,12 @@ impl Brain {
                 }
                 self.mark(Changed::All);
             }
-            "stats" | "usage" | "approval" => {}
+            "stats" => {
+                if here && let Some(usage) = Usage::new(data) {
+                    self.conv.as_mut().unwrap().usage = Some(usage);
+                }
+            }
+            "usage" | "approval" => {}
             "agent.event" => {
                 if here && let Some(agent) = self.agents.iter_mut().find(|a| data["agent"] == a.id.as_str()) {
                     let steps = agent.track.len();
@@ -1790,6 +1876,7 @@ fn summary(s: &Value) -> Summary {
         updated: parse_iso(s["updated"].as_str().unwrap_or("")),
         dir: cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string(),
         working: s["working"] == true,
+        queue: s["queue"].as_array().into_iter().flatten().map(|q| (text(&q["turn"]), text(&q["text"]))).collect(),
     }
 }
 
@@ -2077,7 +2164,7 @@ mod tests {
 
     fn say(b: &mut Brain, text: &str) {
         let had = shows(b).len();
-        assert!(b.send(text.into()));
+        assert!(b.send(text.into(), false));
         until(&mut [b], "做完", |b| idle(b[0]) && shows(b[0]).len() >= had + 2);
     }
 
@@ -2104,7 +2191,7 @@ mod tests {
         until(&mut [&mut b], "报模型", |b| b[0].modern());
         assert!(b.unset && b.manage && b.models.is_empty());
         // 没配就发：话还回来，说清缺什么
-        b.send("在吗".into());
+        b.send("在吗".into(), false);
         until(&mut [&mut b], "还回来", |b| b[0].returned.is_some());
         assert!(b.status.contains("模型"), "{}", b.status);
         let url = format!("http://127.0.0.1:{}/v1", w.port);
@@ -2240,7 +2327,7 @@ mod tests {
         let w = World::new("ask");
         let (mut a, mut b) = (w.client(), w.client());
         let ask = r#"调用工具 ask_user 参数 {"questions":[{"question":"哪种样式","options":["卡片",{"label":"列表","detail":"省地方"}],"recommended":2},{"question":"平台","options":["Mac","Win"],"multiple":true}]}"#;
-        a.send(ask.into());
+        a.send(ask.into(), false);
         until(&mut [&mut a, &mut b], "两边都问", |c| c[0].questioned().is_some() && c[1].questions.len() == 1);
         let q = a.questioned().unwrap();
         assert_eq!((q.asks.len(), q.asks[0].recommended, q.asks[0].options[1].1.as_str(), q.asks[1].multiple), (2, Some(1), "省地方", true));
@@ -2249,7 +2336,7 @@ mod tests {
         until(&mut [&mut a, &mut b], "做完", |c| idle(c[0]) && c[1].questions.is_empty());
         assert!(shows(&a).iter().any(|m| m.contains("→ （用户自己写的）瀑布流；Mac、Win")), "{:?}", shows(&a));
         // 等着时停下：两边都收掉
-        a.send(ask.into());
+        a.send(ask.into(), false);
         until(&mut [&mut a, &mut b], "又问", |c| c[0].questioned().is_some() && c[1].questions.len() == 1);
         a.stop();
         until(&mut [&mut a, &mut b], "停下", |c| idle(c[0]) && c[0].questions.is_empty() && c[1].questions.is_empty());
@@ -2265,6 +2352,37 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn queues_after_this_turn_and_shows_what_the_context_holds() {
+        let w = World::new("queue");
+        let mut a = w.client();
+        // 停在一道题上：这一轮一直没完
+        a.send(r#"调用工具 ask_user 参数 {"questions":[{"question":"哪种","options":["甲","乙"]}]}"#.into(), false);
+        until(&mut [&mut a], "问了", |c| c[0].questioned().is_some());
+        for text in ["只聊天第二句", "只聊天第三句"] {
+            a.send(text.into(), true);
+            until(&mut [&mut a], "排上", |c| c[0].queued().last().is_some_and(|q| q.1 == text));
+        }
+        assert!(a.questioned().is_some(), "排队的不打断正在问的");
+        a.unqueue(1);
+        until(&mut [&mut a], "撤回", |c| c[0].queued().len() == 1 && c[0].returned.is_some());
+        assert_eq!(a.returned.take().as_deref(), Some("只聊天第三句"));
+        a.reply_question(vec!["甲".into()]);
+        until(&mut [&mut a], "排着的做完", |c| idle(c[0]) && c[0].queued().is_empty() && shows(c[0]).len() == 4);
+        assert!(shows(&a)[2].contains("只聊天第二句"), "{:?}", shows(&a));
+        // 用了多少：收着的和重新打开从存档读的一样
+        let usage = a.conv.as_ref().unwrap().usage.clone().expect("没有用量");
+        assert!(usage.used() > 0 && usage.limit > usage.used() && usage.parts.iter().any(|p| p.0 == "系统提示" && p.1 > 0), "{usage:?}");
+        same_after_reopen(&mut a);
+        assert_eq!(a.conv.as_ref().unwrap().usage, Some(usage));
+    }
+
+    #[test]
+    fn numbers_of_tokens_read_well() {
+        assert_eq!([999, 1_234, 45_678, 1_000_000, 1_250_000].map(tokens), ["999", "1.2k", "46k", "1M", "1.2M"]);
+    }
+
+    #[test]
+    #[ignore]
     fn approves_with_two_windows() {
         let w = World::new("approve");
         let (mut a, mut b) = (w.client(), w.client());
@@ -2274,7 +2392,7 @@ mod tests {
         // 自动模式写文件不问：换成要问的
         a.choose(Pref::Mode, "plan");
         // 两个窗口都问；这边答了，那边收掉
-        a.send(ask("1.txt"));
+        a.send(ask("1.txt"), false);
         until(&mut [&mut a, &mut b], "两边都问", |c| c[0].asking().is_some() && c[1].approvals.len() == 1);
         assert!(a.asking().unwrap().summary.contains("1.txt"), "{}", a.asking().unwrap().summary);
         a.answer("allow");
@@ -2283,7 +2401,7 @@ mod tests {
         // 那边打开着同一段：看得到，也能拒绝
         let id = a.current().unwrap().to_string();
         b.open(&id);
-        a.send(ask("2.txt"));
+        a.send(ask("2.txt"), false);
         until(&mut [&mut b, &mut a], "那边问", |c| c[0].asking().is_some());
         b.answer("deny");
         until(&mut [&mut a, &mut b], "做完", |c| idle(c[0]) && idle(c[1]) && c[0].approvals.is_empty());
@@ -2291,7 +2409,7 @@ mod tests {
         assert!(shows(&a).iter().any(|m| m.contains("没批准")), "{:?}", shows(&a));
         assert_eq!(stored(&a), stored(&b));
         // 等着批准时停下：两边都收掉
-        a.send(ask("3.txt"));
+        a.send(ask("3.txt"), false);
         until(&mut [&mut a, &mut b], "问", |c| c[0].asking().is_some() && c[1].asking().is_some());
         a.stop();
         until(&mut [&mut a, &mut b], "停下", |c| idle(c[0]) && c[0].approvals.is_empty() && c[1].approvals.is_empty());
@@ -2305,7 +2423,7 @@ mod tests {
         let w = World::new("join");
         let mut a = w.client();
         a.choose(Pref::Mode, "plan");
-        a.send(r#"调用工具 write_file 参数 {"path":"j.txt","content":"x"}"#.into());
+        a.send(r#"调用工具 write_file 参数 {"path":"j.txt","content":"x"}"#.into(), false);
         until(&mut [&mut a], "问", |c| c[0].asking().is_some());
         // 中途连上来：看得到在干的那句，做完后补全，和一直看着的一样
         let mut b = w.client();
@@ -2325,16 +2443,16 @@ mod tests {
         let w = World::new("agents");
         let mut a = w.client();
         a.choose(Pref::Mode, "plan");
-        a.send(r#"调用工具 write_file 参数 {"path":"i.txt","content":"x"}"#.into());
+        a.send(r#"调用工具 write_file 参数 {"path":"i.txt","content":"x"}"#.into(), false);
         until(&mut [&mut a], "问", |c| c[0].asking().is_some());
-        a.send("顺便只聊天".into());
+        a.send("顺便只聊天".into(), false);
         until(&mut [&mut a], "补充", |c| !c[0].hint.is_empty());
         a.answer("allow");
         until(&mut [&mut a], "做完", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m == "> 顺便只聊天"));
         assert!(a.hint.is_empty());
         same_after_reopen(&mut a);
         a.new_conversation();
-        a.send("派活测试".into());
+        a.send("派活测试".into(), false);
         until(&mut [&mut a], "交回", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m.contains("验收通过")));
         assert!(shows(&a).iter().any(|m| m.contains("子智能体「小助手」 1 步") || m.contains("子智能体「小助手」 0 步")), "{:?}", shows(&a));
         // 时间线：边干边攒的、大脑重启后从存档读的，是同一张图
@@ -2464,7 +2582,7 @@ mod tests {
         b.attach_file(far, false).unwrap();
         let shot = crate::gfx::png(&[255; 16], 2, 2).unwrap();
         b.attach_bytes("粘贴的图片.png", shot.clone()).unwrap();
-        assert!(!b.send("看看".into()), "没传完不该发");
+        assert!(!b.send("看看".into(), false), "没传完不该发");
         until(&mut [&mut b], "传完", |b| b[0].files.iter().all(|f| f.path.is_some()));
         assert_eq!(b.files.len(), 3);
         let paths: Vec<String> = b.files.iter().filter_map(|f| f.path.clone()).collect();
@@ -2493,7 +2611,7 @@ mod tests {
             Command::new("kill").arg("-9").arg(pid).status().unwrap();
         }
         until(&mut [&mut a], "断开", |c| !c[0].has_conn());
-        assert!(!a.send("没连上".into()), "断了不该收话");
+        assert!(!a.send("没连上".into(), false), "断了不该收话");
         a.attach(w.conn());
         until(&mut [&mut a], "重连", |c| c[0].connected() && idle(c[0]));
         assert_eq!(before, shows(&a));
@@ -2615,7 +2733,7 @@ mod tests {
         assert!(file("1.txt").exists());
 
         // 桌面端说的，Friday 里拒绝
-        desk.send(write("2.txt"));
+        desk.send(write("2.txt"), false);
         f.until(&mut desk, "两边都问", |e, d| d.asking().is_some() && card(e, "2.txt").is_some_and(|c| c.0 == "awaitingApproval"));
         let event = card(&f.events, "2.txt").unwrap().1;
         f.ask("runner.resolveApproval", json!({ "conversationID": id, "eventID": event, "approved": false }));

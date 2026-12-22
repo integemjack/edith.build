@@ -3,6 +3,7 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde::Deserialize;
 
+use crate::look;
 use crate::gfx::{rgba, Quad};
 use crate::scene3d::{Inst, Uniform};
 use crate::text::{Src, TextSys};
@@ -147,14 +148,14 @@ pub fn load(path: &str) -> Vec<Session> {
         .collect()
 }
 
-pub const C_MAIN: u32 = 0xF1D9A6;
-pub const C_RUN: u32 = 0x5AA9FF;
-pub const C_DONE: u32 = 0x9AA0A8;
-pub const C_FAIL: u32 = 0xFF6B5B;
-pub const C_THINK: u32 = 0xB49CFF;
-pub const C_TEXT: u32 = 0xE9E6DF;
-pub const C_TOOL: u32 = 0x7FC8FF;
-pub const C_SPAWN: u32 = 0xFFD166;
+pub const C_MAIN: u32 = look::MAIN;
+pub const C_RUN: u32 = look::BLUE;
+pub const C_DONE: u32 = look::DIM;
+pub const C_FAIL: u32 = look::RED;
+pub const C_THINK: u32 = look::VIOLET;
+pub const C_TEXT: u32 = look::INK;
+pub const C_TOOL: u32 = look::CYAN;
+pub const C_SPAWN: u32 = look::YELLOW;
 
 pub fn step_color(s: &Step) -> u32 {
     match s.kind {
@@ -286,9 +287,9 @@ impl Timeline2d {
         let mut t = (self.t0 / step_t).ceil() * step_t;
         while t < self.t0 + span {
             let x = self.x(t);
-            quads.push(Quad::new(x, self.top - 4.0, 1.0, n * lh + 4.0, rgba(0x2A2D33, 1.0), 0.0, plot));
+            quads.push(Quad::new(x, self.top - 4.0, 1.0, n * lh + 4.0, rgba(look::FILL2, 1.0), 0.0, plot));
             let (k, _, _) = text.label(&fmt_t(t), 11.0, false, None);
-            text.push(Src::Label(k), x + 3.0, rect[1] + 8.0, plot, 0x5B5F67);
+            text.push(Src::Label(k), x + 3.0, rect[1] + 8.0, plot, look::FAINT);
             t += step_t;
         }
         for (tt, _) in &s.turns {
@@ -313,7 +314,7 @@ impl Timeline2d {
             let y = self.top + li as f32 * lh;
             let st = a.state(now);
             if id == r.sel {
-                quads.push(Quad::new(rect[0], y, rect[2], lh, rgba(0x5AA9FF, 0.09), 0.0, clip));
+                quads.push(Quad::new(rect[0], y, rect[2], lh, rgba(look::ACCENT, 0.09), 0.0, clip));
             }
             let e = a.end.min(now);
             let (xa, xb) = (self.x(a.start), self.x(e));
@@ -338,7 +339,7 @@ impl Timeline2d {
                         quads.push(Quad::new(sx, y + (lh - hh) / 2.0, sw, hh, rgba(step_color(sp), al), 1.5, plot));
                         if fine && sw > 54.0 && lh >= 15.0 {
                             let (k, _, lh2) = text.label(&sp.label, 11.0, false, Some(sw - 6.0));
-                            text.push(Src::Label(k), sx + 3.0, y + (lh - lh2) / 2.0, [sx, y, sx + sw - 2.0, y + lh], 0x16171A);
+                            text.push(Src::Label(k), sx + 3.0, y + (lh - lh2) / 2.0, [sx, y, sx + sw - 2.0, y + lh], look::BG);
                         }
                     }
                 }
@@ -347,10 +348,10 @@ impl Timeline2d {
                 }
             }
             // 名字
-            let c = if st == St::Pending { 0x4A4E55 } else { agent_color(a, st) };
+            let c = if st == St::Pending { look::FILL3 } else { agent_color(a, st) };
             quads.push(Quad::new(rect[0] + 9.0, y + lh / 2.0 - 3.5, 7.0, 7.0, rgba(c, 1.0), 3.5, clip));
             let (k, _, h2) = text.label(&a.name, if lh < 14.0 { 10.5 } else { 11.5 }, id == r.sel, Some(GUTTER - 26.0));
-            let tc = if id == r.sel { 0xE9E6DF } else if st == St::Run || a.main { 0xCFCCC5 } else { 0x8D9098 };
+            let tc = if id == r.sel { look::INK } else if st == St::Run || a.main { look::SOFT } else { look::DIM };
             text.push(Src::Label(k), rect[0] + 20.0, y + (lh - h2) / 2.0, [rect[0], y, rect[0] + GUTTER - 4.0, y + lh], tc);
         }
         self.lanes = lanes;
@@ -513,7 +514,7 @@ impl Overview3d {
                 let since = now - a.end;
                 if since < 6.0 {
                     let p = Self::bez(qe, c2, pe, since / 6.0);
-                    v.push(Inst::glow(p.into(), rgba(if a.fail { C_FAIL } else { 0xFFFFFF }, 0.9), 4.0));
+                    v.push(Inst::glow(p.into(), rgba(if a.fail { C_FAIL } else { look::INK }, 0.9), 4.0));
                 }
             }
         }
@@ -538,7 +539,7 @@ impl Overview3d {
             let sc = if st == St::Run { pulse * if a.main { 1.3 } else { 1.15 } + 0.2 } else if a.id == r.sel { 1.0 } else { 0.7 };
             v.push(Inst::dot(head, rgba(col, 1.0), if a.main { 3.2 } else { 2.2 } * sc));
             if st == St::Run || a.id == r.sel {
-                v.push(Inst::glow(head, rgba(if a.id == r.sel && st != St::Run { 0xFFFFFF } else { col }, if st == St::Run { 0.8 * pulse } else { 0.4 }), 9.0));
+                v.push(Inst::glow(head, rgba(if a.id == r.sel && st != St::Run { look::INK } else { col }, if st == St::Run { 0.8 * pulse } else { 0.4 }), 9.0));
             }
             // 投到屏幕：给点选和标签用
             let c = vp * Vec4::new(head[0], head[1], head[2], 1.0);
@@ -570,7 +571,7 @@ impl Overview3d {
             };
             let Some(&(lx, ly)) = cands.iter().find(|c| fits(c.0, c.1, &placed)) else { continue };
             placed.push([lx, ly - 2.0, lx + lw + 12.0, ly + lh + 3.0]);
-            text.push(Src::Label(k), lx + 6.0, ly + 1.0, [rect[0], rect[1], rect[0] + w, rect[1] + h], if a.main && st != St::Run { 0xBDB9B0 } else { 0xE9E6DF });
+            text.push(Src::Label(k), lx + 6.0, ly + 1.0, [rect[0], rect[1], rect[0] + w, rect[1] + h], if a.main && st != St::Run { look::SOFT } else { look::INK });
             let _ = scale;
         }
         let u = Uniform {
@@ -591,7 +592,7 @@ impl Overview3d {
                 continue;
             }
             if let Some(l) = text.labels.get(&k) {
-                quads.push(Quad::new(it.x - 6.0, it.y - 2.0, l.w + 12.0, l.h + 3.0, rgba(0x16171A, 0.8), 6.0, clip));
+                quads.push(Quad::new(it.x - 6.0, it.y - 2.0, l.w + 12.0, l.h + 3.0, rgba(look::BG, 0.8), 6.0, clip));
             }
         }
     }

@@ -59,6 +59,7 @@ impl Gpu {
 
 /// sRGB 十六进制颜色 → 线性（表面是 sRGB 格式，着色器里输出线性）
 pub fn rgba(hex: u32, a: f32) -> [f32; 4] {
+    let hex = crate::look::hex(hex);
     let f = |c: u32| {
         let v = c as f32 / 255.0;
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }

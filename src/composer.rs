@@ -3,6 +3,7 @@
 
 use cosmic_text::{Attrs, Buffer, Cursor, Family, FontSystem, Metrics, Shaping};
 
+use crate::look;
 use crate::chat::LINE;
 use crate::gfx::{rgba, Quad};
 use crate::text::{Src, TextSys};
@@ -263,9 +264,9 @@ impl Composer {
         let y = y - self.scroll;
         if self.text.is_empty() && self.preedit.is_none() {
             let (k, _, _) = text.label(placeholder, self.size, false, None);
-            text.push(Src::Label(k), x, y + (LINE - self.size * 1.35) / 2.0, clip, 0x6E727A);
+            text.push(Src::Label(k), x, y + (LINE - self.size * 1.35) / 2.0, clip, look::FAINT);
         } else {
-            text.push(src, x, y, clip, 0xEDEAE3);
+            text.push(src, x, y, clip, look::INK);
         }
         if let Some(r) = self.selection().filter(|_| self.preedit.is_none()) {
             let starts = self.starts();
@@ -275,7 +276,7 @@ impl Composer {
                     continue;
                 }
                 for (sx, sw) in run.highlight(at(r.start), at(r.end)) {
-                    quads.push(Quad::new(x + sx, y + run.line_top, sw, run.line_height, rgba(0x3E6FA8, 0.62), 0.0, clip));
+                    quads.push(Quad::new(x + sx, y + run.line_top, sw, run.line_height, rgba(look::SELECT, 0.62), 0.0, clip));
                 }
             }
         }
@@ -294,14 +295,14 @@ impl Composer {
                     }
                 }
                 if x1 > x0 {
-                    quads.push(Quad::new(x + x0, y + run.line_top + run.line_height - 3.0, x1 - x0, 1.5, rgba(0x5AA9FF, 1.0), 0.0, clip));
+                    quads.push(Quad::new(x + x0, y + run.line_top + run.line_height - 3.0, x1 - x0, 1.5, rgba(look::ACCENT, 1.0), 0.0, clip));
                 }
             }
         }
         if !focused {
             return;
         }
-        quads.push(Quad::new(x + self.caret.0, y + self.caret.1 + 3.0, 1.5, LINE - 6.0, rgba(0x5AA9FF, 1.0), 0.0, clip));
+        quads.push(Quad::new(x + self.caret.0, y + self.caret.1 + 3.0, 1.5, LINE - 6.0, rgba(look::ACCENT, 1.0), 0.0, clip));
     }
 }
 

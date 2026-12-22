@@ -1,6 +1,7 @@
 //! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
 //! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
 
+use crate::look;
 use crate::brain::{self, Change};
 use crate::chat;
 use crate::composer::Composer;
@@ -17,14 +18,6 @@ const RENAME: usize = 101;
 /// 问「全部撤回」时 confirm 里写的
 const ALL: usize = usize::MAX;
 
-pub const BLUE: u32 = 0x3A5F8A;
-pub const GRAY: u32 = 0x2A2D33;
-const RED: u32 = 0x7A3A34;
-pub const INK: u32 = 0xF2EFE8;
-pub const SOFT: u32 = 0xCFCCC5;
-pub const DIM: u32 = 0x8D9098;
-const FAINT: u32 = 0x7A7E86;
-const WARN: u32 = 0xE59A90;
 
 pub enum Kind {
     Place { hosts: Vec<String> },
@@ -447,8 +440,8 @@ impl State {
     /// 单行的输入框：长了往左挪，光标总看得见
     fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let on = self.focus_id() == Some(i);
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { 0x5AA9FF } else { 0x34373D }, 1.0), 8.0, clip));
-        quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(0x1F2226, 1.0), 7.0, clip));
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 8.0, clip));
+        quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(look::FILL1, 1.0), 7.0, clip));
         self.hit_in(r, clip, Hit::Field(i));
         let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
         let State { page, side, text, .. } = self;
@@ -466,7 +459,7 @@ impl State {
         let mut x = right;
         for (label, bg, hit) in all.iter().rev() {
             x -= self.text.label(label, 13.0, false, None).1 + 22.0;
-            self.button_in(x, y, label, *bg, INK, *hit, clip, quads);
+            self.button_in(x, y, label, *bg, look::INK, *hit, clip, quads);
             x -= 6.0;
         }
         x
@@ -483,11 +476,11 @@ impl State {
     fn draw_head(&mut self, area: [f32; 4], wide: f32, title: &str, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
         let w = (area[2] - 64.0).min(wide);
         let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
-        self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, INK);
+        self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, look::INK);
         if self.place.is_some() {
-            self.button(x + w - 48.0, y, "关闭", GRAY, SOFT, Hit::ClosePicker, quads);
+            self.button(x + w - 48.0, y, "关闭", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
         }
-        self.words(note, 12.5, false, x, y + 34.0, w, NO_CLIP, DIM);
+        self.words(note, 12.5, false, x, y + 34.0, w, NO_CLIP, look::DIM);
         (x, w, y + 72.0)
     }
 
@@ -530,17 +523,17 @@ impl State {
     fn draw_places(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let clip = [area[0], area[1], area[0] + area[2], area[1] + area[3]];
         let (x, w, mut y) = self.draw_head(area, 600.0, "打开一个目录", "一个目录一个大脑，会话存在那台机器上，和 Friday 看到的是同一批", quads);
-        self.words("这台电脑", 13.0, true, x, y, w, clip, SOFT);
+        self.words("这台电脑", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
-        self.button(x, y, "选文件夹…", BLUE, INK, Hit::Browse, quads);
+        self.button(x, y, "选文件夹…", look::TINT, look::INK, Hit::Browse, quads);
         y += 52.0;
-        self.words("别的机器（经 SSH）", 13.0, true, x, y, w, clip, SOFT);
+        self.words("别的机器（经 SSH）", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
         let go_w = 58.0;
         let first = w * 0.34;
         self.draw_field(0, [x, y, first, 36.0], "主机，如 user@1.2.3.4", clip, quads);
         self.draw_field(1, [x + first + 8.0, y, w - first - go_w - 16.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
-        self.button(x + w - go_w, y + 4.0, "连接", BLUE, INK, Hit::Go, quads);
+        self.button(x + w - go_w, y + 4.0, "连接", look::TINT, look::INK, Hit::Go, quads);
         y += 46.0;
         let hosts = match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { hosts }) => hosts.clone(),
@@ -552,13 +545,13 @@ impl State {
             if hx + lw + 22.0 > x + w {
                 break;
             }
-            hx += self.button(hx, y, host, 0x24272C, 0x9DA3AC, Hit::Host(i), quads)[2] + 6.0;
+            hx += self.button(hx, y, host, look::FILL1, look::DIM, Hit::Host(i), quads)[2] + 6.0;
         }
         y += if hosts.is_empty() { 14.0 } else { 48.0 };
         if self.places.recent.is_empty() {
             return;
         }
-        self.words("最近", 13.0, true, x, y, w, clip, SOFT);
+        self.words("最近", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
         for (i, p) in self.places.recent.clone().iter().enumerate() {
             if y + 46.0 > clip[3] - 12.0 {
@@ -567,14 +560,14 @@ impl State {
             let r = [x - 10.0, y, w + 20.0, 44.0];
             let over = inside(r, self.mouse.0, self.mouse.1);
             if over || self.place.as_ref() == Some(p) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { 0x26292E } else { 0x1F2226 }, 1.0), 10.0, NO_CLIP));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { look::FILL1 } else { look::FILL1 }, 1.0), 10.0, NO_CLIP));
             }
-            self.words(&p.name(), 14.0, false, x, y + 4.0, w, clip, 0xE9E6DF);
-            self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, FAINT);
+            self.words(&p.name(), 14.0, false, x, y + 4.0, w, clip, look::INK);
+            self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, look::FAINT);
             self.hits.push((r, Hit::Recent(i)));
             if over {
                 let (k, lw, lh) = self.text.label("×", 16.0, false, None);
-                self.text.push(Src::Label(k), x + w - 6.0 - lw, y + (44.0 - lh) / 2.0, clip, 0x9DA3AC);
+                self.text.push(Src::Label(k), x + w - 6.0 - lw, y + (44.0 - lh) / 2.0, clip, look::DIM);
                 self.hits.push(([x + w - 26.0, y + 6.0, 32.0, 32.0], Hit::Forget(i)));
             }
             y += 46.0;
@@ -626,7 +619,7 @@ impl State {
 
     fn draw_model_error(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         for line in wrap(&self.brain.model_error.clone(), 13.0, w).iter().take(4) {
-            self.words(line, 13.0, false, x, y, w, NO_CLIP, WARN);
+            self.words(line, 13.0, false, x, y, w, NO_CLIP, look::RED);
             y += 20.0;
         }
         y
@@ -634,7 +627,7 @@ impl State {
 
     fn draw_models(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, y) = self.draw_head(area, 640.0, "模型", "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
-        self.button(x, y, "加一个", BLUE, INK, Hit::NewModel, quads);
+        self.button(x, y, "加一个", look::TINT, look::INK, Hit::NewModel, quads);
         let top = self.draw_model_error(x, y + 40.0, w) + 4.0;
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
@@ -650,7 +643,7 @@ impl State {
             let r = [x - 10.0, ry, w + 20.0, row - 4.0];
             let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x26292E, 1.0), 10.0, clip));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
             }
             if !m.fixed {
                 self.hit_in(r, clip, Hit::EditModel(i));
@@ -658,20 +651,20 @@ impl State {
             let default = m.id == self.brain.default_model;
             let (right, by) = (x + w, ry + 10.0);
             let left = if confirm == Some(i) {
-                self.buttons(right, by, &[("删掉", RED, Hit::RemoveModel(i)), ("留着", 0x3A3D43, Hit::Unconfirm)], clip, quads)
+                self.buttons(right, by, &[("删掉", look::RED_BG, Hit::RemoveModel(i)), ("留着", look::FILL3, Hit::Unconfirm)], clip, quads)
             } else if over && !m.fixed {
-                let mut all = vec![("删掉…", 0x3A3D43, Hit::Confirm(i))];
+                let mut all = vec![("删掉…", look::FILL3, Hit::Confirm(i))];
                 if !default {
-                    all.insert(0, ("设为默认", 0x3A3D43, Hit::DefaultModel(i)));
+                    all.insert(0, ("设为默认", look::FILL3, Hit::DefaultModel(i)));
                 }
                 self.buttons(right, by, &all, clip, quads)
             } else {
                 right
             };
             let room = left - x - 12.0;
-            let lw = self.words(&m.title, 14.0, false, x, ry + 6.0, room - 40.0, clip, 0xE9E6DF);
+            let lw = self.words(&m.title, 14.0, false, x, ry + 6.0, room - 40.0, clip, look::INK);
             if default {
-                self.words("默认", 11.5, false, x + lw + 10.0, ry + 8.0, 40.0, clip, 0x7DB8FF);
+                self.words("默认", 11.5, false, x + lw + 10.0, ry + 8.0, 40.0, clip, look::ACCENT);
             }
             let mut detail = if m.url.is_empty() { m.name.clone() } else { format!("{} · {}", m.name, host(&m.url)) };
             if m.fixed {
@@ -679,7 +672,7 @@ impl State {
             } else if !m.key {
                 detail.push_str(" · 没有密钥");
             }
-            self.words(&detail, 11.5, false, x, ry + 27.0, room, clip, FAINT);
+            self.words(&detail, 11.5, false, x, ry + 27.0, room, clip, look::FAINT);
         }
     }
 
@@ -695,7 +688,7 @@ impl State {
                 if hx + bw > x + w {
                     (hx, y) = (x, y + 34.0);
                 }
-                self.button(hx, y, s.0, 0x24272C, SOFT, Hit::Preset(i), quads);
+                self.button(hx, y, s.0, look::FILL1, look::SOFT, Hit::Preset(i), quads);
                 hx += bw + 6.0;
             }
             y += 44.0;
@@ -705,22 +698,22 @@ impl State {
         let ask_w = self.text.label("有哪些", 13.0, false, None).1 + 22.0;
         let hints = ["https://…/v1", key, "服务商那边的名字，如 deepseek-chat", "显示用的，可以空着"];
         for (i, (label, hint)) in ["接口地址", "密钥", "模型", "名字"].into_iter().zip(hints).enumerate() {
-            self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, SOFT);
+            self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
             let fw = w - label_w - if i == 2 { ask_w + 8.0 } else { 0.0 };
             self.draw_field(i, [x + label_w, y, fw, 36.0], hint, NO_CLIP, quads);
             if i == 2 {
-                self.button(x + w - ask_w, y + 4.0, "有哪些", GRAY, SOFT, Hit::Offered, quads);
+                self.button(x + w - ask_w, y + 4.0, "有哪些", look::FILL2, look::SOFT, Hit::Offered, quads);
             }
             y += 44.0;
         }
         y += 4.0;
         let bx = x + label_w;
-        let r = self.button(bx, y, "保存", BLUE, INK, Hit::SaveModel, quads);
+        let r = self.button(bx, y, "保存", look::TINT, look::INK, Hit::SaveModel, quads);
         if !self.brain.models.is_empty() {
-            self.button(bx + r[2] + 8.0, y, "取消", GRAY, SOFT, Hit::BackToModels, quads);
+            self.button(bx + r[2] + 8.0, y, "取消", look::FILL2, look::SOFT, Hit::BackToModels, quads);
         }
         if self.brain.waiting {
-            self.words("正在问…", 12.5, false, bx + 140.0, y + 6.0, 200.0, NO_CLIP, DIM);
+            self.words("正在问…", 12.5, false, bx + 140.0, y + 6.0, 200.0, NO_CLIP, look::DIM);
         }
         y = self.draw_model_error(bx, y + 38.0, w - label_w);
         // 接口报的：按填了的字筛，填的正好是其中一个就全列着
@@ -741,9 +734,9 @@ impl State {
             }
             let r = [bx, ry, w - label_w, 28.0];
             if name.to_lowercase() == typed || (inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2E35, 1.0), 6.0, clip));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
             }
-            self.words(name, 13.0, false, bx + 10.0, ry + 5.0, r[2] - 20.0, clip, SOFT);
+            self.words(name, 13.0, false, bx + 10.0, ry + 5.0, r[2] - 20.0, clip, look::SOFT);
             self.hit_in(r, clip, Hit::Offer(*i));
         }
     }
@@ -760,10 +753,10 @@ impl State {
         if can && changes.iter().filter(|c| c.known).count() > 1 {
             let (right, by) = (x + w - 54.0, y - 72.0);
             if confirm == Some(ALL) {
-                let left = self.buttons(right, by, &[("撤回", RED, Hit::RevertAll), ("不了", 0x3A3D43, Hit::Unconfirm)], NO_CLIP, quads);
-                self.text_right("都回到这段会话改之前的样子？", left - 6.0, by + 6.0, WARN);
+                let left = self.buttons(right, by, &[("撤回", look::RED_BG, Hit::RevertAll), ("不了", look::FILL3, Hit::Unconfirm)], NO_CLIP, quads);
+                self.text_right("都回到这段会话改之前的样子？", left - 6.0, by + 6.0, look::RED);
             } else {
-                self.buttons(right, by, &[("全部撤回…", 0x3A3D43, Hit::Confirm(ALL))], NO_CLIP, quads);
+                self.buttons(right, by, &[("全部撤回…", look::FILL3, Hit::Confirm(ALL))], NO_CLIP, quads);
             }
         }
         const FILE_H: f32 = 36.0;
@@ -791,13 +784,13 @@ impl State {
                 let r = [x - 10.0, ry, w + 20.0, FILE_H - 2.0];
                 let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
                 if over || open == Some(i) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x26292E, 1.0), 6.0, clip));
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::File(i));
                 let left = if confirm == Some(i) {
-                    self.buttons(x + w, ry + 3.0, &[("撤回", RED, Hit::Revert(i)), ("不了", 0x3A3D43, Hit::Unconfirm)], clip, quads)
+                    self.buttons(x + w, ry + 3.0, &[("撤回", look::RED_BG, Hit::Revert(i)), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads)
                 } else if over && can && c.known {
-                    self.buttons(x + w, ry + 3.0, &[("撤回…", 0x3A3D43, Hit::Confirm(i))], clip, quads)
+                    self.buttons(x + w, ry + 3.0, &[("撤回…", look::FILL3, Hit::Confirm(i))], clip, quads)
                 } else {
                     x + w
                 };
@@ -806,10 +799,10 @@ impl State {
                     "D" => "删了",
                     _ => "改了",
                 };
-                self.words(what, 12.0, false, x, ry + 9.0, 40.0, clip, DIM);
-                let counts = [(format!("+{}", c.added), 0x8CCB9B), (format!("−{}", c.removed), WARN)];
+                self.words(what, 12.0, false, x, ry + 9.0, 40.0, clip, look::DIM);
+                let counts = [(format!("+{}", c.added), look::GREEN), (format!("−{}", c.removed), look::RED)];
                 let room = left - x - 160.0;
-                let lw = self.words(self.brain.short(&c.path).to_string().as_str(), 13.5, false, x + 38.0, ry + 7.0, room, clip, 0xE9E6DF);
+                let lw = self.words(self.brain.short(&c.path).to_string().as_str(), 13.5, false, x + 38.0, ry + 7.0, room, clip, look::INK);
                 let mut cx = x + 38.0 + lw + 12.0;
                 for (text, color) in counts.iter().filter(|_| c.known) {
                     cx += self.words(text, 12.0, false, cx, ry + 9.0, 60.0, clip, *color) + 6.0;
@@ -820,19 +813,19 @@ impl State {
                 continue;
             }
             if lines.is_empty() {
-                self.words(&note, 12.5, false, x + 38.0, ry + 8.0, w - 40.0, clip, DIM);
+                self.words(&note, 12.5, false, x + 38.0, ry + 8.0, w - 40.0, clip, look::DIM);
             } else {
-                quads.push(Quad::new(x, ry + 2.0, w, body - 8.0, rgba(0x1F2226, 1.0), 6.0, clip));
+                quads.push(Quad::new(x, ry + 2.0, w, body - 8.0, rgba(look::FILL1, 1.0), 6.0, clip));
             }
             let from = ((top - ry - 8.0) / LINE_H).floor().max(0.0) as usize;
             let count = ((bottom - top) / LINE_H).ceil() as usize + 1;
             for (n, (mark, at, text)) in lines.iter().enumerate().skip(from).take(count) {
                 let ly = ry + 6.0 + n as f32 * LINE_H;
                 let (bg, color) = match mark {
-                    '+' => (Some(0x21382A), 0xBFE3C8),
-                    '−' => (Some(0x40272A), 0xF0BDB6),
-                    '…' => (None, 0x6B6F77),
-                    _ => (None, 0xA9AFB8),
+                    '+' => (Some(look::GREEN_LINE), look::GREEN),
+                    '−' => (Some(look::RED_LINE), look::RED),
+                    '…' => (None, look::FAINT),
+                    _ => (None, look::SOFT),
                 };
                 if let Some(bg) = bg {
                     quads.push(Quad::new(x, ly, w, LINE_H, rgba(bg, 1.0), 0.0, clip));
@@ -843,7 +836,7 @@ impl State {
                 }
                 if *at > 0 {
                     let (k, lw, lh) = self.text.mono(&at.to_string(), 11.0);
-                    self.text.push(Src::Label(k), x + NUMBER_W - 18.0 - lw, ly + (LINE_H - lh) / 2.0, clip, 0x5F636B);
+                    self.text.push(Src::Label(k), x + NUMBER_W - 18.0 - lw, ly + (LINE_H - lh) / 2.0, clip, look::FAINT);
                     let (k, _, lh) = self.text.mono(&mark.to_string(), SIZE);
                     self.text.push(Src::Label(k), x + NUMBER_W - 10.0, ly + (LINE_H - lh) / 2.0, clip, color);
                 }
@@ -890,7 +883,7 @@ impl State {
         let list = [0.0, top, SIDEBAR_W, bottom];
         let found = self.found();
         if found.is_empty() && !self.side.search.text.trim().is_empty() {
-            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, FAINT);
+            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, look::FAINT);
         }
         self.side_scroll = self.side_scroll.clamp(0.0, (found.len() as f32 * ROW_H - (bottom - top)).max(0.0));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -904,43 +897,43 @@ impl State {
             let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top && self.mouse.1 < bottom;
             let (asked, renaming) = (self.side.confirm.as_ref() == Some(&s.id), self.side.rename.as_ref().is_some_and(|x| x.0 == s.id));
             if sel || over || asked {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if sel { 0x2A2E35 } else { 0x22252A }, 1.0), 10.0, list));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if sel { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, list));
             }
             self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
             let asks = self.brain.approvals.iter().any(|a| a.session == s.id) || self.brain.questions.iter().any(|q| q.session == s.id);
             let busy = asks || self.brain.busy(&s.id);
             let dot = match () {
-                _ if asks => Some(0xE0A050),
-                _ if busy => Some(0x5AA9FF),
-                _ if self.brain.unseen.contains(&s.id) => Some(0x7FB98A),
+                _ if asks => Some(look::AMBER),
+                _ if busy => Some(look::BLUE),
+                _ if self.brain.unseen.contains(&s.id) => Some(look::GREEN),
                 _ => None,
             };
             let tw = SIDEBAR_W - 36.0 - if dot.is_some() { 14.0 } else { 0.0 };
             if renaming {
                 self.draw_field(RENAME, [12.0, y + 6.0, SIDEBAR_W - 25.0, 28.0], "", list, quads);
-                self.words("回车改好，Esc 不改", 11.5, false, 22.0, y + 35.0, tw, list, FAINT);
+                self.words("回车改好，Esc 不改", 11.5, false, 22.0, y + 35.0, tw, list, look::FAINT);
                 continue;
             }
-            self.words(&s.title, 13.5, sel, 18.0, y + 9.0, tw, list, if sel { INK } else { SOFT });
+            self.words(&s.title, 13.5, sel, 18.0, y + 9.0, tw, list, if sel { look::INK } else { look::SOFT });
             if let Some(color) = dot {
                 quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(color, 1.0), 3.5, list));
             }
             // 第二行右边：移上去才有的
             let mut links: Vec<(&str, u32, Hit)> = Vec::new();
             if asked {
-                links = vec![("删掉", WARN, Hit::Remove(i)), ("留着", SOFT, Hit::Keep)];
+                links = vec![("删掉", look::RED, Hit::Remove(i)), ("留着", look::SOFT, Hit::Keep)];
             } else if over && self.brain.connected() {
                 if self.brain.manage && !busy {
-                    links.push(("改名", 0x9DA3AC, Hit::Rename(i)));
+                    links.push(("改名", look::DIM, Hit::Rename(i)));
                 }
-                links.push(("删除", 0x9DA3AC, Hit::AskRemove(i)));
+                links.push(("删除", look::DIM, Hit::AskRemove(i)));
             }
             let mut right = SIDEBAR_W - 16.0;
             for (label, color, hit) in links.into_iter().rev() {
                 let (k, lw, _) = self.text.label(label, 11.5, false, None);
                 let b = [right - lw - 10.0, y + 26.0, lw + 10.0, 22.0];
                 let hot = inside(b, self.mouse.0, self.mouse.1);
-                self.text.push(Src::Label(k), b[0] + 5.0, y + 30.0, list, if hot { INK } else { color });
+                self.text.push(Src::Label(k), b[0] + 5.0, y + 30.0, list, if hot { look::INK } else { color });
                 self.hit_in(b, list, hit);
                 right = b[0];
             }
@@ -950,7 +943,7 @@ impl State {
                 _ if s.dir.is_empty() => brain::ago(s.updated, now),
                 _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
             };
-            self.words(&sub, 11.5, false, 18.0, y + 30.0, right - 24.0, list, if asked { WARN } else { FAINT });
+            self.words(&sub, 11.5, false, 18.0, y + 30.0, right - 24.0, list, if asked { look::RED } else { look::FAINT });
         }
     }
 
@@ -967,9 +960,9 @@ impl State {
                     self.pictures.push(&path, false, [r[0], r[1] + r[3] - h, w, h], clip, 6.0);
                 }
                 look => {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x22252A, 1.0), 6.0, clip));
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, clip));
                     let text = if matches!(look, Look::Failed) { "图看不了" } else { "正在读图…" };
-                    self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, FAINT);
+                    self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, look::FAINT);
                 }
             }
         }
@@ -977,9 +970,13 @@ impl State {
 
     /// 放大看：盖住整个窗口，点哪都关
     pub fn draw_viewing(&mut self, w: f32, h: f32, over: &mut Vec<Quad>) {
+        look::at_night(|| self.draw_picture(w, h, over));
+    }
+
+    fn draw_picture(&mut self, w: f32, h: f32, over: &mut Vec<Quad>) {
         let Some(path) = self.viewing.clone() else { return };
         self.hits.push(([0.0, 0.0, w, h], Hit::CloseView));
-        over.push(Quad::new(0.0, 0.0, w, h, rgba(0x0C0D0F, 1.0), 0.0, NO_CLIP));
+        over.push(Quad::new(0.0, 0.0, w, h, rgba(look::BG, 1.0), 0.0, NO_CLIP));
         let (top, side) = (56.0, 40.0);
         self.text.top = true;
         match self.pictures.look(&path, true) {
@@ -989,14 +986,14 @@ impl State {
                 self.pictures.push(&path, true, [(w - iw) / 2.0, top + (h - top - 40.0 - ih) / 2.0, iw, ih], NO_CLIP, 0.0);
             }
             Look::Wait => {
-                self.words("正在读图…", 14.0, false, w / 2.0 - 34.0, h / 2.0, 200.0, NO_CLIP, DIM);
+                self.words("正在读图…", 14.0, false, w / 2.0 - 34.0, h / 2.0, 200.0, NO_CLIP, look::DIM);
             }
             Look::Failed => {
-                self.words("图看不了", 14.0, false, w / 2.0 - 30.0, h / 2.0, 200.0, NO_CLIP, DIM);
+                self.words("图看不了", 14.0, false, w / 2.0 - 30.0, h / 2.0, 200.0, NO_CLIP, look::DIM);
             }
         }
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
-        self.words(&name, 13.5, false, side, 18.0, w * 0.6, NO_CLIP, SOFT);
+        self.words(&name, 13.5, false, side, 18.0, w * 0.6, NO_CLIP, look::SOFT);
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         let label = if !here {
             "复制路径"
@@ -1005,7 +1002,7 @@ impl State {
         } else {
             "看它在哪"
         };
-        self.buttons(w - side, 12.0, &[(label, 0x3A3D43, Hit::RevealView), ("关闭", 0x3A3D43, Hit::CloseView)], NO_CLIP, over);
+        self.buttons(w - side, 12.0, &[(label, look::FILL3, Hit::RevealView), ("关闭", look::FILL3, Hit::CloseView)], NO_CLIP, over);
         self.text.top = false;
     }
 }

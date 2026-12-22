@@ -17,6 +17,7 @@ mod diff;
 mod doc;
 mod gfx;
 mod install;
+mod look;
 mod net;
 mod pages;
 mod pictures;
@@ -54,9 +55,6 @@ use scene3d::Scene3d;
 use shaper::Shaper;
 use text::{Src, TextSys};
 
-const BG: u32 = 0x16171A;
-const SIDE: u32 = 0x1B1D21;
-const PANEL: u32 = 0x1E2024;
 const SIDEBAR_W: f32 = 256.0;
 const ROW_H: f32 = 54.0;
 const HEADER_H: f32 = 46.0;
@@ -90,6 +88,8 @@ struct Opts {
     click: Vec<(f64, f64, f32)>,
     /// 到第几秒从哪拖到哪：x0,y0,x1,y1,秒（测试用）
     drag: Vec<[f64; 5]>,
+    /// 配色,light / dark（测试用；平时按记着的、跟着系统）
+    look: Option<String>,
     /// 记打开过的目录的配置放哪（测试用）
     config: Option<String>,
     /// 一开始就打开 Agent 树
@@ -148,6 +148,7 @@ fn opts() -> Opts {
                 o.drag.extend(<[f64; 5]>::try_from(p));
             }
             "--config" => o.config = Some(v),
+            "--look" => o.look = Some(v),
             "--tree" => {
                 o.tree = true;
                 took = false;
@@ -217,6 +218,8 @@ enum Hit {
     New,
     Row(usize),
     Stop,
+    /// 撤回排着的第几句
+    Unqueue(usize),
     Answer(&'static str),
     Connect,
     /// 选目录那页：打开它、关掉它、系统的选文件夹窗口、连远程、最近的第几个、忘掉第几个、第几台机器、第几个输入框
@@ -325,6 +328,9 @@ struct Panel {
 }
 
 struct State {
+    /// 选的哪套配色、现在是不是深色
+    scheme: String,
+    dark: bool,
     window: Arc<Window>,
     gpu: Gpu,
     quads: QuadRenderer,
@@ -804,6 +810,11 @@ impl State {
 
     /// 发一句；没连上、附件没传完就不收，话留在输入框里
     fn send(&mut self, text: String) {
+        self.send_as(text, false);
+    }
+
+    /// later：正在干就排在这一轮后面
+    fn send_as(&mut self, text: String, later: bool) {
         // 正在问你：打的字是这一题的回答（带着附件的、改以前的话照常发）
         if self.brain.questioned().is_some() && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
             if !text.trim().is_empty() {
@@ -814,7 +825,7 @@ impl State {
         }
         let sent = match self.editing.as_ref().map(|e| e.0) {
             Some(at) => self.brain.resend(at, text),
-            None => self.brain.send(text),
+            None => self.brain.send(text, later),
         };
         if !sent {
             return;
@@ -889,6 +900,15 @@ impl State {
                 };
                 (levels.iter().map(|l| (l.clone(), name(l).to_string(), "")).collect(), prefs.thinking)
             }
+            Pref::Context => {
+                let Some(u) = self.brain.conv.as_ref().and_then(|c| c.usage.clone()) else { return (Vec::new(), 0) };
+                let about = if u.guessed { "约 " } else { "" };
+                let mut lines = vec![format!("上下文用了 {} / {about}{}（{}）", brain::tokens(u.used()), brain::tokens(u.limit), u.percent())];
+                lines.extend(u.parts.iter().filter(|p| p.1 > 0).map(|(name, n)| format!("{name}　{}", brain::tokens(*n))));
+                lines.extend(u.compact.map(|n| format!("到 {} 时自动把前面的压短", brain::tokens(n))));
+                return (lines.into_iter().map(|l| (String::new(), l, "")).collect(), usize::MAX);
+            }
+            Pref::Look => (look::SCHEMES.iter().map(|s| (s.0.to_string(), s.1.to_string(), s.2)).collect(), self.scheme.clone()),
         };
         let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
         (list, at)
@@ -900,9 +920,27 @@ impl State {
         if list.get(i).is_some_and(|c| c.0 == MANAGE) {
             return self.open_models();
         }
-        if let Some((value, ..)) = list.get(i).filter(|_| i != now) {
-            self.brain.choose(menu.pref, value);
+        let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
+        match menu.pref {
+            Pref::Context => {}
+            Pref::Look => {
+                self.places.keep_scheme(value);
+                self.scheme = value.clone();
+                self.dress();
+            }
+            pref => self.brain.choose(pref, value),
         }
+    }
+
+    /// 换上选着的配色、系统现在的明暗
+    fn dress(&mut self) {
+        let t = Instant::now();
+        look::put_on(&self.scheme, self.dark);
+        self.chat.repaint();
+        if std::env::var("EDITH_DEBUGCHAT").is_ok() {
+            eprintln!("换配色 {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.window.request_redraw();
     }
 
     /// 输入框下面那排：附件、怎么干、用哪个模型
@@ -916,9 +954,9 @@ impl State {
             let r = [if from_right { x - lw - 16.0 } else { x }, y, lw + 16.0, 26.0];
             let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p);
             if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 6.0, NO_CLIP));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
             }
-            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, 0x9DA3AC);
+            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
             st.hits.push((r, hit));
             r[2] + 2.0
         };
@@ -934,6 +972,9 @@ impl State {
         for pref in [Pref::Mode, Pref::Team] {
             let label = format!("{} ▾", name(self, pref).unwrap_or_default());
             x += item(self, x, &label, Hit::Menu(pref), false, 120.0);
+        }
+        if let Some(percent) = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| u.percent()) {
+            x += item(self, x, &format!("上下文 {percent}"), Hit::Menu(Pref::Context), false, 120.0);
         }
         let mut right = cr[0] + cr[2] - 6.0;
         if self.brain.model().is_some_and(|m| !m.levels.is_empty()) {
@@ -957,10 +998,11 @@ impl State {
         let full = list.len() as f32 * row;
         let h = full.min(from[1] - HEADER_H - 30.0).max(row);
         let scroll = scroll.clamp(0.0, full - h);
-        let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(self.chat_rect[0] + 8.0);
+        let left = if pref == Pref::Look { 0.0 } else { self.chat_rect[0] };
+        let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(left + 8.0);
         let y = from[1] - h - 18.0;
-        quads.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, h + 14.0, rgba(0x43474E, 1.0), 11.0, NO_CLIP));
-        quads.push(Quad::new(x, y, w, h + 12.0, rgba(0x26292E, 1.0), 10.0, NO_CLIP));
+        quads.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, h + 14.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
+        quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         let clip = [x, y + 6.0, x + w, y + 6.0 + h];
         for (i, (_, label, detail)) in list.iter().enumerate() {
             let ry = y + 6.0 + i as f32 * row - scroll;
@@ -968,18 +1010,18 @@ impl State {
                 continue;
             }
             let r = [x + 6.0, ry, w - 12.0, row];
-            if i == sel {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x3A3D43, 1.0), 6.0, clip));
+            if i == sel && pref != Pref::Context {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, clip));
             }
             if i == now {
                 let (k, _, lh) = self.text.label("✓", 13.0, false, None);
-                self.text.push(Src::Label(k), x + 14.0, ry + (30.0 - lh) / 2.0, clip, 0x7DB8FF);
+                self.text.push(Src::Label(k), x + 14.0, ry + (30.0 - lh) / 2.0, clip, look::ACCENT);
             }
             let (k, _, lh) = self.text.label(label, 13.5, false, Some(w - 48.0));
-            self.text.push(Src::Label(k), x + 34.0, ry + (30.0 - lh) / 2.0, clip, 0xE9E6DF);
+            self.text.push(Src::Label(k), x + 34.0, ry + (30.0 - lh) / 2.0, clip, look::INK);
             if !detail.is_empty() {
                 let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
-                self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, 0x8D9098);
+                self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, look::DIM);
             }
             // 滚到外面的一截点不着
             let top = r[1].max(clip[1]);
@@ -993,8 +1035,8 @@ impl State {
     /// 键盘走到的那项露出来
     fn menu_go(&mut self, step: isize) {
         let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return };
-        let n = self.choices(pref).0.len();
-        let row = if matches!(pref, Pref::Mode | Pref::Team) { 46.0 } else { 30.0 };
+        let list = self.choices(pref).0;
+        let (n, row) = (list.len(), if list.iter().any(|c| !c.2.is_empty()) { 46.0 } else { 30.0 });
         let m = self.menu.as_mut().unwrap();
         m.sel = m.sel.min(n).saturating_add_signed(step).min(n.saturating_sub(1));
         let shown = (m.from[1] - HEADER_H - 30.0).max(row);
@@ -1038,8 +1080,8 @@ impl State {
                 let pad = if label.chars().count() == 1 { 7.0 } else { 5.0 };
                 let b = [x - lw - pad * 2.0, y, lw + pad * 2.0, 19.0];
                 let hot = hit.is_some() && inside(b, self.mouse.0, self.mouse.1);
-                let color = if hot { 0xE9E6DF } else if hit.is_some() { 0x9DA3AC } else { 0x5F636B };
-                self.text.push(Src::Label(k), b[0] + pad, y + (19.0 - lh) / 2.0, clip, if label.contains('/') { 0x8D9098 } else { color });
+                let color = if hot { look::INK } else if hit.is_some() { look::DIM } else { look::FAINT };
+                self.text.push(Src::Label(k), b[0] + pad, y + (19.0 - lh) / 2.0, clip, if label.contains('/') { look::DIM } else { color });
                 if let Some(hit) = hit.filter(|_| b[1] + b[3] < clip[3]) {
                     self.hits.push((b, hit));
                 }
@@ -1066,14 +1108,14 @@ impl State {
             y -= (rows + 1.0) * 34.0;
             for (i, ((name, done), (x, row, w))) in files.into_iter().zip(at).enumerate() {
                 let r = [x, y + row * 34.0, w, 28.0];
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 10.0, NO_CLIP));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 10.0, NO_CLIP));
                 if done < 1.0 {
-                    quads.push(Quad::new(r[0] + 10.0, r[1] + 24.0, (w - 20.0) * done, 2.0, rgba(0x5AA9FF, 1.0), 1.0, NO_CLIP));
+                    quads.push(Quad::new(r[0] + 10.0, r[1] + 24.0, (w - 20.0) * done, 2.0, rgba(look::ACCENT, 1.0), 1.0, NO_CLIP));
                 }
                 let (k, _, lh) = self.text.label(&name, 12.5, false, Some(200.0));
-                self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, if done < 1.0 { 0x8D9098 } else { 0xCFCCC5 });
+                self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, if done < 1.0 { look::DIM } else { look::SOFT });
                 let (k, lw, lh) = self.text.label("×", 15.0, false, None);
-                self.text.push(Src::Label(k), r[0] + w - 11.0 - lw, r[1] + (28.0 - lh) / 2.0, NO_CLIP, 0x9DA3AC);
+                self.text.push(Src::Label(k), r[0] + w - 11.0 - lw, r[1] + (28.0 - lh) / 2.0, NO_CLIP, look::DIM);
                 self.hits.push(([r[0] + w - 28.0, r[1], 28.0, 28.0], Hit::DropFile(i)));
             }
         }
@@ -1085,8 +1127,22 @@ impl State {
         if let Some((text, label, hit)) = bar {
             y -= 34.0;
             let (k, lw, lh) = self.text.label(text, 12.5, false, Some(cr[2] - 120.0));
-            self.text.push(Src::Label(k), cr[0] + 16.0, y + (28.0 - lh) / 2.0, NO_CLIP, 0xD9B87A);
-            self.button(cr[0] + 16.0 + lw + 10.0, y, label, 0x2A2D33, 0xCFCCC5, hit, quads);
+            self.text.push(Src::Label(k), cr[0] + 16.0, y + (28.0 - lh) / 2.0, NO_CLIP, look::AMBER);
+            self.button(cr[0] + 16.0 + lw + 10.0, y, label, look::FILL2, look::SOFT, hit, quads);
+        }
+        // 排在这一轮后面的几句：先干的在上面，放不下的只说还有几句
+        let queue: Vec<String> = self.brain.queued().iter().map(|q| q.1.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        let more = queue.len().saturating_sub(3);
+        if more > 0 {
+            y -= 22.0;
+            self.words(&format!("后面还排着 {more} 句"), 12.0, false, cr[0] + 16.0, y, 200.0, NO_CLIP, look::DIM);
+        }
+        for (i, text) in queue.iter().enumerate().take(3).rev() {
+            y -= 34.0;
+            quads.push(Quad::new(cr[0], y, cr[2], 30.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+            let lw = self.words("排着", 11.5, false, cr[0] + 14.0, y + 7.0, 40.0, NO_CLIP, look::DIM);
+            self.words(text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - 110.0, NO_CLIP, look::SOFT);
+            self.button(cr[0] + cr[2] - 55.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Unqueue(i), quads);
         }
         y
     }
@@ -1171,7 +1227,7 @@ impl State {
             }
             let hint = self.brain.hint.clone();
             let (k, _, lh) = self.text.label(&hint, 12.0, false, Some(cr[2] - 32.0));
-            self.text.push(Src::Label(k), cr[0] + 16.0, cr[1] - lh - 6.0, NO_CLIP, 0x8D9098);
+            self.text.push(Src::Label(k), cr[0] + 16.0, cr[1] - lh - 6.0, NO_CLIP, look::DIM);
             return cr[1] - lh - 6.0;
         };
         let mut lines = wrap(&a.summary, 13.5, cr[2] - 36.0);
@@ -1182,17 +1238,17 @@ impl State {
         }
         let h = lines.len() as f32 * 21.0 + 66.0;
         let y = cr[1] - h - 8.0;
-        under.push(Quad::new(cr[0], y, cr[2], h, rgba(0x2E2A22, 1.0), 16.0, NO_CLIP));
+        under.push(Quad::new(cr[0], y, cr[2], h, rgba(look::AMBER_BG, 1.0), 16.0, NO_CLIP));
         for (i, line) in lines.iter().enumerate() {
             let (k, _, _) = self.text.label(line, 13.5, false, Some(cr[2] - 32.0));
-            self.text.push(Src::Label(k), cr[0] + 16.0, y + 14.0 + i as f32 * 21.0, NO_CLIP, 0xEBDDC2);
+            self.text.push(Src::Label(k), cr[0] + 16.0, y + 14.0 + i as f32 * 21.0, NO_CLIP, look::INK);
         }
         let mut x = cr[0] + 14.0;
-        for (label, decision, bg) in [("允许", "allow", 0x3D6B4A), ("这个会话里都行", "always", 0x3A3D43), ("拒绝", "deny", 0x3A3D43)] {
+        for (label, decision, bg) in [("允许", "allow", look::GREEN_BG), ("这个会话里都行", "always", look::FILL3), ("拒绝", "deny", look::FILL3)] {
             let (k, lw, lh) = self.text.label(label, 13.0, false, None);
             let r = [x, y + h - 40.0, lw + 24.0, 28.0];
             under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
-            self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, 0xF2EFE8);
+            self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, look::INK);
             self.hits.push((r, Hit::Answer(decision)));
             x += r[2] + 8.0;
         }
@@ -1240,7 +1296,7 @@ impl State {
             pn.tl.fit = true;
         }
         pn.replay.sel = pn.replay.sel.min(s.agents.len() - 1);
-        pn.scene.set_statics(&self.gpu.device, &self.gpu.queue, &pn.ov.setup(&s));
+        pn.scene.set_statics(&self.gpu.device, &self.gpu.queue, &look::at_night(|| pn.ov.setup(&s)));
         pn.replay.sessions = vec![s];
         if self.brain.moving() {
             // 还在动：一秒画十五次就够看，不用跟着屏幕刷
@@ -1262,16 +1318,16 @@ impl State {
         let last = if !a.reply.is_empty() { a.reply.clone() } else { a.steps.last().map(|s| s.label.clone()).unwrap_or_default() };
         let (name, task, can_stop) = (format!("{} · {state} · {} 步", a.name, a.steps.len()), a.task.clone(), a.live && !a.main);
         let color = agents::agent_color(a, st);
-        quads.push(Quad::new(p[0], p[1], p[2], p[3], rgba(0x24272C, 1.0), 10.0, NO_CLIP));
+        quads.push(Quad::new(p[0], p[1], p[2], p[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         quads.push(Quad::new(p[0] + 14.0, p[1] + 17.0, 7.0, 7.0, rgba(color, 1.0), 3.5, NO_CLIP));
         let clip = [p[0], p[1], p[0] + p[2], p[1] + p[3]];
         let (k, _, _) = self.text.label(&name, 13.0, true, Some(p[2] - 110.0));
-        self.text.push(Src::Label(k), p[0] + 28.0, p[1] + 11.0, clip, 0xE9E6DF);
+        self.text.push(Src::Label(k), p[0] + 28.0, p[1] + 11.0, clip, look::INK);
         if can_stop {
-            self.button(p[0] + p[2] - 58.0, p[1] + 7.0, "停掉", 0x3A3D43, 0xF2EFE8, Hit::StopAgent, quads);
+            self.button(p[0] + p[2] - 58.0, p[1] + 7.0, "停掉", look::FILL3, look::INK, Hit::StopAgent, quads);
         }
         let mut y = p[1] + 38.0;
-        for (text, rows, color) in [(&task, 2, 0x9DA3AC), (&last, 3, 0xCFCCC5)] {
+        for (text, rows, color) in [(&task, 2, look::DIM), (&last, 3, look::SOFT)] {
             for line in wrap(text, 12.0, p[2] - 32.0).iter().filter(|l| !l.trim().is_empty()).take(rows) {
                 let (k, _, _) = self.text.label(line, 12.0, false, Some(p[2] - 26.0));
                 self.text.push(Src::Label(k), p[0] + 14.0, y, clip, color);
@@ -1300,19 +1356,19 @@ impl State {
 
     fn draw_sidebar(&mut self, h: f32, quads: &mut Vec<Quad>) {
         let clip = [0.0, 0.0, SIDEBAR_W, h];
-        quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(SIDE, 1.0), 0.0, NO_CLIP));
-        quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgba(0x2C2F35, 1.0), 0.0, NO_CLIP));
+        quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
+        quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
         let name = self.place.as_ref().map_or("选一个目录".into(), Place::name);
         let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - 112.0));
         if self.picking_place() || inside([8.0, 9.0, lw + 18.0, 28.0], self.mouse.0, self.mouse.1) {
-            quads.push(Quad::new(8.0, 9.0, lw + 18.0, 28.0, rgba(0x2A2D33, 1.0), 6.0, clip));
+            quads.push(Quad::new(8.0, 9.0, lw + 18.0, 28.0, rgba(look::FILL2, 1.0), 6.0, clip));
         }
-        self.text.push(Src::Label(k), 17.0, (HEADER_H - lh) / 2.0, clip, 0xE9E6DF);
+        self.text.push(Src::Label(k), 17.0, (HEADER_H - lh) / 2.0, clip, look::INK);
         self.hits.push(([8.0, 9.0, lw + 18.0, 28.0], Hit::Picker));
         let (k, lw, lh) = self.text.label("新对话", 13.0, false, None);
         let r = [SIDEBAR_W - lw - 36.0, 9.0, lw + 22.0, 28.0];
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2A2D33, 1.0), 6.0, clip));
-        self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (28.0 - lh) / 2.0, clip, 0xCFCCC5);
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+        self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (28.0 - lh) / 2.0, clip, look::SOFT);
         self.hits.push((r, Hit::New));
         let bottom = h - if self.update.is_some() { 84.0 } else { 36.0 };
         self.draw_conversations(bottom, quads);
@@ -1320,8 +1376,8 @@ impl State {
         if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
             let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
             let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2F4A6B, 1.0), 10.0, clip));
-            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, 0xE9F2FF);
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::TINT, 1.0), 10.0, clip));
+            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
             self.hits.push((r, Hit::Update));
         }
         let line = match &self.place {
@@ -1331,11 +1387,19 @@ impl State {
             Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
             _ => format!("● {}", self.brain.server),
         };
-        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 28.0));
-        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(0x2C2F35, 1.0), 0.0, clip));
-        let color = if self.brain.connected() && self.brain.status.is_empty() { 0x7FB98A } else { 0xD9A35B };
+        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 74.0));
+        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+        let color = if self.brain.connected() && self.brain.status.is_empty() { look::GREEN } else { look::AMBER };
         if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
-            self.hits.push(([0.0, h - 36.0, SIDEBAR_W, 36.0], Hit::Connect));
+            self.hits.push(([0.0, h - 36.0, SIDEBAR_W - 48.0, 36.0], Hit::Connect));
+        }
+        if self.page.is_none() {
+            let r = [SIDEBAR_W - 46.0, h - 31.0, 38.0, 26.0];
+            if inside(r, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            }
+            self.words("配色", 11.5, false, r[0] + 7.0, r[1] + 5.0, 40.0, clip, look::DIM);
+            self.hits.push((r, Hit::Menu(Pref::Look)));
         }
         self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
     }
@@ -1389,29 +1453,29 @@ impl State {
             };
             let (_, lw, _) = self.text.label(&label, 13.0, false, None);
             right -= lw + 22.0;
-            let bg = if self.panel.shown { 0x34383F } else { 0x2A2D33 };
-            self.button(right, 9.0, &label, bg, if busy > 0 { 0x5AA9FF } else { 0xCFCCC5 }, Hit::Tree, &mut under);
+            let bg = if self.panel.shown { look::FILL3 } else { look::FILL2 };
+            self.button(right, 9.0, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Tree, &mut under);
             right -= 8.0;
         }
         if self.brain.conv.is_some() && !self.brain.changes.is_empty() {
             let label = format!("改动 {}", self.brain.changes.len());
             let (_, lw, _) = self.text.label(&label, 13.0, false, None);
             right -= lw + 22.0;
-            let bg = if self.page.as_ref().is_some_and(Page::is_changes) { 0x34383F } else { 0x2A2D33 };
-            self.button(right, 9.0, &label, bg, 0xCFCCC5, Hit::Changes, &mut under);
+            let bg = if self.page.as_ref().is_some_and(Page::is_changes) { look::FILL3 } else { look::FILL2 };
+            self.button(right, 9.0, &label, bg, look::SOFT, Hit::Changes, &mut under);
             right -= 8.0;
         }
         if self.brain.generating() {
             let (_, lw, _) = self.text.label("停下", 13.0, false, None);
             right -= lw + 22.0;
-            self.button(right, 9.0, "停下", 0x2A2D33, 0x5AA9FF, Hit::Stop, &mut under);
+            self.button(right, 9.0, "停下", look::FILL2, look::ACCENT, Hit::Stop, &mut under);
         }
         if !title.is_empty() {
             let hud = if o.bench.is_some() || std::env::var("EDITH_HUD").is_ok() { 300.0 } else { f32::MAX };
             let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - cx - 40.0).clamp(40.0, hud)));
-            self.text.push(Src::Label(k), cx + 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, 0xE9E6DF);
+            self.text.push(Src::Label(k), cx + 24.0, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
         }
-        under.push(Quad::new(cx, HEADER_H - 1.0, cw, 1.0, rgba(0x24272C, 1.0), 0.0, NO_CLIP));
+        under.push(Quad::new(cx, HEADER_H - 1.0, cw, 1.0, rgba(look::FILL1, 1.0), 0.0, NO_CLIP));
         self.relayout_composer();
         let cr = self.composer_rect();
         let picking = self.page.is_some();
@@ -1464,7 +1528,7 @@ impl State {
             }
             if !picking && self.chat.near_top(0.0) {
                 let (k, lw, _) = self.text.label("正在读前面的…", 12.0, false, None);
-                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, HEADER_H + 4.0, NO_CLIP, 0x8D9098);
+                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, HEADER_H + 4.0, NO_CLIP, look::DIM);
             }
         }
         self.chat.stats.wait_ms = waited;
@@ -1490,19 +1554,21 @@ impl State {
             let text = self.setup.clone().unwrap_or_else(|| format!("{}\n\n点左下角那行重新连", self.brain.status));
             for (i, line) in wrap(&text, 14.0, (cw - 80.0).min(620.0)).iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
-                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, 0xD9A35B);
+                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
             }
         }
         if !picking && self.brain.conv.is_none() && self.brain.connected() {
             let (k, lw, _) = self.text.label("左边选一段会话，或者直接在下面说话开始新对话", 14.0, false, None);
-            self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, 0x6B6F77);
+            self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, look::FAINT);
         }
         if !picking {
-            under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(0x24272C, 1.0), 16.0, NO_CLIP));
+            under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true => "点上面的选项，或者在这里写你的回答",
+                false if self.brain.generating() && cfg!(target_os = "macos") => "补充一句…  Enter 这就告诉它，⌘Enter 排到这一轮后面",
+                false if self.brain.generating() => "补充一句…  Enter 这就告诉它，Ctrl+Enter 排到这一轮后面",
                 false => "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行",
             };
             self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
@@ -1513,8 +1579,8 @@ impl State {
             if self.dropping {
                 let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
                 let r = [cr[0], cr[1], cr[2], cr[3]];
-                over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x2F4A6B, 1.0), 16.0, NO_CLIP));
-                self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, 0xE9F2FF);
+                over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::TINT, 1.0), 16.0, NO_CLIP));
+                self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::INK);
             }
             self.text.top = false;
         }
@@ -1522,9 +1588,9 @@ impl State {
             if Instant::now() < until {
                 let (k, lw, lh) = self.text.label(&text, 13.0, false, None);
                 let (tx, ty) = (cx + (cw - lw) / 2.0, HEADER_H + 14.0);
-                over.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(0x3A3D43, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
+                over.push(Quad::new(tx - 14.0, ty - 6.0, lw + 28.0, lh + 12.0, rgba(look::FILL3, 1.0), (lh + 12.0) / 2.0, NO_CLIP));
                 self.text.top = true;
-                self.text.push(Src::Label(k), tx, ty, NO_CLIP, 0xF2EFE8);
+                self.text.push(Src::Label(k), tx, ty, NO_CLIP, look::INK);
                 self.text.top = false;
                 self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
             } else {
@@ -1539,15 +1605,15 @@ impl State {
         if self.panel.shown {
             let pn = &mut self.panel;
             let p = [cx + cw, 0.0, w - cx - cw, h];
-            under.push(Quad::new(p[0], p[1], p[2], p[3], rgba(PANEL, 1.0), 0.0, NO_CLIP));
-            under.push(Quad::new(p[0], p[1], 1.0, p[3], rgba(0x2C2F35, 1.0), 0.0, NO_CLIP));
+            under.push(Quad::new(p[0], p[1], p[2], p[3], rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
+            under.push(Quad::new(p[0], p[1], 1.0, p[3], rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
             let hy = 10.0;
             let mut x = p[0] + 14.0;
             for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !pn.panel3d), ("3D 总览", Hit::Panel3d, pn.panel3d)] {
                 let (k, lw, lh) = self.text.label(label, 13.0, on, None);
                 let r = [x, hy, lw + 20.0, 28.0];
-                under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { 0x2E3238 } else { PANEL }, 1.0), 6.0, NO_CLIP));
-                self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, if on { 0xE9E6DF } else { 0x8D9098 });
+                under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::FILL2 } else { look::SIDE }, 1.0), 6.0, NO_CLIP));
+                self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, if on { look::INK } else { look::DIM });
                 self.hits.push((r, hit));
                 x += r[2] + 4.0;
             }
@@ -1557,8 +1623,8 @@ impl State {
             for &(label, hit) in replay {
                 let (k, lw, lh) = self.text.label(label, 13.0, false, None);
                 let r = [x + 8.0, hy, lw + 20.0, 28.0];
-                under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(0x26292E, 1.0), 6.0, NO_CLIP));
-                self.text.push(Src::Label(k), r[0] + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, 0xCFCCC5);
+                under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, NO_CLIP));
+                self.text.push(Src::Label(k), r[0] + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, look::SOFT);
                 self.hits.push((r, hit));
                 x = r[0] + r[2] - 4.0;
             }
@@ -1568,7 +1634,7 @@ impl State {
                 let line = if pn.real { format!("干了 {} · {busy} 个子智能体在跑", fmt_t(s.end)) } else { format!("{} · {}/{} · {} 个在跑", s.title, fmt_t(pn.replay.now), fmt_t(s.end), busy) };
                 let maxw = (p[0] + p[2] - x - 30.0).max(60.0);
                 let (k, lw, lh) = self.text.label(&line, 12.0, false, Some(maxw));
-                self.text.push(Src::Label(k), x + 18.0, hy + (28.0 - lh) / 2.0, NO_CLIP, 0x8D9098);
+                self.text.push(Src::Label(k), x + 18.0, hy + (28.0 - lh) / 2.0, NO_CLIP, look::DIM);
                 if !pn.real {
                     self.hits.push(([x + 14.0, hy, lw + 8.0, 28.0], Hit::Session));
                 }
@@ -1580,21 +1646,25 @@ impl State {
             }
             pn.view_rect = view;
             let prog = (pn.replay.now / pn.replay.s().end).clamp(0.0, 1.0);
-            under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(0x2C2F35, 1.0), 0.0, NO_CLIP));
+            under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
             if !pn.real {
-                under.push(Quad::new(view[0], view[1] - 2.0, view[2] * prog, 2.0, rgba(0x5AA9FF, 1.0), 0.0, NO_CLIP));
+                under.push(Quad::new(view[0], view[1] - 2.0, view[2] * prog, 2.0, rgba(look::ACCENT, 1.0), 0.0, NO_CLIP));
             }
             let s = pn.replay.s();
             if pn.real && s.turns.is_empty() && s.agents.len() == 1 {
                 card = None;
                 let why = if self.chat.msg_count() == 0 { "发一句话，它干的每一步会画在这里" } else { "这段会话是旧版 EDITH 存的，没记每一步的时间" };
                 let (k, lw, _) = self.text.label(why, 13.0, false, Some(view[2] - 20.0));
-                self.text.push(Src::Label(k), view[0] + (view[2] - lw) / 2.0, view[1] + view[3] * 0.4, NO_CLIP, 0x6B6F77);
+                self.text.push(Src::Label(k), view[0] + (view[2] - lw) / 2.0, view[1] + view[3] * 0.4, NO_CLIP, look::FAINT);
             } else if pn.panel3d {
                 self.text.top = true; // 名字压在自己的底板上
-                let (u, inst) = pn.ov.frame(&pn.replay, view, scale, time, &mut self.text);
-                scene_u = Some((u, inst, view));
-                pn.ov.label_plates(&self.text, &mut over);
+                // 光是往上加的，浅色底上看不见：这一块一直是黑的
+                look::at_night(|| {
+                    under.push(Quad::new(view[0], view[1], view[2], view[3], rgba(look::BG, 1.0), 0.0, NO_CLIP));
+                    let (u, inst) = pn.ov.frame(&pn.replay, view, scale, time, &mut self.text);
+                    scene_u = Some((u, inst, view));
+                    pn.ov.label_plates(&self.text, &mut over);
+                });
                 self.text.top = false;
             } else {
                 if pn.real && pn.tl.fit && pn.replay.follow {
@@ -1631,7 +1701,7 @@ impl State {
         let (k, lw, lh) = self.text.label(&hud, 11.0, false, None);
         let (hx, hy2) = (right - lw - 14.0, (HEADER_H - lh) / 2.0);
         if hx > cx + 340.0 && (o.bench.is_some() || std::env::var("EDITH_HUD").is_ok()) {
-            self.text.push(Src::Label(k), hx, hy2, NO_CLIP, 0x5F636B);
+            self.text.push(Src::Label(k), hx, hy2, NO_CLIP, look::FAINT);
         }
 
         let under_n = under.len();
@@ -1671,7 +1741,7 @@ impl State {
         let view_tex = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         {
-            let bg = rgba(BG, 1.0);
+            let bg = rgba(look::BG, 1.0);
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1995,8 +2065,9 @@ impl ApplicationHandler<UserEvent> for App {
         let real = !self.o.replay;
         let sessions = if real { vec![brain::Brain::new().session()] } else { agents::load(&self.o.data) };
         let mut replay = Replay { cur: self.o.session % sessions.len(), sessions, now: 0.0, playing: !real, speed: 30.0, sel: 0, follow: true };
+        look::put_on("", true); // 3D 的底图先画上；用哪套下面再定
         let mut ov = Overview3d::new();
-        scene.set_statics(&gpu.device, &gpu.queue, &ov.setup(replay.s()));
+        scene.set_statics(&gpu.device, &gpu.queue, &look::at_night(|| ov.setup(replay.s())));
         let mut tl = Timeline2d::new();
         tl.reset(self.o.width as f32 * 0.34, replay.s().end);
         if let Some(t) = self.o.t {
@@ -2012,7 +2083,14 @@ impl ApplicationHandler<UserEvent> for App {
             (None, "") => places.recent.first().cloned(),
             (None, dir) => Some(local(dir)),
         };
+        let (scheme, dark) = match self.o.look.as_deref().and_then(|l| l.split_once(',')) {
+            Some((name, mode)) => (name.to_string(), mode == "dark"),
+            None => (places.scheme(), window.theme() != Some(winit::window::Theme::Light)),
+        };
+        look::put_on(&scheme, dark);
         let mut st = State {
+            scheme,
+            dark,
             window,
             gpu,
             quads,
@@ -2103,6 +2181,10 @@ impl ApplicationHandler<UserEvent> for App {
         let mut redraw = true;
         match ev {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::ThemeChanged(theme) if o.look.is_none() => {
+                st.dark = theme == winit::window::Theme::Dark;
+                st.dress();
+            }
             WindowEvent::Resized(s) => st.gpu.resize(s.width, s.height),
             WindowEvent::RedrawRequested => {
                 redraw = false;
@@ -2131,7 +2213,10 @@ impl ApplicationHandler<UserEvent> for App {
                     // 「\\n」当回车按
                     let text = self.o.typing.remove(i).1;
                     st.window.request_redraw();
-                    if text == "\\n" {
+                    if text == "\\q" {
+                        let text = st.composer.text.clone();
+                        st.send_as(text, true);
+                    } else if text == "\\n" {
                         if st.focus_id().is_some() {
                             let _ = st.enter();
                         } else {
@@ -2267,6 +2352,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     st.brain.files.remove(i);
                                 }
                             }
+                            Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
                             Some(Hit::Edit(at)) => st.edit(at),
                             Some(Hit::Retry(at)) => {
                                 st.chat.at_bottom = true;
@@ -2357,7 +2443,7 @@ impl ApplicationHandler<UserEvent> for App {
                                             pn.replay.sel = 0;
                                             pn.replay.follow = true;
                                             pn.replay.playing = true;
-                                            let statics = pn.ov.setup(&pn.replay.sessions[pn.replay.cur]);
+                                            let statics = look::at_night(|| pn.ov.setup(&pn.replay.sessions[pn.replay.cur]));
                                             pn.scene.set_statics(&st.gpu.device, &st.gpu.queue, &statics);
                                             pn.tl.reset(pn.view_rect[2], pn.replay.s().end);
                                         }
@@ -2438,7 +2524,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Enter) if shift => st.composer.insert("\n"),
                     Key::Named(NamedKey::Enter) => {
                         let t = st.composer.text.clone();
-                        st.send(t);
+                        st.send_as(t, cmd);
                     }
                     Key::Named(NamedKey::Tab) => {
                         st.next_field(shift);

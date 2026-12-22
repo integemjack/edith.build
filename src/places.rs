@@ -77,6 +77,18 @@ impl Places {
         }
     }
 
+    /// 选的哪套配色（没选过是空的）
+    pub fn scheme(&self) -> String {
+        std::fs::read_to_string(self.dir().join("look")).map(|t| t.trim().to_string()).unwrap_or_default()
+    }
+
+    pub fn keep_scheme(&self, name: &str) {
+        let _ = std::fs::create_dir_all(self.dir());
+        if let Err(e) = std::fs::write(self.dir().join("look"), name) {
+            eprintln!("记不下配色：{e}");
+        }
+    }
+
     fn save(&self) {
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(self.file.parent().unwrap())?;

@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use crate::look;
 use crate::code::{self, Hl, Tok};
 use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
 
@@ -22,9 +23,6 @@ const CODE_FOOT: f32 = 10.0;
 const CELL_PAD: f32 = 10.0;
 const CELL_GAP: f32 = 6.0;
 
-const TEXT: u32 = 0xE4E1DA;
-const DIM: u32 = 0x8D9098;
-const LINK: u32 = 0x7DB8FF;
 
 /// 字形上的记号：低 16 位是第几个链接（1 起），再往上是行内代码、删除线
 pub const META_CODE: usize = 1 << 16;
@@ -446,6 +444,7 @@ fn link(rest: &str) -> Option<(&str, &str, usize)> {
 // ---------------- 按行认 ----------------
 
 fn rgb(c: u32) -> Color {
+    let c = crate::look::hex(c);
     Color::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
@@ -459,15 +458,15 @@ fn mono(size: f32, line: f32, color: u32) -> Attrs<'static> {
 
 fn color_of(tok: Tok) -> u32 {
     match tok {
-        Tok::Keyword => 0xC79BE0,
-        Tok::Str => 0xA3C78B,
-        Tok::Comment => 0x7A8089,
-        Tok::Number => 0xDBA06B,
-        Tok::Call => 0x7DB8FF,
-        Tok::Type => 0xE3C27A,
-        Tok::Name => 0x86C5C9,
-        Tok::Add => 0x8CCB9B,
-        Tok::Del => 0xE59A90,
+        Tok::Keyword => look::VIOLET,
+        Tok::Str => look::GREEN,
+        Tok::Comment => look::FAINT,
+        Tok::Number => look::AMBER,
+        Tok::Call => look::ACCENT,
+        Tok::Type => look::YELLOW,
+        Tok::Name => look::CYAN,
+        Tok::Add => look::GREEN,
+        Tok::Del => look::RED,
     }
 }
 
@@ -486,21 +485,21 @@ fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>) -> (Styled,
         let mut s = base.clone();
         let mut meta = 0;
         if m.bold {
-            s = s.weight(Weight::SEMIBOLD).color(rgb(0xF6F3EC));
+            s = s.weight(Weight::SEMIBOLD).color(rgb(look::INK));
         }
         if m.italic {
             s = s.style(FontStyle::Italic);
         }
         if m.code {
-            s = s.family(Family::Name(crate::text::MONO)).metrics(Metrics::new(size.font_size * 0.88, size.line_height)).color(rgb(0xE8C9A0));
+            s = s.family(Family::Name(crate::text::MONO)).metrics(Metrics::new(size.font_size * 0.88, size.line_height)).color(rgb(look::SOFT));
             meta |= META_CODE;
         }
         if m.strike {
-            s = s.color(rgb(DIM));
+            s = s.color(rgb(look::DIM));
             meta |= META_STRIKE;
         }
         if m.link > 0 {
-            s = s.color(rgb(LINK));
+            s = s.color(rgb(look::ACCENT));
             meta |= (links.len() + m.link).min(META_LINK);
         }
         marks |= meta != 0;
@@ -707,12 +706,12 @@ impl<'a> Builder<'a> {
         let lines = self.lines;
         match &lines[i] {
             Line::Plain(t) => {
-                let base = sans(FONT, LINE, 0xF2EFE8);
+                let base = sans(FONT, LINE, look::INK);
                 self.flow(0.0, 0).lines.push((t.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
             Line::Head { key, text, open, think } => {
-                let base = sans(SMALL, SMALL_LINE, if *think { DIM } else { 0x8FA9C4 });
+                let base = sans(SMALL, SMALL_LINE, if *think { look::DIM } else { look::HEAD });
                 let shown = format!("{} {text}", if *open { "▾" } else { "▸" });
                 let d = self.start(Kind::Flow { indent: 0.0 }, 0.0, 0);
                 d.action = Some(key.clone());
@@ -720,12 +719,12 @@ impl<'a> Builder<'a> {
                 Ctx::None
             }
             Line::Note(t) => {
-                let base = sans(SMALL, SMALL_LINE, DIM);
+                let base = sans(SMALL, SMALL_LINE, look::DIM);
                 self.start(Kind::Flow { indent: 0.0 }, 0.0, 0).lines.push((t.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
             Line::File(path) => {
-                let base = sans(SMALL, SMALL_LINE, LINK);
+                let base = sans(SMALL, SMALL_LINE, look::ACCENT);
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
                 let kind = if crate::brain::is_image(path) { Kind::Picture(path.clone()) } else { Kind::Flow { indent: 0.0 } };
                 let d = self.start(kind, 0.0, 0);
@@ -736,15 +735,15 @@ impl<'a> Builder<'a> {
             Line::Picture { path, alt } => {
                 let d = self.start(Kind::Picture(path.clone()), 4.0, 0);
                 d.action = Some(format!("{FILE}{path}"));
-                d.lines.push((alt.clone(), AttrsList::new(&sans(SMALL, SMALL_LINE, DIM)), None));
+                d.lines.push((alt.clone(), AttrsList::new(&sans(SMALL, SMALL_LINE, look::DIM)), None));
                 Ctx::None
             }
             Line::Detail { text, tone } => {
                 let base = match tone {
-                    Tone::Plain => sans(SMALL, SMALL_LINE, DIM),
-                    Tone::Mono => mono(12.0, 18.0, 0xA9AFB8),
-                    Tone::Add => mono(12.0, 18.0, 0x8CCB9B),
-                    Tone::Del => mono(12.0, 18.0, 0xE59A90),
+                    Tone::Plain => sans(SMALL, SMALL_LINE, look::DIM),
+                    Tone::Mono => mono(12.0, 18.0, look::SOFT),
+                    Tone::Add => mono(12.0, 18.0, look::GREEN),
+                    Tone::Del => mono(12.0, 18.0, look::RED),
                 };
                 self.flow(18.0, 0).lines.push((text.clone(), AttrsList::new(&base), None));
                 Ctx::None
@@ -777,7 +776,7 @@ impl<'a> Builder<'a> {
             if !closing {
                 let cut = raw.char_indices().take_while(|(k, c)| *k < indent && c.is_whitespace()).count();
                 let text = raw[cut..].replace('\t', "    ");
-                let mut attrs = AttrsList::new(&mono(MONO_FONT, MONO_LINE, 0xC3CBD7));
+                let mut attrs = AttrsList::new(&mono(MONO_FONT, MONO_LINE, look::SOFT));
                 for (range, tok) in code::line(&text, &mut hl) {
                     attrs.add_span(range, &mono(MONO_FONT, MONO_LINE, color_of(tok)));
                 }
@@ -788,7 +787,7 @@ impl<'a> Builder<'a> {
                     *last = true;
                 }
                 if d.lines.is_empty() {
-                    d.lines.push((String::new(), AttrsList::new(&mono(2.0, 2.0, TEXT)), None));
+                    d.lines.push((String::new(), AttrsList::new(&mono(2.0, 2.0, look::INK)), None));
                 }
             }
             return if closing { Ctx::None } else { Ctx::Code { fence, len, indent, quote, hl } };
@@ -809,7 +808,7 @@ impl<'a> Builder<'a> {
                 let open_end = i + 1 == self.lines.len();
                 let d = self.start(Kind::Code { indent: level(indent), first: true, last: open_end, lang }, 6.0, quote);
                 if open_end {
-                    d.lines.push((String::new(), AttrsList::new(&mono(MONO_FONT, MONO_LINE, TEXT)), None));
+                    d.lines.push((String::new(), AttrsList::new(&mono(MONO_FONT, MONO_LINE, look::INK)), None));
                 }
                 return Ctx::Code { fence, len, indent, quote, hl };
             }
@@ -833,7 +832,7 @@ impl<'a> Builder<'a> {
         }
         if trimmed.is_empty() {
             // 空行：半行高；引用里的留着竖线
-            let base = sans(8.0, 10.0, TEXT);
+            let base = sans(8.0, 10.0, look::INK);
             let indent = self.draft.as_ref().and_then(|d| if let Kind::Flow { indent } = d.kind { Some(indent) } else { None }).unwrap_or(0.0);
             self.flow(indent, quote).lines.push((String::new(), AttrsList::new(&base), None));
             return Ctx::None;
@@ -846,7 +845,7 @@ impl<'a> Builder<'a> {
                 3 => (16.5, 6.0),
                 _ => (15.0, 4.0),
             };
-            let base = sans(size, (size * 1.6f32).round(), 0xF6F3EC).weight(Weight::SEMIBOLD);
+            let base = sans(size, (size * 1.6f32).round(), look::INK).weight(Weight::SEMIBOLD);
             let text = trimmed[hashes..].trim().trim_end_matches('#').trim_end();
             let d = self.start(Kind::Flow { indent: 0.0 }, gap, quote);
             Self::push(d, text, &base);
@@ -855,15 +854,15 @@ impl<'a> Builder<'a> {
         }
         if is_rule(trimmed) {
             let d = self.start(Kind::Rule, 0.0, quote);
-            d.lines.push((String::new(), AttrsList::new(&sans(8.0, 18.0, TEXT)), None));
+            d.lines.push((String::new(), AttrsList::new(&sans(8.0, 18.0, look::INK)), None));
             return Ctx::None;
         }
-        let base = sans(FONT, LINE, if quote > 0 { 0xABAEB5 } else { TEXT });
+        let base = sans(FONT, LINE, if quote > 0 { look::SOFT } else { look::INK });
         if let Some((spaces, bullet, text)) = list_item(t) {
             let at = level(spaces);
             let width = if bullet.ends_with('.') { INDENT.max(measure(&bullet, FONT, false) + 8.0) } else { INDENT };
             let d = self.start(Kind::Marker { indent: at, width }, 2.0, quote);
-            d.lines.push((bullet, AttrsList::new(&base.clone().color(rgb(DIM))), None));
+            d.lines.push((bullet, AttrsList::new(&base.clone().color(rgb(look::DIM))), None));
             let d = self.start(Kind::Flow { indent: at + width }, 0.0, quote);
             d.new_row = false;
             Self::push(d, text, &base);
@@ -910,7 +909,7 @@ impl<'a> Builder<'a> {
 
     fn row(&mut self, t: &str, table: Arc<Table>, header: bool) {
         let have = cells(t);
-        let base = sans(CELL_FONT, 21.0, if header { 0xF6F3EC } else { 0xD6D3CC });
+        let base = sans(CELL_FONT, 21.0, if header { look::INK } else { look::SOFT });
         let base = if header { base.weight(Weight::SEMIBOLD) } else { base };
         for col in 0..table.aligns.len() {
             let gap = if header { 6.0 } else { 0.0 };

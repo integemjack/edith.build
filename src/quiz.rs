@@ -1,7 +1,7 @@
 //! 智能体问你的题：画在输入框上面，点一下选项就答。一次一题，答完最后一题一起交；在输入框里打的字算这一题的回答。
 
+use crate::look;
 use super::*;
-use crate::pages::{BLUE, DIM, GRAY, INK, SOFT};
 
 const ROW: f32 = 36.0;
 
@@ -69,48 +69,48 @@ impl State {
         let foot = if ask.multiple { 40.0 } else { 0.0 };
         let h = 40.0 + lines.len() as f32 * 22.0 + 6.0 + ask.options.len() as f32 * ROW + foot + 10.0;
         let (x, y, w) = (cr[0] + 16.0, cr[1] - h - 8.0, cr[2] - 32.0);
-        under.push(Quad::new(cr[0], y, cr[2], h, rgba(0x202833, 1.0), 16.0, NO_CLIP));
+        under.push(Quad::new(cr[0], y, cr[2], h, rgba(look::TINT1, 1.0), 16.0, NO_CLIP));
         let title = if all > 1 { format!("想问你 · {}/{all}", at + 1) } else { "想问你".into() };
-        self.words(&title, 12.0, false, x, y + 14.0, 200.0, NO_CLIP, 0x8FB6E0);
-        let mut links = vec![("跳过", 0x2C3644, Hit::SkipAsk)];
+        self.words(&title, 12.0, false, x, y + 14.0, 200.0, NO_CLIP, look::HEAD);
+        let mut links = vec![("跳过", look::TINT2, Hit::SkipAsk)];
         if at > 0 {
-            links.insert(0, ("上一题", 0x2C3644, Hit::BackAsk));
+            links.insert(0, ("上一题", look::TINT2, Hit::BackAsk));
         }
         self.buttons(x + w, y + 8.0, &links, NO_CLIP, under);
         let mut oy = y + 40.0;
         for line in &lines {
-            self.words(line, 14.0, true, x, oy, w, NO_CLIP, INK);
+            self.words(line, 14.0, true, x, oy, w, NO_CLIP, look::INK);
             oy += 22.0;
         }
         oy += 6.0;
         for (i, (label, detail)) in ask.options.iter().enumerate() {
             let r = [cr[0] + 10.0, oy + 2.0, cr[2] - 20.0, ROW - 4.0];
             let on = self.quiz.picked.contains(&i);
-            let bg = if inside(r, self.mouse.0, self.mouse.1) { 0x35435A } else { 0x2A3442 };
+            let bg = if inside(r, self.mouse.0, self.mouse.1) { look::TINT } else { look::TINT2 };
             under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
             self.hits.push((r, Hit::Choose(i)));
             let mut lx = r[0] + 12.0;
             if ask.multiple {
-                under.push(Quad::new(lx, r[1] + 9.0, 14.0, 14.0, rgba(if on { 0x5AA9FF } else { 0x465469 }, 1.0), 4.0, NO_CLIP));
+                under.push(Quad::new(lx, r[1] + 9.0, 14.0, 14.0, rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 4.0, NO_CLIP));
                 if on {
-                    self.words("✓", 11.0, true, lx + 2.0, r[1] + 8.0, 14.0, NO_CLIP, 0x10151C);
+                    self.words("✓", 11.0, true, lx + 2.0, r[1] + 8.0, 14.0, NO_CLIP, look::BG);
                 }
                 lx += 24.0;
             }
             let end = r[0] + r[2] - 12.0;
-            lx += self.words(label, 13.5, false, lx, r[1] + 6.0, (end - lx) * 0.6, NO_CLIP, INK) + 10.0;
+            lx += self.words(label, 13.5, false, lx, r[1] + 6.0, (end - lx) * 0.6, NO_CLIP, look::INK) + 10.0;
             if ask.recommended == Some(i) {
-                lx += self.words("推荐", 11.5, false, lx, r[1] + 8.0, 40.0, NO_CLIP, 0x8FB6E0) + 10.0;
+                lx += self.words("推荐", 11.5, false, lx, r[1] + 8.0, 40.0, NO_CLIP, look::HEAD) + 10.0;
             }
             if !detail.is_empty() && end - lx > 40.0 {
-                self.words(detail, 12.5, false, lx, r[1] + 7.0, end - lx, NO_CLIP, DIM);
+                self.words(detail, 12.5, false, lx, r[1] + 7.0, end - lx, NO_CLIP, look::DIM);
             }
             oy += ROW;
         }
         if ask.multiple {
             let ready = !self.quiz.picked.is_empty();
             let hit = if ready { Hit::Chosen } else { Hit::Composer };
-            self.button(cr[0] + 10.0, oy + 6.0, "选好了", if ready { BLUE } else { GRAY }, if ready { INK } else { SOFT }, hit, under);
+            self.button(cr[0] + 10.0, oy + 6.0, "选好了", if ready { look::TINT } else { look::FILL2 }, if ready { look::INK } else { look::SOFT }, hit, under);
         }
         Some(y)
     }
