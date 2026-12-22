@@ -560,7 +560,8 @@ fn styled(src: &str, base: &Attrs<'static>, links: &mut Vec<String>, maths: &mut
             s = s.style(FontStyle::Italic);
         }
         if m.code {
-            s = s.family(Family::Name(crate::text::mono_name())).metrics(Metrics::new(size.font_size * 0.88, size.line_height)).color(rgb(look::SOFT));
+            let weight = if s.weight == Weight::NORMAL { Weight::NORMAL } else { crate::text::mono_bold() };
+            s = s.weight(weight).family(Family::Name(crate::text::mono_name())).metrics(Metrics::new(size.font_size * 0.88, size.line_height)).color(rgb(look::SOFT));
             meta |= META_CODE;
         }
         if m.strike {
@@ -1054,6 +1055,23 @@ fn level(spaces: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 粗的、标题里的行内代码还是等宽的
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn bold_code_keeps_its_font() {
+        let mut fs = FontSystem::new();
+        for text in ["## `iiii` `mmmm`", "**`iiii`** **`mmmm`**", "`iiii` `mmmm`"] {
+            let lines = [Line::Body(text.into())];
+            let mut b = Builder::new(&lines, 9000, Vec::new());
+            b.run(0, Ctx::None);
+            let mut p: Vec<_> = b.segs.into_iter().flat_map(|s| s.1).collect();
+            layout(&mut p, 600.0, &mut fs);
+            let run = p[0].buffer.layout_runs().next().unwrap();
+            let wide = |letter: &str| run.glyphs.iter().filter(|g| run.text[g.start..g.end] == *letter).map(|g| g.w).sum::<f32>();
+            assert!((wide("i") - wide("m")).abs() < 0.1, "{text}：{} {}", wide("i"), wide("m"));
+        }
+    }
 
     #[test]
     fn formulas_in_prose_blocks_and_tables() {

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, ContentType, CustomGlyph, Family, FontSystem, Metrics, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, Shaping, SwashCache, TextArea,
-    TextAtlas, TextBounds, TextRenderer, Viewport, Wrap,
+    TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 
 use crate::math;
@@ -15,6 +15,7 @@ use crate::math;
 const SANS: [&str; 8] = ["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"];
 const MONO: [&str; 7] = ["Menlo", "Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"];
 static PICKED: OnceLock<&'static str> = OnceLock::new();
+static BOLD: OnceLock<bool> = OnceLock::new();
 
 fn first(db: &cosmic_text::fontdb::Database, names: &[&'static str]) -> Option<&'static str> {
     names.iter().find(|n| db.faces().any(|f| f.families.iter().any(|(name, _)| name == **n))).copied()
@@ -23,6 +24,11 @@ fn first(db: &cosmic_text::fontdb::Database, names: &[&'static str]) -> Option<&
 /// 等宽字体的名字
 pub fn mono_name() -> &'static str {
     PICKED.get().copied().unwrap_or(MONO[0])
+}
+
+/// 粗的等宽字用哪一档：没有 600 这一档，要了就会换成别的字体（字距全乱）；连 700 都没有的不加粗
+pub fn mono_bold() -> Weight {
+    if BOLD.get().copied().unwrap_or(true) { Weight::BOLD } else { Weight::NORMAL }
 }
 
 /// 这一帧要画的一段文字从哪来
@@ -75,6 +81,7 @@ impl TextSys {
             fs.db_mut().set_sans_serif_family(name);
         }
         let mono = *PICKED.get_or_init(|| first(fs.db(), &MONO).unwrap_or(MONO[0]));
+        BOLD.get_or_init(|| fs.db().faces().any(|f| f.weight == Weight::BOLD && f.families.iter().any(|(name, _)| name == mono)));
         fs.db_mut().set_monospace_family(mono);
         eprintln!("字体库：{} 个字体，{:.0} ms", fs.db().len(), t.elapsed().as_secs_f64() * 1000.0);
         let cache = Cache::new(device);
@@ -125,7 +132,7 @@ impl TextSys {
         b.set_size(max_w, None);
         let mut attrs = Attrs::new().family(family);
         if bold {
-            attrs = attrs.weight(glyphon::Weight::SEMIBOLD);
+            attrs = attrs.weight(if family == Family::SansSerif { Weight::SEMIBOLD } else { mono_bold() });
         }
         b.set_text(text, &attrs, Shaping::Advanced, None);
         if max_w.is_some() {
