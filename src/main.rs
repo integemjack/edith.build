@@ -2107,7 +2107,8 @@ impl State {
                 self.gpu.resize(fw, fh);
                 return true;
             }
-            _ => return true,
+            // 整个被挡住：没得画，到点了照样退
+            _ => return o.quit_after.is_none_or(|t| self.started.elapsed().as_secs_f32() < t),
         };
         let acquire = t_acq.elapsed().as_secs_f64() * 1000.0;
         let view_tex = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
