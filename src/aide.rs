@@ -17,6 +17,7 @@ use crate::pages::{Kind, Page};
 use crate::proto::{Conn, Incoming};
 use crate::settings::Tab;
 use crate::text::Src;
+use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
 use crate::{inside, look, wrap, Hit, Opts, State, UserEvent};
 
@@ -90,6 +91,12 @@ pub enum Ask {
     Loop(String),
     /// 语音输入
     Dictate,
+    /// 插件、钩子（plugins.rs）：列、看一眼要装的、装、存
+    Plugins,
+    PluginLook,
+    PluginInstall,
+    Hooks,
+    HooksSave,
     /// 接着看哪个后台命令
     Attach(String),
     /// 哪家的额度：地址、密钥名
@@ -141,6 +148,12 @@ pub struct Aide {
     told: Option<Receiver<String>>,
     /// 语音输入那头最近报的（dictate.rs 来取）
     pub dictated: Option<Value>,
+    /// 插件（没问过的是 None）、钩子；问过了；有一件在等着；那头回来的
+    pub plugins: Option<Vec<Value>>,
+    pub hooks: Value,
+    pub plugged: bool,
+    pub busy: bool,
+    pub news: Option<News>,
     /// 绑定码：哪个聊天工具、几位数
     pub code: Option<(String, String)>,
     /// 没打开时来了新的
@@ -204,7 +217,7 @@ impl Aide {
         self.asked.clear();
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
-        (self.looped, self.powered, self.seen) = (false, false, None);
+        (self.looped, self.powered, self.plugged, self.busy, self.seen) = (false, false, false, false, None);
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -327,6 +340,25 @@ impl Aide {
             }
             (Ask::Dictate, Err((code, e))) => self.dictated = Some(json!({ "active": false, "error": if code == -32601 { "那台的助手程序太旧，等它自己升级" } else { &e } })),
             (Ask::Dictate, Ok(_)) => {}
+            (Ask::Plugins, Ok(v)) => self.plugins = v["plugins"].as_array().cloned(),
+            (Ask::Plugins, Err((_, e))) => {
+                self.note = Some(e);
+                self.plugins.get_or_insert_default();
+            }
+            (Ask::PluginLook, r) => self.news = Some(News::Found(r.map_err(|e| e.1))),
+            (Ask::PluginInstall, r) => {
+                if let Ok(v) = &r {
+                    self.plugins = v["plugins"].as_array().cloned();
+                }
+                self.news = Some(News::Installed(r.map(drop).map_err(|e| e.1)));
+            }
+            (Ask::Hooks, Ok(v)) => self.hooks = v,
+            (Ask::Hooks, Err((_, e))) => self.note = Some(e),
+            (Ask::HooksSave, Ok(v)) => {
+                self.hooks = v["state"].clone();
+                self.news = Some(News::Saved(v["error"].as_str().unwrap_or("").into()));
+            }
+            (Ask::HooksSave, Err((_, e))) => self.news = Some(News::Saved(e)),
             (Ask::Do(what), Err((_, e))) => self.note = Some(format!("{what}没成：{e}")),
             (Ask::History, Err(_)) => self.older = false,
             (Ask::Powers | Ask::Code(_), Err((_, e))) => self.note = Some(e),
@@ -367,6 +399,8 @@ impl Aide {
                 }
                 self.voice = params;
             }
+            // 装了、关了插件
+            "scripts" => self.plugged = false,
             "voice.dictation" => self.dictated = Some(params),
             "voice.audio" => {
                 if let (Some(talk), Ok(pcm)) = (&self.talk, BASE64_STANDARD.decode(params["pcm"].as_str().unwrap_or(""))) {
@@ -530,6 +564,7 @@ impl State {
             }
         }
         self.follow_loops(o);
+        self.follow_plugins(o);
         self.follow_usage(o);
         self.follow_terminals(o);
         self.swap_chat();
@@ -665,7 +700,7 @@ impl State {
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
         let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
-        if self.press_loop(hit) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_viewer(hit) {
             return true;
         }
         match hit {

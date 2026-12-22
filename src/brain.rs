@@ -485,7 +485,7 @@ pub struct Brain {
     pub server: String,
     /// 握手走完了（之前发的会被拒）
     ready: bool,
-    workspace: String,
+    pub workspace: String,
     /// 连不上是因为那头没有 edith、跑不起来、太旧：装一个就好
     pub missing: bool,
     /// 连接的状况、出的错（空的 = 没事）

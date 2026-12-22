@@ -39,6 +39,9 @@ pub enum Kind {
     Models { editing: bool, id: Option<String>, secret: &'static str },
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
+    /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）
+    Plugin { found: Option<serde_json::Value> },
+    Hooks,
     /// 点开的那条、在改哪条（空的是新记）、搜的什么
     Memory { open: Option<String>, editing: Option<String>, query: String },
     /// 助手、设置里它的那页、给它加一个聊天工具（aide.rs）
@@ -231,6 +234,7 @@ impl State {
 
     /// 关掉开着的那页。还没选目录时，选目录那页关不掉
     pub fn close_page(&mut self) {
+        self.drop_plugin();
         if let Some(Page { kind: Kind::File(v), .. }) = self.page.as_mut() {
             self.page = v.from.take().map(|p| *p);
             self.close_find();
@@ -285,7 +289,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. }) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. }) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -311,7 +315,7 @@ impl State {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -496,6 +500,9 @@ impl State {
         let id = |v: &serde_json::Value| v["id"].to_string();
         let name = match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Models { .. }) => b.models.get(i).map(|m| m.id.clone()),
+            Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
+                self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
+            }
             Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
             Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
             Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
@@ -677,6 +684,8 @@ impl State {
             Some(Kind::File(_)) => self.draw_viewer(area, quads),
             Some(Kind::Agents) => self.draw_agents(area, quads),
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
+            Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
+            Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),

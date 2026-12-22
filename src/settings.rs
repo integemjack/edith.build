@@ -14,7 +14,7 @@ use crate::{chat, inside, wrap, Hit, MODES, State};
 
 /// 补一句的输入框（和 find.rs 的接着编号）
 pub const TELL: usize = 103;
-const ROW: f32 = 50.0;
+pub const ROW: f32 = 50.0;
 /// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
 const SIGN_IN: &str = "要登录";
 
@@ -55,6 +55,7 @@ impl State {
     }
 
     pub fn open_tab(&mut self, tab: Tab) {
+        self.drop_plugin();
         self.tab = tab;
         match tab {
             Tab::General => self.sheet(Page::new(Kind::General)),
@@ -63,6 +64,8 @@ impl State {
             Tab::Tools => {
                 self.brain.page_error.clear();
                 self.brain.look_tools();
+                self.retry_aide();
+                self.aide.plugged = false;
                 self.sheet(Page::new(Kind::Tools { adding: false }));
             }
             Tab::Memory => self.list_memos(String::new()),
@@ -117,13 +120,18 @@ impl State {
 
     /// 光标在一大段字的框里（回车是换行）
     pub fn in_body(&self) -> bool {
-        self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Def { .. }) && p.focus == BODY) && self.focus_id() == Some(BODY)
+        self.page.as_ref().is_some_and(|p| match p.kind {
+            Kind::Def { .. } => p.focus == BODY && self.focus_id() == Some(BODY),
+            Kind::Hooks => self.focus_id() == Some(0),
+            _ => false,
+        })
     }
 
     /// 存好了、不填了：回到列表
     pub fn back_to_list(&mut self) {
+        self.drop_plugin();
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. }) => self.sheet(Page::new(Kind::Tools { adding: false })),
+            Some(Kind::Tools { .. } | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -163,6 +171,9 @@ impl State {
     pub fn save_page(&mut self) {
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Channel(_))) {
             return self.save_channel();
+        }
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Plugin { .. } | Kind::Hooks)) {
+            return self.save_plugin();
         }
         let Some(p) = self.page.as_ref().filter(|_| !self.brain.waiting) else { return };
         let at = |i: usize| p.fields.get(i).map_or("", |f| f.text.trim());
@@ -422,7 +433,7 @@ impl State {
         let (servers, skills, tools) = (self.brain.servers.clone(), self.brain.skills.clone(), self.brain.tools.clone());
         let part = 46.0;
         let none = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
-        let total = part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + 20.0;
+        let total = part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + self.plugins_height() + 20.0;
         let mut ry = top - self.scrolled(top, bottom, total);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let shown = |y: f32| y + ROW > top && y < bottom;
@@ -475,6 +486,9 @@ impl State {
             self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, false, &[("看文件", look::FILL3, Hit::Skill(i))], clip, quads);
         }
         ry += none(skills.len());
+
+        self.draw_plugins(x, ry, w, confirm, clip, quads);
+        ry += self.plugins_height();
 
         self.words("别的工具", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += part;
@@ -580,7 +594,7 @@ impl State {
 
     /// 填一大段字的框（第 n 个）
     #[allow(clippy::too_many_arguments)]
-    fn draw_wide(&mut self, n: usize, x: f32, y: f32, w: f32, h: f32, hint: &str, quads: &mut Vec<Quad>) {
+    pub fn draw_wide(&mut self, n: usize, x: f32, y: f32, w: f32, h: f32, hint: &str, quads: &mut Vec<Quad>) {
         let empty = self.page.as_mut().is_some_and(|p| {
             p.fields[n].wide = Some(w - 24.0);
             p.fields[n].text.is_empty() && p.fields[n].preedit.is_none()

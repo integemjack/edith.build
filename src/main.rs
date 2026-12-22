@@ -30,6 +30,7 @@ mod math;
 mod net;
 mod pages;
 mod pictures;
+mod plugins;
 mod places;
 mod proto;
 mod quiz;
@@ -335,6 +336,16 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    /// 插件、钩子（plugins.rs）
+    AddPlugin,
+    UpdatePlugin(usize),
+    SwitchPlugin(usize),
+    RemovePlugin(usize),
+    EditHooks,
+    HookExample,
+    HookFile,
+    TrustHooks,
+    SwitchHook(usize),
     /// 语音输入：开始、说完了
     Dictate,
     /// 终端那条上：换到哪个、停掉看着的后台命令
@@ -690,8 +701,12 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
         for c in line.chars() {
             let cw = if c.is_ascii() { size * 0.62 } else { size };
             if w + cw > width && !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-                w = 0.0;
+                // 英文单词不劈开：连同前半截挪到下一行（太长的一串照劈）
+                let whole = |c: char| c.is_ascii() && c != ' ';
+                let at = if whole(c) { cur.trim_end_matches(whole).len() } else { cur.len() };
+                let rest = if at * 2 > cur.len() { cur.split_off(at) } else { String::new() };
+                out.push(std::mem::replace(&mut cur, rest));
+                w = cur.len() as f32 * size * 0.62;
             }
             cur.push(c);
             w += cw;

@@ -97,9 +97,16 @@ impl State {
     pub fn loop_note(&self) -> String {
         match &self.aide.loops {
             Some(_) => "还没有。在对话里打「/loop 每天9:00 看看邮件」就建一个，到点它自己做".into(),
-            None if self.aide.missing => "装上助手才有：到「助手」那页装".into(),
-            None if self.aide.status.is_empty() || self.aide.status.starts_with("正在") => "正在问…".into(),
-            None => self.aide.status.clone(),
+            None => self.aide_note(),
+        }
+    }
+
+    /// 助手那头的东西还没拿到：在问，还是问不到
+    pub fn aide_note(&self) -> String {
+        match () {
+            _ if self.aide.missing => "装上助手才有：到「助手」那页装".into(),
+            _ if self.aide.status.is_empty() || self.aide.status.starts_with("正在") => "正在问…".into(),
+            _ => self.aide.status.clone(),
         }
     }
 
