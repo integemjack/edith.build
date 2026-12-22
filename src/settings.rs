@@ -432,7 +432,7 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
         let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
-        let mut y = top - self.scrolled(top, bottom, part * 5.0 + row * if far { 9.0 } else { 8.0 } + 30.0 + self.space_height());
+        let mut y = top - self.scrolled(top, bottom, part * 6.0 + Self::keys_height() + row * if far { 9.0 } else { 8.0 } + 30.0 + self.space_height());
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -460,6 +460,12 @@ impl State {
         self.words(keys, 11.5, false, x + 14.0, y + 28.0, w * 0.6, clip, look::FAINT);
         self.buttons(x + w - 14.0, y + 12.0, &[("原样", look::FILL3, Hit::Zoom(0)), ("小一点", look::FILL3, Hit::Zoom(-1)), ("大一点", look::FILL3, Hit::Zoom(1))], clip, quads);
         y += row;
+
+        self.words("快捷键", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        self.text_right("点一下再按新的，Esc 不改", x + w, y + 15.0, clip, look::FAINT);
+        y += part;
+        self.draw_keys(x, y, w, clip, quads);
+        y += Self::keys_height();
 
         let bar = if cfg!(target_os = "macos") { "菜单栏" } else { "托盘" };
         self.words(bar, 13.0, true, x, y + 14.0, w, clip, look::SOFT);

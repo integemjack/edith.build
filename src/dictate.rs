@@ -1,4 +1,4 @@
-//! 输入框的语音输入：点「语音」（或 ⌘D）开始说，字边说边写进输入框，再点一下停。
+//! 输入框的语音输入：点「语音」（或按 ⌘D）开始说，字边说边写进输入框，再点一下停；按住 ⌘D 说，松开就停（keys.rs）。
 //! 听写在大脑那台做（edith-friday 接本地语音），走助手那条连接；这边只管麦克风和把字写到哪。
 
 use std::sync::mpsc::{Receiver, channel};
@@ -52,6 +52,13 @@ impl Spot {
     }
 }
 
+impl Dictation {
+    /// 麦克风开着了
+    pub fn listening(&self) -> bool {
+        self.talk.is_some()
+    }
+}
+
 impl State {
     /// 开始，或者说完了
     pub fn dictate(&mut self) {
@@ -91,6 +98,7 @@ impl State {
             None => "语音",
             Some(d) if d.finishing => "正在认最后一句…",
             Some(d) if d.talk.is_none() => "正在打开…",
+            Some(_) if self.talking_held() => "● 在听，松开就停",
             Some(_) => "● 在听，点一下停",
         }
     }

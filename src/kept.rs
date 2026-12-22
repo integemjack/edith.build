@@ -1,6 +1,6 @@
 //! 关了再开还在的：每段会话没发出去的话、窗口多大在哪、界面放大了多少。都在这台的 state.json 里。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,8 @@ struct Data {
     maximized: bool,
     /// 不要菜单栏的图标
     no_tray: bool,
+    /// 改过的快捷键（keys.rs）
+    keys: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -71,6 +73,18 @@ impl Kept {
 
     pub fn switch_tray(&mut self) {
         self.data.no_tray ^= true;
+        self.save();
+    }
+
+    pub fn key(&self, id: &str) -> Option<&str> {
+        self.data.keys.get(id).map(String::as_str)
+    }
+
+    pub fn set_key(&mut self, id: &str, combo: Option<String>) {
+        match combo {
+            Some(combo) => self.data.keys.insert(id.into(), combo),
+            None => self.data.keys.remove(id),
+        };
         self.save();
     }
 

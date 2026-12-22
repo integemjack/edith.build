@@ -27,6 +27,7 @@ mod frame;
 mod gfx;
 mod icon;
 mod kept;
+mod keys;
 mod local;
 mod loops;
 mod install;
@@ -355,6 +356,8 @@ enum Hit {
     Bottom,
     Zoom(isize),
     Tray,
+    SetKey(usize),
+    ResetKey(usize),
     /// 本地模型、本地能力（local.rs）：下一个、不下了、再试、用、删；装（更新）、取消、开关、删
     Fetch,
     /// 从魔搭找（不是就是 Hugging Face）、点开第几个、下它的第几档
@@ -554,6 +557,9 @@ struct State {
     carrying: Option<bring::Carrying>,
     dictation: Option<dictate::Dictation>,
     reading: Option<aloud::Reading>,
+    /// 按着说话；正给第几个快捷键按新的（keys.rs）
+    talking: Option<keys::Talking>,
+    recording: Option<usize>,
     proxy: Post,
     /// 这个程序有窗口在前面（不一定是这个）
     front: bool,
@@ -2616,6 +2622,8 @@ impl App {
             carrying: None,
             dictation: None,
             reading: None,
+            talking: None,
+            recording: None,
             proxy: post.clone(),
             panel,
             mods: ModifiersState::empty(),
@@ -2829,6 +2837,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::Focused(on) => {
                 st.focused = on;
                 if !on {
+                    st.let_go(None);
                     st.keep(false);
                 }
                 redraw = false;
@@ -2844,13 +2853,14 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::ModifiersChanged(m) => {
                 let was = st.numbered();
                 st.mods = m.state();
+                st.let_go_mods();
                 let alone = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
                 st.held = (st.mods == alone && !st.in_sheet()).then(Instant::now);
                 if st.held.is_some() {
                     let soon = Instant::now() + HOLD;
                     st.wake_at = Some(st.wake_at.map_or(soon, |at| at.min(soon)));
                 }
-                redraw = was;
+                redraw = was || st.dictation.is_some();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let s = st.scale();
@@ -2925,6 +2935,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 match state {
                     ElementState::Pressed => {
                         let hit = st.hits.iter().rev().find(|h| inside(h.0, mx, my)).map(|h| h.1);
+                        if st.recording.is_some() && !matches!(hit, Some(Hit::SetKey(_))) {
+                            st.recording = None;
+                        }
                         // 菜单开着：点哪都先收起来
                         if st.menu.is_some() {
                             match hit {
@@ -3050,6 +3063,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Bottom) => st.chat.at_bottom = true,
                             Some(Hit::Zoom(step)) => st.zoom_by(step),
                             Some(Hit::Tray) => st.kept.borrow_mut().switch_tray(),
+                            Some(hit @ (Hit::SetKey(_) | Hit::ResetKey(_))) => st.press_key(hit),
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {
                                 let shift = st.mods.shift_key();
@@ -3139,16 +3153,23 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
+                    st.let_go(Some(&event));
+                    st.window.request_redraw();
                     return;
                 }
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("key {:?} text={:?}", event.logical_key, event.text);
                 }
                 st.held = None;
-                // ⌘J / Ctrl+` 开终端、进去、收起
-                let backtick = st.mods.control_key() && matches!(&event.logical_key, Key::Character(c) if c == "`");
-                if !st.in_sheet() && (backtick || st.mods.super_key() && matches!(&event.logical_key, Key::Character(c) if c == "j")) {
-                    st.toggle_terminal();
+                if st.in_sheet() && st.record_key(&event) {
+                    st.window.request_redraw();
+                    return;
+                }
+                // 能改的那些（keys.rs）；设置开着时先不管
+                let act = if st.in_sheet() { None } else { st.shortcut(&event) };
+                // 终端里也要能收起它
+                if act == Some(keys::Act::Terminal) {
+                    st.run(keys::Act::Terminal, &event);
                     st.window.request_redraw();
                     return;
                 }
@@ -3156,9 +3177,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.window.request_redraw();
                     return;
                 }
-                // ⌘D / Ctrl+D 语音输入
-                if (st.mods.super_key() || st.mods.control_key()) && !event.repeat && st.page.is_none() && matches!(&event.logical_key, Key::Character(c) if c == "d") {
-                    st.dictate();
+                if let Some(act) = act {
+                    st.run(act, &event);
+                    st.relayout_composer();
                     st.window.request_redraw();
                     return;
                 }
@@ -3254,26 +3275,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         "=" | "+" => st.zoom_by(1),
                         "-" | "_" => st.zoom_by(-1),
                         "0" => st.zoom_by(0),
-                        "n" if shift => {
-                            if !event.repeat {
-                                st.want = Some(Want::Another);
-                            }
-                        }
-                        "n" if st.place.is_some() && st.alone.is_none() => {
-                            st.new_conversation();
-                        }
-                        "o" if !st.picking_place() && st.alone.is_none() => st.pick_place(),
-                        // ⌘F 在打开的对话里找，⇧⌘F 搜会话（没打开对话时 ⌘F 也是）
-                        "f" if !shift && st.findable() => st.open_find(None),
-                        "f" if st.place.is_some() && st.alone.is_none() => st.search(),
                         "g" => st.seek(if shift { -1 } else { 1 }),
-                        "," if st.alone.is_none() => st.open_settings(),
                         // ⌘1–9：列表里从上往下第几段
                         "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if st.place.is_some() && st.alone.is_none() => st.open_nth(c.parse::<usize>().unwrap() - 1),
-                        "t" => {
-                            st.panel.shown = !st.panel.shown;
-                            st.panel.version = u64::MAX;
-                        }
                         "w" if !event.repeat => st.closing = true,
                         "q" => el.exit(),
                         _ => {}

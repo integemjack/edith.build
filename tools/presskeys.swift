@@ -1,5 +1,5 @@
 // 用 CGEvent.postToPid 往指定进程发真实键码（经过系统输入法）。
-// 用法：presskeys <pid> <步骤>...   步骤：拼音字母串 / space / return / comma / period / bs / esc / cmd+a（组合键）/ sleep:<毫秒> / ime:<输入法 id> / hold:<按住 ⌘ 的毫秒>
+// 用法：presskeys <pid> <步骤>...   步骤：拼音字母串 / space / return / comma / period / bs / esc / cmd+a（组合键）/ sleep:<毫秒> / ime:<输入法 id> / hold:<按住 ⌘ 的毫秒> / long:<毫秒>:cmd+d（按住一个组合）
 import Carbon
 import Foundation
 
@@ -29,7 +29,7 @@ func press(_ k: CGKeyCode, _ flags: CGEventFlags = []) {
 }
 for step in args[2...] {
     // 组合键：cmd+c、shift+alt+left…
-    if step.contains("+") {
+    if step.contains("+") && !step.hasPrefix("long:") {
         let parts = step.split(separator: "+").map(String.init)
         let all: [String: CGEventFlags] = ["cmd": .maskCommand, "shift": .maskShift, "alt": .maskAlternate, "ctrl": .maskControl]
         let flags = parts.dropLast().reduce(CGEventFlags()) { $0.union(all[$1] ?? []) }
@@ -46,6 +46,21 @@ for step in args[2...] {
             e.postToPid(pid)
             if flags == .maskCommand { usleep(useconds_t(Int(step.dropFirst(5))! * 1000)) }
         }
+        continue
+    }
+    // 按住一个组合多少毫秒：long:1500:cmd+d
+    if step.hasPrefix("long:") {
+        let part = step.split(separator: ":").map(String.init)
+        let keys = part[2].split(separator: "+").map(String.init)
+        let all: [String: CGEventFlags] = ["cmd": .maskCommand, "shift": .maskShift, "alt": .maskAlternate, "ctrl": .maskControl]
+        let flags = keys.dropLast().reduce(CGEventFlags()) { $0.union(all[$1] ?? []) }
+        for down in [true, false] {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: codes[Character(keys.last!)]!, keyDown: down)!
+            e.flags = flags
+            e.postToPid(pid)
+            if down { usleep(useconds_t(Int(part[1])! * 1000)) }
+        }
+        usleep(100_000)
         continue
     }
     if step.hasPrefix("ime:") { selectIME(String(step.dropFirst(4))); usleep(300_000); continue }
