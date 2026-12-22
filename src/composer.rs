@@ -1,7 +1,7 @@
 //! 输入框：自己管文字和光标；输入法的组字（preedit）插在光标处显示、画下划线，
 //! 每次光标挪动都把位置报给输入法（候选窗跟着光标）。选中、撤销、点到哪光标到哪也在这里。
 
-use cosmic_text::{Attrs, Buffer, Cursor, Family, FontSystem, Metrics, Shaping};
+use cosmic_text::{Attrs, AttrsList, Buffer, BufferLine, Cursor, Family, FontSystem, LineEnding, Metrics, Shaping};
 
 use crate::look;
 use crate::chat::LINE;
@@ -251,6 +251,26 @@ impl Composer {
         std::mem::take(&mut self.text)
     }
 
+    /// 换上新的字：前后没变的行留着（排好的），只有变了的那几行重排。贴进来几万字以后，每打一个字不用全排一遍
+    fn fill(&mut self, display: &str, fs: &mut FontSystem) {
+        let attrs = Attrs::new().family(Family::SansSerif);
+        // 别的换段符：库按段拆行，这里只认 \n，交给它
+        if display.contains(['\r', '\u{85}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{2029}']) {
+            return self.buffer.set_text(display, &attrs, Shaping::Advanced, None);
+        }
+        let new: Vec<&str> = display.split('\n').collect();
+        let old = &self.buffer.lines;
+        let head = old.iter().zip(&new).take_while(|(old, new)| old.text() == **new).count();
+        let most = old.len().min(new.len()) - head;
+        let tail = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(old, new)| old.text() == **new).count();
+        let line = |text: &&str| BufferLine::new(*text, LineEnding::Lf, AttrsList::new(&attrs), Shaping::Advanced);
+        self.buffer.lines.splice(head..old.len() - tail, new[head..new.len() - tail].iter().map(line));
+        // 换上去的行库不知道，自己叫它排（宽度变了的由后面那句全折一遍）
+        for i in head..new.len() - tail {
+            self.buffer.line_layout(fs, i);
+        }
+    }
+
     /// 排版；w = 文字区宽度
     pub fn layout(&mut self, fs: &mut FontSystem, w: f32) {
         if !self.dirty && self.laid_w == w {
@@ -271,7 +291,7 @@ impl Composer {
         let caret_byte = self.cursor + if pre.is_empty() { 0 } else { pre_cur };
         self.pre_range = if pre.is_empty() { None } else { Some((self.cursor, self.cursor + pre.len())) };
         self.buffer.set_size(Some(w), None);
-        self.buffer.set_text(&display, &Attrs::new().family(Family::SansSerif), Shaping::Advanced, None);
+        self.fill(&display, fs);
         self.buffer.shape_until_scroll(fs, false);
         let line = display[..caret_byte].matches('\n').count();
         let line_start = display[..caret_byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -409,5 +429,36 @@ mod tests {
         c.go(Go::WordRight, false);
         c.go(Go::WordRight, false);
         assert_eq!(c.cursor, 3);
+    }
+
+    /// 只换变了的行，和整个重排出来的一样
+    #[test]
+    fn keeps_untouched_lines() {
+        let mut fs = FontSystem::new();
+        let mut c = Composer::new(&mut fs, FONT);
+        c.set("头一行\n中间很长的一行，会折成好几行，折行也要对得上\n\n最后一行");
+        c.layout(&mut fs, 120.0);
+        type Edit = fn(&mut Composer);
+        let edits: [Edit; 8] = [
+            |c| c.insert("好"),
+            |c| c.insert("\n\n又两行\n"),
+            |c| c.select(0, 13), // 头一行、换行、下一行头一个字
+            |c| c.insert(""),
+            |c| c.set_preedit("zhong".into(), None),
+            |c| c.set_preedit(String::new(), None),
+            |c| c.set("头\r尾\n三"),
+            |c| c.set(""),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            edit(&mut c);
+            c.layout(&mut fs, 120.0);
+            let mut whole = Buffer::new(&mut fs, c.buffer.metrics());
+            whole.set_size(Some(120.0), None);
+            let shown: String = [&c.text[..c.cursor], c.preedit.as_ref().map_or("", |p| &p.0), &c.text[c.cursor..]].concat();
+            whole.set_text(&shown, &Attrs::new().family(Family::SansSerif), Shaping::Advanced, None);
+            whole.shape_until_scroll(&mut fs, false);
+            let runs = |b: &Buffer| b.layout_runs().map(|r| (r.line_i, r.text.to_string(), r.line_top as i32, r.line_w as i32)).collect::<Vec<_>>();
+            assert_eq!(runs(&c.buffer), runs(&whole), "第 {i} 步");
+        }
     }
 }

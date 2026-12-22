@@ -1276,7 +1276,7 @@ for line in sys.stdin:
 
         // 说话：假麦克风一直有声音，听到「你好」，念半秒；念的时候不往那头送
         unsafe {
-            std::env::set_var("EDITH_MIC", "while :; do head -c 640 /dev/zero; sleep 0.02; done");
+            std::env::set_var("EDITH_MIC", "while head -c 640 /dev/zero; do sleep 0.02; done");
             std::env::set_var("EDITH_SPEAKER", format!("cat > '{}'", said.display()));
         }
         a.call(|| {});

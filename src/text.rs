@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, channel};
 
 use glyphon::{
-    Attrs, Buffer, Cache, Color, ContentType, CustomGlyph, Family, FontSystem, Metrics, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, Shaping, SwashCache, TextArea,
+    Attrs, Buffer, Cache, Color, ContentType, CustomGlyph, Family, FontSystem, Metrics, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, Shaping, Style, SwashCache, TextArea,
     TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 
@@ -77,10 +78,41 @@ pub struct TextSys {
     pub labels: HashMap<u64, Label>,
     frame: u64,
     pub items: Vec<Item>,
+    /// 另一个线程备好的字体库，好了换上
+    warmed: Option<Receiver<FontSystem>>,
+}
+
+/// 每种「字体 + 粗细 + 斜体」头一回用，要把系统的字体全比一遍、装上要用的，7–25 ms，在界面线程上就卡一下。
+/// 趁刚启动另起一个线程先用一遍，整个字体库换过去（字体 id 一样）
+fn warm(fs: &FontSystem) -> Receiver<FontSystem> {
+    let (tx, rx) = channel();
+    let (locale, db) = (fs.locale().to_string(), fs.db().clone());
+    let work = move || {
+        std::thread::sleep(std::time::Duration::from_millis(400)); // 先让头一屏排完
+        let mut fs = FontSystem::new_with_locale_and_db(locale, db);
+        let mut swash = SwashCache::new();
+        let mono = Family::Name(mono_name());
+        for (family, bold) in [(Family::SansSerif, Weight::SEMIBOLD), (mono, mono_bold())] {
+            for weight in [Weight::NORMAL, bold] {
+                for style in [Style::Normal, Style::Italic] {
+                    let mut b = Buffer::new(&mut fs, Metrics::new(15.0, 24.0));
+                    let attrs = Attrs::new().family(family).weight(weight).style(style);
+                    b.set_text("Ab1 中文，（「：」） é Я Ω → ✓ ✗ ① ⌘ ▸ • … ─ ≥ × 😀 한 か", &attrs, Shaping::Advanced, None);
+                    b.shape_until_scroll(&mut fs, false);
+                    for glyph in b.layout_runs().flat_map(|run| run.glyphs) {
+                        swash.get_image_uncached(&mut fs, glyph.physical((0.0, 0.0), 2.0).cache_key);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(fs);
+    };
+    let _ = std::thread::Builder::new().name("fonts".into()).spawn(work);
+    rx
 }
 
 impl TextSys {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> TextSys {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, fine: bool) -> TextSys {
         let t = std::time::Instant::now();
         let mut fs = FontSystem::new();
         if let Some(name) = first(fs.db(), &SANS) {
@@ -95,11 +127,39 @@ impl TextSys {
         let mut atlas = TextAtlas::new(device, queue, &cache, format);
         let renderers = [0; 4].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
         let blank = Buffer::new(&mut fs, Metrics::new(16.0, 16.0));
-        TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new() }
+        let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None };
+        text.warmed = Some(warm(&text.fs));
+        text.widen(device, queue, fine);
+        text
+    }
+
+    /// 字形图集从 256 见方起，不够就翻倍、把有的字全描一遍，滚着滚着卡一下（表情更贵，一个一两毫秒）。趁还空着放个大的占住，
+    /// 一次撑够：字 2048 见方（4 MB），高分屏 4096（16 MB）；表情 1024（4 MB）。这一帧过去它们没人用了，要地方时最先清掉
+    fn widen(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, fine: bool) {
+        // 比一半多一点，小一号的放不下
+        let hold = [(ContentType::Mask, if fine { 2100 } else { 1100 }), (ContentType::Color, 600)];
+        let glyphs = [0, 1].map(|i| {
+            let side = hold[i].1 as f32;
+            CustomGlyph { id: i as u16, left: 0.0, top: 0.0, width: side, height: side, color: None, snap_to_physical_pixel: true, metadata: 0 }
+        });
+        self.viewport.update(queue, Resolution { width: 4096, height: 4096 });
+        let bounds = TextBounds { left: 0, top: 0, right: 4096, bottom: 4096 };
+        let area = TextArea { buffer: &self.blank, left: 0.0, top: 0.0, scale: 1.0, bounds, default_color: Color::rgb(0, 0, 0), custom_glyphs: &glyphs };
+        let draw = |r: RasterizeCustomGlyphRequest| {
+            let content_type = hold[r.id as usize].0;
+            let bytes = if content_type == ContentType::Color { 4 } else { 1 };
+            Some(RasterizedCustomGlyph { data: vec![0; r.width as usize * r.height as usize * bytes], content_type })
+        };
+        // 撑不到就算了：照旧用到时再撑
+        let _ = self.renderers[0].prepare_with_custom(device, queue, &mut self.fs, &mut self.atlas, &self.viewport, [area], &mut self.swash, draw);
+        self.atlas.trim();
     }
 
     pub fn begin(&mut self) {
         self.frame += 1;
+        if let Some(fs) = self.warmed.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            (self.fs, self.warmed) = (fs, None);
+        }
         self.items.clear();
         (self.top, self.sheet) = (false, false);
         // 很久没用的标签丢掉

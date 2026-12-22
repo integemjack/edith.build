@@ -2581,7 +2581,7 @@ impl App {
         let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
-        let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format);
+        let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format, window.scale_factor() > 1.25);
         let p = post.clone();
         let shaper = Shaper::new(&text.fs, move || {
             let _ = p.send_event(UserEvent::Wake);
