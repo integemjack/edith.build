@@ -20,8 +20,28 @@ pub enum Incoming {
     Closed(String),
 }
 
+/// 能带到别的线程去的一头：只发不用回的（麦克风的声音）
+#[derive(Clone)]
+pub struct Sender(Arc<Mutex<ChildStdin>>);
+
+impl Sender {
+    pub fn tell(&self, method: &str, params: Value) {
+        self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    fn write(&self, message: Value) {
+        let line = message.to_string();
+        if std::env::var("EDITH_TRACE").is_ok() {
+            eprintln!("→ {}", line.chars().take(300).collect::<String>());
+        }
+        // 写不进去就是断了：读的那头会报
+        let mut stdin = self.0.lock().unwrap();
+        let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush());
+    }
+}
+
 pub struct Conn {
-    stdin: ChildStdin,
+    stdin: Sender,
     child: Child,
     next: u64,
     pub rx: Receiver<Incoming>,
@@ -38,7 +58,7 @@ impl Conn {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().unwrap();
+        let stdin = Sender(Arc::new(Mutex::new(child.stdin.take().unwrap())));
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = channel();
@@ -142,12 +162,11 @@ impl Conn {
     }
 
     fn write(&mut self, message: Value) {
-        let line = message.to_string();
-        if std::env::var("EDITH_TRACE").is_ok() {
-            eprintln!("→ {}", line.chars().take(300).collect::<String>());
-        }
-        // 写不进去就是断了：读的那头会报
-        let _ = self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.write_all(b"\n")).and_then(|_| self.stdin.flush());
+        self.stdin.write(message);
+    }
+
+    pub fn sender(&self) -> Sender {
+        self.stdin.clone()
     }
 }
 

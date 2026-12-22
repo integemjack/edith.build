@@ -1,4 +1,4 @@
-//! 设置的另外两页：工具（MCP 服务、技能、自带的工具）、记忆；和给正在跑的子智能体补一句。模型那页在 pages.rs。
+//! 设置的另外几页：工具（MCP 服务、技能、自带的工具）、记忆；和给正在跑的子智能体补一句。模型那页在 pages.rs。
 //! 都存在大脑那台机器上，和 Friday 的设置是同一份文件。
 
 use crate::composer::Composer;
@@ -18,6 +18,7 @@ pub enum Tab {
     Models,
     Tools,
     Memory,
+    Aide,
 }
 
 /// 一行右边的按钮
@@ -33,6 +34,7 @@ impl State {
                 self.page = Some(Page::new(Kind::Tools { adding: false }));
             }
             Tab::Memory => self.list_memos(String::new()),
+            Tab::Aide => self.list_aide(),
         }
     }
 
@@ -54,6 +56,7 @@ impl State {
                 let query = query.clone();
                 self.list_memos(query);
             }
+            Some(Kind::Channel(_)) => self.list_aide(),
             _ => {}
         }
         self.brain.page_error.clear();
@@ -85,6 +88,9 @@ impl State {
 
     /// 填好了（回车、点保存）
     pub fn save_page(&mut self) {
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Channel(_))) {
+            return self.save_channel();
+        }
         let Some(p) = self.page.as_ref().filter(|_| !self.brain.waiting) else { return };
         let at = |i: usize| p.fields.get(i).map_or("", |f| f.text.trim());
         match &p.kind {
@@ -167,11 +173,11 @@ impl State {
 
     // ---------------- 画 ----------------
 
-    /// 三页的标题并排着，点哪个去哪个；返回（左边、宽、下面从哪开始）
+    /// 几页的标题并排着，点哪个去哪个；返回（左边、宽、下面从哪开始）
     pub fn draw_tabs(&mut self, area: [f32; 4], now: Tab, note: &str, quads: &mut Vec<Quad>) -> (f32, f32, f32) {
         let (x, w, y) = self.draw_head(area, 640.0, "", note, quads);
         let mut tx = x;
-        for (tab, label) in [(Tab::Models, "模型"), (Tab::Tools, "工具"), (Tab::Memory, "记忆")] {
+        for (tab, label) in [(Tab::Models, "模型"), (Tab::Tools, "工具"), (Tab::Memory, "记忆"), (Tab::Aide, "助手")] {
             let ty = area[1] + 40.0;
             let hot = inside([tx - 4.0, ty, 50.0, 30.0], self.mouse.0, self.mouse.1);
             let lw = self.words(label, 21.0, true, tx, ty, 100.0, NO_CLIP, if tab == now { look::INK } else if hot { look::SOFT } else { look::FAINT });
@@ -285,7 +291,7 @@ impl State {
         }
     }
 
-    fn draw_save(&mut self, x: f32, y: f32, w: f32, quads: &mut Vec<Quad>) {
+    pub fn draw_save(&mut self, x: f32, y: f32, w: f32, quads: &mut Vec<Quad>) {
         let r = self.button(x, y, "保存", look::TINT, look::INK, Hit::SavePage, quads);
         self.button(x + r[2] + 8.0, y, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
         self.draw_page_error(x, y + 38.0, w);

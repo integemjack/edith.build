@@ -73,7 +73,7 @@ pub struct Msg {
 }
 
 impl Msg {
-    fn new(id: String, user: bool, blocks: Vec<Block>) -> Msg {
+    pub fn new(id: String, user: bool, blocks: Vec<Block>) -> Msg {
         Msg { id, user, blocks, at: 0, steps: Vec::new(), index: None, files: Vec::new() }
     }
 

@@ -29,6 +29,10 @@ pub enum Kind {
     Tools { adding: bool },
     /// 点开的那条、在改哪条（空的是新记）、搜的什么
     Memory { open: Option<String>, editing: Option<String>, query: String },
+    /// 助手、设置里它的那页、给它加一个聊天工具（aide.rs）
+    Aide,
+    AideSettings,
+    Channel(&'static str),
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>) },
 }
@@ -216,7 +220,8 @@ impl State {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
-            Some(Kind::Tools { .. } | Kind::Memory { .. }) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Memory { .. } | Kind::Channel(_)) => self.save_page(),
+            Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
         None
@@ -240,7 +245,7 @@ impl State {
                 _ if p.confirm.is_some() => p.confirm = None,
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) => self.back_to_list(),
                 _ if self.place.is_some() => self.page = None,
                 _ => {}
             }
@@ -269,7 +274,7 @@ impl State {
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
-        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::Revert(_) | Hit::RevertAll))
+        if !matches!(hit, Some(Hit::RemoveServer(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll))
             && let Some(p) = self.page.as_mut()
         {
             p.confirm = None;
@@ -549,6 +554,9 @@ impl State {
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),
             Some(Kind::Memory { .. }) => self.draw_memos(area, quads),
+            Some(Kind::Aide) => self.draw_aide(area, quads),
+            Some(Kind::AideSettings) => self.draw_aide_settings(area, quads),
+            Some(Kind::Channel(_)) => self.draw_channel_form(area, quads),
             None => {}
         }
     }
@@ -944,8 +952,22 @@ impl State {
         if self.place.is_none() {
             return;
         }
-        self.draw_field(SEARCH, [8.0, HEADER_H, SIDEBAR_W - 17.0, 30.0], "搜会话", NO_CLIP, quads);
-        let top = HEADER_H + 36.0;
+        // 会话要大脑管得了设置（全权的连接）才谈得上助手
+        let mut y = HEADER_H;
+        if self.brain.manage {
+            let r = [8.0, y, SIDEBAR_W - 17.0, 32.0];
+            if self.at_aide() || inside(r, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if self.at_aide() { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, NO_CLIP));
+            }
+            let lw = self.words(if self.aide.on_call() { "助手 · 在说话" } else { "助手" }, 13.5, true, 18.0, y + 6.0, 100.0, NO_CLIP, look::INK);
+            if self.aide.fresh {
+                quads.push(Quad::new(24.0 + lw, y + 13.0, 7.0, 7.0, rgba(look::ACCENT, 1.0), 3.5, NO_CLIP));
+            }
+            self.hits.push((r, Hit::Aide));
+            y += 38.0;
+        }
+        self.draw_field(SEARCH, [8.0, y, SIDEBAR_W - 17.0, 30.0], "搜会话", NO_CLIP, quads);
+        let top = y + 36.0;
         let list = [0.0, top, SIDEBAR_W, bottom];
         let found = self.found();
         if found.is_empty() && !self.side.search.text.trim().is_empty() {

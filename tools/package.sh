@@ -73,6 +73,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSDocumentsFolderUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
   <key>NSDownloadsFolderUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
   <key>NSRemovableVolumesUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
+  <key>NSMicrophoneUsageDescription</key><string>和助手说话时用麦克风。</string>
   <key>NSNetworkVolumesUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
 </dict></plist>
 PLIST
@@ -80,7 +81,13 @@ ID="${CODE_SIGN_IDENTITY:--}"
 SIGN=(codesign --force --sign "$ID")
 [ "$ID" = - ] || SIGN+=(--options runtime --timestamp)
 "${SIGN[@]}" --identifier com.integem.edith "$APP/Contents/MacOS/edith"
-"${SIGN[@]}" "$APP"
+# 加固的程序要点明才能用麦克风
+cat > "$WORK/entitlements.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
+PLIST
+"${SIGN[@]}" --entitlements "$WORK/entitlements.plist" "$APP"
 codesign --verify --strict --deep "$APP"
 if [ -n "${NOTARIZE:-}" ]; then "$NOTARIZE" "$APP"; fi # 公证要在压包之前：票据钉在 .app 上
 rm -f "dist/$NAME.zip" "dist/$NAME.dmg"

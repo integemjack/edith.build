@@ -9,6 +9,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod agents;
+mod aide;
 mod brain;
 mod chat;
 mod code;
@@ -34,6 +35,7 @@ mod shaper;
 mod text;
 mod timeline;
 mod update;
+mod voice;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -305,6 +307,23 @@ enum Hit {
     EditMemo,
     PinMemo,
     RemoveMemo,
+    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、什么时候叫、用第几个模型、批不批、选第几个、说话 / 挂断、装语音
+    Aide,
+    AideInstall,
+    AideRetry,
+    AideStop,
+    AideSwitch(&'static str),
+    AidePush(&'static str),
+    AideEngine(usize),
+    AideDecide(bool),
+    AideChoose(usize),
+    AideTalk,
+    AideSpeech,
+    /// 聊天工具：开关第几个、要绑定码、删、加哪种
+    ChannelSwitch(usize),
+    ChannelCode(usize),
+    ChannelRemove(usize),
+    ChannelAdd(&'static str),
     /// 放大看的图：关掉、在访达里看
     CloseView,
     RevealView,
@@ -372,6 +391,7 @@ struct State {
     chat: Chat,
     composer: Composer,
     terms: term::Terminals,
+    aide: aide::Aide,
     proxy: EventLoopProxy<UserEvent>,
     panel: Panel,
     mods: ModifiersState,
@@ -383,6 +403,8 @@ struct State {
     started: Instant,
     bench_frames: usize,
     chat_rect: [f32; 4],
+    /// 对话画在哪一块
+    list_rect: [f32; 4],
     side_scroll: f32,
     brain: Brain,
     retries: u32,
@@ -469,17 +491,21 @@ fn quoted(word: &str) -> String {
 
 /// 起连接的命令。--stdio 写在 attach 前面：老的 edith 不认识会直接报错，写在后面会被它当成一句话发出去
 fn command_of(o: &Opts, place: &Place) -> (String, Vec<String>, Vec<(String, String)>) {
+    edith_command(o, place, &["--stdio", "attach", &place.dir])
+}
+
+/// 在那台上跑 edith
+fn edith_command(o: &Opts, place: &Place, args: &[&str]) -> (String, Vec<String>, Vec<(String, String)>) {
     match &place.host {
         Some(host) => {
             let edith = quoted(o.edith.as_deref().unwrap_or("~/.edith/bin/edith"));
             let home = o.home.as_deref().map(|h| format!("EDITH_HOME={} ", quoted(h))).unwrap_or_default();
-            let (ssh, args) = install::ssh(host, &format!("{home}exec {edith} --stdio attach {}", quoted(&place.dir)));
+            let (ssh, args) = install::ssh(host, &format!("{home}exec {edith} {}", args.iter().map(|a| quoted(a)).collect::<Vec<_>>().join(" ")));
             (ssh, args, Vec::new())
         }
         None => {
             let edith = o.edith.clone().unwrap_or_else(|| install::local().map_or("edith".into(), |p| p.to_string_lossy().into_owned()));
-            let args = vec!["--stdio".into(), "attach".into(), place.dir.clone()];
-            let (edith, args) = with_login_path(edith, args);
+            let (edith, args) = with_login_path(edith, args.iter().map(|a| a.to_string()).collect());
             (edith, args, o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
         }
     }
@@ -650,6 +676,7 @@ impl State {
 
     /// 换到另一个目录：断开这边的，从头来
     fn go_to(&mut self, place: Place, o: &Opts, proxy: &EventLoopProxy<UserEvent>) {
+        self.drop_aide();
         self.brain = Brain::new();
         self.chat.clear();
         self.open.clear();
@@ -766,6 +793,7 @@ impl State {
                 }
             }
         }
+        self.follow_aide(o);
         self.follow_brain();
         // 没发成的放回输入框；已经又写了别的就接在前面
         if let Some(text) = self.brain.returned.take() {
@@ -813,6 +841,9 @@ impl State {
 
     /// 让画着的对话和会话一致：共同的开头只换内容变了的，后面的去掉重建
     fn sync_chat(&mut self) {
+        if self.aide.shown {
+            return; // 画着的是助手的，回来时再补
+        }
         let changed = std::mem::take(&mut self.brain.changed);
         if changed == Changed::No {
             return;
@@ -1401,7 +1432,7 @@ impl State {
     /// 在对话里选字时拖出了上下边：接着滚
     fn drag_scroll(&mut self) {
         let (_, y) = self.mouse;
-        let (top, bottom) = (HEADER_H, self.composer_rect()[1] - 6.0);
+        let (top, bottom) = (self.list_rect[1], self.list_rect[1] + self.list_rect[3]);
         let over = if y < top { y - top } else if y > bottom { y - bottom } else { return };
         if matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() {
             self.chat.scroll_by((over * 0.35).clamp(-40.0, 40.0));
@@ -1564,7 +1595,9 @@ impl State {
             let y = self.draw_attached(cr, &mut under);
             self.draw_above([cr[0], y, cr[2], cr[3]], &mut under)
         };
-        let list = [cx, HEADER_H, cw, above - 6.0 - HEADER_H];
+        let area = [cx, HEADER_H, cw, h - HEADER_H];
+        let list = if self.at_aide() { self.aide_list(area) } else { [cx, HEADER_H, cw, above - 6.0 - HEADER_H] };
+        self.list_rect = list;
         // 后台排好的先换上
         while let Some(d) = self.shaper.try_recv() {
             self.chat.apply(d);
@@ -1593,7 +1626,10 @@ impl State {
             eprintln!("f{} at_bottom={} gen={} {}", self.frame_no, self.chat.at_bottom, self.brain.generating(), self.chat.debug_tail(&placed));
         }
         if picking {
-            self.draw_page([cx, HEADER_H, cw, h - HEADER_H], &mut under);
+            if self.aide.shown {
+                self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+            }
+            self.draw_page(area, &mut under);
         } else {
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
@@ -2052,7 +2088,7 @@ impl State {
                 Some(Hit::Composer | Hit::Field(_)) => CursorIcon::Text,
                 Some(_) => CursorIcon::Pointer,
                 None if inside(self.terms.rect, x, y) => CursorIcon::Text,
-                None if self.page.is_some() || x < SIDEBAR_W || x > self.chat_rect[0] + self.chat_rect[2] || y < HEADER_H => CursorIcon::Default,
+                None if (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
                 None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
                 None => CursorIcon::Text,
             }
@@ -2121,6 +2157,7 @@ impl State {
                 // 点的那行留在原处，内容往下撑开
                 self.chat.at_bottom = false;
                 self.brain.changed = self.brain.changed.max(Changed::All);
+                self.touch_aide();
                 self.sync_chat();
             }
             Target::Link(url) => open_url(&url),
@@ -2133,7 +2170,7 @@ impl State {
     }
 
     fn needs_frames(&self, o: &Opts) -> bool {
-        let dragging = matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() && (self.mouse.1 < HEADER_H || self.mouse.1 > self.composer_rect()[1] - 6.0);
+        let dragging = matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() && (self.mouse.1 < self.list_rect[1] || self.mouse.1 > self.list_rect[1] + self.list_rect[3]);
         dragging || (!self.panel.real && self.panel.replay.playing) || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
     }
 }
@@ -2204,6 +2241,7 @@ impl ApplicationHandler<UserEvent> for App {
             chat: Chat::new(),
             composer,
             terms: Default::default(),
+            aide: Default::default(),
             proxy: self.proxy.clone(),
             panel,
             mods: ModifiersState::empty(),
@@ -2215,6 +2253,7 @@ impl ApplicationHandler<UserEvent> for App {
             started: Instant::now(),
             bench_frames: 0,
             chat_rect: [0.0; 4],
+            list_rect: [0.0; 4],
             side_scroll: 0.0,
             brain: Brain::new(),
             retries: 0,
@@ -2427,8 +2466,8 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if st.wheel_terminal(mx, my, dy) {
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
                     match st.page.as_mut() {
-                        Some(p) => p.scroll -= dy,
-                        None => st.chat.scroll_by(-dy),
+                        Some(p) if !st.aide.shown => p.scroll -= dy,
+                        _ => st.chat.scroll_by(-dy),
                     }
                 } else {
                     let pn = &mut st.panel;
@@ -2460,6 +2499,10 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                         if st.press_page(hit) {
+                            st.window.request_redraw();
+                            return;
+                        }
+                        if hit.is_some_and(|h| st.press_aide(h, &o)) {
                             st.window.request_redraw();
                             return;
                         }
@@ -2549,7 +2592,7 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {
                                 let shift = st.mods.shift_key();
-                                if other.is_none() && button == MouseButton::Left && st.page.is_none() && mx > SIDEBAR_W && mx < st.chat_rect[0] + st.chat_rect[2] {
+                                if other.is_none() && button == MouseButton::Left && (st.page.is_none() || st.aide.shown) && inside(st.list_rect, mx, my) {
                                     st.press_chat(mx, my);
                                 }
                                 {
@@ -2664,6 +2707,7 @@ impl ApplicationHandler<UserEvent> for App {
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
                     Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
                     Key::Named(NamedKey::Enter) if st.focus_id() == Some(find::FIND) => st.chat.seek(if shift { -1 } else { 1 }),
+                    Key::Named(NamedKey::Enter) if shift && st.focus_id() == Some(0) && st.at_aide() => st.field().insert("\n"),
                     Key::Named(NamedKey::Enter) if picking => {
                         if let Some(place) = st.enter() {
                             st.go_to(place, &o, &self.proxy);
