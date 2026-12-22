@@ -182,7 +182,7 @@ impl State {
         if self.telling && self.running_agent().is_some() {
             return Some(TELL);
         }
-        if self.find.typing && self.page.is_none() {
+        if self.find.typing && self.findable() {
             return Some(FIND);
         }
         self.page.as_ref().filter(|p| !p.fields.is_empty()).map(|p| p.focus)
@@ -227,6 +227,7 @@ impl State {
     pub fn close_page(&mut self) {
         if let Some(Page { kind: Kind::File(v), .. }) = self.page.as_mut() {
             self.page = v.from.take().map(|p| *p);
+            self.close_find();
             return;
         }
         if self.in_sheet() || self.place.is_some() {
@@ -296,7 +297,7 @@ impl State {
             self.side.leave();
         } else if self.focus_id() == Some(TELL) {
             self.telling = false;
-        } else if self.find.open && self.page.is_none() {
+        } else if self.find.open && self.findable() {
             self.close_find();
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {

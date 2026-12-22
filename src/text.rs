@@ -156,6 +156,17 @@ impl TextSys {
         (key, w, hh)
     }
 
+    /// 画过的一行里，第几个字节在多远；那么远的地方是第几个字节
+    pub fn x_at(&self, key: u64, index: usize) -> f32 {
+        let Some(l) = self.labels.get(&key) else { return 0.0 };
+        l.buffer.layout_runs().next().and_then(|r| r.glyphs.iter().find(|g| g.start >= index).map(|g| g.x)).unwrap_or(l.w)
+    }
+
+    pub fn index_at(&self, key: u64, x: f32) -> usize {
+        let Some(l) = self.labels.get(&key) else { return 0 };
+        l.buffer.layout_runs().next().and_then(|r| r.glyphs.iter().find(|g| x < g.x + g.w / 2.0).map(|g| g.start)).unwrap_or(usize::MAX)
+    }
+
     fn label_in(&mut self, family: Family<'static>, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();

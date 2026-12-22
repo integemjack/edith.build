@@ -88,6 +88,8 @@ pub enum Ask {
     /// 定时任务（回的都是整份）；「/loop …」记进了哪段会话
     Loops,
     Loop(String),
+    /// 哪家的额度：地址、密钥名
+    Usage(String, String),
     Hello,
     Subscribe,
     History,
@@ -138,6 +140,8 @@ pub struct Aide {
     pub loops: Option<Vec<Value>>,
     looped: bool,
     pub looping: Option<(String, String)>,
+    /// 各家服务还剩多少
+    pub usage: crate::usage::Usage,
     /// 哪段会话的存档变了，要重读
     noted: Option<String>,
     /// 说一声（没成的、推来的）
@@ -278,6 +282,9 @@ impl Aide {
                 }
             }
             (Ask::Say(_), Ok(_)) => {}
+            (Ask::Usage(url, secret), Ok(v)) => self.usage.told((url, secret), &v),
+            // 旧的网关不会：菜单里不写就是了
+            (Ask::Usage(..), Err(_)) => {}
             (Ask::Loops, Ok(v)) => self.loops = v["tasks"].as_array().cloned(),
             (Ask::Loop(id), Ok(_)) => {
                 self.noted = Some(id);
@@ -490,6 +497,7 @@ impl State {
             }
         }
         self.follow_loops(o);
+        self.follow_usage(o);
         self.swap_chat();
         if let Some(note) = self.aide.note.take() {
             self.say(note);

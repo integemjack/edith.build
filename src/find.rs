@@ -214,6 +214,7 @@ impl State {
         (self.find.open, self.find.typing) = (false, false);
         self.find.asked.clear();
         self.chat.find("");
+        self.find_code("");
     }
 
     /// 对话变了、要找的变了：重新找
@@ -222,7 +223,13 @@ impl State {
             return;
         }
         let what = self.find.field.text.trim();
-        if self.chat.edited || what != self.find.asked {
+        if self.viewing_file().is_some() {
+            if what != self.find.asked {
+                self.find.asked = what.to_string();
+                let what = what.to_string();
+                self.find_code(&what);
+            }
+        } else if self.chat.edited || what != self.find.asked {
             let t = std::time::Instant::now();
             self.find.asked = what.to_string();
             self.chat.find(what);
@@ -232,18 +239,35 @@ impl State {
         }
     }
 
-    pub fn draw_find(&mut self, right: f32, quads: &mut Vec<Quad>) {
+    /// 能找的地方：对话，或者开着的文件
+    pub fn findable(&self) -> bool {
+        match &self.page {
+            None => self.chat.msg_count() > 0,
+            Some(_) => self.viewing_file().is_some() && !self.in_sheet(),
+        }
+    }
+
+    pub fn seek(&mut self, step: isize) {
+        match self.viewing_file() {
+            Some(_) => self.seek_code(step),
+            None => self.chat.seek(step),
+        }
+    }
+
+    pub fn draw_find(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
         if !self.find.open {
             return;
         }
-        let r = [right - 366.0, HEADER_H + 8.0, 350.0, 42.0];
         quads.push(Quad::new(r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         // 点在空处不穿到下面的对话
         self.hits.push((r, Hit::Keep));
-        self.draw_field(FIND, [r[0] + 7.0, r[1] + 6.0, 160.0, 30.0], "在这段对话里找", NO_CLIP, quads);
-        let (n, all) = (self.chat.found.len(), self.brain.has_older());
-        let count = match self.chat.at_found() {
+        self.draw_field(FIND, [r[0] + 7.0, r[1] + 6.0, 160.0, 30.0], if self.viewing_file().is_some() { "在这个文件里找" } else { "在这段对话里找" }, NO_CLIP, quads);
+        let (at, n, all) = match self.code_found() {
+            Some((at, n)) => ((n > 0).then_some(at), n, false),
+            None => (self.chat.at_found(), self.chat.found.len(), self.brain.has_older()),
+        };
+        let count = match at {
             Some(i) => format!("{} / {n}{}", i + 1, if all { "…" } else { "" }),
             None if self.find.asked.is_empty() => String::new(),
             None if all => "正在找…".into(),

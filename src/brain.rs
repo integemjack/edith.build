@@ -152,7 +152,7 @@ pub struct Memo {
 }
 
 /// 能选的一个模型（models.list）
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Model {
     pub id: String,
     pub title: String,
@@ -161,6 +161,8 @@ pub struct Model {
     pub name: String,
     pub url: String,
     pub key: bool,
+    /// 密钥叫什么（问额度用）
+    pub secret: String,
     pub fixed: bool,
 }
 
@@ -1592,6 +1594,7 @@ impl Brain {
                     name: text(&m["model"]),
                     url: text(&m["baseURL"]),
                     key: m["key"] == true,
+                    secret: text(&m["secret"]),
                     fixed: m["fixed"] != false,
                 };
                 self.models = all.iter().map(model).collect();

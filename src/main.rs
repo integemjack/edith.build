@@ -39,6 +39,7 @@ mod shaper;
 mod text;
 mod timeline;
 mod update;
+mod usage;
 mod viewer;
 mod voice;
 mod when;
@@ -308,6 +309,7 @@ enum Hit {
     /// 看文件那页
     CopyFile,
     RevealFile,
+    Code,
     Revert(usize),
     RevertAll,
     /// 智能体问的题：选第几个、多选选好了、跳过、上一题
@@ -388,7 +390,7 @@ struct Menu {
 }
 
 /// 菜单的一项：值、写什么、说明
-type Choice = (String, String, &'static str);
+type Choice = (String, String, String);
 
 /// 鼠标按着在干什么
 #[derive(Clone, PartialEq)]
@@ -398,6 +400,8 @@ enum Hold {
     Chat(Option<Target>),
     Composer,
     Field(usize),
+    /// 看着的文件里选字
+    Code,
     /// 终端里选字、拖上边线、鼠标归里面的程序
     Terminal,
     TerminalEdge,
@@ -1013,7 +1017,7 @@ impl State {
 
     /// 菜单里有哪些、现在选的是第几个
     fn choices(&self, pref: Pref) -> (Vec<Choice>, usize) {
-        let fixed = |all: &[(&str, &str, &'static str)]| all.iter().map(|(v, l, d)| (v.to_string(), l.to_string(), *d)).collect::<Vec<Choice>>();
+        let fixed = |all: &[(&str, &str, &str)]| all.iter().map(|(v, l, d)| (v.to_string(), l.to_string(), d.to_string())).collect::<Vec<Choice>>();
         let prefs = self.brain.conv.as_ref().map(|c| c.prefs.clone()).unwrap_or_default();
         let model = self.brain.model();
         let (list, now) = match pref {
@@ -1027,9 +1031,9 @@ impl State {
             ),
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {
-                let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), "")).collect();
+                let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m).to_string())).collect();
                 if self.brain.manage {
-                    all.push((MANAGE.into(), "加、改模型…".into(), ""));
+                    all.push((MANAGE.into(), "加、改模型…".into(), String::new()));
                 }
                 (all, model.map(|m| m.id.clone()).unwrap_or_default())
             }
@@ -1043,7 +1047,7 @@ impl State {
                     "high" => "高",
                     _ => "最高",
                 };
-                (levels.iter().map(|l| (l.clone(), name(l).to_string(), "")).collect(), prefs.thinking)
+                (levels.iter().map(|l| (l.clone(), name(l).to_string(), String::new())).collect(), prefs.thinking)
             }
             Pref::Context => {
                 let Some(u) = self.brain.conv.as_ref().and_then(|c| c.usage.clone()) else { return (Vec::new(), 0) };
@@ -1051,7 +1055,7 @@ impl State {
                 let mut lines = vec![format!("上下文用了 {} / {about}{}（{}）", brain::tokens(u.used()), brain::tokens(u.limit), u.percent())];
                 lines.extend(u.parts.iter().filter(|p| p.1 > 0).map(|(name, n)| format!("{name}　{}", brain::tokens(*n))));
                 lines.extend(u.compact.map(|n| format!("到 {} 时自动把前面的压短", brain::tokens(n))));
-                return (lines.into_iter().map(|l| (String::new(), l, "")).collect(), usize::MAX);
+                return (lines.into_iter().map(|l| (String::new(), l, String::new())).collect(), usize::MAX);
             }
         };
         let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
@@ -1133,7 +1137,7 @@ impl State {
         let Some((pref, from, sel, scroll)) = self.menu.as_ref().map(|m| (m.pref, m.from, m.sel, m.scroll)) else { return };
         let (list, now) = self.choices(pref);
         let row = if list.iter().any(|c| !c.2.is_empty()) { 46.0 } else { 30.0 };
-        let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(c.2, 11.5, false, None).1)).min(360.0) + 52.0;
+        let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0;
         let full = list.len() as f32 * row;
         let h = full.min(from[1] - HEADER_H - 30.0).max(row);
         let scroll = scroll.clamp(0.0, full - h);
@@ -1149,15 +1153,17 @@ impl State {
                 continue;
             }
             let r = [x + 6.0, ry, w - 12.0, row];
+            // 没有说明的写在中间
+            let tall = if detail.is_empty() { row } else { 30.0 };
             if i == sel && pref != Pref::Context {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, clip));
             }
             if i == now {
                 let (k, _, lh) = self.text.label("✓", 13.0, false, None);
-                self.text.push(Src::Label(k), x + 14.0, ry + (30.0 - lh) / 2.0, clip, look::ACCENT);
+                self.text.push(Src::Label(k), x + 14.0, ry + (tall - lh) / 2.0, clip, look::ACCENT);
             }
             let (k, _, lh) = self.text.label(label, 13.5, false, Some(w - 48.0));
-            self.text.push(Src::Label(k), x + 34.0, ry + (30.0 - lh) / 2.0, clip, look::INK);
+            self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, look::INK);
             if !detail.is_empty() {
                 let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
                 self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, look::DIM);
@@ -1595,6 +1601,7 @@ impl State {
             self.panel.replay.tick(dt);
         }
         self.drag_scroll();
+        self.drag_code_scroll();
         self.sync_tree();
         let scale = self.scale();
         let (w, h) = self.logical();
@@ -1774,7 +1781,9 @@ impl State {
             self.text.top = true;
             self.draw_menu(&mut over);
             self.draw_words(cr, &mut over);
-            self.draw_find(cx + cw, &mut over);
+            if self.page.is_none() {
+                self.draw_find([cx + cw - 366.0, HEADER_H + 8.0, 350.0, 42.0], &mut over);
+            }
             if self.dropping {
                 let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
                 let r = [cr[0], cr[1], cr[2], cr[3]];
@@ -2188,7 +2197,7 @@ impl State {
                 _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
                 Some(Hit::Sheet) => CursorIcon::Default,
                 _ if !self.in_sheet() && self.on_terminal_edge(x, y) => CursorIcon::RowResize,
-                Some(Hit::Composer | Hit::Field(_)) => CursorIcon::Text,
+                Some(Hit::Composer | Hit::Field(_) | Hit::Code) => CursorIcon::Text,
                 Some(_) => CursorIcon::Pointer,
                 None if inside(self.terms.rect, x, y) => CursorIcon::Text,
                 None if y < HEADER_H || (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
@@ -2208,6 +2217,10 @@ impl State {
                     self.hold = Hold::Chat(None);
                 }
                 self.drag_to(x, y);
+                true
+            }
+            Hold::Code => {
+                self.drag_code(x, y);
                 true
             }
             Hold::Terminal | Hold::TerminalEdge | Hold::TerminalMouse(_) => {
@@ -2285,7 +2298,7 @@ impl State {
 
     fn needs_frames(&self, o: &Opts) -> bool {
         let dragging = matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() && (self.mouse.1 < self.list_rect[1] || self.mouse.1 > self.list_rect[1] + self.list_rect[3]);
-        dragging || (!self.panel.real && self.panel.replay.playing) || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
+        dragging || self.hold == Hold::Code || (!self.panel.real && self.panel.replay.playing) || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
     }
 }
 
@@ -2737,7 +2750,7 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             Some(Hit::Row(i)) => st.open_row(i),
                             Some(Hit::Word(i)) => st.take_word(i, false),
-                            Some(Hit::Seek(step)) => st.chat.seek(step),
+                            Some(Hit::Seek(step)) => st.seek(step),
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {
                                 let shift = st.mods.shift_key();
@@ -2869,7 +2882,8 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
                     Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
-                    Key::Named(NamedKey::Enter) if st.focus_id() == Some(find::FIND) => st.chat.seek(if shift { -1 } else { 1 }),
+                    Key::Named(key) if !shift && !cmd && !alt && st.viewer_key(*key) => {}
+                    Key::Named(NamedKey::Enter) if st.focus_id() == Some(find::FIND) => st.seek(if shift { -1 } else { 1 }),
                     Key::Named(NamedKey::Enter) if shift && st.focus_id() == Some(0) && st.at_aide() && !st.in_sheet() => st.field().insert("\n"),
                     // 一大段字的框里回车是换行，⌘Enter 才是存
                     Key::Named(NamedKey::Enter) if st.in_body() && cmd => st.save_page(),
@@ -2905,7 +2919,8 @@ impl ApplicationHandler<UserEvent> for App {
                         "v" => st.paste(),
                         // 输入框里选着的先算，没有才是对话里选着的
                         "c" => {
-                            if let Some(t) = st.field().selected().map(str::to_string).or_else(|| st.chat.selected_text()) {
+                            let shown = if st.viewing_file().is_some() { st.viewing_file().and_then(viewer::Viewer::selected) } else { st.chat.selected_text() };
+                            if let Some(t) = st.field().selected().map(str::to_string).or(shown) {
                                 st.copy(t);
                             }
                         }
@@ -2917,7 +2932,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         // 输入框空着、或者正选着对话里的字：全选对话
                         "a" => {
-                            if !picking && (st.composer.text.is_empty() || st.chat.sel.is_some()) {
+                            if st.viewing_file().is_some() && st.focus_id().is_none() {
+                                st.select_code();
+                            } else if !picking && (st.composer.text.is_empty() || st.chat.sel.is_some()) {
                                 st.chat.select_all();
                             } else {
                                 let end = st.field().text.len();
@@ -2930,9 +2947,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         "o" if !st.picking_place() => st.pick_place(),
                         // ⌘F 在打开的对话里找，⇧⌘F 搜会话（没打开对话时 ⌘F 也是）
-                        "f" if !shift && st.page.is_none() && st.chat.msg_count() > 0 => st.open_find(None),
+                        "f" if !shift && st.findable() => st.open_find(None),
                         "f" if st.place.is_some() => st.search(),
-                        "g" => st.chat.seek(if shift { -1 } else { 1 }),
+                        "g" => st.seek(if shift { -1 } else { 1 }),
                         "," => st.open_settings(),
                         // ⌘1–9：列表里从上往下第几段
                         "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if st.place.is_some() => st.open_nth(c.parse::<usize>().unwrap() - 1),
