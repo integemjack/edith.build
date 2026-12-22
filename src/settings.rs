@@ -182,7 +182,7 @@ impl State {
             return self.hunt();
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Abilities { .. })) {
-            return self.save_ability_key();
+            return self.save_ability();
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Timbre(_))) {
             return self.save_timbre();

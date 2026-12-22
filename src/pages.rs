@@ -41,8 +41,8 @@ pub enum Kind {
     Fetch(crate::local::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
     Tune(String, f32),
-    /// 看图、画图、语音用哪个：展开着第几项、在填豆包语音的密钥（abilities.rs）
-    Abilities { open: Option<usize>, key: bool },
+    /// 看图、画图、语音用哪个：展开着第几项、在填什么（abilities.rs）
+    Abilities { open: Option<usize>, fill: crate::abilities::Fill },
     /// adding：在填加服务的那张表（settings.rs）
     Tools { adding: bool },
     /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）

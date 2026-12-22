@@ -358,6 +358,10 @@ enum Hit {
     AbilityPick(usize, usize),
     AbilityService(usize),
     AbilityKey,
+    /// 念话用第几个音色、先听第几个、填别的音色
+    AbilityVoice(usize),
+    AbilityHear(usize),
+    AbilityVoiceId,
     /// 第几项能力的选项；第几个选项改成第几样
     TunePower(usize),
     Tune(usize, usize),

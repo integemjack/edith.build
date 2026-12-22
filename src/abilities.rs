@@ -16,6 +16,17 @@ const ROW: f32 = crate::settings::ROW;
 const PICK: f32 = 36.0;
 const PART: f32 = 46.0;
 
+/// 页上那个输入框在填什么
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Fill {
+    #[default]
+    No,
+    /// 豆包语音的密钥
+    Key,
+    /// 列表里没有的音色
+    Voice,
+}
+
 /// 那头回的：六项能力和接上的服务
 #[derive(Default)]
 pub struct Able {
@@ -59,6 +70,24 @@ impl Able {
     }
 }
 
+/// 念话能选的音色：值、写的字，和现在用的是第几个。填的不在列表里的排头一个
+fn timbres(kind: &Value) -> (Vec<(String, String)>, Option<usize>) {
+    let v = &kind["voice"];
+    // 「Cherry 芊悦（阳光女声）」前面的代号不用给人看
+    let short = |c: &Value| {
+        let (value, title) = (text(c, "value"), text(c, "title"));
+        let name = title.strip_prefix(value.rsplit(':').next().unwrap_or(value)).unwrap_or(title).trim();
+        (value.to_string(), if name.is_empty() { title } else { name }.to_string())
+    };
+    let mut all: Vec<_> = v["choices"].as_array().into_iter().flatten().map(short).collect();
+    let now = text(v, "value");
+    if !now.is_empty() && !all.iter().any(|a| a.0 == now) {
+        all.insert(0, (now.into(), now.into()));
+    }
+    let at = all.iter().position(|a| a.0 == now);
+    (all, at)
+}
+
 /// 一项能力：小标记、第二行、要不要标黄
 fn about(kind: &Value) -> (&'static str, String, bool) {
     let (now, note) = (&kind["current"], text(kind, "note"));
@@ -99,31 +128,46 @@ impl State {
         }
     }
 
-    fn list_abilities(&mut self, open: Option<usize>, key: bool) {
+    fn list_abilities(&mut self, open: Option<usize>, fill: Fill) {
         self.brain.page_error.clear();
-        let mut p = Page::new(Kind::Abilities { open, key });
-        if key {
+        let scroll = self.page.as_ref().filter(|p| matches!(p.kind, Kind::Abilities { .. })).map_or(0.0, |p| p.scroll);
+        let mut p = Page::new(Kind::Abilities { open, fill });
+        if fill != Fill::No {
             p.fields = vec![Composer::new(&mut self.text.fs, 14.0)];
-            p.fields[0].secret = true;
+            p.fields[0].secret = fill == Fill::Key;
         }
         self.sheet(p);
+        if let Some(p) = self.page.as_mut() {
+            p.scroll = scroll;
+        }
     }
 
     pub fn press_abilities(&mut self, hit: Hit) -> bool {
-        let (open, key) = match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Abilities { open, key }) => (*open, *key),
-            _ => (None, false),
+        let (open, fill) = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Abilities { open, fill }) => (*open, *fill),
+            _ => (None, Fill::No),
+        };
+        let voice = |st: &State, n: usize| {
+            let kind = st.aide.able.kinds.get(open?)?;
+            Some((timbres(kind).0.get(n)?.0.clone(), kind["voice"]["entry"].clone()))
         };
         match hit {
             Hit::Abilities => {
                 self.aide.able.due = Some(Instant::now());
-                self.list_abilities(None, false);
+                self.list_abilities(None, Fill::No);
             }
-            Hit::AbilityOpen(i) => {
-                if let Some(Kind::Abilities { open: at, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
-                    *at = Some(i).filter(|i| open != Some(*i));
+            Hit::AbilityOpen(i) => self.list_abilities(Some(i).filter(|i| open != Some(*i)), if fill == Fill::Key { fill } else { Fill::No }),
+            Hit::AbilityVoice(n) => {
+                if let Some((value, entry)) = voice(self, n) {
+                    self.aide.ask("capabilities.setOption", json!({ "id": entry, "key": "speechVoice", "value": value }), Ask::Able);
                 }
             }
+            Hit::AbilityHear(n) => {
+                if let Some((value, _)) = voice(self, n) {
+                    self.try_voice("capabilities.tryVoice", "voice", value);
+                }
+            }
+            Hit::AbilityVoiceId => self.list_abilities(open, if fill == Fill::Voice { Fill::No } else { Fill::Voice }),
             Hit::AbilityPick(i, k) => {
                 let Some(kind) = self.aide.able.kinds.get(i) else { return true };
                 if let Some((id, _, false)) = picks(kind).get(k) {
@@ -135,24 +179,60 @@ impl State {
                     self.aide.ask("capabilities.setEnabled", json!({ "id": e["id"], "enabled": e["enabled"] == false }), Ask::Able);
                 }
             }
-            Hit::AbilityKey => self.list_abilities(open, !key),
+            Hit::AbilityKey => self.list_abilities(open, if fill == Fill::Key { Fill::No } else { Fill::Key }),
             _ => return false,
         }
         true
     }
 
-    /// 豆包语音的密钥填好了
-    pub fn save_ability_key(&mut self) {
-        let key = self.page.as_ref().and_then(|p| p.fields.first()).map_or("", |f| f.text.trim()).to_string();
-        if !key.is_empty() && self.aide.connected() {
-            self.aide.ask("services.install", json!({ "id": "volcspeech", "secret": key }), Ask::Able);
-            self.list_abilities(None, false);
+    /// 豆包语音的密钥、别的音色填好了
+    pub fn save_ability(&mut self) {
+        let Some(Page { kind: Kind::Abilities { open, fill }, fields, .. }) = &self.page else { return };
+        let (open, fill, typed) = (*open, *fill, fields.first().map_or("", |f| f.text.trim()).to_string());
+        if typed.is_empty() || !self.aide.connected() {
+            return;
         }
+        if fill == Fill::Key {
+            self.aide.ask("services.install", json!({ "id": "volcspeech", "secret": typed }), Ask::Able);
+        } else if let Some(kind) = open.and_then(|i| self.aide.able.kinds.get(i)) {
+            let params = json!({ "id": kind["voice"]["entry"], "key": "speechVoice", "value": typed });
+            self.aide.ask("capabilities.setOption", params, Ask::Able);
+        }
+        self.list_abilities(open, Fill::No);
+    }
+
+    /// 念话那项展开后，模型下面的一段：选音色。回画到哪了
+    fn draw_sounds(&mut self, kind: &Value, fill: bool, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        if kind["voice"].is_null() {
+            self.words("本地语音的声音在 设置 › 助手 里选", 12.5, false, x, y + 6.0, w, clip, look::DIM);
+            return y + 34.0;
+        }
+        let (all, at) = timbres(kind);
+        let left = self.buttons(x + w, y, &[("填别的", look::FILL2, Hit::AbilityVoiceId)], clip, quads);
+        self.words("用哪个声音念，点小三角先听听（要花一句话的钱）", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
+        let list: Vec<(&str, &str)> = all.iter().map(|a| (a.0.as_str(), a.1.as_str())).collect();
+        let mut y = self.draw_chips(&list, at, [x, y + 36.0, w], Hit::AbilityVoice, Hit::AbilityHear, clip, quads);
+        if fill {
+            self.draw_field(0, [x, y + 4.0, w - 60.0, 36.0], "那家控制台里写的音色代号", clip, quads);
+            self.buttons(x + w, y + 8.0, &[("用它", look::TINT, Hit::SavePage)], clip, quads);
+            y += 46.0;
+        }
+        y + 8.0
+    }
+
+    fn sounds_height(&mut self, kind: &Value, fill: bool, w: f32) -> f32 {
+        if kind["voice"].is_null() {
+            return 34.0;
+        }
+        let all = timbres(kind).0;
+        let names: Vec<&str> = all.iter().map(|a| a.1.as_str()).collect();
+        36.0 + self.chips_height(&names, w) + if fill { 46.0 } else { 0.0 } + 8.0
     }
 
     pub fn draw_abilities(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(Kind::Abilities { open, key }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let (open, key) = (*open, *key);
+        let Some(Kind::Abilities { open, fill }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (open, fill) = (*open, *fill);
+        let key = fill == Fill::Key;
         let (x, w, y) = self.draw_head(area, 640.0, "看图、画图、语音用哪个", "画图、生视频要花钱；「模型」里加过的那几家自动接上，和 Friday 用的是同一份", quads);
         let top = self.draw_page_error(x, y, w);
         let bottom = area[1] + area[3] - 12.0;
@@ -164,7 +244,10 @@ impl State {
             return;
         }
         let speech = self.aide.able.speech();
-        let more = open.and_then(|i| kinds.get(i)).map_or(0.0, |k| picks(k).len() as f32 * PICK);
+        let speaks = |k: &Value| k["kind"] == "speech" && !k["current"].is_null();
+        let opened = open.and_then(|i| kinds.get(i));
+        let sounds = opened.filter(|k| speaks(k)).map_or(0.0, |k| self.sounds_height(k, fill == Fill::Voice, w - 28.0));
+        let more = opened.map_or(0.0, |k| picks(k).len() as f32 * PICK) + sounds;
         let rows = services.len() + !speech as usize;
         let total = (kinds.len() + rows) as f32 * ROW + more + PART + if key { 52.0 } else { 0.0 } + 12.0;
         let shown = |y: f32, h: f32| y + h > top && y < bottom;
@@ -173,7 +256,7 @@ impl State {
             let on = open == Some(i);
             if shown(y, ROW) {
                 let (tag, line, warn) = about(k);
-                let all: &[(&str, u32, Hit)] = if picks(k).len() > 1 { &[(if on { "收起" } else { "换" }, look::FILL3, Hit::AbilityOpen(i))] } else { &[] };
+                let all: &[(&str, u32, Hit)] = if picks(k).len() > 1 || speaks(k) { &[(if on { "收起" } else { "换" }, look::FILL3, Hit::AbilityOpen(i))] } else { &[] };
                 self.draw_row(x, y, w, text(k, "title"), (tag, look::DIM), (&line, if warn { look::AMBER } else { look::FAINT }), false, on, all, clip, quads);
             }
             y += ROW;
@@ -184,6 +267,9 @@ impl State {
                     self.words(label, 13.0, false, x + 76.0, y + 6.0, w - 76.0, clip, if *now { look::INK } else { look::SOFT });
                 }
                 y += PICK;
+            }
+            if on && speaks(k) {
+                y = self.draw_sounds(k, fill == Fill::Voice, [x + 14.0, y, w - 28.0], clip, quads);
             }
         }
         self.words("接上的在线服务", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
@@ -230,6 +316,15 @@ mod tests {
         assert_eq!(about(&kind("", &Value::Null, "到 设置 › 服务与密钥 添加", 0)).1, "还没有能用的：在「模型」里加一家，或者装本地能力");
         assert_eq!(about(&kind("", &Value::Null, "没认出", 2)).1, "接上的那几家没有能做这个的");
         assert_eq!(picks(&kind("a|m", &now, "", 1)).iter().map(|p| (p.0.as_str(), p.2)).collect::<Vec<_>>(), [("", false), ("a|m", true)]);
+
+        // 音色：代号去掉，填的不在列表里的排前面
+        let mut k = kind("", &now, "", 1);
+        k["voice"] = json!({ "entry": "a", "value": "m:bella", "choices": [{ "value": "m:anna", "title": "anna 沉稳女声" }, { "value": "m:bella", "title": "bella 激情女声" }, { "value": "alloy", "title": "alloy" }] });
+        let (all, at) = timbres(&k);
+        assert_eq!((all.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), at), (vec!["沉稳女声", "激情女声", "alloy"], Some(1)));
+        k["voice"]["value"] = json!("S_mine");
+        assert_eq!((timbres(&k).0[0].clone(), timbres(&k).1), (("S_mine".into(), "S_mine".into()), Some(0)));
+        assert_eq!(timbres(&kind("", &now, "", 1)), (vec![], None));
 
         let mut a = Able::default();
         a.told(&json!({ "toolModels": [kind("", &Value::Null, "还在拉已添加服务的模型列表", 1)], "entries": [{ "type": "power" }, { "type": "volcengineSpeech" }] }));

@@ -135,6 +135,20 @@ fn named(name: &str) -> Result<(), &'static str> {
     }
 }
 
+/// 一排能选、能先听的：每个多宽折一行，回 (左, 上)。用在这页和选在线服务的音色（abilities.rs）
+fn flow(widths: &[f32], w: f32) -> Vec<(f32, f32)> {
+    let (mut x, mut y) = (0.0, 0.0);
+    let place = |lw: &f32| {
+        if x > 0.0 && x + lw > w {
+            (x, y) = (0.0, y + 34.0);
+        }
+        let at = (x, y);
+        x += lw + 6.0;
+        at
+    };
+    widths.iter().map(place).collect()
+}
+
 /// 能选的：默认之外的
 fn voices(speech: &Value) -> Vec<String> {
     speech["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|v| *v != "default").map(str::to_string).collect()
@@ -196,7 +210,7 @@ impl State {
 
     /// 试听的那句回来了就放，放完了、走开了就收
     fn follow_trying(&mut self) {
-        let here = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::AideSettings));
+        let here = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::AideSettings | Kind::Abilities { .. }));
         let Some(t) = self.aide.trying.as_mut().filter(|_| here) else {
             self.aide.trying = None;
             return;
@@ -268,6 +282,58 @@ impl State {
         self.aide.adding = Some(Adding { ready, bytes: Vec::new(), at: 0, id: proto::new_id(), file, name, text });
     }
 
+    /// 听一句，正在听的就停
+    pub fn try_voice(&mut self, method: &str, key: &str, name: String) {
+        if self.aide.trying.take().is_some_and(|t| t.name == name) {
+            return;
+        }
+        if self.aide.on_call() {
+            return self.say("正在和它说话，挂断了再试听".into());
+        }
+        self.aide.tries += 1;
+        let turn = self.aide.tries;
+        self.aide.ask(method, json!({ key: name }), Ask::VoiceTry(turn));
+        self.aide.trying = Some(Trying { name, turn, sound: None });
+    }
+
+    /// 一排声音画出来多高
+    pub fn chips_height(&mut self, names: &[&str], w: f32) -> f32 {
+        let widths: Vec<f32> = names.iter().map(|n| self.chip_w(n)).collect();
+        flow(&widths, w).last().map_or(0.0, |p| p.1 + 34.0)
+    }
+
+    fn chip_w(&mut self, name: &str) -> f32 {
+        self.text.label(name, 13.0, false, None).1 + 22.0 + TRY
+    }
+
+    /// 一排声音：点名字选它，点前面的小三角先听。all：试听时叫的名字、写的字
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_chips(&mut self, all: &[(&str, &str)], chosen: Option<usize>, [x, y, w]: [f32; 3], pick: fn(usize) -> Hit, hear: fn(usize) -> Hit, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let widths: Vec<f32> = all.iter().map(|a| self.chip_w(a.1)).collect();
+        let spots = flow(&widths, w);
+        for (i, ((key, name), (dx, dy))) in all.iter().zip(&spots).enumerate() {
+            let r = [x + dx, y + dy, widths[i], 28.0];
+            if r[1] + r[3] < clip[1] || r[1] > clip[3] {
+                continue;
+            }
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if chosen == Some(i) { look::TINT } else { look::FILL2 }, 1.0), 6.0, clip));
+            self.hit_in(r, clip, pick(i));
+            let ear = [r[0], r[1], TRY + 8.0, 28.0];
+            if inside(ear, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(ear[0], ear[1], ear[2], ear[3], rgba(look::FILL3, 1.0), 6.0, clip));
+            }
+            self.hit_in(ear, clip, hear(i));
+            let sign = match self.aide.trying.as_ref().filter(|t| t.name == *key) {
+                None => "▶",
+                Some(t) if t.sound.is_none() => "…",
+                _ => "■",
+            };
+            self.words(sign, 10.0, false, r[0] + 11.0, r[1] + 8.0, TRY, clip, look::SOFT);
+            self.words(name, 13.0, false, r[0] + 11.0 + TRY, r[1] + 5.0, r[2], clip, look::INK);
+        }
+        y + spots.last().map_or(0.0, |p| p.1 + 34.0)
+    }
+
     pub fn press_timbre(&mut self, hit: Hit) -> bool {
         match hit {
             Hit::AddVoice => {
@@ -291,17 +357,7 @@ impl State {
             }
             Hit::TryVoice(i) => {
                 let name = i.checked_sub(1).and_then(|i| voices(self.aide.speech()).get(i).cloned()).unwrap_or_default();
-                if self.aide.trying.take().is_some_and(|t| t.name == name) {
-                    return true;
-                }
-                if self.aide.on_call() {
-                    self.say("正在和它说话，挂断了再试听".into());
-                    return true;
-                }
-                self.aide.tries += 1;
-                let turn = self.aide.tries;
-                self.aide.ask("powers.tryVoice", json!({ "name": name }), Ask::VoiceTry(turn));
-                self.aide.trying = Some(Trying { name, turn, sound: None });
+                self.try_voice("powers.tryVoice", "name", name);
             }
             Hit::DropVoice(i) => {
                 self.unconfirm();
@@ -334,31 +390,8 @@ impl State {
         let left = self.buttons(x + w, y, &buttons, clip, quads);
         self.words("用哪个声音念，点小三角先听听。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
         y += 38.0;
-        let mut bx = x;
-        for (i, name) in std::iter::once("默认").chain(all.iter().map(String::as_str)).enumerate() {
-            let lw = self.text.label(name, 13.0, false, None).1 + 22.0 + TRY;
-            if bx > x && bx + lw > x + w {
-                (bx, y) = (x, y + 34.0);
-            }
-            let chosen = at.map_or(0, |i| i + 1) == i;
-            let r = [bx, y, lw, 28.0];
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if chosen { look::TINT } else { look::FILL2 }, 1.0), 6.0, clip));
-            self.hit_in(r, clip, Hit::PickVoice(i));
-            let ear = [bx, y, TRY + 8.0, 28.0];
-            if inside(ear, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(ear[0], ear[1], ear[2], ear[3], rgba(look::FILL3, 1.0), 6.0, clip));
-            }
-            self.hit_in(ear, clip, Hit::TryVoice(i));
-            let sign = match self.aide.trying.as_ref().filter(|t| t.name == if i == 0 { "" } else { name }) {
-                None => "▶",
-                Some(t) if t.sound.is_none() => "…",
-                _ => "■",
-            };
-            self.words(sign, 10.0, false, bx + 11.0, y + 8.0, TRY, clip, look::SOFT);
-            self.words(name, 13.0, false, bx + 11.0 + TRY, y + 5.0, lw, clip, look::INK);
-            bx += lw + 6.0;
-        }
-        y + 40.0
+        let list: Vec<(&str, &str)> = std::iter::once(("", "默认")).chain(all.iter().map(|v| (v.as_str(), v.as_str()))).collect();
+        self.draw_chips(&list, Some(at.map_or(0, |i| i + 1)), [x, y, w], Hit::PickVoice, Hit::TryVoice, clip, quads) + 6.0
     }
 
     pub fn voice_name(&self, i: usize) -> Option<String> {
