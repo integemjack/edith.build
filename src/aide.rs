@@ -97,8 +97,9 @@ pub enum Ask {
     PluginInstall,
     Hooks,
     HooksSave,
-    /// 本地模型（local.rs）
+    /// 本地模型（local.rs）；找模型、看有哪几档：第几次问的
     Stock,
+    Hunt(u64),
     /// 传自己的声音、传好了让它做（timbre.rs）
     VoicePut,
     VoiceAdd,
@@ -151,6 +152,9 @@ pub struct Aide {
     /// 在加的声音；做成了（叫什么）、没做成
     pub adding: Option<crate::timbre::Adding>,
     pub added: Option<Result<String, String>>,
+    /// 找模型问到第几次了、回来的那次
+    pub hunts: u64,
+    pub hunted: Option<(u64, Result<Value, (i64, String)>)>,
     working: usize,
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
@@ -271,6 +275,7 @@ impl Aide {
                 Incoming::Closed(why) => {
                     self.conn = None;
                     self.added = Some(Err("和助手断开了，再试一次".into()));
+                    self.hunted = Some((self.hunts, Err((0, "和助手断开了，再试一次".into()))));
                     self.terminals.clear();
                     self.stop_talk();
                     self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
@@ -315,6 +320,7 @@ impl Aide {
             (Ask::Voice, Ok(v)) => self.voice = v,
             (Ask::Powers, Ok(v)) => self.powers = v,
             (Ask::Stock, Ok(v)) => self.stock = v,
+            (Ask::Hunt(n), r) => self.hunted = Some((n, r)),
             (Ask::VoicePut, Ok(v)) => self.send_voice(v["path"].as_str()),
             (Ask::VoiceAdd, Ok(v)) => self.added = Some(Ok(v["voice"].as_str().unwrap_or("").into())),
             (Ask::VoicePut | Ask::VoiceAdd, Err((_, e))) => self.added = Some(Err(e)),

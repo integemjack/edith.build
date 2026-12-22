@@ -347,6 +347,10 @@ enum Hit {
     Tray,
     /// 本地模型、本地能力（local.rs）：下一个、不下了、再试、用、删；装（更新）、取消、开关、删
     Fetch,
+    /// 从魔搭找（不是就是 Hugging Face）、点开第几个、下它的第几档
+    HuntFrom(bool),
+    HuntOpen(usize),
+    HuntGet(usize),
     StopFetch(usize),
     RetryFetch(usize),
     UseLocal(usize),

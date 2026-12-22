@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 
 use crate::aide::Ask;
 use crate::composer::Composer;
-use crate::gfx::{NO_CLIP, Quad};
+use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
-use crate::{Hit, Opts, State, look};
+use crate::{Hit, Opts, State, inside, look};
 
 /// 「删掉…」问着的时候 confirm 里从这里数：本地模型、本地能力（前面的是在线模型）
 pub const LOCAL: usize = 1 << 20;
@@ -46,6 +46,60 @@ fn wanted(text: &str) -> Option<(String, &'static str)> {
         ["Q", "IQ", "BF", "F"].iter().any(|head| p.strip_prefix(head).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
     }));
     Some((format!("{owner}/{repo}{}", quant.map(|q| format!(":{}", q.to_uppercase())).unwrap_or_default()), source))
+}
+
+/// 找模型那页：从哪找（空的是网关默认的那个）、是不是自己点的、第几次问的、找到的、点开着的那个和它的几档
+#[derive(Default)]
+pub struct Hunt {
+    source: &'static str,
+    picked: bool,
+    turn: u64,
+    found: Option<Vec<Value>>,
+    open: Option<usize>,
+    tiers: Option<Vec<Value>>,
+}
+
+const TIER: f32 = 36.0;
+
+impl Hunt {
+    /// 回来了：搜到的，或者点开的那个有哪几档
+    fn told(&mut self, v: &Value) {
+        if let Some(from) = ["modelScope", "huggingFace"].into_iter().find(|s| v["source"] == *s) {
+            self.source = from;
+        }
+        if let Some(models) = v["models"].as_array() {
+            self.found = Some(models.clone());
+        } else if let Some(files) = v["files"].as_array() {
+            // 直接写的名字：列表里就它一个
+            if self.found.is_none() {
+                (self.found, self.open) = (Some(vec![v.clone()]), Some(0));
+            }
+            self.tiers = Some(files.clone());
+        }
+    }
+
+    fn height(&self) -> f32 {
+        let tiers = self.open.map_or(0, |_| self.tiers.as_ref().map_or(1, |t| t.len().max(1)));
+        self.found.as_ref().map_or(0, Vec::len) as f32 * ROW + tiers as f32 * TIER
+    }
+}
+
+/// 下过多少次
+fn times(n: u64) -> String {
+    if n >= 10_000 { format!("下过 {} 万次", n / 10_000) } else { format!("下过 {n} 次") }
+}
+
+/// 一档：第二段字、要不要标黄
+fn tier(t: &Value, memory: u64, gpus: bool) -> (String, bool) {
+    let bytes = t["sizeBytes"].as_u64().unwrap_or(0);
+    let big = memory > 0 && !gpus && bytes > memory;
+    let mut line = size(bytes);
+    if big {
+        line += &format!(" · 比那台的内存（{}）大，会很慢", size(memory));
+    } else if t["suggested"] == true {
+        line += " · 一般选这档";
+    }
+    (line, big)
 }
 
 /// 下好的一个：小标记、第二行、要不要标红、能怎么用（按钮上的字）
@@ -129,7 +183,8 @@ impl State {
 
     /// 连上了问一遍，之后那头变了会推过来
     pub fn follow_local(&mut self, o: &Opts) {
-        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { .. } | Kind::Fetch));
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { .. } | Kind::Fetch(_)));
+        self.follow_hunt();
         if looking && self.aide.sender().is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);
         }
@@ -150,16 +205,83 @@ impl State {
         }
     }
 
-    /// 填好了要下哪个
-    pub fn fetch_model(&mut self) {
-        let text = self.page.as_ref().and_then(|p| p.fields.first()).map_or("", |f| f.text.trim()).to_string();
-        if text.is_empty() {
+    fn hunting(&mut self) -> Option<&mut Hunt> {
+        match self.page.as_mut().map(|p| &mut p.kind) {
+            Some(Kind::Fetch(h)) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// 问网关：之前问的不等了
+    fn ask_hunt(&mut self, method: &str, params: Value) {
+        self.brain.page_error.clear();
+        if !self.aide.connected() {
+            self.brain.page_error = self.aide_note();
             return;
         }
-        let Some((id, source)) = wanted(&text) else {
-            self.brain.page_error = "认不出来：要像 Qwen/Qwen3-8B-GGUF，或者魔搭、Hugging Face 上那个模型的网址".into();
+        self.aide.hunts += 1;
+        let turn = self.aide.hunts;
+        let Some(h) = self.hunting() else { return };
+        h.turn = turn;
+        self.aide.ask(method, params, Ask::Hunt(turn));
+    }
+
+    /// 填好了（回车、点「找」、换了从哪找）：写了量化档的直接下，全名字、网址看它有哪几档，别的按名字搜；空着是下得最多的
+    pub fn hunt(&mut self) {
+        let text = self.page.as_ref().and_then(|p| p.fields.first()).map_or("", |f| f.text.trim()).to_string();
+        let named = wanted(&text);
+        if named.is_none() && text.contains("://") {
+            self.brain.page_error = "认不出来：要魔搭、Hugging Face 上那个模型的网址".into();
             return;
-        };
+        }
+        let Some(h) = self.hunting() else { return };
+        if let Some((id, source)) = &named {
+            if !source.is_empty() {
+                (h.source, h.picked) = (source, true);
+            }
+            if id.contains(':') {
+                let source = h.source;
+                return self.fetch_model(id, source);
+            }
+        }
+        (h.found, h.open, h.tiers) = (None, None, None);
+        // 没点过从哪找的不写：网关先看默认的那个，没有再看另一个
+        let from = Some(h.source).filter(|s| !s.is_empty() && (h.picked || named.is_none()));
+        if let Some(p) = self.page.as_mut() {
+            p.scroll = 0.0;
+        }
+        match named {
+            Some((id, _)) => self.ask_hunt("models.files", json!({ "id": id, "source": from })),
+            None => self.ask_hunt("models.search", json!({ "query": text, "source": from })),
+        }
+    }
+
+    /// 点开一个看它有哪几档，再点收起
+    fn look_tiers(&mut self, i: usize) {
+        let Some(h) = self.hunting() else { return };
+        let Some(m) = h.found.as_ref().and_then(|f| f.get(i)).cloned() else { return };
+        h.tiers = None;
+        if h.open.take() == Some(i) {
+            return;
+        }
+        h.open = Some(i);
+        self.ask_hunt("models.files", json!({ "id": m["id"], "source": m["source"] }));
+    }
+
+    fn follow_hunt(&mut self) {
+        let Some((turn, result)) = self.aide.hunted.take() else { return };
+        let Some(h) = self.hunting().filter(|h| h.turn == turn) else { return };
+        match result {
+            Ok(v) => h.told(&v),
+            Err((code, e)) => {
+                h.open = None;
+                self.brain.page_error = if code == -32601 { "那台的助手程序太旧，还不能搜；写上量化档照样能下，如 Qwen/Qwen3-8B-GGUF:Q4_K_M".into() } else { e };
+            }
+        }
+    }
+
+    /// 下这个（组织/仓库[:量化档]）
+    fn fetch_model(&mut self, id: &str, source: &str) {
         let mut params = json!({ "id": id });
         if !source.is_empty() {
             params["source"] = json!(source);
@@ -172,9 +294,28 @@ impl State {
         let (method, params, what) = match hit {
             Hit::Fetch => {
                 self.brain.page_error.clear();
-                let mut p = Page::new(Kind::Fetch);
+                let mut p = Page::new(Kind::Fetch(Hunt::default()));
                 p.fields = vec![Composer::new(&mut self.text.fs, 14.0)];
                 self.sheet(p);
+                self.hunt();
+                return true;
+            }
+            Hit::HuntFrom(ms) => {
+                if let Some(h) = self.hunting() {
+                    (h.source, h.picked) = (if ms { "modelScope" } else { "huggingFace" }, true);
+                    self.hunt();
+                }
+                return true;
+            }
+            Hit::HuntOpen(i) => {
+                self.look_tiers(i);
+                return true;
+            }
+            Hit::HuntGet(i) => {
+                let Some(h) = self.hunting() else { return true };
+                let (Some(m), Some(t)) = (h.open.and_then(|k| h.found.as_ref()?.get(k)), h.tiers.as_ref().and_then(|t| t.get(i))) else { return true };
+                let (id, source) = (whole(m, t), h.source);
+                self.fetch_model(&id, source);
                 return true;
             }
             Hit::StopFetch(i) | Hit::RetryFetch(i) => {
@@ -305,12 +446,88 @@ impl State {
     }
 
     pub fn draw_fetch(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "下载模型", "GGUF 格式的，下在大脑那台机器上；没写从哪下的走魔搭", quads);
-        self.draw_field(0, [x, y, w, 36.0], "如 Qwen/Qwen3-8B-GGUF，或者网页地址", NO_CLIP, quads);
-        self.words("不写量化档就挑 Q4_K_M；要别的写在后面，如 Qwen/Qwen3-8B-GGUF:Q8_0", 12.0, false, x, y + 46.0, w, NO_CLIP, look::FAINT);
-        let r = self.button(x, y + 74.0, "下载", look::TINT, look::INK, Hit::SavePage, quads);
-        self.button(x + r[2] + 8.0, y + 74.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
-        self.draw_page_error(x, y + 112.0, w);
+        let (x, w, y) = self.draw_head(area, 640.0, "下载模型", "GGUF 格式的，下在大脑那台机器上。点开一个看有哪几档：越小越省内存，越大越准", quads);
+        self.draw_field(0, [x, y, w - 60.0, 36.0], "搜名字，如 qwen3 8b；也能贴 组织/仓库 或网页地址", NO_CLIP, quads);
+        self.buttons(x + w, y + 4.0, &[("找", look::TINT, Hit::SavePage)], NO_CLIP, quads);
+        // 借出来画，画完放回去
+        let Some(h) = self.hunting().map(std::mem::take) else { return };
+        let hf = h.source == "huggingFace";
+        let bg = |on: bool| if on { look::TINT } else { look::FILL2 };
+        let r = self.button(x, y + 46.0, "魔搭", bg(!hf), look::INK, Hit::HuntFrom(true), quads);
+        self.button(x + r[2] + 6.0, y + 46.0, "Hugging Face", bg(hf), look::INK, Hit::HuntFrom(false), quads);
+        if h.found.as_ref().is_some_and(|f| f.len() > 1) {
+            self.text_right("下得多的在前，最多 30 个", x + w, y + 51.0, NO_CLIP, look::FAINT);
+        }
+        let top = self.draw_page_error(x, y + 88.0, w);
+        let bottom = area[1] + area[3] - 12.0;
+        let clip = [area[0], top, area[0] + area[2], bottom];
+        let found = h.found.as_deref().unwrap_or_default();
+        if found.is_empty() && self.brain.page_error.is_empty() {
+            self.words(if h.found.is_none() { "正在找…" } else { "没有叫这个的，换个词试试" }, 13.0, false, x, top, w, clip, look::FAINT);
+        }
+        let memory = self.aide.stock["machine"]["memory"].as_u64().unwrap_or(0);
+        let gpus = self.aide.stock["machine"]["gpus"].as_array().is_some_and(|g| !g.is_empty());
+        let has = |list: &[Value], id: &str| list.iter().any(|m| m["id"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(id)));
+        let (local, going) = (self.local_list("local"), self.local_list("downloads"));
+        let mut ry = top - self.scrolled(top, bottom, h.height() + 12.0);
+        for (i, m) in found.iter().enumerate() {
+            let open = h.open == Some(i);
+            if ry + ROW > top && ry < bottom {
+                let (owner, name) = m["id"].as_str().and_then(|id| id.split_once('/')).unwrap_or_default();
+                let tag = match m["kind"].as_str() {
+                    Some("image") => "生图",
+                    Some("video") => "生视频",
+                    Some("multimodal") => "能看图",
+                    Some("other") => "不能聊天",
+                    _ => "",
+                };
+                let line = m["downloads"].as_u64().map_or(owner.to_string(), |n| format!("{owner} · {}", times(n)));
+                self.hit_in([x, ry, w, ROW], clip, Hit::HuntOpen(i));
+                self.draw_row(x, ry, w, name, (tag, look::DIM), (&line, look::FAINT), false, open, &[(if open { "收起" } else { "选档" }, look::FILL3, Hit::HuntOpen(i))], clip, quads);
+            }
+            ry += ROW;
+            if !open {
+                continue;
+            }
+            let tiers = h.tiers.as_deref().unwrap_or_default();
+            if tiers.is_empty() {
+                self.words(if h.tiers.is_none() { "正在看有哪几档…" } else { "里面没有 GGUF 模型文件" }, 12.5, false, x + 34.0, ry + 8.0, w - 48.0, clip, look::FAINT);
+                ry += TIER;
+            }
+            for (k, t) in tiers.iter().enumerate() {
+                if ry + TIER > top && ry < bottom {
+                    let id = whole(m, t);
+                    let r = [x + 24.0, ry + 1.0, w - 24.0, TIER - 2.0];
+                    if inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top {
+                        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                    }
+                    let state = if has(&local, &id) { "已经下了" } else if has(&going, &id) { "正在下" } else { "" };
+                    let (line, big) = tier(t, memory, gpus);
+                    let left = if state.is_empty() {
+                        self.buttons(x + w - 4.0, ry + 4.0, &[("下载", if t["suggested"] == true && !big { look::TINT } else { look::FILL3 }, Hit::HuntGet(k))], clip, quads)
+                    } else {
+                        self.text_right(state, x + w - 14.0, ry + 9.0, clip, look::DIM);
+                        x + w - 80.0
+                    };
+                    let quant = t["quant"].as_str().filter(|q| !q.is_empty()).unwrap_or("只有一档");
+                    self.words(quant, 13.0, false, x + 34.0, ry + 8.0, 130.0, clip, look::INK);
+                    self.words(&line, 12.0, false, x + 170.0, ry + 9.0, left - x - 180.0, clip, if big { look::AMBER } else { look::FAINT });
+                }
+                ry += TIER;
+            }
+        }
+        if let Some(now) = self.hunting() {
+            *now = h;
+        }
+    }
+}
+
+/// 要下的全名：组织/仓库[:量化档]
+fn whole(m: &Value, t: &Value) -> String {
+    let id = m["id"].as_str().unwrap_or("");
+    match t["quant"].as_str().unwrap_or("") {
+        "" => id.into(),
+        quant => format!("{id}:{quant}"),
     }
 }
 
@@ -329,6 +546,27 @@ mod tests {
         for bad in ["qwen", "https://example.com/a/b", "我想要 千问/八", ""] {
             assert!(wanted(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn finds_and_opens() {
+        let mut h = Hunt::default();
+        h.told(&json!({ "source": "huggingFace", "models": [{ "id": "a/b" }, { "id": "a/c" }] }));
+        assert_eq!((h.source, h.height()), ("huggingFace", 2.0 * ROW));
+        h.open = Some(1);
+        assert_eq!(h.height(), 2.0 * ROW + TIER);
+        h.told(&json!({ "source": "huggingFace", "id": "a/c", "files": [{ "quant": "Q4_K_M" }, { "quant": "Q8_0" }] }));
+        assert_eq!((h.found.as_ref().unwrap().len(), h.height()), (2, 2.0 * ROW + 2.0 * TIER));
+        // 直接写名字的：就它一个，开着
+        let mut h = Hunt::default();
+        h.told(&json!({ "source": "modelScope", "id": "a/b", "files": [{ "quant": "Q8_0" }] }));
+        let m = h.found.as_ref().unwrap()[0].clone();
+        assert_eq!((h.source, h.open, whole(&m, &h.tiers.unwrap()[0])), ("modelScope", Some(0), "a/b:Q8_0".into()));
+        assert_eq!(whole(&m, &json!({ "quant": "" })), "a/b");
+        let t = json!({ "sizeBytes": 5_u64 << 30, "suggested": true });
+        assert_eq!(tier(&t, 16 << 30, false), ("5.0 GB · 一般选这档".into(), false));
+        assert!(tier(&t, 4 << 30, false).1 && !tier(&t, 4 << 30, true).1);
+        assert_eq!((times(9999), times(484_881)), ("下过 9999 次".into(), "下过 48 万次".into()));
     }
 
     #[test]

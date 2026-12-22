@@ -138,7 +138,7 @@ impl State {
             }
             Some(Kind::Def { .. }) => self.list_defs(),
             Some(Kind::Channel(_)) => self.list_aide(),
-            Some(Kind::Fetch) => self.list_models(),
+            Some(Kind::Fetch(_)) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
             Some(Kind::Bring { .. }) => self.sheet(Page::new(Kind::General)),
             _ => {}
@@ -178,8 +178,8 @@ impl State {
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Plugin { .. } | Kind::Hooks)) {
             return self.save_plugin();
         }
-        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Fetch)) {
-            return self.fetch_model();
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Fetch(_))) {
+            return self.hunt();
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Timbre(_))) {
             return self.save_timbre();
