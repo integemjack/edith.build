@@ -138,6 +138,7 @@ impl State {
             }
             Some(Kind::Def { .. }) => self.list_defs(),
             Some(Kind::Channel(_)) => self.list_aide(),
+            Some(Kind::Bring(_)) => self.sheet(Page::new(Kind::General)),
             _ => {}
         }
         self.brain.page_error.clear();
@@ -353,7 +354,7 @@ impl State {
         let (x, w, top, bottom) = (area[0] + 24.0, area[2] - 48.0, area[1], area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
-        let mut y = top - self.scrolled(top, bottom, part * 3.0 + row * 6.0 + 30.0);
+        let mut y = top - self.scrolled(top, bottom, part * 4.0 + row * 7.0 + 30.0);
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -406,6 +407,17 @@ impl State {
                 self.words("✓", 15.0, true, x + w - 32.0, ry + 15.0, 20.0, clip, look::ACCENT);
             }
         }
+        y += row * 3.0;
+
+        self.words("别的工具", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        y += part;
+        self.card([x, y, w, row], row, clip, quads);
+        let left = match self.brain.connected() {
+            true => self.buttons(x + w - 14.0, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads),
+            false => x + w - 14.0,
+        };
+        self.words("从 Claude Code、Codex、Xcode、Hermes 导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
+        self.words("记忆、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
     }
 
     /// 列表里的一行：名字、小标记、说明，按钮移上去才有（keep：一直有）
@@ -660,7 +672,8 @@ impl State {
                         ty += 22.0;
                     }
                 } else {
-                    self.words(&m.text, 14.0, false, x, ty, w, clip, look::INK);
+                    let flat = m.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.words(&flat, 14.0, false, x, ty, w, clip, look::INK);
                     ty += 22.0;
                 }
                 let mut note = if m.pinned { format!("常驻 · {}", m.note) } else { m.note.clone() };

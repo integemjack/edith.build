@@ -11,6 +11,7 @@
 mod agents;
 mod aide;
 mod brain;
+mod bring;
 mod chat;
 mod code;
 mod composer;
@@ -336,6 +337,12 @@ enum Hit {
     /// 回到对话最下面
     Bottom,
     Zoom(isize),
+    /// 从别的工具导入（bring.rs）：看看有什么、勾一组、展开一组、勾第几组的第几条、导入
+    Bring,
+    BringGroup(usize),
+    BringOpen(usize),
+    BringOne(usize, usize),
+    BringTake,
     /// 插件、钩子（plugins.rs）
     AddPlugin,
     UpdatePlugin(usize),

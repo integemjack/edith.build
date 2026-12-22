@@ -433,6 +433,8 @@ enum Req {
     /// 默认权限；是不是刚改的
     Usual { new: bool },
     Def,
+    Bring,
+    Take,
     SaveDef { gone: bool },
     Memos { query: String },
     Change,
@@ -516,6 +518,9 @@ pub struct Brain {
     pub eased: bool,
     /// 要改的那个读回来了
     pub def: Option<Value>,
+    /// 别的工具里找到的、导入完的（bring.rs 拿走）
+    pub bring: Option<Value>,
+    pub brought: Option<Value>,
     pub tools: Vec<ToolItem>,
     pub checked: HashMap<String, Option<Result<usize, String>>>,
     /// 正在登录的服务、等浏览器跳回来；要在浏览器里打开的
@@ -603,6 +608,8 @@ impl Brain {
             usual: String::new(),
             eased: false,
             def: None,
+            bring: None,
+            brought: None,
             tools: Vec::new(),
             checked: HashMap::new(),
             signing: None,
@@ -1147,6 +1154,16 @@ impl Brain {
         self.request("defs.list", json!({}), Req::Defs);
     }
 
+    /// 别的工具里有什么、把这几样拷过来
+    pub fn look_bring(&mut self) {
+        self.page_error.clear();
+        self.request("import.list", json!({}), Req::Bring);
+    }
+
+    pub fn take_bring(&mut self, ids: Value) {
+        self.ask_models("import.take", json!({ "ids": ids }), Req::Take);
+    }
+
     pub fn look_usual(&mut self) {
         self.request("modes.default", json!({}), Req::Usual { new: false });
     }
@@ -1519,7 +1536,7 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
                 self.page_error = if code == -32601 { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
@@ -1752,7 +1769,8 @@ impl Brain {
                     r["skills"].as_array().into_iter().flatten().map(|s| Skill { name: text(&s["name"]), about: line(&s["description"]), source: text(&s["source"]), file: text(&s["file"]) }).collect();
                 self.servers = r["mcp"]["servers"].as_object().into_iter().flatten().map(|(name, c)| {
                     let args = c["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str());
-                    let what = c["url"].as_str().map(str::to_string).unwrap_or_else(|| c["command"].as_str().into_iter().chain(args).collect::<Vec<_>>().join(" "));
+                    // 地址里 ? 后面的可能是密钥
+                    let what = c["url"].as_str().map(|url| url.split('?').next().unwrap_or("").to_string()).unwrap_or_else(|| c["command"].as_str().into_iter().chain(args).collect::<Vec<_>>().join(" "));
                     let group = format!("mcp:{name}");
                     let count = all.iter().filter(|t| t["group"] == group.as_str()).count();
                     let off = c["disabled"] == true;
@@ -1797,6 +1815,12 @@ impl Brain {
                 self.saved = !gone;
                 self.look_defs();
                 self.look_commands();
+            }
+            Req::Bring => self.bring = Some(r),
+            Req::Take => {
+                (self.waiting, self.brought) = (false, Some(r));
+                self.look_tools();
+                self.forget_memos();
             }
             Req::Change => {
                 self.waiting = false;
