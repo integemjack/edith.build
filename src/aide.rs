@@ -107,6 +107,8 @@ pub struct Aide {
     entries: Vec<Entry>,
     older: bool,
     changed: Changed,
+    /// 看过有没有新版了
+    checked: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
     returned: String,
     draft: String,
@@ -398,6 +400,15 @@ impl State {
         }));
     }
 
+    /// 头一回连上这台的助手：悄悄看一眼有没有新版（没有就什么也不做；装上的下回生效）
+    fn update_aide(&self, o: &Opts) {
+        let Some(place) = &self.place else { return };
+        let (program, args, envs) = crate::edith_command(o, place, &["tools", "update", "edith-friday"]);
+        std::thread::spawn(move || {
+            let _ = crate::net::command(program).args(args).envs(envs).stdin(std::process::Stdio::null()).output();
+        });
+    }
+
     fn install_aide(&mut self, o: &Opts) {
         let Some(place) = &self.place else { return };
         let (program, args, envs) = crate::edith_command(o, place, &["tools", "install", "edith-friday"]);
@@ -463,6 +474,9 @@ impl State {
         }
         // 正看着哪段：它就不用再来说一遍
         if self.aide.connected() {
+            if !std::mem::replace(&mut self.aide.checked, true) {
+                self.update_aide(o);
+            }
             let now = self.brain.current().filter(|_| self.focused && self.page.is_none()).map(str::to_string);
             if now != self.aide.seen {
                 self.aide.tell("报在看哪段", "assistant.presence", json!({ "conversationID": now }));
@@ -625,6 +639,7 @@ impl State {
         [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
     }
 
+    #[allow(clippy::type_complexity)]
     fn aide_card(&self, w: f32) -> Option<(Vec<String>, Vec<(String, u32, Hit)>)> {
         let a = &self.aide;
         if a.talk.is_some() {

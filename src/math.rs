@@ -52,7 +52,8 @@ struct Shape {
 
 /// 排一个公式；看不懂的回 None（照原文显示）
 pub fn formula(latex: &str, display: bool) -> Option<Arc<Formula>> {
-    static MADE: LazyLock<Mutex<HashMap<(String, bool), Option<Arc<Formula>>>>> = LazyLock::new(Default::default);
+    type Made = Mutex<HashMap<(String, bool), Option<Arc<Formula>>>>;
+    static MADE: LazyLock<Made> = LazyLock::new(Default::default);
     let latex = latex.trim();
     if latex.is_empty() || latex.len() > 8000 {
         return None;

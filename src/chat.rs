@@ -926,7 +926,6 @@ pub fn word_at(t: &str, index: usize) -> Range<usize> {
 
 /// 一段的底板、记号、选中的底色和文字
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: Option<(Pos, Pos)>, found: &[Spot], here: Option<Spot>, text: &mut TextSys, quads: &mut Vec<Quad>) {
     let line = rgba(look::FILL3, 1.0);
     for (k, p) in seg.pieces.iter().enumerate() {

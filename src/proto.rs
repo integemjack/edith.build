@@ -86,7 +86,7 @@ impl Conn {
                             let v: Value = match serde_json::from_str(line.trim_end()) {
                                 Ok(v) => v,
                                 Err(e) => {
-                                    eprintln!("协议：读不懂的一行（{e}）：{}", &line.chars().take(200).collect::<String>());
+                                    eprintln!("协议：读不懂的一行（{e}）：{}", line.chars().take(200).collect::<String>());
                                     continue;
                                 }
                             };

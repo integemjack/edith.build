@@ -245,6 +245,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn installs_and_upgrades_over_ssh() {
+        let _alone = net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("edith-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (home, packages) = (root.join("远程 家"), root.join("包"));

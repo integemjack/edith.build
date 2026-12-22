@@ -191,6 +191,10 @@ pub fn here() -> Option<String> {
     platform(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// 改 EDITH_SSH 的测试一条一条来：同时跑会连到别的测试的假 ssh 上
+#[cfg(test)]
+pub static FAKE_SSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;

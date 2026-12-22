@@ -620,7 +620,7 @@ impl State {
             let r = [x - 10.0, y, w + 20.0, 44.0];
             let over = inside(r, self.mouse.0, self.mouse.1);
             if over || self.place.as_ref() == Some(p) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { look::FILL1 } else { look::FILL1 }, 1.0), 10.0, NO_CLIP));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, NO_CLIP));
             }
             self.words(&p.name(), 14.0, false, x, y + 4.0, w, clip, look::INK);
             self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, look::FAINT);

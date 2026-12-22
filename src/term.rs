@@ -697,15 +697,21 @@ impl State {
                     _ => false,
                 },
                 Key::Named(NamedKey::Backspace) => {
-                    self.terminal().map(|t| t.write([21]));
+                    if let Some(t) = self.terminal() {
+                        t.write([21]);
+                    }
                     true
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
-                    self.terminal().map(|t| t.write([1]));
+                    if let Some(t) = self.terminal() {
+                        t.write([1]);
+                    }
                     true
                 }
                 Key::Named(NamedKey::ArrowRight) => {
-                    self.terminal().map(|t| t.write([5]));
+                    if let Some(t) = self.terminal() {
+                        t.write([5]);
+                    }
                     true
                 }
                 _ => true,
@@ -756,10 +762,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shell_runs_here_and_over_ssh() {
+        let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("edith-term-{}", std::process::id()));
         std::fs::create_dir_all(root.join("a b")).unwrap();
         let ssh = root.join("ssh");
-        std::fs::write(&ssh, "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\necho \"到了 $2\"\nSHELL=/bin/sh exec sh -c \"$3\"\n").unwrap();
+        // 家目录也换掉：别碰这台真的
+        std::fs::write(&ssh, format!("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\necho \"到了 $2\"\nHOME='{}' SHELL=/bin/sh exec sh -c \"$3\"\n", root.display())).unwrap();
         std::process::Command::new("chmod").arg("+x").arg(&ssh).status().unwrap();
         unsafe {
             std::env::set_var("EDITH_SHELL", "/bin/sh");
