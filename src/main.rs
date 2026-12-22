@@ -482,6 +482,8 @@ struct State {
     hold: Hold,
     /// 连着点了几下：时刻、哪里、几下
     clicks: (Instant, (f32, f32), u32),
+    /// 按住了标题行的哪儿：挪开几个像素才算拖窗口（frame.rs）
+    grab: Option<(f32, f32)>,
     toast: Option<(String, Instant)>,
     /// 到这时候醒来重画一次
     wake_at: Option<Instant>,
@@ -2373,6 +2375,7 @@ impl ApplicationHandler<UserEvent> for App {
             open: HashSet::new(),
             hold: Hold::None,
             clicks: (Instant::now(), (-9.0, -9.0), 0),
+            grab: None,
             toast: None,
             wake_at: None,
             cursor: CursorIcon::Default,
@@ -2518,6 +2521,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let (dx, dy) = (x - st.mouse.0, y - st.mouse.1);
                 st.mouse = (x, y);
                 redraw = st.moved(x, y);
+                st.drag_frame(x, y);
                 {
                     let pn = &mut st.panel;
                     if let Some(d) = pn.tl.drag.as_mut() {
@@ -2739,6 +2743,7 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     ElementState::Released => {
+                        st.grab = None;
                         st.release();
                         {
                             let pn = &mut st.panel;

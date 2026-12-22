@@ -111,13 +111,26 @@ impl State {
             None | Some(Hit::Sheet) if y < HEADER_H && self.viewing.is_none() => {
                 if self.clicked(x, y) == 2 {
                     self.window.set_maximized(!self.window.is_maximized());
-                } else {
+                } else if cfg!(target_os = "macos") {
                     let _ = self.window.drag_window();
+                } else {
+                    // 一按下就拖，鼠标归了窗口管理器，双击的第二下就收不到了
+                    self.grab = Some((x, y));
                 }
             }
             _ => return false,
         }
         true
+    }
+
+    /// 按住标题行挪开了：拖窗口
+    pub fn drag_frame(&mut self, x: f32, y: f32) {
+        if self.grab.is_some_and(|at| (at.0 - x).abs() + (at.1 - y).abs() > 3.0) {
+            self.grab = None;
+            // 拖完的这一下不算点过
+            self.clicks.2 = 0;
+            let _ = self.window.drag_window();
+        }
     }
 
     /// 右上角自己画的三个
