@@ -537,7 +537,9 @@ impl State {
                 if bx > x && bx + lw > x + w {
                     (bx, y) = (x, y + 34.0);
                 }
-                bx += self.button_in(bx, y, &label, if now == Some(k) { look::TINT } else { look::FILL2 }, look::INK, Hit::Tune(i, k), clip, quads)[2] + 6.0;
+                let r = self.button_in(bx, y, &label, if now == Some(k) { look::TINT } else { look::FILL2 }, look::INK, Hit::Tune(i, k), clip, quads);
+                self.picked(r, now == Some(k));
+                bx += r[2] + 6.0;
             }
             y += 56.0;
         }
@@ -555,7 +557,9 @@ impl State {
         let hf = h.source == "huggingFace";
         let bg = |on: bool| if on { look::TINT } else { look::FILL2 };
         let r = self.button(x, y + 46.0, "魔搭", bg(!hf), look::INK, Hit::HuntFrom(true), quads);
-        self.button(x + r[2] + 6.0, y + 46.0, "Hugging Face", bg(hf), look::INK, Hit::HuntFrom(false), quads);
+        self.picked(r, !hf);
+        let r = self.button(x + r[2] + 6.0, y + 46.0, "Hugging Face", bg(hf), look::INK, Hit::HuntFrom(false), quads);
+        self.picked(r, hf);
         if h.found.as_ref().is_some_and(|f| f.len() > 1) {
             self.text_right("下得多的在前，最多 30 个", x + w, y + 51.0, NO_CLIP, look::FAINT);
         }

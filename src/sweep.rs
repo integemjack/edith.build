@@ -12,7 +12,7 @@ use crate::{Hit, State, inside, look};
 
 const ONE: f32 = 50.0;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
     Open,
     One(usize),

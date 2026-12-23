@@ -778,6 +778,18 @@ impl State {
         x
     }
 
+    /// 同一排按钮，只占地方不画
+    pub fn unseen(&mut self, right: f32, y: f32, all: &[(&str, u32, Hit)], clip: [f32; 4]) {
+        let mut x = right;
+        for (label, bg, hit) in all.iter().rev() {
+            let w = self.button_w(label, *hit, *bg);
+            x -= w;
+            self.name(label, [x, y, w, 28.0], None);
+            self.hit_in([x, y, w, 28.0], clip, *hit);
+            x -= 6.0;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn words(&mut self, t: &str, size: f32, bold: bool, x: f32, y: f32, w: f32, clip: [f32; 4], color: u32) -> f32 {
         let (k, lw, _) = self.text.label(t, size, bold, Some(w));
@@ -1488,6 +1500,7 @@ impl State {
                 }
                 self.text.push(Src::Label(k), x + 10.0, y + (24.0 - lh) / 2.0, NO_CLIP, if on == every { look::INK } else { look::DIM });
                 self.hits.push((r, Hit::EveryDir(on)));
+                self.picked(r, on == every);
                 x += r[2] + 2.0;
             }
             y += 30.0;

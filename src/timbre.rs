@@ -321,11 +321,13 @@ impl State {
             }
             quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if chosen == Some(i) { look::TINT } else { look::FILL2 }, 1.0), 6.0, clip));
             self.hit_in(r, clip, pick(i));
+            self.picked(r, chosen == Some(i));
             let ear = [r[0], r[1], TRY + 8.0, 28.0];
             if inside(ear, self.mouse.0, self.mouse.1) {
                 quads.push(Quad::new(ear[0], ear[1], ear[2], ear[3], rgba(look::FILL3, 1.0), 6.0, clip));
             }
             self.hit_in(ear, clip, hear(i));
+            self.name("试听", ear, None);
             let sign = match self.aide.trying.as_ref().filter(|t| t.name == *key) {
                 None => Some(Icon::Play),
                 Some(t) if t.sound.is_none() => None,

@@ -53,6 +53,7 @@ mod plugins;
 mod places;
 mod proto;
 mod quiz;
+mod reader;
 mod ring;
 mod scene3d;
 mod scripts;
@@ -118,6 +119,8 @@ const MANAGE: &str = "+";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
+    /// 读屏软件要按、要填
+    Act(Box<accesskit::ActionRequest>),
     Wake,
     Reconnect,
     /// 系统的选文件夹窗口选好了
@@ -273,7 +276,7 @@ fn fmt_t(t: f32) -> String {
     format!("{}:{:02}", t / 60, t % 60)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 enum Hit {
     Panel2d,
     Panel3d,
@@ -653,6 +656,9 @@ struct State {
     hits: Vec<([f32; 4], Hit)>,
     /// 键盘走到哪了（ring.rs）；要在那里点一下；滚完接着走；能滚的几块
     ring: Option<ring::Ring>,
+    /// 读屏软件：报给它的门、画的时候记下的名字（reader.rs）
+    reader: Option<reader::Reader>,
+    names: Vec<reader::Name>,
     poke: bool,
     stepping: Option<ring::Next>,
     zones: Vec<ring::Zone>,
@@ -1455,6 +1461,7 @@ impl State {
                 let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
                 self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, look::DIM);
             }
+            self.picked(r, i == now);
             // 滚到外面的一截点不着
             let top = r[1].max(clip[1]);
             self.hits.push(([r[0], top, r[2], (r[1] + r[3]).min(clip[3]) - top], Hit::Pick(i)));
@@ -1478,7 +1485,9 @@ impl State {
     /// 每条话下面（用户的靠右，回答靠左）：分支箭头、在念的一直在，别的鼠标移上去才有
     fn draw_message_actions(&mut self, list: [f32; 4]) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
-        let mut wanted: Vec<(bool, [f32; 4], Vec<(String, Option<Hit>)>)> = Vec::new();
+        let mut wanted: Vec<(bool, bool, [f32; 4], Vec<(String, Option<Hit>)>)> = Vec::new();
+        // 有读屏软件在听：没画出来的也让它能按
+        let heard = self.heard();
         {
             let (msgs, live) = self.brain.messages();
             // 键盘在走：露着的几句下面的按钮都摆出来
@@ -1491,7 +1500,8 @@ impl State {
                 if !m.user {
                     // 正在写的写完了再说
                     let reading = self.reading_label(&m.id);
-                    if mi >= live || !(self.over_msg == Some(mi) || walking || reading.is_some()) || aloud::answer(m).is_empty() {
+                    let shown = self.over_msg == Some(mi) || walking || reading.is_some();
+                    if mi >= live || !(shown || heard) || aloud::answer(m).is_empty() {
                         continue;
                     }
                     items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
@@ -1500,10 +1510,11 @@ impl State {
                         items.push(("另开一段".into(), Some(Hit::Part(mi))));
                     }
                     items.extend(m.spent.clone().map(|s| (s, None)));
-                    wanted.push((true, r, items));
+                    wanted.push((true, shown, r, items));
                     continue;
                 }
-                if self.over_msg == Some(mi) || walking {
+                let shown = self.over_msg == Some(mi) || walking;
+                if shown || heard {
                     items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
                     if can {
                         items.push(("重发".into(), m.index.map(Hit::Retry)));
@@ -1517,11 +1528,11 @@ impl State {
                     items.push(("›".into(), (can && f.index + 1 < f.count()).then_some(Hit::Fork(at, 1))));
                 }
                 if !items.is_empty() {
-                    wanted.push((false, r, items));
+                    wanted.push((false, shown, r, items));
                 }
             }
         }
-        for (left, r, mut items) in wanted {
+        for (left, shown, r, mut items) in wanted {
             let mut x = if left { r[0] - 5.0 } else { r[0] + r[2] - 2.0 };
             let y = r[1] + r[3] + 2.0;
             if !left {
@@ -1531,10 +1542,18 @@ impl State {
                 if let Some((icon, _)) = signs::sign(&label, hit.unwrap_or(Hit::Keep), 0) {
                     let b = [if left { x } else { x - 25.0 }, y, 25.0, 21.0];
                     let seen = b[1] + b[3] < clip[3];
-                    self.small_sign(icon, &label, b, clip, if hit.is_some() { look::DIM } else { look::FILL3 });
+                    // 分支的左右箭头一直在
+                    if shown || label.starts_with(['‹', '›']) {
+                        self.small_sign(icon, &label, b, clip, if hit.is_some() { look::DIM } else { look::FILL3 });
+                    } else {
+                        self.name(&label, b, None);
+                    }
                     self.hits.extend(hit.filter(|_| seen).map(|hit| (b, hit)));
                     x = if left { x + b[2] } else { b[0] };
                     continue;
+                }
+                if left && !shown {
+                    continue; // 只有用量那句
                 }
                 let room = if left { list[0] + list[2] - x - 16.0 } else { r[2] };
                 let (k, lw, lh) = self.text.label(&label, 11.5, false, Some(room.max(40.0)));
@@ -2002,6 +2021,7 @@ impl State {
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
         self.zones.clear();
+        self.names.clear();
         self.lanes_at = None;
         // 设置开着：先把它盖着的照常画上（鼠标不算在上面），最后画它
         let (sheet, mouse) = (self.in_sheet(), self.mouse);
@@ -2121,12 +2141,12 @@ impl State {
         }
         if picking {
             if self.aide.shown {
-                self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+                self.chat.emit(&placed, list, h, &mut self.text, &mut under, t_layout);
                 self.chat_zone(self.hits.len());
             }
             self.draw_page(area, &mut under);
         } else {
-            self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+            self.chat.emit(&placed, list, h, &mut self.text, &mut under, t_layout);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
             self.draw_message_actions(list);
@@ -2253,6 +2273,7 @@ impl State {
                 under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::FILL2 } else { look::SIDE }, 1.0), 6.0, NO_CLIP));
                 self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, if on { look::INK } else { look::DIM });
                 self.hits.push((r, hit));
+                self.names.push(reader::Name { r, word: String::new(), on: None, picked: Some(on), sheet: false });
                 x += r[2] + 4.0;
             }
             {
@@ -2330,7 +2351,9 @@ impl State {
         }
 
         self.draw_ring(&mut top);
+        let words = self.text.items.len();
         self.draw_tip(w, full, &mut top);
+        self.tell_reader(words);
         (self.text.top, self.text.sheet) = (false, false);
         for path in self.pictures.wanted() {
             self.brain.read_file(&path);
@@ -2769,7 +2792,9 @@ impl App {
                 Err(_) => attrs,
             },
         };
-        let window = Arc::new(el.create_window(attrs).expect("window"));
+        let window = Arc::new(el.create_window(attrs.with_visible(false)).expect("window"));
+        let reader = reader::Reader::new(el, &window, &post);
+        window.set_visible(true);
         frame::seat(&window);
         window.set_ime_allowed(true);
         let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
@@ -2841,6 +2866,8 @@ impl App {
             mouse: (0.0, 0.0),
             hits: Vec::new(),
             ring: None,
+            reader: Some(reader),
+            names: Vec::new(),
             poke: false,
             stepping: None,
             zones: Vec::new(),
@@ -2942,6 +2969,15 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         if let UserEvent::Tray(id) = &ev {
             return self.picked_tray(el, id);
         }
+        if let UserEvent::Act(req) = &ev {
+            let Some(id) = self.windows.iter_mut().find(|s| s.proxy.win == win).and_then(|s| s.act(req).then(|| s.window.id())) else { return };
+            for st in self.windows.iter_mut().filter(|s| s.window.id() == id) {
+                st.poke = true;
+            }
+            self.press_there(el, id);
+            self.windows.iter_mut().filter(|s| s.window.id() == id).for_each(|s| s.act_text(req));
+            return;
+        }
         let mut ev = Some(ev);
         for st in self.windows.iter_mut().filter(|s| win == 0 || s.proxy.win == win) {
             let (o, post) = (self.o.clone(), st.proxy.clone());
@@ -2968,6 +3004,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         let Some(st) = self.windows.iter_mut().find(|s| s.window.id() == id) else { return };
         let (post, first) = (st.proxy.clone(), st.proxy.win == 1);
         let o = if first { self.o.clone() } else { self.o.quiet(post.win) };
+        if let Some(r) = &mut st.reader {
+            r.adapter.process_event(&st.window, &ev);
+        }
         let mut redraw = true;
         match ev {
             WindowEvent::CloseRequested => st.closing = true,

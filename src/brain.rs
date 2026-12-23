@@ -104,7 +104,7 @@ pub struct Command {
 }
 
 /// 一个 .md 一个、能在设置里写的
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 pub enum Made {
     Agent,
     Command,
@@ -242,7 +242,7 @@ impl Prefs {
 }
 
 /// 选了哪一样
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Pref {
     Mode,
     Thinking,

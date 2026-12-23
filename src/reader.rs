@@ -1,0 +1,495 @@
+//! 读屏软件（VoiceOver、讲述人、Orca）：把画出来的报给系统。没有人听的时候什么都不做。
+//! 能按的就是键盘能走到的那些（ring.rs）；名字是画在它上面的字，只有图标的用悬停时写的那句。
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use accesskit_winit::Adapter;
+use accesskit::{
+    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Affine, DeactivationHandler, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+};
+use winit::event_loop::ActiveEventLoop;
+use winit::window::Window;
+
+use crate::chat::Target;
+use crate::ring::Place;
+use crate::text::Src;
+use crate::windows::Post;
+use crate::{HEADER_H, Hit, State, UserEvent, inside};
+
+/// 一秒最多报几次：写回答的时候每帧都在变
+const EVERY: Duration = Duration::from_millis(120);
+const ROOT: NodeId = NodeId(1);
+const NEWS: NodeId = NodeId(2);
+
+pub struct Reader {
+    pub adapter: Adapter,
+    /// 有人在听
+    on: Arc<AtomicBool>,
+    last: Instant,
+    focus: Option<NodeId>,
+    /// 刚才在写回答：写完了说一声
+    busy: bool,
+}
+
+struct Door(Arc<AtomicBool>, Post);
+
+impl ActivationHandler for Door {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.0.store(true, Ordering::Relaxed);
+        let _ = self.1.send_event(UserEvent::Wake);
+        None
+    }
+}
+
+impl DeactivationHandler for Door {
+    fn deactivate_accessibility(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+impl ActionHandler for Door {
+    fn do_action(&mut self, request: ActionRequest) {
+        let _ = self.1.send_event(UserEvent::Act(Box::new(request)));
+    }
+}
+
+impl Reader {
+    /// 要在窗口露出来之前
+    pub fn new(el: &ActiveEventLoop, window: &Window, post: &Post) -> Reader {
+        let on = Arc::new(AtomicBool::new(false));
+        let door = || Door(on.clone(), post.clone());
+        Reader { adapter: Adapter::with_direct_handlers(el, window, door(), door(), door()), on, last: Instant::now(), focus: None, busy: false }
+    }
+
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+}
+
+/// 图标、开关是什么：画的时候记下来
+pub struct Name {
+    pub r: [f32; 4],
+    pub word: String,
+    pub on: Option<bool>,
+    /// 几个里挑一个的：选着没有
+    pub picked: Option<bool>,
+    /// 弹窗里的（下面那层的别认错）
+    pub sheet: bool,
+}
+
+/// 一样东西：在哪、归哪组
+struct Bit {
+    id: NodeId,
+    node: Node,
+    r: [f32; 4],
+    group: usize,
+    /// 浮在对话上面的，不归哪句话
+    loose: bool,
+}
+
+const GROUPS: [&str; 9] = ["标题行", "会话列表", "对话", "输入", "智能体", "设置", "菜单", "设置有哪几页", "终端"];
+/// 菜单、设置的分页、终端
+const MENU: usize = 6;
+const TABS: usize = 7;
+const TERM: usize = 8;
+
+fn id(what: impl Hash, seen: &mut HashMap<u64, u64>) -> NodeId {
+    let mut h = DefaultHasher::new();
+    what.hash(&mut h);
+    let n = seen.entry(h.finish()).or_default();
+    n.hash(&mut h);
+    *n += 1;
+    NodeId(h.finish().max(FIRST))
+}
+
+/// 念的时候不要的：箭头、圆点
+fn clean(s: &str) -> String {
+    s.replace(['▾', '▸', '●', '✓'], "").trim().trim_matches('，').to_string()
+}
+
+/// 能滚的一块：往哪翻
+const ROLLS: [(Place, bool, &str); 6] =
+    [(Place::Side, true, "往上翻"), (Place::Side, false, "往下翻"), (Place::Chat, true, "往上翻"), (Place::Chat, false, "往下翻"), (Place::Page, true, "往上翻"), (Place::Page, false, "往下翻")];
+/// 编号不能撞，撞了整个程序会停：1 窗口、2 主动念的、再是各组、上下翻，别的从 FIRST 起
+const ROLL: u64 = 3 + GROUPS.len() as u64;
+const FIRST: u64 = 1000;
+const _: () = assert!(ROLL + (ROLLS.len() as u64) < FIRST);
+
+fn rect(r: [f32; 4]) -> Rect {
+    Rect { x0: r[0] as f64, y0: r[1] as f64, x1: (r[0] + r[2]) as f64, y1: (r[1] + r[3]) as f64 }
+}
+
+/// 只有图标、又没写悬停说明的
+fn plain(hit: Hit) -> &'static str {
+    match hit {
+        Hit::Send | Hit::AideSay => "发送",
+        Hit::Stop | Hit::AideStop => "停下",
+        Hit::New => "新对话",
+        Hit::OpenSettings => "设置",
+        Hit::Bottom => "回到最下面",
+        Hit::ClosePicker | Hit::CloseFind => "关掉",
+        Hit::DropFile(_) => "去掉这个附件",
+        Hit::Forget(_) => "从最近里去掉",
+        Hit::Composer => "给 EDITH 的话",
+        Hit::Seek(1) => "下一处",
+        Hit::Seek(_) => "上一处",
+        _ => "",
+    }
+}
+
+impl State {
+    /// 画的时候要不要记名字
+    pub fn heard(&self) -> bool {
+        self.reader.as_ref().is_some_and(Reader::on)
+    }
+
+    /// 画完一帧：报上去。words：前几个字是界面上的（后面是悬停的说明）
+    pub fn tell_reader(&mut self, words: usize) {
+        let Some(mut reader) = self.reader.take() else { return };
+        if reader.on() {
+            let due = reader.last + EVERY;
+            if Instant::now() >= due {
+                reader.adapter.update_if_active(|| self.draw_up(words, &mut reader.focus, &mut reader.busy));
+                reader.last = Instant::now();
+            } else {
+                self.wake_at = Some(self.wake_at.map_or(due, |at| at.min(due)));
+            }
+        }
+        self.reader = Some(reader);
+    }
+
+    /// 哪一组
+    fn group_of(&self, x: f32, y: f32) -> usize {
+        let chat = self.chat_rect;
+        if self.in_sheet() {
+            5
+        } else if x < self.side() {
+            1
+        } else if x > chat[0] + chat[2] {
+            4
+        } else if y < HEADER_H {
+            0
+        } else if y > chat[1] + chat[3] {
+            TERM
+        } else if y > self.composer_rect()[1] - 1.0 && (self.page.is_none() || self.aide.shown) {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn draw_up(&mut self, count: usize, focus: &mut Option<NodeId>, busy: &mut bool) -> TreeUpdate {
+        let stops = self.stops_now();
+        let said: HashMap<u64, Target> = self.chat.areas().into_iter().map(|(_, t)| (self.chat.mark(&t), t)).collect();
+        let mut seen = HashMap::new();
+        // ---- 字：画在按钮上的归按钮，别的自己一条 ----
+        let mut words: Vec<Vec<(i32, i32, String)>> = vec![Vec::new(); stops.len()];
+        let mut bits: Vec<Bit> = Vec::new();
+        let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
+        let floor = if self.in_sheet() { 2 } else { 0 };
+        for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
+            let (text, w, h, key) = match it.src {
+                Src::Label(k) => {
+                    let Some(l) = self.text.labels.get(&k) else { continue };
+                    (l.buffer.lines.iter().map(|l| l.text()).collect::<Vec<_>>().join("\n"), l.w, l.h, (k, 0))
+                }
+                Src::Piece(i, k) => {
+                    let Some(p) = self.chat.segs.get(i).and_then(|s| s.pieces.get(k)) else { continue };
+                    (p.text(), p.line_w, p.h, (self.chat.segs[i].key, k + 1))
+                }
+                _ => continue,
+            };
+            let (left, right) = (it.x.max(it.clip[0]), (it.x + w).min(it.clip[2]));
+            let (top, bottom) = (it.y.max(it.clip[1]), (it.y + h).min(it.clip[3]));
+            if text.trim().is_empty() || bottom - top < 4.0 || right <= left {
+                continue;
+            }
+            let r = [left, top, right - left, bottom - top];
+            let owner = (0..stops.len())
+                .filter(|i| inside(stops[*i].0, left + 2.0, (top + bottom) / 2.0))
+                .filter(|i| !matches!(stops[*i].1, Hit::Said(m) if !matches!(said.get(&m), Some(Target::Toggle(_)))))
+                .min_by(|a, b| (stops[*a].0[2] * stops[*a].0[3]).total_cmp(&(stops[*b].0[2] * stops[*b].0[3])));
+            if let Some(i) = owner {
+                words[i].push(((top / 12.0) as i32, left as i32, text));
+                continue;
+            }
+            let group = self.group_of(left, (top + bottom) / 2.0);
+            // 终端里一行按颜色画成几截：接成一行
+            if group == TERM
+                && let Some((last, at, TERM)) = texts.last_mut()
+                && (at[1] - top).abs() < 2.0
+                && let Some(bit) = bits.last_mut()
+            {
+                last.push_str(if left - at[0] - at[2] > 4.0 { " " } else { "" });
+                last.push_str(&text);
+                at[2] = right - at[0];
+                bit.r = *at;
+                bit.node.set_value(last.as_str());
+                continue;
+            }
+            let mut node = Node::new(Role::Label);
+            node.set_value(clean(&text));
+            bits.push(Bit { id: id(("字", key), &mut seen), node, r, group, loose: false });
+            texts.push((text, r, group));
+        }
+        // 这一行左边写着什么（最上面那句是标题）
+        let beside = |r: [f32; 4], group: usize| {
+            let mid = r[1] + r[3] / 2.0;
+            let near = texts.iter().filter(|t| t.2 == group && t.1[0] < r[0] && (t.1[1] + t.1[3] / 2.0 - mid).abs() < 20.0);
+            near.min_by(|a, b| a.1[1].total_cmp(&b.1[1])).map(|t| clean(&t.0))
+        };
+        // ---- 能按的 ----
+        let mut at = None;
+        let (ring, field) = (self.ring_at(), self.focus_id().map(Hit::Field).or(self.page.is_none().then_some(Hit::Composer)));
+        for (i, &(r, hit)) in stops.iter().enumerate() {
+            let key = id(hit, &mut seen);
+            words[i].sort();
+            let raw = words[i].iter().map(|w| w.2.as_str()).collect::<Vec<_>>().join("，");
+            let written = clean(&raw);
+            let group = match hit {
+                Hit::Pick(_) => MENU,
+                Hit::Settings(_) if floor > 0 => TABS,
+                _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
+            };
+            let mut known = self.names.iter().rev().filter(|n| (n.sheet || floor == 0) && inside(r, n.r[0] + n.r[2] / 2.0, n.r[1] + n.r[3] / 2.0) && n.r[2] * n.r[3] > r[2] * r[3] * 0.4);
+            let chosen = match hit {
+                Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
+                _ => known.clone().find_map(|n| n.picked),
+            };
+            let name = known.find(|n| n.picked.is_none());
+            let mut node = match hit {
+                Hit::Composer | Hit::Field(_) => {
+                    let f = match hit {
+                        Hit::Field(i) => self.field_at(i),
+                        _ => Some(&self.composer),
+                    };
+                    let secret = f.is_some_and(|f| f.secret);
+                    let many = hit == Hit::Composer || f.is_some_and(|f| f.wide.is_some());
+                    let mut n = Node::new(if secret { Role::PasswordInput } else if many { Role::MultilineTextInput } else { Role::TextInput });
+                    let text = f.map_or(String::new(), |f| if secret { "•".repeat(f.text.chars().count()) } else { f.text.clone() });
+                    let hint = if text.is_empty() { written } else { String::new() };
+                    n.set_value(text);
+                    n.set_label(Some(plain(hit).to_string()).filter(|s| !s.is_empty()).or_else(|| beside(r, group)).unwrap_or_else(|| if hint.is_empty() { "填字的格子".into() } else { hint.clone() }));
+                    if !hint.is_empty() {
+                        n.set_placeholder(hint);
+                    }
+                    n.add_action(Action::SetValue);
+                    n
+                }
+                _ => {
+                    let on = name.and_then(|n| n.on);
+                    let mut n = Node::new(match hit {
+                        Hit::Pick(_) => Role::MenuItem,
+                        Hit::Settings(_) if floor > 0 => Role::Tab,
+                        _ if chosen.is_some() => Role::RadioButton,
+                        Hit::Said(m) if matches!(said.get(&m), Some(Target::Link(_))) => Role::Link,
+                        _ if on.is_some() => Role::Switch,
+                        _ => Role::Button,
+                    });
+                    if let Some(on) = on {
+                        n.set_toggled(if on { Toggled::True } else { Toggled::False });
+                    }
+                    let own = match hit {
+                        Hit::Said(m) => said.get(&m).map_or(String::new(), |t| match t {
+                            Target::Toggle(_) => written.clone(),
+                            Target::Link(url) => url.clone(),
+                            Target::CopyCode(..) => "复制代码".into(),
+                            Target::Picture(path) => format!("图 {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                        }),
+                        Hit::Lane(who) => self.panel.tree.s.agents.get(who).map_or(String::new(), |a| a.name.clone()),
+                        _ => name.map(|n| n.word.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| if written.is_empty() { plain(hit).into() } else { written.clone() }),
+                    };
+                    // 只露出一条边的，字还没露出来
+                    if own.is_empty() && on.is_none() {
+                        continue;
+                    }
+                    if matches!(hit, Hit::Said(_) | Hit::Leaf(_)) && raw.starts_with(['▸', '▾']) {
+                        let open = raw.starts_with('▾');
+                        // macOS 上这个库不报展开没有，写成说明
+                        if cfg!(target_os = "macos") {
+                            n.set_description(if open { "展开着" } else { "收着" });
+                        } else {
+                            n.set_expanded(open);
+                        }
+                    }
+                    // 一行里的开关、小图标：说清是哪一行的
+                    let row = if on.is_some() || (r[2] < 220.0 && matches!(group, 2 | 5) && self.page.is_some()) { beside(r, group) } else { None };
+                    match row {
+                        Some(row) if own.is_empty() => n.set_label(row),
+                        Some(row) => {
+                            n.set_label(own);
+                            n.set_description(row);
+                        }
+                        None => n.set_label(own),
+                    }
+                    let picked = match hit {
+                        Hit::Settings(tab) if floor > 0 => Some(tab == self.tab),
+                        Hit::Row(i) => Some(self.brain.current().is_some() && self.brain.current() == self.brain.summaries.get(i).map(|s| s.id.as_str())),
+                        _ => None,
+                    };
+                    if let Some(picked) = picked {
+                        n.set_selected(picked);
+                    }
+                    if let Some(on) = chosen {
+                        n.set_toggled(if on { Toggled::True } else { Toggled::False });
+                    }
+                    n.add_action(Action::Click);
+                    n
+                }
+            };
+            node.add_action(Action::Focus);
+            let here = match ring {
+                Some((h, spot)) => h == hit && inside(r, spot.0, spot.1),
+                None => field == Some(hit),
+            };
+            if here {
+                at = Some(key);
+            }
+            bits.push(Bit { id: key, node, r, group, loose: hit == Hit::Bottom });
+        }
+        // ---- 分组，从上往下、从左往右 ----
+        bits.sort_by_key(|b| (((b.r[1] + b.r[3] / 2.0) / 10.0).round() as i32, b.r[0] as i32));
+        let mut nodes = Vec::with_capacity(bits.len() + 24);
+        let mut groups: [Vec<NodeId>; 9] = Default::default();
+        let mut talks: Vec<(NodeId, Node, Vec<NodeId>)> = Vec::new();
+        let (msgs, _) = self.brain.messages();
+        let chatting = self.page.is_none();
+        for Bit { id: key, mut node, r, group, loose } in bits {
+            node.set_bounds(rect(r));
+            // 一句话一组：谁说的
+            let of = self.chat.bubbles.iter().find(|(_, b)| chatting && !loose && group == 2 && r[1] < self.list_rect[1] + self.list_rect[3] && r[1] + r[3] / 2.0 >= b[1] - 2.0 && r[1] <= b[1] + b[3] + 8.0);
+            if let Some((mi, b)) = of
+                && let Some(m) = msgs.get(*mi)
+            {
+                let talk = id(("话", &m.id), &mut HashMap::new());
+                if talks.last().is_none_or(|t| t.0 != talk) && !talks.iter().any(|t| t.0 == talk) {
+                    let mut n = Node::new(Role::Group);
+                    n.set_label(if m.user { "你说" } else { "EDITH 说" });
+                    n.set_bounds(rect(*b));
+                    talks.push((talk, n, Vec::new()));
+                    groups[2].push(talk);
+                }
+                talks.iter_mut().find(|t| t.0 == talk).unwrap().2.push(key);
+            } else {
+                groups[group].push(key);
+            }
+            nodes.push((key, node));
+        }
+        for (key, mut n, kids) in talks {
+            n.set_children(kids);
+            nodes.push((key, n));
+        }
+        // ---- 上面、下面还有没露出来的 ----
+        for (i, (place, back, word)) in ROLLS.into_iter().enumerate() {
+            if !self.zones.iter().any(|z| z.place == place && if back { z.up } else { z.down }) {
+                continue;
+            }
+            let group = match place {
+                Place::Side => 1,
+                Place::Chat => 2,
+                Place::Page if self.in_sheet() => 5,
+                Place::Page => 2,
+            };
+            if floor > 0 && group != 5 {
+                continue;
+            }
+            let mut n = Node::new(Role::Button);
+            n.set_label(word);
+            n.add_action(Action::Click);
+            let key = NodeId(ROLL + i as u64);
+            groups[group].insert(if back { 0 } else { groups[group].len() }, key);
+            nodes.push((key, n));
+        }
+        // ---- 要主动念出来的 ----
+        let working = self.brain.generating();
+        let mut news = Node::new(Role::Label);
+        news.set_live(Live::Polite);
+        let news_text = if let Some((t, _)) = &self.toast {
+            t.clone()
+        } else if let Some(a) = self.brain.asking() {
+            format!("等你批准：{}", a.summary)
+        } else if self.brain.questioned().is_some() {
+            "它有问题问你".into()
+        } else if working {
+            "正在回答".into()
+        } else if *busy {
+            "回答完了".into()
+        } else {
+            let (line, fine) = self.state_line();
+            if fine { String::new() } else { clean(&line) }
+        };
+        *busy |= working;
+        news.set_value(news_text);
+        nodes.push((NEWS, news));
+
+        let mut root = Node::new(Role::Window);
+        root.set_label("EDITH");
+        root.set_transform(Affine::scale(self.scale() as f64));
+        let (w, h) = self.logical();
+        root.set_bounds(rect([0.0, 0.0, w, h]));
+        let mut top = Vec::new();
+        for (i, kids) in groups.into_iter().enumerate().filter(|g| !g.1.is_empty()) {
+            let key = NodeId(3 + i as u64);
+            let mut n = Node::new(match i {
+                5 => Role::Dialog,
+                MENU => Role::Menu,
+                TABS => Role::TabList,
+                _ => Role::Group,
+            });
+            n.set_label(if i == 2 && self.page.is_some() { "这一页" } else { GROUPS[i] });
+            n.set_children(kids);
+            nodes.push((key, n));
+            top.push(key);
+        }
+        top.push(NEWS);
+        root.set_children(top);
+        nodes.push((ROOT, root));
+        *focus = at;
+        TreeUpdate { nodes, tree: Some(TreeInfo::new(ROOT)), tree_id: TreeId::ROOT, focus: at.unwrap_or(ROOT) }
+    }
+
+    /// 读屏软件要按、要停在哪、要填什么：先走过去；要点一下回 true
+    pub fn act(&mut self, req: &ActionRequest) -> bool {
+        if let Some((place, back, _)) = req.target_node.0.checked_sub(ROLL).and_then(|i| ROLLS.get(i as usize)) {
+            if let Some(high) = self.zones.iter().find(|z| z.place == *place).map(|z| z.bottom - z.top) {
+                self.roll(*place, *back, high * 0.8);
+            }
+            return false;
+        }
+        let mut seen = HashMap::new();
+        let Some(i) = self.stops_now().iter().position(|s| id(s.1, &mut seen) == req.target_node) else { return false };
+        self.go_to_stop(i);
+        self.window.request_redraw();
+        req.action == Action::Click || std::mem::take(&mut self.poke)
+    }
+
+    /// 点过去以后：把整格换成它给的
+    pub fn act_text(&mut self, req: &ActionRequest) {
+        if let (Action::SetValue, Some(ActionData::Value(text))) = (req.action, &req.data) {
+            let end = self.field().text.len();
+            self.field().select(0, end);
+            self.field().insert(text);
+            self.relayout_composer();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_numbers() {
+        assert_eq!(clean("▸ run_shell · 完成"), "run_shell · 完成");
+        assert_eq!(clean("中性灰，不偏色，✓"), "中性灰，不偏色");
+        // 一样的东西画两处也不撞；下一帧还是原来的编号
+        let mut seen = HashMap::new();
+        let (a, b) = (id(Hit::Send, &mut seen), id(Hit::Send, &mut seen));
+        assert!(a != b && a.0 >= FIRST && b.0 >= FIRST);
+        assert!(a == id(Hit::Send, &mut HashMap::new()));
+    }
+}

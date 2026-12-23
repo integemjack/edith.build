@@ -19,7 +19,7 @@ use crate::{Hit, Opts, State, UserEvent, edith_command, look};
 
 const ROW: f32 = crate::settings::ROW;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
     /// 会话列表里的第几段
     Open(usize),

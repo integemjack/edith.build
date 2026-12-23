@@ -32,7 +32,7 @@ pub struct Item {
     pub y: f32,
     pub clip: [f32; 4],
     pub color: u32,
-    layer: usize,
+    pub layer: usize,
 }
 
 pub struct Label {

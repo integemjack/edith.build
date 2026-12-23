@@ -20,7 +20,7 @@ const SIZE: f32 = 12.5;
 const PUSH: usize = 1 << 20;
 const DROP: usize = 1 << 21;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
     Open,
     Turn,

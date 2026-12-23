@@ -15,7 +15,7 @@ use crate::{Hit, State, look};
 const ROW: f32 = crate::settings::ROW;
 const PART: f32 = 46.0;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
     Open,
     /// 系统的选文件夹窗口

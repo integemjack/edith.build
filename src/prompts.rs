@@ -16,7 +16,7 @@ const NOTE: f32 = 26.0;
 /// 先列几版
 const FEW: usize = 6;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
     Open,
     Auto,

@@ -41,7 +41,7 @@ enum St {
 }
 
 pub struct Seg {
-    key: u64,
+    pub key: u64,
     ver: u32,
     pub user: bool,
     pub pieces: Vec<Piece>,
@@ -656,7 +656,8 @@ impl Chat {
     }
 
     /// 把摆好的段登记给文字和底板；还没排好的画占位条
-    pub fn emit(&mut self, placed: &[(usize, f32)], rect: [f32; 4], text: &mut TextSys, quads: &mut Vec<Quad>, t0: Instant) {
+    /// floor：滚动条画到哪（正文只到输入框上面，滚动条一直到窗口底）
+    pub fn emit(&mut self, placed: &[(usize, f32)], rect: [f32; 4], floor: f32, text: &mut TextSys, quads: &mut Vec<Quad>, t0: Instant) {
         self.stats.visible = 0;
         self.shown.clear();
         self.bubbles.clear();
@@ -731,9 +732,10 @@ impl Chat {
         // 滚动条
         let (pos, total) = self.progress();
         if total > rect[3] {
-            let th = (rect[3] * rect[3] / total).max(28.0);
-            let ty = rect[1] + (rect[3] - th) * (pos / (total - rect[3]).max(1.0)).clamp(0.0, 1.0);
-            quads.push(Quad::new(rect[0] + rect[2] - 7.0, ty, 4.0, th, rgba(look::INK, 0.14), 2.0, clip));
+            let track = floor - rect[1] - 2.0;
+            let th = (track * rect[3] / total).max(28.0);
+            let ty = rect[1] + (track - th) * (pos / (total - rect[3]).max(1.0)).clamp(0.0, 1.0);
+            quads.push(Quad::new(rect[0] + rect[2] - 7.0, ty, 4.0, th, rgba(look::INK, 0.14), 2.0, [clip[0], clip[1], clip[2], floor]));
         }
         self.stats.layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }

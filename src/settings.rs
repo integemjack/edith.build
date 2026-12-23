@@ -25,7 +25,7 @@ pub const SKILLS: usize = 10000;
 /// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
 const SIGN_IN: &str = "要登录";
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Tab {
     General,
     Models,
@@ -478,7 +478,9 @@ impl State {
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 10.0, clip));
         let knob = if on { r[0] + 18.0 } else { r[0] + 2.0 };
         quads.push(Quad::new(knob, y + 2.0, 16.0, 16.0, rgba(0xFFFFFF, 1.0), 8.0, clip));
-        self.hit_in([r[0] - 6.0, y - 8.0, 48.0, 36.0], clip, hit);
+        let area = [r[0] - 6.0, y - 8.0, 48.0, 36.0];
+        self.name("", area, Some(on));
+        self.hit_in(area, clip, hit);
     }
 
     pub fn draw_general(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -551,7 +553,9 @@ impl State {
             quads.push(Quad::new(sx + 19.0, sy + 9.0, 11.0, 8.0, rgba(accent, 1.0), 4.0, clip));
             self.words(scheme.1, 14.0, false, x + 64.0, ry + 7.0, w - 110.0, clip, look::INK);
             self.words(scheme.2, 11.5, false, x + 64.0, ry + 28.0, w - 110.0, clip, look::FAINT);
-            if scheme.0 == self.scheme || (i == 0 && self.scheme.is_empty()) {
+            let now = scheme.0 == self.scheme || (i == 0 && self.scheme.is_empty());
+            self.picked(r, now);
+            if now {
                 self.words("✓", 15.0, true, x + w - 32.0, ry + 15.0, 20.0, clip, look::ACCENT);
             }
         }
@@ -632,7 +636,15 @@ impl State {
         if over {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
         }
-        let left = if over || keep { self.buttons(x + w, y + 10.0, buttons, clip, quads) } else { x + w };
+        // 鼠标放上去才有的：键盘在走就都摆出来，读屏软件那边没画也能按
+        let left = if over || keep || self.ring.is_some() {
+            self.buttons(x + w, y + 10.0, buttons, clip, quads)
+        } else {
+            if self.heard() {
+                self.unseen(x + w, y + 10.0, buttons, clip);
+            }
+            x + w
+        };
         let room = left - x - 12.0;
         let tag_w = if tag.0.is_empty() { 0.0 } else { self.text.label(tag.0, 11.5, false, None).1 + 12.0 };
         let lw = self.words(name, 14.0, false, x, y + 5.0, room - tag_w, clip, if faint { look::DIM } else { look::INK });

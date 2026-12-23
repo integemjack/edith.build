@@ -206,7 +206,9 @@ impl State {
             if bx > x && bx + lw > x + w {
                 (bx, y) = (x, y + 34.0);
             }
-            bx += self.button_in(bx, y, label, if *on { look::TINT } else { look::FILL2 }, look::INK, *hit, clip, quads)[2] + 6.0;
+            let r = self.button_in(bx, y, label, if *on { look::TINT } else { look::FILL2 }, look::INK, *hit, clip, quads);
+            self.picked(r, *on);
+            bx += r[2] + 6.0;
         }
         y + 40.0
     }

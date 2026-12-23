@@ -110,6 +110,9 @@ impl State {
             let bg = if inside(r, self.mouse.0, self.mouse.1) { look::TINT } else { look::TINT2 };
             under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
             self.hits.push((r, Hit::Choose(i)));
+            if ask.multiple {
+                self.name("", r, Some(on));
+            }
             let mut lx = r[0] + 12.0;
             if ask.multiple {
                 under.push(Quad::new(lx, r[1] + 9.0, 14.0, 14.0, rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 4.0, NO_CLIP));

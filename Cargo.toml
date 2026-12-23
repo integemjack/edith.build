@@ -30,6 +30,8 @@ unicode-script = "0.5"
 symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "aac", "alac", "mp3", "flac", "pcm", "vorbis", "wav", "aiff", "ogg", "isomp4", "mkv", "caf"] }
 wgpu = "30"
 winit = "0.30"
+accesskit_winit = "0.34.3"
+accesskit = "0.25"
 
 # 麦克风和喇叭；Linux 上用系统带的 parec / pacat（voice.rs），编译不用装 ALSA 的头文件
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

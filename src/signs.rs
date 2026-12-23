@@ -4,6 +4,7 @@
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
 use crate::text::Src;
+use crate::reader::Name;
 use crate::{Duration, Hit, Instant, State, inside, look};
 
 /// 停多久才写出来
@@ -112,9 +113,24 @@ impl State {
 
     /// 鼠标在 r 上：记下要写的话
     pub fn explain(&mut self, label: &str, r: [f32; 4], clip: [f32; 4]) {
+        self.name(label, r, None);
         let (x, y) = self.mouse;
         if inside(r, x, y) && y >= clip[1] && y < clip[3] {
             self.tip = Some((label.trim_end_matches('…').to_string(), r));
+        }
+    }
+
+    /// 给读屏软件记下来：这里是什么、开着没有
+    pub fn name(&mut self, word: &str, r: [f32; 4], on: Option<bool>) {
+        if self.heard() {
+            self.names.push(Name { r, word: word.trim_end_matches('…').to_string(), on, picked: None, sheet: self.text.sheet });
+        }
+    }
+
+    /// 几个里挑一个的：这个选着没有
+    pub fn picked(&mut self, r: [f32; 4], on: bool) {
+        if self.heard() {
+            self.names.push(Name { r, word: String::new(), on: None, picked: Some(on), sheet: self.text.sheet });
         }
     }
 

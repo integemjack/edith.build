@@ -179,6 +179,26 @@ impl State {
         self.ring.as_ref().is_some_and(|r| (r.from.0 - at.0).abs() + (r.from.1 - at.1).abs() < 0.5)
     }
 
+    /// 现在能走到的，按走的顺序
+    pub fn stops_now(&self) -> Vec<([f32; 4], Hit)> {
+        let (hits, zones) = self.reach();
+        stops(&hits, &zones).into_iter().map(|i| hits[i]).collect()
+    }
+
+    /// 直接走到第几个（读屏软件挑的）
+    pub fn go_to_stop(&mut self, n: usize) {
+        let (hits, zones) = self.reach();
+        if let Some(i) = stops(&hits, &zones).get(n) {
+            self.stepping = None;
+            self.land(&hits, &zones, *i);
+        }
+    }
+
+    /// 走到哪了
+    pub fn ring_at(&self) -> Option<(Hit, (f32, f32))> {
+        self.ring.as_ref().filter(|r| r.live).map(|r| (r.hit, r.at))
+    }
+
     fn step(&mut self, back: bool) {
         self.set_off();
         if self.ring.is_none() && self.zones.iter().any(|z| z.place == Place::Chat) {
@@ -257,7 +277,7 @@ impl State {
         self.land(&hits, &zones, stops[next]);
     }
 
-    fn roll(&mut self, place: Place, back: bool, by: f32) {
+    pub fn roll(&mut self, place: Place, back: bool, by: f32) {
         let by = if back { -by } else { by };
         match place {
             Place::Side => self.side_scroll += by,
