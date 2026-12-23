@@ -16,6 +16,7 @@ mod aloud;
 mod board;
 mod brain;
 mod bring;
+mod calm;
 mod cards;
 mod channels;
 mod chat;
@@ -3180,7 +3181,8 @@ impl App {
         let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
-        let shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
+        let mut shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
+        shapes.soft = gpu.soft;
         let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format, window.scale_factor() > 1.25);
         let p = post.clone();
         let shaper = Shaper::new(&text.fs, move || {

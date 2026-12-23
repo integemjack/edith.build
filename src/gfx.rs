@@ -15,6 +15,8 @@ pub struct Gpu {
     pub config: wgpu::SurfaceConfiguration,
     pub can_capture: bool,
     pub adapter_name: String,
+    /// 没有显卡，画面靠 CPU 算（虚拟机、远程桌面）
+    pub soft: bool,
     /// 窗口能透（frame::glass 摆好了后面那层）
     pub clear: bool,
 }
@@ -31,7 +33,8 @@ impl Gpu {
             })
             .await
             .expect("no adapter");
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let (adapter_name, soft) = (info.name, info.device_type == wgpu::DeviceType::Cpu);
         let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("no device");
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -52,7 +55,7 @@ impl Gpu {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        Gpu { instance, device, queue, surface, config, can_capture, adapter_name, clear }
+        Gpu { instance, device, queue, surface, config, can_capture, adapter_name, soft, clear }
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {

@@ -113,6 +113,10 @@ pub struct Shapes {
     /// 有一个变完了还要接着变
     next: bool,
     drawn: [f32; 3],
+    /// 不动：直接换（calm.rs）
+    calm: bool,
+    /// 画面靠 CPU 算：平时停着，换的时候才变，少几帧
+    pub soft: bool,
 }
 
 impl Shapes {
@@ -176,6 +180,8 @@ impl Shapes {
             running: false,
             next: false,
             drawn: [1.0, 1.0, 1.0],
+            calm: false,
+            soft: false,
         }
     }
 
@@ -190,6 +196,10 @@ impl Shapes {
 
     /// 从头摆一帧
     pub fn begin(&mut self) {
+        self.calm = crate::calm::calm();
+        if self.calm {
+            self.poses.clear();
+        }
         self.frame += 1;
         self.now = self.t0.elapsed().as_secs_f32();
         self.all.clear();
@@ -203,20 +213,21 @@ impl Shapes {
         }
         let now = self.now;
         // 头一次看见的：就是这样，不用变；停着的不用记
-        if !self.poses.contains_key(key) && sign.run {
-            self.poses.insert(key.into(), Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: true, flipped: now, ran: now, seen: 0 });
+        if !self.poses.contains_key(key) && sign.run && !self.calm {
+            self.poses.insert(key.into(), Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: !self.soft, flipped: if self.soft { -9.0 } else { now }, ran: now, seen: 0 });
         }
         let still = Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: false, flipped: -9.0, ran: 0.0, seen: 0 };
         let pose = match self.poses.get_mut(key) {
             Some(p) => {
                 p.seen = self.frame;
+                let run = sign.run && !self.soft;
                 // 变到一半不改主意：变完了再去下一个，不会跳
                 if p.to != sign.shape && now >= p.turned + TURN {
                     (p.from, p.to, p.turned) = (p.to, sign.shape, now);
                 }
                 self.next = self.next || p.to != sign.shape;
-                if p.run != sign.run {
-                    (p.run, p.flipped, p.ran) = (sign.run, now, if sign.run { now } else { now - p.ran });
+                if p.run != run {
+                    (p.run, p.flipped, p.ran) = (run, now, if run { now } else { now - p.ran });
                 }
                 &*p
             }
@@ -252,6 +263,10 @@ impl Shapes {
         self.now = self.t0.elapsed().as_secs_f32();
         let [w, h, scale] = self.drawn;
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[w, h, scale, self.now]));
+    }
+
+    pub fn calm(&self) -> bool {
+        self.calm
     }
 
     /// 还有在动的

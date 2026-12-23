@@ -1315,7 +1315,9 @@ impl State {
             // 说着话：前面是在听 / 在想 / 在说的样子
             let side = if self.aide.talk.is_some() { TALK } else { 0.0 };
             if side > 0.0 {
-                let shape = if self.aide.voice["state"] == "thinking" { Shape::Think } else { Shape::Hear };
+                // 它在想的时候你又开口了：在听
+                let heard = ["caption", "pending"].iter().any(|k| self.aide.voice[*k].as_str().is_some_and(|t| !t.is_empty()));
+                let shape = if self.aide.voice["state"] == "thinking" && !heard { Shape::Think } else { Shape::Hear };
                 self.shapes.put("talk", Sign { shape, run: self.aide.talking(), bad: false }, [x + 10.0, y + 8.0, 28.0, 28.0], NO_CLIP, 1.0);
             }
             for (i, line) in lines.iter().enumerate() {

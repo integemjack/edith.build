@@ -162,6 +162,9 @@ impl State {
         let want = if going || stay.is_some() { 1.0 } else { 0.0 };
         let step = s.last.map_or(0.016, |t| (now - t).as_secs_f32().min(0.05)) / 0.22;
         s.last = Some(now);
+        if self.shapes.calm() {
+            s.open = want;
+        }
         if s.open != want {
             s.open = if s.open < want { (s.open + step).min(want) } else { (s.open - step).max(want) };
             self.window.request_redraw();
@@ -214,7 +217,7 @@ impl State {
     pub fn keep_spinning(&mut self) {
         self.spinning = self.shapes.moving();
         // 正在变的要顺，平时慢慢转的不用；别的窗口在前面时更不用
-        let ms = if self.shapes.changing() { 16 } else if self.focused { 42 } else { 100 };
+        let ms = if self.shapes.soft { 80 } else if self.shapes.changing() { 16 } else if self.focused { 42 } else { 100 };
         self.spin_at = self.spinning.then(|| Instant::now() + Duration::from_millis(ms));
     }
 }
