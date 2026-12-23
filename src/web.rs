@@ -164,14 +164,16 @@ impl State {
             self.close_page();
         }
         let (w, h) = self.web.room;
-        let tab = self.web_tab().filter(|_| self.at_web() && w > 0).map(|t| text(t, "id").to_string());
+        // 窗口收起了、全被挡住了：网页动着也不要画面，上一张留着
+        let unseen = self.covered || self.hidden;
+        let tab = self.web_tab().filter(|_| self.at_web() && w > 0 && !unseen).map(|t| text(t, "id").to_string());
         let scale = self.scale();
         // 两倍的画面大三倍：远程的线上照旧一倍，动起来不卡
         let sharp = scale > 1.2 && self.place.as_ref().is_some_and(|p| p.host.is_none());
         let want = tab.map(|id| (id, (w as f32 * scale) as u32, (h as f32 * scale) as u32));
         if self.aide.connected() && want != self.aide.watching {
             let had = std::mem::replace(&mut self.aide.watching, want.clone());
-            if had.as_ref().map(|t| &t.0) != want.as_ref().map(|t| &t.0) && !self.in_sheet() {
+            if had.as_ref().map(|t| &t.0) != want.as_ref().map(|t| &t.0) && !self.in_sheet() && !unseen {
                 self.pictures.drop_live();
             }
             match (want, had) {
@@ -302,7 +304,7 @@ impl State {
 
     /// 滚轮；不在画面上回 false
     pub fn wheel_web(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        if !self.at_web() || !inside(self.web.body, x, y) {
+        if !self.at_web() || self.viewing.is_some() || !inside(self.web.body, x, y) {
             return false;
         }
         self.web.wheel = (self.web.wheel.0 - dx, self.web.wheel.1 - dy);

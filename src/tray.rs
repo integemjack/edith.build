@@ -289,11 +289,13 @@ impl State {
         self.finish_dictation();
         self.aide.hang_up();
         (self.closing, self.hidden, self.focused, self.brain.away) = (false, true, false, true);
+        self.follow_web();
         self.window.set_visible(false);
     }
 
     pub fn come_back(&mut self) {
         (self.hidden, self.brain.away) = (false, false);
+        self.follow_web();
         if let Some(id) = self.brain.current().map(str::to_string) {
             self.brain.unseen.remove(&id);
         }

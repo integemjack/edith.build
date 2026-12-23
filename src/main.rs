@@ -3356,6 +3356,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             // 被挡住、藏着时画不了：露出来补一帧
             WindowEvent::Occluded(covered) => {
                 st.covered = covered;
+                st.follow_web();
                 redraw = !covered;
             }
             WindowEvent::RedrawRequested if st.hidden => redraw = false, // 没人看，不画
