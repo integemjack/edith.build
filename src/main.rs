@@ -1570,7 +1570,7 @@ impl State {
         let rows = heights(&list, pref);
         let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0;
         let full: f32 = rows.iter().sum();
-        let h = full.min(from[1] - HEADER_H - 30.0).max(30.0);
+        let h = full.min((from[1] - HEADER_H - 30.0).max(46.0));
         let scroll = scroll.clamp(0.0, full - h);
         let left = self.chat_rect[0];
         let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(left + 8.0);
@@ -1629,7 +1629,7 @@ impl State {
         if list.get(m.sel).is_some_and(|c| c.0 == HEAD) {
             m.sel = m.sel.saturating_add_signed(step.signum());
         }
-        let shown = (m.from[1] - HEADER_H - 30.0).max(30.0);
+        let shown = (m.from[1] - HEADER_H - 30.0).max(46.0);
         let top: f32 = rows[..m.sel].iter().sum();
         m.scroll = m.scroll.clamp(top + rows.get(m.sel).unwrap_or(&0.0) - shown, top);
     }
