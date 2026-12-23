@@ -294,7 +294,12 @@ impl State {
             Hit::AddServer => self.edit_server(None),
             Hit::EditServer(i) => {
                 let old = self.brain.servers.get(i).map(|s| (s.name.clone(), s.config.clone()));
+                let failed = old.as_ref().and_then(|(name, _)| self.brain.checked.get(name)?.as_ref()?.as_ref().err().cloned());
                 self.edit_server(old);
+                // 列表里只放得下一行：连不上的完整原因在这看
+                if let Some(e) = failed.filter(|e| e != SIGN_IN) {
+                    self.brain.page_error = format!("连不上：{}", ends(&e, 3).join("\n"));
+                }
             }
             Hit::SavePage => self.save_page(),
             Hit::BackToList => self.back_to_list(),
@@ -692,7 +697,7 @@ impl State {
                 Some(None) if self.brain.signing.as_ref().is_some_and(|(name, _)| *name == s.name) => "在浏览器里登录…".into(),
                 Some(None) => "正在连…".into(),
                 Some(Some(Err(e))) if e == SIGN_IN => "要登录".into(),
-                Some(Some(Err(e))) => format!("连不上：{e}"),
+                Some(Some(Err(e))) => format!("连不上：{}", ends(e, 1).join("　")),
                 _ => s.tools.map_or("还没连过".into(), |n| format!("{n} 个工具")),
             };
             let failed = state.starts_with("连不上");
@@ -1118,5 +1123,23 @@ impl State {
             }
             None => {}
         }
+    }
+}
+/// 头一行和末尾几行：程序报错一大段，要紧的那句在最后
+fn ends(text: &str, last: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() > last + 1 {
+        lines.drain(1..lines.len() - last);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_long_failure_keeps_both_ends() {
+        assert_eq!(super::ends("退出了\n它说：一\n  二\n\n三\n", 1), ["退出了", "三"]);
+        assert_eq!(super::ends("退出了\n它说：一", 3), ["退出了", "它说：一"]);
+        assert_eq!(super::ends("", 1), [""; 0]);
     }
 }
