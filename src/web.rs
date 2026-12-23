@@ -18,6 +18,8 @@ const EACH: Duration = Duration::from_millis(25);
 const MAC: bool = cfg!(target_os = "macos");
 /// 键盘归网页：哪个输入框都不是
 const PAGE: usize = usize::MAX;
+/// 网页问你一句（prompt）时填的那个框；0 是地址栏
+const REPLY: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
@@ -50,6 +52,8 @@ pub struct Web {
     composing: bool,
     /// 地址栏里写的是哪个标签的哪个网址
     address: (String, String),
+    /// 网页正问着的那句话（框里填好了它给的默认的）
+    asked: Option<String>,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -162,6 +166,8 @@ impl State {
         let (w, h) = self.web.room;
         let tab = self.web_tab().filter(|_| self.at_web() && w > 0).map(|t| text(t, "id").to_string());
         let scale = self.scale();
+        // 两倍的画面大三倍：远程的线上照旧一倍，动起来不卡
+        let sharp = scale > 1.2 && self.place.as_ref().is_some_and(|p| p.host.is_none());
         let want = tab.map(|id| (id, (w as f32 * scale) as u32, (h as f32 * scale) as u32));
         if self.aide.connected() && want != self.aide.watching {
             let had = std::mem::replace(&mut self.aide.watching, want.clone());
@@ -171,7 +177,7 @@ impl State {
             match (want, had) {
                 (Some((id, pw, ph)), _) => {
                     self.aide.tell("看网页", "browser.container", json!({ "tab": id, "width": w, "height": h }));
-                    self.aide.tell("看网页", "browser.watch", json!({ "tab": id, "width": pw, "height": ph }));
+                    self.aide.tell("看网页", "browser.watch", json!({ "tab": id, "width": pw, "height": ph, "sharp": sharp }));
                 }
                 (None, Some((id, ..))) => self.aide.tell("看网页", "browser.unwatch", json!({ "tab": id })),
                 _ => {}
@@ -211,9 +217,9 @@ impl State {
                     self.aide.tell("换网页", "browser.select", json!({ "tab": id }));
                 }
                 let mut p = Page::new(Kind::Web);
-                p.fields = vec![Composer::new(&mut self.text.fs, 13.0)];
+                p.fields = vec![Composer::new(&mut self.text.fs, 13.0), Composer::new(&mut self.text.fs, 13.0)];
                 self.page = Some(p);
-                self.web.address = Default::default();
+                (self.web.address, self.web.asked) = Default::default();
                 self.enter_web();
             }
             Do::Page => {}
@@ -240,15 +246,19 @@ impl State {
             }
             Do::Answer(yes) => {
                 let Some(tab) = self.web_tab() else { return };
-                let params = json!({ "tab": tab["id"], "accept": yes, "text": tab["dialog"]["defaultText"] });
+                let said = self.page.as_ref().and_then(|p| p.fields.get(REPLY)).map_or("", |f| &f.text);
+                let params = json!({ "tab": tab["id"], "accept": yes, "text": said });
                 self.aide.tell("回网页弹的框", "browser.dialog", params);
                 self.enter_web();
             }
         }
     }
 
-    /// 地址栏里按了回车
+    /// 地址栏里、答网页的框里按了回车
     pub fn go_web(&mut self) {
+        if self.focus_id() == Some(REPLY) {
+            return self.press_web(Do::Answer(true));
+        }
         let Some(url) = self.page.as_ref().and_then(|p| p.fields.first()).map(|f| f.text.trim().to_string()) else { return };
         if let Some(id) = self.web_tab().map(|t| t["id"].clone()).filter(|_| !url.is_empty()) {
             self.aide.tell("打开网页", "browser.navigate", json!({ "tab": id, "url": url }));
@@ -414,6 +424,21 @@ impl State {
             self.hand_bar([x, y, w, 40.0], &reason, false, quads);
             y += 46.0;
         }
+        let asks_words = text(&tab["dialog"], "type") == "prompt";
+        let asked = asks_words.then(|| tab["dialog"].to_string());
+        if asked != self.web.asked {
+            // 刚问：填好它给的，直接就能打；答完了键盘还给网页
+            if let Some(p) = self.page.as_mut() {
+                if asks_words && let Some(f) = p.fields.get_mut(REPLY) {
+                    f.set(text(&tab["dialog"], "defaultText"));
+                    f.select(0, f.text.len());
+                    p.focus = REPLY;
+                } else if p.focus == REPLY {
+                    p.focus = PAGE;
+                }
+            }
+            self.web.asked = asked;
+        }
         if tab["dialog"].is_object() {
             quads.push(Quad::new(x, y, w, 40.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
             let mut right = x + w - 6.0;
@@ -424,7 +449,11 @@ impl State {
                 right -= 6.0;
             }
             let says = format!("网页说：{}", text(&tab["dialog"], "message").split_whitespace().collect::<Vec<_>>().join(" "));
-            self.words(&says, 13.0, false, x + 14.0, y + 11.0, right - x - 22.0, NO_CLIP, look::INK);
+            let room = right - x - 22.0;
+            let used = self.words(&says, 13.0, false, x + 14.0, y + 11.0, if asks_words { room * 0.5 } else { room }, NO_CLIP, look::INK);
+            if asks_words {
+                self.draw_field(REPLY, [x + 26.0 + used, y + 5.0, room - used - 12.0, 30.0], "回它什么", NO_CLIP, quads);
+            }
             y += 46.0;
         }
         // 网页跟着这块地方变大小；智能体定了大小的（手机宽）按比例放进来
