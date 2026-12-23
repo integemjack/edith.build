@@ -7,7 +7,7 @@ use crate::code::{self, Hl, Tok};
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::text::Src;
-use crate::{Hit, Hold, State, brain, look};
+use crate::{Hit, Hold, State, brain, look, opener};
 use winit::keyboard::NamedKey;
 
 const LINE_H: f32 = 19.0;
@@ -48,12 +48,14 @@ pub struct Viewer {
     /// 照名字找过了、没有这个文件
     sought: bool,
     missing: bool,
+    /// 读到了，是交给系统的程序打开的那几类（opener.rs）
+    opens: bool,
     /// 从哪页来的，关掉就回去
     pub from: Option<Box<Page>>,
 }
 
 /// 没有目录的名字：结尾是这些才当文件（不然 self.x、v1.a 也成了文件）
-const KNOWN: &str = " rs toml lock md txt json jsonl yaml yml py js jsx ts tsx mjs vue svelte html css scss swift m mm h c cc cpp hpp cs java kt gradle go rb php lua sh zsh bash ps1 bat sql qml cmake xml plist svg csv log ini conf env proto dart zig pdf png jpg jpeg gif webp ";
+const KNOWN: &str = " rs toml lock md txt json jsonl yaml yml py js jsx ts tsx mjs vue svelte html css scss swift m mm h c cc cpp hpp cs java kt gradle go rb php lua sh zsh bash ps1 bat sql qml cmake xml plist svg csv log ini conf env proto dart zig pdf png jpg jpeg gif webp mp4 mov m4v webm mkv avi mp3 wav m4a aac flac ogg opus docx xlsx pptx ";
 const BARE: &str = " Makefile Dockerfile README LICENSE Cargo.lock .gitignore .env ";
 
 /// 「src/main.rs:12」这样的：（路径、第几行）；不像文件的是 None
@@ -106,7 +108,11 @@ fn fold(at: usize, text: &str, colors: &Colors, columns: usize, out: &mut Vec<La
 }
 
 impl Viewer {
-    fn take(&mut self, got: Result<Vec<u8>, String>) {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn take(&mut self, got: Result<Vec<u8>, String>, size: u64) {
         let bytes = match got {
             Ok(bytes) => bytes,
             Err(why) => {
@@ -114,6 +120,10 @@ impl Viewer {
                 return;
             }
         };
+        if let Some(what) = opener::kind(&self.path) {
+            (self.note, self.opens) = (format!("{what} · {}", opener::size(size)), true);
+            return;
+        }
         if bytes.iter().take(8000).any(|b| *b == 0) {
             self.note = "不是文字文件，这里看不了".into();
             return;
@@ -314,6 +324,7 @@ impl State {
 
     /// 读回来的是不是在等着看的那个；归它的回 None
     pub fn viewer_takes(&mut self, path: &str, got: Result<Vec<u8>, String>) -> Option<Result<Vec<u8>, String>> {
+        let size = self.brain.sized;
         let Some(v) = self.viewer().filter(|v| v.path == path) else { return Some(got) };
         // 那里没有：多半只写了名字、少写了前面的目录，照名字找找
         if got.as_ref().is_err_and(|e| e != brain::TOO_BIG) && !std::mem::replace(&mut v.sought, true) && !path.starts_with('/') {
@@ -321,7 +332,7 @@ impl State {
             let path = path.to_string();
             self.brain.seek_file(&path);
         } else {
-            v.take(got);
+            v.take(got, size);
         }
         None
     }
@@ -366,11 +377,15 @@ impl State {
         let Some(v) = self.viewer() else { return };
         let path = v.path.clone();
         let (n, note, line) = (v.lines.len(), v.note.clone(), v.line);
-        let missing = v.missing;
+        let (missing, opens) = (v.missing, v.opens);
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
         let about = if n > 0 { format!("{path} · {n} 行") } else { path.clone() };
         let (x, w, top) = self.draw_head(area, 1100.0, &name, &about, quads);
+        let open = if opens { self.open_label(&path) } else { None };
         let mut all = Vec::new();
+        if let Some(label) = &open {
+            all.push((label.as_str(), look::TINT, Hit::OpenFile));
+        }
         // 查找那条占着按钮的位置
         let finding = self.find.open && !sheet;
         if finding {
@@ -479,7 +494,7 @@ mod tests {
         let one = r#"{"id":1,"name":"项目","ok":true,"tags":["a","b"]},"#;
         let mut v = Viewer { path: "a.json".into(), ..Default::default() };
         let t = std::time::Instant::now();
-        v.take(Ok(one.repeat(40_000).into()));
+        v.take(Ok(one.repeat(40_000).into()), 0);
         let read = t.elapsed();
         v.lay(900.0);
         eprintln!("读 {read:?} 折 {:?}", t.elapsed() - read);
@@ -491,7 +506,7 @@ mod tests {
     fn jumps_to_the_line_once() {
         let mut v = Viewer { path: "a.rs".into(), line: 3, ..Default::default() };
         assert_eq!(v.lay(500.0), None, "还没读到");
-        v.take(Ok("fn a() {\r\n\tlet x = 1;\n}\n".into()));
+        v.take(Ok("fn a() {\r\n\tlet x = 1;\n}\n".into()), 0);
         assert_eq!((v.lines.len(), v.lines[1].0.as_str()), (3, "    let x = 1;"));
         assert_eq!((v.lay(500.0), v.lay(500.0), v.lay(400.0)), (Some(2), None, None));
         // 倒着拖也是从前到后；找到的每一处
@@ -501,7 +516,7 @@ mod tests {
         assert_eq!(v.selected(), None);
         v.find("X");
         assert_eq!((v.found.clone(), v.row_of((1, 8))), (vec![(1, 8, 9)], 1));
-        v.take(Ok(vec![0, 1, 2]));
+        v.take(Ok(vec![0, 1, 2]), 0);
         assert!(v.note.contains("不是文字"));
     }
 }

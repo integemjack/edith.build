@@ -46,6 +46,7 @@ mod install;
 mod look;
 mod math;
 mod net;
+mod opener;
 mod pages;
 mod pictures;
 mod plugins;
@@ -518,6 +519,8 @@ enum Hit {
     PrintStart,
     PrintDo(&'static str),
     AideClear,
+    /// 看着的文件交给系统的程序打开（opener.rs）
+    OpenFile,
     /// 助手页右边列着的会话（board.rs）：开关、空闲的、打开第几段、直接发给第几段（None 是不直接发了）
     Board,
     BoardIdle,
@@ -840,6 +843,11 @@ fn open_url(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
+    open_with_system(url);
+}
+
+/// 用系统认的程序打开：网址、opener.rs 认可的文件
+fn open_with_system(what: &str) {
     // 测试用：换个程序开（EDITH_OPEN），不动用户的浏览器
     let given = std::env::var("EDITH_OPEN").unwrap_or_default();
     let (program, args): (&str, &[&str]) = if !given.is_empty() {
@@ -851,8 +859,8 @@ fn open_url(url: &str) {
     } else {
         ("xdg-open", &[])
     };
-    if let Err(e) = net::command(program).args(args).arg(url).spawn() {
-        eprintln!("打不开 {url}：{e}");
+    if let Err(e) = net::command(program).args(args).arg(what).spawn() {
+        eprintln!("打不开 {what}：{e}");
     }
 }
 

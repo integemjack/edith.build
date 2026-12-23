@@ -534,6 +534,8 @@ enum Req {
     List,
     /// 别的目录里的会话
     Others,
+    /// 取回来的一截
+    Fetch,
     /// 按内容找会话
     Search { query: String },
     /// 能打的「/」、按名字找的文件
@@ -637,6 +639,10 @@ pub struct Brain {
     pub kept: Option<String>,
     /// 内容里有要找的词的会话（id、那一段）；问的是什么、问到了没有
     pub inside: Vec<(String, String)>,
+    /// 看着的视频、文档多大（没读内容）；正在取回来的、取回来放在哪了（opener.rs）
+    pub sized: u64,
+    pub fetch: Option<crate::opener::Fetch>,
+    pub fetched: Option<Result<std::path::PathBuf, String>>,
     /// 这台机器上别的目录里的会话：（目录，会话）。没问过是 None
     pub others: Option<Vec<(String, Vec<Summary>)>>,
     looked: (String, bool),
@@ -754,6 +760,9 @@ impl Brain {
             kept: None,
             inside: Vec::new(),
             others: None,
+            sized: 0,
+            fetch: None,
+            fetched: None,
             looked: (String::new(), true),
             completes: false,
             commands: Vec::new(),
@@ -1602,6 +1611,11 @@ impl Brain {
         }
     }
 
+    pub fn fetch_on(&mut self) {
+        let Some((path, offset)) = self.fetch.as_ref().map(|f| (f.path.clone(), f.got)) else { return };
+        self.request("files.get", json!({ "path": path, "offset": offset }), Req::Fetch);
+    }
+
     fn read_on(&mut self, path: &str) {
         let offset = self.reading.get(path).map_or(0, Vec::len);
         self.request("files.get", json!({ "path": self.full(path), "offset": offset }), Req::File { path: path.to_string() });
@@ -1756,6 +1770,7 @@ impl Brain {
                     self.files.retain(|f| f.path.is_some());
                     self.waiting = false;
                     self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
+                    self.fetch_got(Err("断开了，没取完".into()));
                     let was = std::mem::take(&mut self.ready);
                     let code = self.conn.take().and_then(|mut c| c.exit_code());
                     self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
@@ -1857,6 +1872,7 @@ impl Brain {
                 self.levels.insert(path, Err(if code == -32601 { "那台机器上的 edith 旧了，还不会列目录：等它更新".into() } else { msg }));
                 return;
             }
+            Err((_, msg)) if matches!(req, Req::Fetch) => return self.fetch_got(Err(msg)),
             Err(_) if matches!(req, Req::Others) => return self.others = Some(Vec::new()),
             Err(_) if matches!(req, Req::Space) => return self.space = None,
             Err((_, msg)) if matches!(req, Req::Cleared) => {
@@ -2271,13 +2287,23 @@ impl Brain {
                     self.look_changes(&id);
                 }
             }
+            Req::Fetch => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).unwrap_or_default();
+                self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0))));
+            }
             Req::File { path } => {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).unwrap_or_default();
                 let Some(all) = self.reading.get_mut(&path) else { return };
                 all.extend(&bytes);
                 let size = r["size"].as_u64().unwrap_or(0) as usize;
-                if size > if is_image(&path) { READ_MAX } else { crate::viewer::MOST } {
+                if crate::opener::kind(&path).is_some() {
+                    // 只要知道有它、多大
+                    self.sized = size as u64;
+                    let all = self.reading.remove(&path).unwrap();
+                    self.read.push((path, Ok(all)));
+                } else if size > if is_image(&path) { READ_MAX } else { crate::viewer::MOST } {
                     self.reading.remove(&path);
                     self.read.push((path, Err(TOO_BIG.into())));
                 } else if !bytes.is_empty() && all.len() < size {

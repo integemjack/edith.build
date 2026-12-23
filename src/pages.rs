@@ -696,6 +696,7 @@ impl State {
         }
         self.follow_def();
         self.follow_viewer();
+        self.follow_fetch();
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
         }
