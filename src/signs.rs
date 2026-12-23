@@ -21,7 +21,7 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "打开" | "关掉" => Icon::Power,
         "关闭" | "×" => Icon::Close,
         "返回" => Icon::Back,
-        "设置" | "选项" | "看图、画图、语音用哪个" | "看图、思考、额外参数" => Icon::Gear,
+        "设置" | "选项" | "看图、画图、语音用哪个" => Icon::Gear,
         "说话" | "语音" => Icon::Mic,
         "会话" | "有哪些" | "都列出来" => Icon::List,
         "发话" | "写进话里" => Icon::Chat,
@@ -40,12 +40,13 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "收起" | "↑" => Icon::Fold,
         "‹" => Icon::Left,
         "›" => Icon::Right,
-        "更新" | "再试" | "再连一次" | "连一下" | "重发" | "重开" | "换掉" | "换密钥" | "换一个" | "重新登记" | "现在看一次" => Icon::Refresh,
+        "更新" | "再试" | "再连一次" | "连一下" | "重发" | "重开" | "换掉" | "换密钥" | "换一个" | "重新登记" => Icon::Refresh,
         "下载" | "下载模型" | "装上" | "从 GitHub 装" => Icon::Download,
         "停" | "停下" | "停掉" => Icon::Stop,
         "暂停" => Icon::Pause,
         "恢复" if matches!(hit, Hit::LoopPause(_)) => Icon::Play,
-        "播放" | "马上跑" => Icon::Play,
+        "播放" => Icon::Play,
+        "马上跑" | "现在看一次" => Icon::Bolt,
         "复制" | "复制图片" | "复制全文" => Icon::Copy,
         "复制路径" => Icon::Link,
         "念" => Icon::Speaker,
@@ -148,6 +149,8 @@ mod tests {
         assert_eq!(s("文件 · 改了 12", Hit::Changes, look::FILL2), Some((Icon::Folder, "12")));
         assert_eq!(s("停下 · 取了 10%", Hit::OpenFile, look::TINT), Some((Icon::Stop, "10%")));
         assert_eq!(s("从 GitHub 装", Hit::Keep, look::FILL3), Some((Icon::Download, "")));
+        // 暂停着的定时任务：两个挨着，不能一样
+        assert_ne!(s("马上跑", Hit::LoopRun(0), 0), s("恢复", Hit::LoopPause(0), 0));
         // 真要删的那一下、填表的、批准、选目录的主要按钮照旧写字
         assert_eq!(s("删掉", Hit::Keep, look::RED_BG), None);
         assert!(["留着", "保存", "取消", "允许", "拒绝", "加 SChat"].iter().all(|l| s(l, Hit::Keep, look::FILL3).is_none()));

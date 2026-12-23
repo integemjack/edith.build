@@ -53,14 +53,16 @@ pub enum Icon {
     Check,
     EyeOff,
     Unpin,
+    Bolt,
 }
 
-pub const ALL: [Icon; 49] = [
+pub const ALL: [Icon; 50] = [
     Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize,
     Icon::Restore, Icon::Up, Icon::Back, Icon::Expand, Icon::Fold, Icon::Left, Icon::Right, Icon::Down, Icon::Mic, Icon::List, Icon::Chat,
     Icon::Terminal, Icon::Folder, Icon::Clip, Icon::Plus, Icon::Pencil, Icon::Trash, Icon::File, Icon::Eye, Icon::Refresh, Icon::Download, Icon::Stop,
     Icon::Pause, Icon::Play, Icon::Out, Icon::Leave, Icon::Power, Icon::Copy, Icon::Link, Icon::Speaker, Icon::Branch, Icon::Undo, Icon::Pin,
     Icon::Star, Icon::Archive, Icon::Search, Icon::Check, Icon::EyeOff, Icon::Unpin,
+    Icon::Bolt,
 ];
 
 impl Icon {
@@ -134,6 +136,7 @@ impl Icon {
             Icon::Check => "M5 12.5L10 17.5L19 7",
             Icon::EyeOff => "M2.8 12C5 7.8 8.2 5.8 12 5.8C15.8 5.8 19 7.8 21.2 12C19 16.2 15.8 18.2 12 18.2C8.2 18.2 5 16.2 2.8 12Z M14.8 12A2.8 2.8 0 1 1 9.2 12A2.8 2.8 0 1 1 14.8 12Z M4.5 19.5L19.5 4.5",
             Icon::Unpin => "M9 4H15 M10 4V10L6.5 14H17.5L14 10V4 M12 14V20.5 M4.5 4.5L19.5 19.5",
+            Icon::Bolt => "M13.5 3.5L6 13.5H11.5L10.5 20.5L18 10.5H12.5Z",
         }
     }
 
