@@ -838,6 +838,7 @@ dependencies = [
  "swash",
  "symphonia",
  "tray-icon",
+ "unicode-script",
  "wgpu",
  "winit",
  "winresource",

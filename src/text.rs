@@ -2,7 +2,6 @@
 //! 最后一次 prepare。短标签按内容缓存。
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, channel};
 
 use glyphon::{
@@ -12,26 +11,6 @@ use glyphon::{
 
 use crate::icon::{self, Icon};
 use crate::math;
-
-/// 正文、等宽的字体：各系统自带的里头一个有的
-const SANS: [&str; 8] = ["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"];
-const MONO: [&str; 7] = ["Menlo", "Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"];
-static PICKED: OnceLock<&'static str> = OnceLock::new();
-static BOLD: OnceLock<bool> = OnceLock::new();
-
-fn first(db: &cosmic_text::fontdb::Database, names: &[&'static str]) -> Option<&'static str> {
-    names.iter().find(|n| db.faces().any(|f| f.families.iter().any(|(name, _)| name == **n))).copied()
-}
-
-/// 等宽字体的名字
-pub fn mono_name() -> &'static str {
-    PICKED.get().copied().unwrap_or(MONO[0])
-}
-
-/// 粗的等宽字用哪一档：没有 600 这一档，要了就会换成别的字体（字距全乱）；连 700 都没有的不加粗
-pub fn mono_bold() -> Weight {
-    if BOLD.get().copied().unwrap_or(true) { Weight::BOLD } else { Weight::NORMAL }
-}
 
 /// 这一帧要画的一段文字从哪来
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -89,10 +68,10 @@ fn warm(fs: &FontSystem) -> Receiver<FontSystem> {
     let (locale, db) = (fs.locale().to_string(), fs.db().clone());
     let work = move || {
         std::thread::sleep(std::time::Duration::from_millis(400)); // 先让头一屏排完
-        let mut fs = FontSystem::new_with_locale_and_db(locale, db);
+        let mut fs = crate::fonts::copy(locale, db);
         let mut swash = SwashCache::new();
-        let mono = Family::Name(mono_name());
-        for (family, bold) in [(Family::SansSerif, Weight::SEMIBOLD), (mono, mono_bold())] {
+        let mono = Family::Name(crate::fonts::mono_name());
+        for (family, bold) in [(Family::SansSerif, Weight::SEMIBOLD), (mono, Weight::BOLD)] {
             for weight in [Weight::NORMAL, bold] {
                 for style in [Style::Normal, Style::Italic] {
                     let mut b = Buffer::new(&mut fs, Metrics::new(15.0, 24.0));
@@ -114,13 +93,7 @@ fn warm(fs: &FontSystem) -> Receiver<FontSystem> {
 impl TextSys {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, fine: bool) -> TextSys {
         let t = std::time::Instant::now();
-        let mut fs = FontSystem::new();
-        if let Some(name) = first(fs.db(), &SANS) {
-            fs.db_mut().set_sans_serif_family(name);
-        }
-        let mono = *PICKED.get_or_init(|| first(fs.db(), &MONO).unwrap_or(MONO[0]));
-        BOLD.get_or_init(|| fs.db().faces().any(|f| f.weight == Weight::BOLD && f.families.iter().any(|(name, _)| name == mono)));
-        fs.db_mut().set_monospace_family(mono);
+        let mut fs = crate::fonts::load();
         eprintln!("字体库：{} 个字体，{:.0} ms", fs.db().len(), t.elapsed().as_secs_f64() * 1000.0);
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
@@ -181,7 +154,7 @@ impl TextSys {
 
     pub fn mono_in(&mut self, text: &str, size: f32, bold: bool) -> (u64, f32, f32) {
         // 按名字：Family::Monospace 遇到要换字体的汉字，宽度会算成无穷大，画不出来
-        self.label_in(Family::Name(mono_name()), text, size, bold, None)
+        self.label_in(Family::Name(crate::fonts::mono_name()), text, size, bold, None)
     }
 
     /// 等宽的一行，一段段上色（没说颜色的照画的时候给的）
@@ -198,7 +171,7 @@ impl TextSys {
         let mut b = Buffer::new(&mut self.fs, Metrics::new(size, (size * 1.35).round()));
         b.set_wrap(Wrap::None);
         b.set_size(None, None);
-        let base = Attrs::new().family(Family::Name(mono_name()));
+        let base = Attrs::new().family(Family::Name(crate::fonts::mono_name()));
         let mut spans = Vec::new();
         let mut at = 0;
         for (r, color) in &colors {
@@ -230,7 +203,7 @@ impl TextSys {
     fn label_in(&mut self, family: Family<'static>, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family == Family::Name(mono_name())).hash(&mut h);
+        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family == Family::Name(crate::fonts::mono_name())).hash(&mut h);
         let key = h.finish();
         let frame = self.frame;
         if let Some(l) = self.labels.get_mut(&key) {
@@ -242,7 +215,7 @@ impl TextSys {
         b.set_size(max_w, None);
         let mut attrs = Attrs::new().family(family);
         if bold {
-            attrs = attrs.weight(if family == Family::SansSerif { Weight::SEMIBOLD } else { mono_bold() });
+            attrs = attrs.weight(if family == Family::SansSerif { Weight::SEMIBOLD } else { Weight::BOLD });
         }
         b.set_text(text, &attrs, Shaping::Advanced, None);
         if max_w.is_some() {

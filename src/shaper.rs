@@ -46,7 +46,7 @@ impl Shaper {
         std::thread::Builder::new()
             .name("shaper".into())
             .spawn(move || {
-                let mut fs = FontSystem::new_with_locale_and_db(locale, db);
+                let mut fs = crate::fonts::copy(locale, db);
                 loop {
                     let job = {
                         let (m, cv) = &*q2;

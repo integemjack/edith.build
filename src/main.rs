@@ -23,6 +23,7 @@ mod doc;
 mod files;
 mod find;
 mod folders;
+mod fonts;
 mod frame;
 mod gfx;
 mod give;
