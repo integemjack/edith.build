@@ -163,7 +163,7 @@ impl State {
         let all = [
             (whole && !self.elsewhere.contains(&s.id), "单独开窗口", Hit::Context(Do::Alone(i))),
             (can, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
-            (can && free, "改名", Hit::Rename(i)),
+            (can, "改名", Hit::Rename(i)),
             (can && free && whole, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
             (self.brain.connected(), "删除…", Hit::AskRemove(i)),
         ];

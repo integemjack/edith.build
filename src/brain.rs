@@ -1946,7 +1946,7 @@ impl Brain {
                 Ok(json!({
                     "protocolVersion": "1", "name": "desktop",
                     "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
-                    "senses": [], "actions": [], "receives": ["*"], "sessions": "all", "approves": true, "asks": true, "secrets": true,
+                    "senses": [], "actions": [], "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -2584,6 +2584,26 @@ impl Brain {
             self.stale = true; // 文件可能变了
         }
         match kind {
+            // 别的客户端改了这段会话（自己改的不会推来）
+            "changed" => {
+                let (what, id) = (data["what"].as_str().unwrap_or(""), session.to_string());
+                match what {
+                    "gone" => {
+                        self.gone(&id);
+                        return self.removed.push(id);
+                    }
+                    "prefs" | "history" | "files" if !here => {}
+                    "prefs" => self.settings(&id),
+                    "history" => {
+                        self.settings(&id);
+                        self.reload(&id);
+                        self.look_changes(&id);
+                    }
+                    "files" => self.look_changes(&id),
+                    _ => {}
+                }
+                self.list();
+            }
             "turn.started" => {
                 let mut live = Live::new(turn);
                 live.step(kind, data, at);
@@ -3541,6 +3561,34 @@ mod tests {
         until(&mut [&mut b], "删掉", |b| idle(b[0]) && b[0].conv.is_none() && b[0].summaries.is_empty());
         b.remove_model(&m.id);
         until(&mut [&mut b], "删模型", |b| b[0].models.is_empty() && b[0].unset);
+    }
+
+    /// 两个客户端开着同一段：一边改的，另一边马上跟着变（以前要等下一轮）
+    #[test]
+    #[ignore]
+    fn a_change_in_one_client_shows_in_the_other() {
+        let w = World::new("two");
+        let (mut a, mut b) = (w.client(), w.client());
+        until(&mut [&mut a, &mut b], "连上", |b| b[0].modern() && b[1].modern());
+        say(&mut a, "只聊天");
+        let id = a.current().unwrap().to_string();
+        until(&mut [&mut a, &mut b], "列表里有", |b| b[1].summaries.len() == 1);
+        b.open(&id);
+        until(&mut [&mut a, &mut b], "打开", |b| idle(b[1]) && shows(b[1]).len() == 2);
+        a.rename(&id, "新名字");
+        until(&mut [&mut a, &mut b], "改名", |b| b[1].title() == "新名字");
+        a.choose(Pref::Mode, "plan");
+        until(&mut [&mut a, &mut b], "换权限", |b| b[1].conv.as_ref().unwrap().prefs.mode == "plan");
+        // 改了头一句重发：另一边换成新的，也能切回去
+        until(&mut [&mut a, &mut b], "闲着", |b| idle(b[0]));
+        assert!(a.resend(0, "只聊天，换一句".into()));
+        until(&mut [&mut a, &mut b], "换成新的", |b| idle(b[1]) && shows(b[1]).len() == 2 && shows(b[1])[0].contains("换一句"));
+        until(&mut [&mut a, &mut b], "看得到另一支", |b| b[1].conv.as_ref().unwrap().forks.len() == 1);
+        until(&mut [&mut a, &mut b], "闲着", |b| idle(b[0]) && idle(b[1]));
+        assert_eq!(stored(&a), stored(&b));
+        a.remove(&id);
+        until(&mut [&mut a, &mut b], "删掉", |b| b[1].conv.is_none() && b[1].summaries.is_empty());
+        assert_eq!(b.removed, [id]);
     }
 
     #[test]
