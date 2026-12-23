@@ -2978,7 +2978,10 @@ fn aside(text: &str, id: &str) -> Option<Block> {
         };
         return note(format!("子智能体「{name}」{how}"));
     }
-    if ["[并联派出的", "[打回的", "[工作流（"].iter().any(|p| text.starts_with(p)) {
+    if text.starts_with("[工作流（") {
+        return note(if text.lines().next().is_some_and(|line| line.contains("被用户停下了")) { "工作流停掉了" } else { "工作流做完，交回了" }.into());
+    }
+    if ["[并联派出的", "[打回的"].iter().any(|p| text.starts_with(p)) {
         return note("子智能体交回了".into());
     }
     let (name, result) = from_terminal(&shown(text))?;
@@ -3783,6 +3786,8 @@ mod tests {
         assert_eq!(said("子 Agent「甲」交回结果（运行记录 id：1a2b）：\n没做成的都列在下面"), "子智能体「甲」交回了");
         assert_eq!(said("子 Agent「甲」没做成（运行记录 id：1a2b）：模型连不上\n可以用……"), "子智能体「甲」没做成");
         assert_eq!(said("子 Agent「甲」没做成（运行记录 id：1a2b）：被停掉了。停下前写到：\n先"), "子智能体「甲」停掉了");
+        assert_eq!(said("[工作流（id：1a2b）的步骤全部结束了，等你验收]\n……"), "工作流做完，交回了");
+        assert_eq!(said("[工作流（id：1a2b）半路被用户停下了，没做完的别自己接着做，等用户说]\n……"), "工作流停掉了");
     }
 
     #[test]

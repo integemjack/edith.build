@@ -2609,7 +2609,7 @@ impl State {
             {
                 let s = &pn.tree.s;
                 let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.tree.now) == agents::St::Run).count();
-                let line = format!("干了 {} · {busy} 个子智能体在跑", fmt_t(s.end));
+                let line = format!("干了 {} · {busy} 个在跑", fmt_t(s.end));
                 let room = right - x - 18.0;
                 if room > 60.0 {
                     let (k, _, lh) = self.text.label(&line, 12.0, false, Some(room));
