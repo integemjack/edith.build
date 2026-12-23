@@ -407,7 +407,7 @@ impl Aide {
                 self.conn = Some(conn);
                 self.status = "正在连助手…".into();
                 let client = json!({ "name": "EDITH", "version": crate::update::version(), "platform": std::env::consts::OS, "kind": "desktop" });
-                self.ask("hello", json!({ "protocol": 1, "client": client, "features": [] }), Ask::Hello);
+                self.ask("hello", json!({ "protocol": 1, "client": client, "features": ["flow"] }), Ask::Hello);
             }
             Err(e) => self.status = format!("起不了助手的连接：{e}"),
         }
@@ -425,6 +425,8 @@ impl Aide {
             self.hang_up();
             self.note = Some(why);
         }
+        // 终端输出、网页画面收到哪了：告诉那头，它好接着发（线路慢时不积在路上）
+        let mut got = None;
         while let Some(message) = self.conn.as_ref().and_then(|c| c.rx.try_recv().ok()) {
             match message {
                 Incoming::Reply { id, result } => {
@@ -432,7 +434,10 @@ impl Aide {
                         self.answered(what, result);
                     }
                 }
-                Incoming::Event { method, params } => self.event(&method, params),
+                Incoming::Event { method, params } => {
+                    got = params["n"].as_u64().filter(|_| matches!(method.as_str(), "term.output" | "browser.frame")).or(got);
+                    self.event(&method, params);
+                }
                 Incoming::Request { id, .. } => {
                     if let Some(conn) = self.conn.as_mut() {
                         conn.reply(id, Err((-32601, "这个客户端不接")));
@@ -469,6 +474,9 @@ impl Aide {
                     return;
                 }
             }
+        }
+        if let (Some(n), Some(conn)) = (got, &self.conn) {
+            conn.sender().tell("flow.got", json!({ "n": n }));
         }
     }
 

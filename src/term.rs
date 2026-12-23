@@ -668,7 +668,9 @@ impl State {
         };
         if shown && !self.terms.far.iter().any(|f| f.0 == id) {
             self.terms.far.push((id.clone(), Terminal::far(&id)));
-            self.aide.ask("term.attach", json!({ "id": id }), crate::aide::Ask::Attach(id.clone()));
+            // 远程的先要最近这些：全要是 512 KB，慢线路上得等几秒
+            let most = if self.place.as_ref().is_some_and(|p| p.host.is_some()) { json!(96 << 10) } else { Value::Null };
+            self.aide.ask("term.attach", json!({ "id": id, "most": most }), crate::aide::Ask::Attach(id.clone()));
         }
         if let Some((_, t)) = self.terms.far.iter_mut().find(|f| f.0 == id) {
             t.ended = !job.running;
