@@ -294,6 +294,11 @@ pub struct Aide {
 }
 
 impl Aide {
+    /// 那台没装助手，也没在装
+    pub fn absent(&self) -> bool {
+        self.missing && self.installing.is_none()
+    }
+
     pub fn connected(&self) -> bool {
         self.conn.is_some() && self.status.is_empty()
     }
@@ -720,7 +725,7 @@ impl State {
 
     /// 断开过（它升级了、重启了）、又用得着：把断开那句清掉，下一帧就重连
     pub fn retry_aide(&mut self) {
-        if self.aide.conn.is_none() && !self.aide.missing && self.aide.installing.is_none() {
+        if self.aide.conn.is_none() && !self.aide.absent() {
             self.aide.status.clear();
         }
     }
@@ -1181,14 +1186,16 @@ impl State {
         // 还用不了：说清楚为什么、下一步点什么
         let mid = area[1] + area[3] * 0.36;
         let stuck: Option<(String, Option<(&str, Hit)>)> = if !connected {
-            let next = if self.aide.missing && self.aide.installing.is_none() {
+            let next = if self.aide.absent() {
                 Some(("装上", Hit::AideInstall))
             } else if self.aide.conn.is_none() && self.aide.installing.is_none() {
                 Some(("再连一次", Hit::AideRetry))
             } else {
                 None
             };
-            Some((self.aide.status.clone(), next))
+            // 头一回见到：它是干什么的
+            let what = if matches!(next, Some((_, Hit::AideInstall))) { "。装上后它盯着这里的会话：做完了、等你批准了告诉你；本地模型、语音、定时任务、聊天工具也归它管" } else { "" };
+            Some((format!("{}{what}", self.aide.status), next))
         } else if !self.aide.enabled() && self.aide.entries.is_empty() {
             Some(("助手现在关着。打开后它盯着这台机器上的会话：做完了、等你批准了告诉你，你说一句它替你转达".into(), Some(("打开助手", Hit::AideSwitch("enabled")))))
         } else if self.aide.entries.is_empty() {
@@ -1261,7 +1268,7 @@ impl State {
         let (x, w, y) = self.draw_head(area, 640.0, "", "住在那台机器上，和 Friday 里的是同一个", quads);
         if !self.aide.connected() {
             self.words(&self.aide.status.clone(), 13.0, false, x, y, w, NO_CLIP, look::DIM);
-            if self.aide.missing && self.aide.installing.is_none() {
+            if self.aide.absent() {
                 self.button(x, y + 30.0, "装上", look::TINT, look::INK, Hit::AideInstall, quads);
             } else if self.aide.conn.is_none() && self.aide.installing.is_none() {
                 self.button(x, y + 30.0, "再连一次", look::TINT, look::INK, Hit::AideRetry, quads);

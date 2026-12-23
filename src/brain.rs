@@ -737,6 +737,10 @@ pub struct Brain {
     pub waiting: bool,
     pub page_error: String,
     pub offered: Vec<String>,
+    /// 上一次问的是哪个地址、哪把密钥（一样的不再自己问）
+    pub asked: (String, String),
+    /// 刚才没问到，因为没填密钥
+    pub no_key: bool,
     pub saved: bool,
     /// 打开着的会话改过哪些文件、点开的那个的差异（没看成的写着原因）
     pub changes: Vec<Change>,
@@ -833,6 +837,8 @@ impl Brain {
             waiting: false,
             page_error: String::new(),
             offered: Vec::new(),
+            asked: Default::default(),
+            no_key: false,
             saved: false,
             changes: Vec::new(),
             diff: None,
@@ -1384,6 +1390,7 @@ impl Brain {
     /// 问这个接口有哪些模型
     pub fn offered_models(&mut self, url: &str, key: &str) {
         self.offered.clear();
+        self.asked = (url.to_string(), key.to_string());
         self.ask_models("models.offered", json!({ "baseURL": url, "apiKey": key }), Req::Offered);
     }
 
@@ -1896,7 +1903,11 @@ impl Brain {
             Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Own { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
-                self.page_error = if code == -32601 || msg.starts_with("kind 要是") { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
+                let bare = matches!(req, Req::Offered) && self.asked.1.is_empty() && msg.contains("401");
+                self.no_key = bare;
+                self.page_error = if bare {
+                    "还没填密钥".into()
+                } else if code == -32601 || msg.starts_with("kind 要是") { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
                 return;
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
@@ -2284,6 +2295,9 @@ impl Brain {
             Req::Offered => {
                 self.waiting = false;
                 self.offered = r["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(str::to_string).collect();
+                if self.offered.is_empty() {
+                    self.page_error = "这个接口没说有哪些模型：照服务商网站上写的名字填".into();
+                }
             }
             Req::Rename => self.list(),
             Req::Remove { id } => {

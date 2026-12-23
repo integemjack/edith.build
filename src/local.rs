@@ -421,10 +421,12 @@ impl State {
         self.words("本地模型", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         if asked {
             self.buttons(x + w, y + 8.0, &[("下载模型", look::TINT, Hit::Fetch)], clip, quads);
+        } else if self.aide.absent() {
+            self.buttons(x + w, y + 8.0, &[("装上助手", look::TINT, Hit::AideInstall)], clip, quads);
         }
         y += PART;
         if downloads.is_empty() && local.is_empty() {
-            let note = if asked { "还没有。下在那台机器上，不联网也能用；已经在魔搭、Hugging Face 缓存里的会自己列出来".into() } else { self.aide_note() };
+            let note = if asked { "还没有。下在那台机器上，不联网也能用；已经在魔搭、Hugging Face 缓存里的会自己列出来".into() } else if self.aide.absent() { "模型由助手来下、来跑：先装上它".into() } else { self.aide_note() };
             self.words(&note, 12.5, false, x, y, w, clip, look::FAINT);
             y += 34.0;
         }

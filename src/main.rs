@@ -344,6 +344,8 @@ enum Hit {
     /// 模型的细项：展开（空的），或者哪一项改成什么
     Fine(&'static str, &'static str),
     Preset(usize),
+    /// 去第几家那边拿密钥
+    KeyPage(usize),
     Offered,
     Offer(usize),
     SaveModel,
@@ -2380,7 +2382,7 @@ impl State {
             }
         }
         if !picking && self.brain.conv.is_none() && self.brain.connected() {
-            let (k, lw, _) = self.text.label(if self.folded { "直接在下面说话开始新对话" } else { "左边选一段会话，或者直接在下面说话开始新对话" }, 14.0, false, None);
+            let (k, lw, _) = self.text.label(if self.folded || self.brain.summaries.is_empty() { "直接在下面说话开始新对话" } else { "左边选一段会话，或者直接在下面说话开始新对话" }, 14.0, false, None);
             self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, look::FAINT);
         }
         if !picking {

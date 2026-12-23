@@ -198,17 +198,17 @@ pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Si
 }
 
 /// 常用的服务：名字、接口地址、密钥的名字（和 Friday 一样，两边共用一把）
-const SERVICES: [(&str, &str, &str); 10] = [
-    ("DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
-    ("智谱", "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY"),
-    ("通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
-    ("Kimi", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
-    ("豆包", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
-    ("硅基流动", "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"),
-    ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-    ("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    ("Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
-    ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+const SERVICES: [(&str, &str, &str, &str); 10] = [
+    ("DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "https://platform.deepseek.com/api_keys"),
+    ("智谱", "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY", "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys"),
+    ("通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "https://bailian.console.aliyun.com/?apiKey=1#/api-key"),
+    ("Kimi", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", "https://platform.moonshot.cn/console/api-keys"),
+    ("豆包", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY", "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey"),
+    ("硅基流动", "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY", "https://cloud.siliconflow.cn/account/ak"),
+    ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "https://openrouter.ai/settings/keys"),
+    ("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", "https://platform.openai.com/api-keys"),
+    ("Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "https://console.anthropic.com/settings/keys"),
+    ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "https://aistudio.google.com/apikey"),
 ];
 
 fn host(url: &str) -> &str {
@@ -521,22 +521,18 @@ impl State {
             Hit::EditModel(i) => self.edit_model(model(self, i)),
             Hit::BackToModels => self.list_models(),
             Hit::Preset(i) => {
-                let (name, url, key) = SERVICES[i];
+                let (_, url, key, _) = SERVICES[i];
                 self.brain.offered.clear();
                 self.brain.page_error.clear();
                 if let Some(Page { kind: Kind::Models { secret, .. }, fields, focus, .. }) = self.page.as_mut() {
                     *secret = key;
                     fields[0].set(url);
-                    fields[3].set(name);
                     fields[2].set("");
                     *focus = 1;
                 }
             }
-            Hit::Offered => {
-                if let Some([url, key, ..]) = self.page.as_ref().map(|p| &p.fields[..]) {
-                    self.brain.offered_models(url.text.trim(), &key.text);
-                }
-            }
+            Hit::KeyPage(i) => crate::open_url(SERVICES[i].3),
+            Hit::Offered => self.ask_offered(),
             Hit::Offer(i) => {
                 if let (Some(p), Some(name)) = (self.page.as_mut(), self.brain.offered.get(i)) {
                     p.fields[2].set(name);
@@ -692,6 +688,7 @@ impl State {
             self.say(format!("话里的密钥收进了密钥库，叫 {names}，它只看得到名字"));
         }
         self.follow_def();
+        self.follow_model_form();
         self.follow_viewer();
         self.follow_fetch();
         if let Some(url) = self.brain.to_open.take() {
@@ -901,7 +898,7 @@ impl State {
         let give = self.give_note();
         let (title, note, go) = match give {
             Some(_) => ("带到哪里", "选那边的目录，没有的会建一个；带之前先看要带什么", "看看"),
-            None => ("打开一个目录", "一个目录一个大脑，会话存在那台机器上，和 Friday 看到的是同一批", "连接"),
+            None => ("打开一个目录", "EDITH 在这个目录里读写文件、跑命令；会话存在那台机器上，和 Friday 看到的是同一批", "连接"),
         };
         let (x, w, y) = self.draw_head(area, 600.0, title, note, quads);
         let mut y = self.draw_page_error(x, y, w) + if self.brain.page_error.is_empty() { 0.0 } else { 14.0 };
@@ -984,6 +981,7 @@ impl State {
 
     fn edit_model(&mut self, id: Option<String>) {
         self.brain.offered.clear();
+        self.brain.asked = Default::default();
         self.brain.page_error.clear();
         let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
         // 细项动过的直接展开
@@ -1004,9 +1002,36 @@ impl State {
         self.sheet(p);
     }
 
+    fn ask_offered(&mut self) {
+        if let Some([url, key, ..]) = self.page.as_ref().map(|p| &p.fields[..]) {
+            self.brain.offered_models(url.text.trim(), key.text.trim());
+        }
+    }
+
+    /// 填完密钥走到「模型」那格还空着：替它问一次有哪些，不用认得那个小图标
+    pub fn follow_model_form(&mut self) {
+        // 没填密钥问不到：光标放回那格
+        if std::mem::take(&mut self.brain.no_key)
+            && let Some(Page { kind: Kind::Models { editing: true, .. }, focus, .. }) = &mut self.page
+        {
+            *focus = 1;
+        }
+        let Some(Page { kind: Kind::Models { editing: true, .. }, fields, focus: 2, .. }) = &self.page else { return };
+        let (url, key) = (fields[0].text.trim(), fields[1].text.trim());
+        let ready = url.starts_with("http") && !key.is_empty() && fields[2].text.trim().is_empty();
+        if ready && !self.brain.waiting && self.brain.asked != (url.to_string(), key.to_string()) {
+            self.ask_offered();
+        }
+    }
+
     fn save_model(&mut self) {
         if self.brain.waiting {
             return;
+        }
+        // 不知道叫什么就存：列出来让它挑
+        if let Some(p) = self.page.as_mut().filter(|p| p.fields[0].text.trim().starts_with("http") && p.fields[2].text.trim().is_empty()) {
+            p.focus = 2;
+            return self.ask_offered();
         }
         if let Some(Page { kind: Kind::Models { id, secret, fine, .. }, fields, .. }) = &self.page {
             let at = |i: usize| fields[i].text.trim();
@@ -1102,10 +1127,17 @@ impl State {
         let key = if old.as_ref().is_some_and(|m| m.key) { "存着一把，不换就空着" } else { "那台机器上存过的、本机的服务可以空着" };
         let label_w = 76.0;
         let ask_w = 28.0;
-        let hints = ["https://…/v1", key, "服务商那边的名字，如 deepseek-chat", "显示用的，可以空着"];
+        // 认得是哪家：给去它那边拿密钥的地址
+        let get = self.page.as_ref().and_then(|p| SERVICES.iter().position(|s| host(s.1) == host(p.fields[0].text.trim())));
+        let hints = ["https://…/v1", key, "服务商那边的名字，如 deepseek-chat", "显示用的，空着就用模型名"];
         for (i, (label, hint)) in ["接口地址", "密钥", "模型", "名字"].into_iter().zip(hints).enumerate() {
             self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
-            let fw = w - label_w - if i == 2 { ask_w + 8.0 } else { 0.0 };
+            let page = get.filter(|_| i == 1);
+            let get_w = page.map_or(0.0, |_| self.text.label("去拿密钥", 13.0, false, None).1 + 30.0);
+            let fw = w - label_w - if i == 2 { ask_w + 8.0 } else { get_w };
+            if let Some(n) = page {
+                self.button(x + w - get_w + 8.0, y + 4.0, "去拿密钥", look::FILL2, look::SOFT, Hit::KeyPage(n), quads);
+            }
             self.draw_field(i, [x + label_w, y, fw, 36.0], hint, NO_CLIP, quads);
             if i == 2 {
                 self.button(x + w - ask_w, y + 4.0, "有哪些", look::FILL2, look::SOFT, Hit::Offered, quads);
