@@ -136,7 +136,7 @@ impl State {
 
     /// 停够了就写在按钮下面（下面放不下写上面）
     pub fn draw_tip(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
-        let Some((label, r)) = self.tip.take().filter(|_| self.menu.is_none()) else { return self.tipping = None };
+        let Some((label, r)) = self.tip.take().filter(|_| self.menu.is_none() && self.popup.is_none()) else { return self.tipping = None };
         let since = self.tipping.as_ref().filter(|t| t.0 == label && t.1 == r).map_or_else(Instant::now, |t| t.2);
         self.tipping = Some((label.clone(), r, since));
         let due = since + WAIT;

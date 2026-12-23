@@ -817,6 +817,26 @@ impl Chat {
         h.finish()
     }
 
+    /// 指着的代码块（code_at 要的头一段）
+    pub fn code_under(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let &(seg, tx, ty) = self.shown.iter().rev().find(|s| y >= s.2)?;
+        let s = &self.segs[seg];
+        let piece = s.pieces.iter().position(|p| {
+            let Kind::Code { first, .. } = &p.kind else { return false };
+            let (px, pw) = p.panel(self.text_w(s));
+            inside([tx + px, ty + p.y - if *first { doc::CODE_HEAD } else { 0.0 }, pw, p.h + if *first { doc::CODE_HEAD } else { 0.0 }], x, y)
+        })?;
+        // 往回找到这块的开头
+        let mut at = (seg, piece);
+        while !matches!(self.segs[at.0].pieces[at.1].kind, Kind::Code { first: true, .. }) {
+            at = if at.1 > 0 { (at.0, at.1 - 1) } else { at.0.checked_sub(1).map(|s| (s, self.segs[s].pieces.len().saturating_sub(1)))? };
+            if !matches!(self.segs[at.0].pieces.get(at.1)?.kind, Kind::Code { .. }) {
+                return None;
+            }
+        }
+        Some(at)
+    }
+
     /// 整块代码（切成几段的也接起来）
     pub fn code_at(&self, seg: usize, piece: usize) -> String {
         let mut out = String::new();

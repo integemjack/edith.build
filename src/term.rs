@@ -816,6 +816,12 @@ impl State {
         true
     }
 
+    pub fn paste_terminal(&mut self) {
+        if let (Ok(text), Some(t)) = (crate::board().and_then(|mut b| b.get_text()), self.terminal()) {
+            t.paste(&text);
+        }
+    }
+
     /// 按着拖
     pub fn drag_terminal(&mut self, x: f32, y: f32) {
         let (body, cw) = (self.terms.body, self.terms.cw);
@@ -893,15 +899,11 @@ impl State {
             return match &event.logical_key {
                 Key::Character(c) => match c.to_lowercase().as_str() {
                     "c" => {
-                        if let Some(text) = self.terminal().and_then(|t| t.selected()) {
-                            self.copy(text);
-                        }
+                        self.copy_picked();
                         true
                     }
                     "v" => {
-                        if let (Ok(text), Some(t)) = (crate::board().and_then(|mut b| b.get_text()), self.terminal()) {
-                            t.paste(&text);
-                        }
+                        self.paste_terminal();
                         true
                     }
                     "k" => {

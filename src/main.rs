@@ -20,6 +20,7 @@ mod channels;
 mod chat;
 mod code;
 mod composer;
+mod context;
 mod dictate;
 mod diff;
 mod doc;
@@ -149,7 +150,8 @@ struct Opts {
     shot_after: usize,
     quit_after: Option<f32>,
     /// 到第几秒在哪点一下：x,y,秒（测试用，和真的点击走同一个入口）
-    click: Vec<(f64, f64, f32)>,
+    /// 在哪、第几秒、是不是右键
+    click: Vec<(f64, f64, f32, bool)>,
     roll: Vec<(f32, f32)>,
     /// 到第几秒从哪拖到哪：x0,y0,x1,y1,秒（测试用）
     drag: Vec<[f64; 5]>,
@@ -200,10 +202,10 @@ fn opts() -> Opts {
             "--shot" => o.shot = Some(v),
             "--shot-after" => o.shot_after = v.parse().unwrap_or(30),
             "--quit-after" => o.quit_after = v.parse().ok(),
-            "--click" => {
+            "--click" | "--right" => {
                 let p: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 if let [x, y, t] = p[..] {
-                    o.click.push((x, y, t as f32));
+                    o.click.push((x, y, t as f32, a[i] == "--right"));
                 }
             }
             // 弹窗、占着对话那块的页往下滚几点：几点,第几秒
@@ -562,6 +564,8 @@ enum Hit {
     CloseView,
     RevealView,
     CopyView,
+    /// 右键菜单里没有按钮的几样（context.rs）
+    Context(context::Do),
 }
 
 /// 弹着的菜单
@@ -743,6 +747,7 @@ struct State {
     wake_at: Option<Instant>,
     cursor: CursorIcon,
     menu: Option<Menu>,
+    popup: Option<context::Popup>,
     /// 正在改历史第几条、改之前输入框里的草稿和挂着的附件
     editing: Option<(usize, String, Vec<Attachment>)>,
     over_msg: Option<usize>,
@@ -2233,7 +2238,7 @@ impl State {
             self.draw_page(area, &mut under);
         } else {
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
-            self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
+            self.over_msg = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
             self.draw_message_actions(list);
             self.chat_zone(from);
@@ -2448,7 +2453,10 @@ impl State {
             }
         }
 
-        self.draw_ring(&mut top);
+        if self.popup.is_none() {
+            self.draw_ring(&mut top);
+        }
+        self.draw_popup(w, full, &mut top);
         let words = self.text.items.len();
         self.draw_tip(w, full, &mut top);
         self.tell_reader(words);
@@ -3035,6 +3043,7 @@ impl App {
             wake_at: None,
             cursor: CursorIcon::Default,
             menu: None,
+            popup: None,
             editing: None,
             over_msg: None,
             tip: None,
@@ -3158,7 +3167,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 let (t, scale) = (st.started.elapsed().as_secs_f32(), st.scale() as f64);
                 // 先移过去，移上去才出来的按钮画好了再按
-                if let Some(&(x, y, _)) = self.o.click.iter().find(|c| t >= c.2 - 0.15 && (st.mouse.0 - c.0 as f32).abs() + (st.mouse.1 - c.1 as f32).abs() > 0.5) {
+                if let Some(&(x, y, ..)) = self.o.click.iter().find(|c| t >= c.2 - 0.15 && (st.mouse.0 - c.0 as f32).abs() + (st.mouse.1 - c.1 as f32).abs() > 0.5) {
                     st.window.request_redraw();
                     let device_id = winit::event::DeviceId::dummy();
                     self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() });
@@ -3179,11 +3188,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.page.iter_mut().for_each(|p| p.scroll += dy);
                 }
                 if let Some(i) = self.o.click.iter().position(|c| t >= c.2) {
-                    let (x, y, _) = self.o.click.remove(i);
+                    let (x, y, _, right) = self.o.click.remove(i);
+                    let button = if right { MouseButton::Right } else { MouseButton::Left };
                     let device_id = winit::event::DeviceId::dummy();
                     self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() });
                     for state in [ElementState::Pressed, ElementState::Released] {
-                        self.window_event(el, id, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+                        self.window_event(el, id, WindowEvent::MouseInput { device_id, state, button });
                     }
                     return;
                 }
@@ -3237,6 +3247,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::HoveredFile(_) => st.dropping = st.takes_files(),
             WindowEvent::Focused(on) => {
                 st.focused = on;
+                st.popup = None;
                 if on && st.kept.borrow().every_dir() {
                     st.retry_aide();
                     st.brain.list_others();
@@ -3305,6 +3316,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 st.drop_ring();
+                st.popup = None;
                 let s = st.scale();
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
@@ -3362,6 +3374,31 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 _ => st.menu = None,
                             }
                             st.window.request_redraw();
+                            return;
+                        }
+                        // mac 上 ⌃ 点就是右键（终端里归终端）
+                        let ctrl = cfg!(target_os = "macos") && st.mods.control_key() && !(st.terms.shown && inside(st.terms.rect, mx, my));
+                        let right = button == MouseButton::Right || button == MouseButton::Left && ctrl;
+                        let (hit, button) = match st.press_popup(mx, my) {
+                            context::Popped::On(hit) => (Some(hit), MouseButton::Left),
+                            context::Popped::Shut if !right => (hit, button),
+                            context::Popped::Shut | context::Popped::Away if right => {
+                                if st.press_right(mx, my) {
+                                    st.window.request_redraw();
+                                    return;
+                                }
+                                (None, MouseButton::Right)
+                            }
+                            _ => {
+                                st.window.request_redraw();
+                                return;
+                            }
+                        };
+                        // 中键只有终端里的程序要
+                        if !matches!(button, MouseButton::Left | MouseButton::Right) {
+                            if !st.in_sheet() {
+                                st.press_terminal(mx, my, button);
+                            }
                             return;
                         }
                         if hit == Some(Hit::CloseWindow) {
@@ -3578,6 +3615,19 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     eprintln!("key {:?} text={:?}", event.logical_key, event.text);
                 }
                 st.held = None;
+                if st.popup.is_some() {
+                    st.poke = st.popup_key(&event.logical_key);
+                    st.window.request_redraw();
+                    if st.poke {
+                        self.press_there(el, id);
+                    }
+                    return;
+                }
+                if matches!(event.logical_key, Key::Named(NamedKey::ContextMenu)) || st.mods.shift_key() && matches!(event.logical_key, Key::Named(NamedKey::F10)) && !st.in_terminal() {
+                    st.pop_by_key();
+                    st.window.request_redraw();
+                    return;
+                }
                 if st.in_sheet() && st.record_key(&event) {
                     st.window.request_redraw();
                     return;
@@ -3668,29 +3718,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::PageDown) => st.chat.scroll_by((st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Character(c) if cmd => match c.to_lowercase().as_str() {
                         "v" => st.paste(),
-                        // 输入框里选着的先算，没有才是对话里选着的
-                        "c" => {
-                            let shown = if st.viewing_file().is_some() { st.viewing_file().and_then(viewer::Viewer::selected) } else { st.chat.selected_text() };
-                            if let Some(t) = st.field().selected().map(str::to_string).or(shown) {
-                                st.copy(t);
-                            }
-                        }
-                        "x" => {
-                            if let Some(t) = st.field().selected().map(str::to_string) {
-                                st.copy(t);
-                                st.field().cut();
-                            }
-                        }
-                        // 输入框空着、或者正选着对话里的字：全选对话
+                        "c" => st.copy_picked(),
+                        "x" => st.cut_picked(),
                         "a" => {
-                            if st.viewing_file().is_some() && st.focus_id().is_none() {
-                                st.select_code();
-                            } else if !picking && (st.composer.text.is_empty() || st.chat.sel.is_some()) {
-                                st.chat.select_all();
-                            } else {
-                                let end = st.field().text.len();
-                                st.field().select(0, end);
-                            }
+                            let chat = !picking && (st.composer.text.is_empty() || st.chat.sel.is_some());
+                            st.pick_all(chat);
                         }
                         "z" if shift => st.field().redo(),
                         "z" => st.field().undo(),

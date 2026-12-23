@@ -1,0 +1,316 @@
+//! 右键菜单：会话列表里的一段、对话里的一条、写字的框、看着的文件、终端。
+//! 每一项就是一个已经有的按钮（Hit），点中了照点那个按钮走；复制粘贴这几样没有按钮，在这里做。
+
+use winit::event::MouseButton;
+use winit::keyboard::{Key, NamedKey};
+
+use crate::chat::Target;
+use crate::gfx::{self, NO_CLIP, Quad, rgba};
+use crate::text::Src;
+use crate::{Hit, Hold, State, TEXT_X, aloud, inside, look};
+
+const ROW: f32 = 28.0;
+
+/// 没有按钮的几样
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
+pub enum Do {
+    Cut,
+    Copy,
+    Paste,
+    /// 全选：框里的、对话的
+    All,
+    Chat,
+    /// 指着的链接、代码块
+    Link,
+    Code(usize, usize),
+    /// 会话单独开窗口
+    Alone(usize),
+}
+
+pub struct Popup {
+    at: (f32, f32),
+    items: Vec<(&'static str, Hit)>,
+    /// 哪段会话的：菜单开着时列表可能动，点的时候再找它在第几
+    who: Option<String>,
+    link: String,
+    /// 画出来的每一项在哪
+    rows: Vec<[f32; 4]>,
+}
+
+/// 按下的时候菜单开着：没开、点在外面、点中了哪个按钮、已经做完了
+pub enum Popped {
+    Shut,
+    Away,
+    On(Hit),
+    Done,
+}
+
+/// 说的是第几段会话的，换成它现在的位置
+fn moved(hit: Hit, i: usize) -> Hit {
+    match hit {
+        Hit::Pin(_) => Hit::Pin(i),
+        Hit::Rename(_) => Hit::Rename(i),
+        Hit::AskRemove(_) => Hit::AskRemove(i),
+        Hit::Give(crate::give::Do::Open(_)) => Hit::Give(crate::give::Do::Open(i)),
+        Hit::Context(Do::Alone(_)) => Hit::Context(Do::Alone(i)),
+        other => other,
+    }
+}
+
+impl State {
+    /// 右键按下了。回 false：不归这里管（智能体图里是转视角）
+    pub fn press_right(&mut self, x: f32, y: f32) -> bool {
+        if self.viewing.is_some() {
+            self.pop(vec![("复制图片", Hit::CopyView)]);
+            return true;
+        }
+        // 弹窗挡着的不算
+        let on: Vec<Hit> = self.hits.iter().rev().filter(|h| inside(h.0, x, y)).map(|h| h.1).take_while(|h| *h != Hit::Sheet).collect();
+        if !self.in_sheet() && self.terms.shown && inside(self.terms.rect, x, y) {
+            if !self.on_terminal_edge(x, y) && self.press_terminal(x, y, MouseButton::Right) && self.hold == Hold::None {
+                let picked = self.terminal().and_then(|t| t.selected()).is_some();
+                let copy = picked.then_some(("复制", Hit::Context(Do::Copy)));
+                self.pop(copy.into_iter().chain([("粘贴", Hit::Context(Do::Paste))]).collect());
+            }
+            return true;
+        }
+        if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::Field(_) | Hit::Composer)) {
+            self.pop_field(hit, x, y);
+        } else if on.contains(&Hit::Code) {
+            let copy = self.viewing_file().and_then(crate::viewer::Viewer::selected).map(|_| ("复制", Hit::Context(Do::Copy)));
+            self.pop(copy.into_iter().chain([("全选", Hit::Context(Do::All))]).collect());
+        } else if self.in_sheet() {
+        } else if let Some(i) = on.iter().find_map(|h| if let Hit::Row(i) = h { Some(*i) } else { None }) {
+            self.pop_row(i);
+        } else if self.panel.shown && inside(self.panel.view_rect, x, y) {
+            return false;
+        } else if (self.page.is_none() || self.aide.shown) && inside(self.list_rect, x, y) {
+            self.pop_chat(x, y);
+        }
+        true
+    }
+
+    /// 键盘的菜单键：走到哪就是哪，没在走是正写字的框
+    pub fn pop_by_key(&mut self) {
+        if self.ring.is_none() {
+            let r = match self.focus_id() {
+                Some(i) => self.hits.iter().rev().find(|h| h.1 == Hit::Field(i)).map(|h| h.0),
+                None => (self.page.is_none()).then(|| self.composer_rect()),
+            };
+            let Some(r) = r else { return };
+            let had = self.field().selection().map(|s| (s.start, s.end)).unwrap_or((self.field().cursor, self.field().cursor));
+            self.mouse = (r[0] + TEXT_X, r[1] + r[3] / 2.0);
+            self.press_right(self.mouse.0, self.mouse.1);
+            self.field().select(had.0, had.1);
+            return;
+        }
+        self.press_right(self.mouse.0, self.mouse.1);
+    }
+
+    fn pop(&mut self, items: Vec<(&'static str, Hit)>) {
+        if !items.is_empty() {
+            (self.menu, self.tipping) = (None, None);
+            self.popup = Some(Popup { at: self.mouse, items, who: None, link: String::new(), rows: Vec::new() });
+        }
+    }
+
+    /// 写字的框：没选着字就把光标挪过去
+    fn pop_field(&mut self, hit: Hit, x: f32, y: f32) {
+        let here = match hit {
+            Hit::Field(i) => self.focus_id() == Some(i),
+            _ => self.page.is_none() && self.focus_id().is_none() && !self.in_terminal(),
+        };
+        if !here || self.field().selection().is_none() {
+            self.terms.focused = false;
+            self.press_page(Some(hit));
+            if hit == Hit::Composer {
+                self.press_text(Hold::Composer, x, y);
+            }
+            // 不是拖着选字，也不算连点的第一下
+            self.hold = Hold::None;
+            self.clicks.2 = 0;
+        }
+        let (some, picked) = (!self.field().text.is_empty(), self.field().selected().is_some());
+        let all = [(picked, "剪切", Do::Cut), (picked, "复制", Do::Copy), (true, "粘贴", Do::Paste), (some, "全选", Do::All)];
+        self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, Hit::Context(i.2))).collect());
+    }
+
+    fn pop_row(&mut self, i: usize) {
+        let Some(s) = self.brain.summaries.get(i).cloned() else { return };
+        let (can, free) = (self.brain.connected() && self.brain.manage, !self.brain.busy(&s.id));
+        let whole = self.alone.is_none();
+        let all = [
+            (whole && !self.elsewhere.contains(&s.id), "单独开窗口", Hit::Context(Do::Alone(i))),
+            (can, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
+            (can && free, "改名", Hit::Rename(i)),
+            (can && free && whole, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
+            (self.brain.connected(), "删除…", Hit::AskRemove(i)),
+        ];
+        self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
+        if let Some(p) = &mut self.popup {
+            p.who = Some(s.id);
+        }
+    }
+
+    /// 对话里：选着的字、指着的链接和代码、这一条
+    fn pop_chat(&mut self, x: f32, y: f32) {
+        let mut items = Vec::new();
+        if self.chat.selected_text().is_some_and(|t| !t.is_empty()) {
+            items.push(("复制", Hit::Context(Do::Copy)));
+        }
+        let link = match self.chat.target(x, y) {
+            Some(Target::Link(url)) => {
+                items.push((if url.contains("://") && !url.starts_with("file:") { "复制链接" } else { "复制路径" }, Hit::Context(Do::Link)));
+                url
+            }
+            _ => String::new(),
+        };
+        if let Some((seg, piece)) = self.chat.code_under(x, y) {
+            items.push(("复制代码", Hit::Context(Do::Code(seg, piece))));
+        }
+        if let Some(mi) = self.chat.bubble_at(x, y).filter(|_| !self.aide.shown) {
+            let (msgs, live) = self.brain.messages();
+            if let Some(m) = msgs.get(mi) {
+                if m.user {
+                    items.push(("复制这条", Hit::CopyMsg(mi)));
+                    if let Some(at) = m.index.filter(|_| self.brain.editable(m)) {
+                        items.extend([("重发", Hit::Retry(at)), ("编辑", Hit::Edit(at))]);
+                    }
+                } else if mi < live && !aloud::answer(m).is_empty() {
+                    items.extend([("复制这条", Hit::CopyMsg(mi)), (self.reading_label(&m.id).unwrap_or("念"), Hit::ReadMsg(mi))]);
+                    if self.brain.cut(mi).is_some() {
+                        items.push(("另开一段", Hit::Part(mi)));
+                    }
+                }
+            }
+        }
+        if self.chat.msg_count() > 0 {
+            items.push(("全选", Hit::Context(Do::Chat)));
+        }
+        self.pop(items);
+        if let Some(p) = &mut self.popup {
+            p.link = link;
+        }
+    }
+
+    /// 菜单开着时按下了
+    pub fn press_popup(&mut self, x: f32, y: f32) -> Popped {
+        let Some(p) = self.popup.take() else { return Popped::Shut };
+        let Some(n) = p.rows.iter().position(|r| inside(*r, x, y)) else { return Popped::Away };
+        let mut hit = p.items[n].1;
+        if let Some(who) = &p.who {
+            let Some(i) = self.brain.summaries.iter().position(|s| s.id == *who) else { return Popped::Done };
+            hit = moved(hit, i);
+        }
+        let Hit::Context(what) = hit else { return Popped::On(hit) };
+        match what {
+            Do::Copy => self.copy_picked(),
+            Do::Cut => self.cut_picked(),
+            Do::All => self.pick_all(false),
+            Do::Chat => self.pick_all(true),
+            Do::Paste if self.in_terminal() => self.paste_terminal(),
+            Do::Paste => self.paste(),
+            Do::Link => self.copy(p.link),
+            Do::Code(seg, piece) => {
+                let code = self.chat.code_at(seg, piece);
+                self.copy(code);
+            }
+            Do::Alone(i) => self.want = self.brain.summaries.get(i).map(|s| crate::windows::Want::Alone(s.id.clone(), None)),
+        }
+        self.relayout_composer();
+        Popped::Done
+    }
+
+    /// 菜单开着时的键：上下走、回车点、别的收起来。回 true：在鼠标那里点一下
+    pub fn popup_key(&mut self, key: &Key) -> bool {
+        let Some(p) = &self.popup else { return false };
+        let n = p.rows.len();
+        let now = p.rows.iter().position(|r| inside(*r, self.mouse.0, self.mouse.1));
+        let to = match key {
+            Key::Named(NamedKey::ArrowDown) => now.map_or(0, |i| (i + 1) % n.max(1)),
+            Key::Named(NamedKey::ArrowUp) => now.map_or(n.saturating_sub(1), |i| (i + n - 1) % n.max(1)),
+            Key::Named(NamedKey::Enter | NamedKey::Space) if now.is_some() => return true,
+            Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super) => return false,
+            _ => {
+                self.popup = None;
+                return false;
+            }
+        };
+        if let Some(r) = p.rows.get(to) {
+            self.mouse = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        }
+        false
+    }
+
+    pub fn draw_popup(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        let Some(mut p) = self.popup.take() else { return };
+        let labels: Vec<_> = p.items.iter().map(|i| self.text.label(i.0, 13.0, false, None)).collect();
+        let pw = labels.iter().fold(90.0f32, |m, l| m.max(l.1)) + 36.0;
+        let ph = p.items.len() as f32 * ROW + 10.0;
+        // 右边、下面放不下就往左、往上
+        let x = if p.at.0 + pw > w - 6.0 { p.at.0 - pw } else { p.at.0 }.max(6.0);
+        let y = if p.at.1 + ph > h - 6.0 { p.at.1 - ph } else { p.at.1 }.max(6.0);
+        quads.push(gfx::rim([x, y, pw, ph], self.scale(), 10.0, NO_CLIP));
+        quads.push(Quad::new(x, y, pw, ph, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        p.rows.clear();
+        for (i, (k, _, lh)) in labels.into_iter().enumerate() {
+            let r = [x + 5.0, y + 5.0 + i as f32 * ROW, pw - 10.0, ROW];
+            if inside(r, self.mouse.0, self.mouse.1) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, NO_CLIP));
+            }
+            self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (ROW - lh) / 2.0, NO_CLIP, look::INK);
+            self.hits.push((r, p.items[i].1));
+            p.rows.push(r);
+        }
+        self.popup = Some(p);
+    }
+
+    // ---------------- 复制、剪切、全选：快捷键和菜单走同一处 ----------------
+
+    /// 输入框里选着的先算，没有才是对话里、文件里选着的
+    pub fn copy_picked(&mut self) {
+        if self.in_terminal() {
+            if let Some(text) = self.terminal().and_then(|t| t.selected()) {
+                self.copy(text);
+            }
+            return;
+        }
+        let shown = if self.viewing_file().is_some() { self.viewing_file().and_then(crate::viewer::Viewer::selected) } else { self.chat.selected_text() };
+        if let Some(t) = self.field().selected().map(str::to_string).or(shown) {
+            self.copy(t);
+        }
+    }
+
+    /// chat：说的是对话里的字，不是输入框里的
+    pub fn pick_all(&mut self, chat: bool) {
+        if self.viewing_file().is_some() && self.focus_id().is_none() {
+            self.select_code();
+        } else if chat {
+            self.chat.select_all();
+        } else {
+            let end = self.field().text.len();
+            self.field().select(0, end);
+        }
+    }
+
+    pub fn cut_picked(&mut self) {
+        if let Some(t) = self.field().selected().map(str::to_string) {
+            self.copy(t);
+            self.field().cut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_the_session_when_the_list_moves() {
+        assert!(moved(Hit::Pin(3), 5) == Hit::Pin(5));
+        assert!(moved(Hit::AskRemove(0), 2) == Hit::AskRemove(2));
+        assert!(moved(Hit::Context(Do::Alone(1)), 0) == Hit::Context(Do::Alone(0)));
+        // 不是说会话的不动
+        assert!(moved(Hit::Retry(4), 1) == Hit::Retry(4));
+    }
+}
