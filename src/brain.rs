@@ -270,6 +270,8 @@ pub enum Pref {
     Team,
     /// 只看不选：上下文用了多少
     Context,
+    /// 输入框里的加号：附件、权限、模式
+    Plus,
 }
 
 impl Pref {
@@ -279,7 +281,7 @@ impl Pref {
             Pref::Thinking => "thinking",
             Pref::Engine => "engine",
             Pref::Team => "team",
-            Pref::Context => "",
+            Pref::Context | Pref::Plus => "",
         }
     }
 }
@@ -382,6 +384,11 @@ impl Usage {
 
     pub fn used(&self) -> u64 {
         self.parts.iter().map(|p| p.1).sum()
+    }
+
+    /// 用了几成（0–1）
+    pub fn part(&self) -> f32 {
+        (self.used() as f64 / self.limit as f64).min(1.0) as f32
     }
 
     pub fn percent(&self) -> String {
@@ -1089,7 +1096,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
-            Pref::Context => return,
+            Pref::Context | Pref::Plus => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个

@@ -113,6 +113,8 @@ const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
 /// 标题行里的按钮从哪开始（高 28，居中）
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
+/// 上下文那条进度条多长
+const BAR: f32 = 72.0;
 /// 输入框里发送、停下多大（圆角正方形）
 const KEY: f32 = 30.0;
 /// 输入框里的字从哪开始：左边是附件按钮
@@ -586,6 +588,15 @@ struct Menu {
 
 /// 菜单的一项：值、写什么、说明
 type Choice = (String, String, String);
+
+/// 菜单里的小标题：不能选
+const HEAD: &str = "#";
+
+/// 菜单里每一行多高：有说明的两行，别的一行（加号里的照各自的，别的菜单一样高）
+fn heights(list: &[Choice], pref: Pref) -> Vec<f32> {
+    let tall = pref != Pref::Plus && list.iter().any(|c| !c.2.is_empty());
+    list.iter().map(|c| if c.0 == HEAD { 26.0 } else if tall || !c.2.is_empty() { 46.0 } else { 30.0 }).collect()
+}
 
 /// 鼠标按着在干什么
 #[derive(Clone, PartialEq)]
@@ -1362,6 +1373,23 @@ impl State {
 
     // ---------------- 界面 ----------------
 
+    /// 加号菜单里第 i 项是什么：权限或模式里的第几个（附件和两个小标题是 None）
+    fn plus(&self, i: usize) -> Option<(Pref, usize)> {
+        let modes = MODES.len();
+        match i {
+            2.. if i < 2 + modes => Some((Pref::Mode, i - 2)),
+            _ => i.checked_sub(3 + modes).map(|i| (Pref::Team, i)),
+        }
+    }
+
+    /// 菜单里第 i 项打着勾
+    fn ticked(&self, pref: Pref, i: usize, now: usize) -> bool {
+        match pref {
+            Pref::Plus => self.plus(i).is_some_and(|(pref, at)| self.choices(pref).1 == at),
+            _ => i == now,
+        }
+    }
+
     /// 菜单里有哪些、现在选的是第几个
     fn choices(&self, pref: Pref) -> (Vec<Choice>, usize) {
         let fixed = |all: &[(&str, &str, &str)]| all.iter().map(|(v, l, d)| (v.to_string(), l.to_string(), d.to_string())).collect::<Vec<Choice>>();
@@ -1385,6 +1413,14 @@ impl State {
                 let levels = model.map_or(&[][..], |m| &m.levels);
                 (levels.iter().map(|l| (l.clone(), brain::level_name(l, levels.len()).to_string(), String::new())).collect(), prefs.thinking)
             }
+            Pref::Plus => {
+                let mut all = vec![(String::new(), "添加附件…".to_string(), String::new())];
+                for (head, pref) in [("权限", Pref::Mode), ("模式", Pref::Team)] {
+                    all.push((HEAD.into(), head.into(), String::new()));
+                    all.extend(self.choices(pref).0);
+                }
+                return (all, 0);
+            }
             Pref::Context => {
                 let Some(u) = self.brain.conv.as_ref().and_then(|c| c.usage.clone()) else { return (Vec::new(), 0) };
                 let about = if u.guessed { "约 " } else { "" };
@@ -1398,16 +1434,25 @@ impl State {
         (list, at)
     }
 
-    fn pick(&mut self, i: usize) {
-        let Some(menu) = self.menu.take() else { return };
-        let (list, now) = self.choices(menu.pref);
+    /// 选了菜单里第 i 项；要去选附件的回 true
+    fn pick(&mut self, mut i: usize) -> bool {
+        let Some(mut menu) = self.menu.take() else { return false };
+        if menu.pref == Pref::Plus {
+            let Some(at) = self.plus(i) else { return i == 0 };
+            (menu.pref, i) = at;
+        }
+        self.choose(menu.pref, i);
+        false
+    }
+
+    fn choose(&mut self, pref: Pref, i: usize) {
+        let (list, now) = self.choices(pref);
         if list.get(i).is_some_and(|c| c.0 == MANAGE) {
             return self.open_models();
         }
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
-        match menu.pref {
-            Pref::Context => {}
-            pref => self.brain.choose(pref, value),
+        if pref != Pref::Context {
+            self.brain.choose(pref, value);
         }
     }
 
@@ -1423,7 +1468,7 @@ impl State {
         self.window.request_redraw();
     }
 
-    /// 输入框里面：左边附件，右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
+    /// 输入框里面：左边加号（附件、权限、模式；助手的只有附件），右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
     pub fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, aide: bool, quads: &mut Vec<Quad>) {
         let (word, talk, on) = match aide {
             true => (if self.aide.on_call() { "挂断" } else { "说话" }, Hit::AideTalk, self.aide.on_call()),
@@ -1439,9 +1484,14 @@ impl State {
             let (k, w, h) = self.text.label(word, 12.5, false, Some(w));
             self.text.push(Src::Label(k), mic - 8.0 - w, y + (KEY - h) / 2.0, NO_CLIP, look::DIM);
         }
-        for (x, icon, label, hit, on) in [(cr[0] + 9.0, icon::Icon::Clip, "附件", Hit::Attach, false), (mic, icon::Icon::Mic, word, talk, on)] {
+        let (plus, add) = if aide || !self.brain.connected() || !self.brain.modern() { ("附件", Hit::Attach) } else { ("附件、权限、模式", Hit::Menu(Pref::Plus)) };
+        for (x, icon, label, hit, on) in [(cr[0] + 9.0, icon::Icon::Plus, plus, add, false), (mic, icon::Icon::Mic, word, talk, on)] {
             let r = [x, y, KEY, KEY];
-            let over = self.menu.is_none() && inside(r, self.mouse.0, self.mouse.1);
+            // 加号的菜单开着：加号亮着
+            let over = match &self.menu {
+                Some(m) => m.pref == Pref::Plus && hit == Hit::Menu(Pref::Plus),
+                None => inside(r, self.mouse.0, self.mouse.1),
+            };
             if over || on {
                 quads.push(Quad::new(x, y, KEY, KEY, rgba(if over { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
             }
@@ -1452,60 +1502,75 @@ impl State {
         }
     }
 
-    /// 输入框下面那排：怎么干、用哪个模型
+    /// 输入框下面那排：上下文用了多少，用哪个模型
     fn draw_options(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
-        if !self.brain.connected() {
+        if !self.brain.connected() || !self.brain.modern() {
             return;
         }
         let y = cr[1] + cr[3] + 5.0;
-        let mut item = |st: &mut State, x: f32, label: &str, hit: Hit, from_right: bool, max: f32| {
-            let (k, lw, lh) = st.text.label(label, 12.5, false, Some(max));
-            let wide = lw + 16.0;
-            let r = [if from_right { x - wide } else { x }, y, wide, 26.0];
-            let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p);
+        let under = |st: &State, r: [f32; 4], hit: Hit, quads: &mut Vec<Quad>| {
+            let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p && p != Pref::Plus);
             if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
             }
-            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+        };
+        let item = |st: &mut State, quads: &mut Vec<Quad>, x: f32, label: &str, color: u32, hit: Hit, from_right: bool, max: f32| {
+            let (k, lw, lh) = st.text.label(label, 12.5, false, Some(max));
+            let wide = lw + 16.0;
+            let r = [if from_right { x - wide } else { x }, y, wide, 26.0];
+            under(st, r, hit, quads);
+            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, color);
             st.hits.push((r, hit));
             r[2] + 2.0
         };
         let mut x = cr[0] + 6.0;
-        if !self.brain.modern() {
-            return;
-        }
         let name = |st: &State, pref: Pref| {
             let (list, at) = st.choices(pref);
             list.get(at).map(|c| c.1.clone())
         };
+        // 权限、模式收在加号里；不是平常那样的写出来，免得忘了开着「完全」
         for pref in [Pref::Mode, Pref::Team] {
-            let label = format!("{} ▾", name(self, pref).unwrap_or_default());
-            x += item(self, x, &label, Hit::Menu(pref), false, 120.0);
+            let (list, at) = self.choices(pref);
+            let Some((value, label, _)) = list.get(at).filter(|_| at > 0) else { continue };
+            let color = if value == "full" { look::AMBER } else { look::DIM };
+            x += item(self, quads, x, label, color, Hit::Menu(Pref::Plus), false, 120.0);
         }
-        if let Some(percent) = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| u.percent()) {
-            x += item(self, x, &format!("上下文 {percent}"), Hit::Menu(Pref::Context), false, 120.0);
+        let usage = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| (u.part(), u.percent(), u.compact.unwrap_or(u.limit) as f32 / u.limit as f32));
+        if let Some((part, percent, full)) = usage {
+            let (k, lw, lh) = self.text.label(&percent, 12.5, false, None);
+            let r = [x, y, BAR + lw + 24.0, 26.0];
+            under(self, r, Hit::Menu(Pref::Context), quads);
+            // 快到自动压短的地方了变橙
+            let color = if part > full * 0.85 { look::AMBER } else { look::ACCENT };
+            for (w, color) in [(BAR, look::FILL3), ((BAR * part).max(5.0), color)] {
+                quads.push(Quad::new(x + 8.0, y + 10.5, w, 5.0, rgba(color, 1.0), 2.5, NO_CLIP));
+            }
+            self.text.push(Src::Label(k), x + BAR + 16.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+            self.explain(&format!("上下文用了 {percent}"), r, NO_CLIP);
+            self.hits.push((r, Hit::Menu(Pref::Context)));
+            x += r[2] + 2.0;
         }
         let mut right = cr[0] + cr[2] - 6.0;
         if self.brain.model().is_some_and(|m| !m.levels.is_empty()) {
             let label = format!("思考 {} ▾", name(self, Pref::Thinking).unwrap_or("默认".into()));
-            right -= item(self, right, &label, Hit::Menu(Pref::Thinking), true, 120.0);
+            right -= item(self, quads, right, &label, look::DIM, Hit::Menu(Pref::Thinking), true, 120.0);
         }
         if self.brain.models.is_empty() {
-            item(self, right, "加一个模型", Hit::Models, true, 200.0);
+            item(self, quads, right, "加一个模型", look::DIM, Hit::Models, true, 200.0);
             return;
         }
         let label = format!("{} ▾", name(self, Pref::Engine).unwrap_or_default());
-        item(self, right, &label, Hit::Menu(Pref::Engine), true, (right - x - 24.0).clamp(40.0, 260.0));
+        item(self, quads, right, &label, look::DIM, Hit::Menu(Pref::Engine), true, (right - x - 24.0).clamp(40.0, 260.0));
     }
 
     /// 弹着的菜单（画在上面那层）
     fn draw_menu(&mut self, quads: &mut Vec<Quad>) {
         let Some((pref, from, sel, scroll)) = self.menu.as_ref().map(|m| (m.pref, m.from, m.sel, m.scroll)) else { return };
         let (list, now) = self.choices(pref);
-        let row = if list.iter().any(|c| !c.2.is_empty()) { 46.0 } else { 30.0 };
+        let rows = heights(&list, pref);
         let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0;
-        let full = list.len() as f32 * row;
-        let h = full.min(from[1] - HEADER_H - 30.0).max(row);
+        let full: f32 = rows.iter().sum();
+        let h = full.min(from[1] - HEADER_H - 30.0).max(30.0);
         let scroll = scroll.clamp(0.0, full - h);
         let left = self.chat_rect[0];
         let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(left + 8.0);
@@ -1513,18 +1578,28 @@ impl State {
         quads.push(gfx::rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         let clip = [x, y + 6.0, x + w, y + 6.0 + h];
-        for (i, (_, label, detail)) in list.iter().enumerate() {
-            let ry = y + 6.0 + i as f32 * row - scroll;
+        let mut next = y + 6.0 - scroll;
+        for (i, ((value, label, detail), row)) in list.iter().zip(rows).enumerate() {
+            let ry = next;
+            next += row;
             if ry + row <= clip[1] || ry >= clip[3] {
                 continue;
             }
             let r = [x + 6.0, ry, w - 12.0, row];
+            if value == HEAD {
+                let (k, _, lh) = self.text.label(label, 11.5, true, None);
+                self.text.push(Src::Label(k), x + 14.0, ry + row - lh - 3.0, clip, look::DIM);
+                continue;
+            }
+            let on = self.ticked(pref, i, now);
             // 没有说明的写在中间
             let tall = if detail.is_empty() { row } else { 30.0 };
             if i == sel && pref != Pref::Context {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, clip));
             }
-            if i == now {
+            if pref == Pref::Plus && i == 0 {
+                self.text.push(Src::Icon(icon::Icon::Clip, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, look::SOFT);
+            } else if on {
                 self.text.push(Src::Icon(icon::Icon::Check, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, look::ACCENT);
             }
             let (k, _, lh) = self.text.label(label, 13.5, false, Some(w - 48.0));
@@ -1533,7 +1608,7 @@ impl State {
                 let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
                 self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, look::DIM);
             }
-            self.picked(r, i == now);
+            self.picked(r, on);
             // 滚到外面的一截点不着
             let top = r[1].max(clip[1]);
             self.hits.push(([r[0], top, r[2], (r[1] + r[3]).min(clip[3]) - top], Hit::Pick(i)));
@@ -1547,11 +1622,16 @@ impl State {
     fn menu_go(&mut self, step: isize) {
         let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return };
         let list = self.choices(pref).0;
-        let (n, row) = (list.len(), if list.iter().any(|c| !c.2.is_empty()) { 46.0 } else { 30.0 });
+        let rows = heights(&list, pref);
         let m = self.menu.as_mut().unwrap();
-        m.sel = m.sel.min(n).saturating_add_signed(step).min(n.saturating_sub(1));
-        let shown = (m.from[1] - HEADER_H - 30.0).max(row);
-        m.scroll = m.scroll.clamp((m.sel as f32 + 1.0) * row - shown, m.sel as f32 * row);
+        m.sel = m.sel.min(list.len()).saturating_add_signed(step).min(list.len().saturating_sub(1));
+        // 小标题跳过去（它前后总有能选的）
+        if list.get(m.sel).is_some_and(|c| c.0 == HEAD) {
+            m.sel = m.sel.saturating_add_signed(step.signum());
+        }
+        let shown = (m.from[1] - HEADER_H - 30.0).max(30.0);
+        let top: f32 = rows[..m.sel].iter().sum();
+        m.scroll = m.scroll.clamp(top + rows.get(m.sel).unwrap_or(&0.0) - shown, top);
     }
 
     /// 每条话下面（用户的靠右，回答靠左）：分支箭头、在念的一直在，别的鼠标移上去才有
@@ -3378,7 +3458,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         // 菜单开着：点哪都先收起来
                         if st.menu.is_some() {
                             match hit {
-                                Some(Hit::Pick(i)) => st.pick(i),
+                                Some(Hit::Pick(i)) => {
+                                    if st.pick(i) {
+                                        st.pick_files(&post);
+                                    }
+                                }
                                 _ => st.menu = None,
                             }
                             st.window.request_redraw();
@@ -3689,7 +3773,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::ArrowDown) if st.menu.is_some() => st.menu_go(1),
                     Key::Named(NamedKey::Enter) if st.menu.is_some() => {
                         let i = st.menu.as_ref().map_or(0, |m| m.sel);
-                        st.pick(i);
+                        if st.pick(i) {
+                            st.pick_files(&post);
+                        }
                     }
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
