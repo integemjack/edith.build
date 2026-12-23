@@ -70,6 +70,8 @@ pub enum Kind {
     Aide,
     AideSettings,
     Channel(&'static str),
+    /// 点开的那个聊天工具（channels.rs）
+    Room(String),
     /// 给它加一个声音：哪个文件（timbre.rs）
     Timbre(std::path::PathBuf),
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
@@ -83,6 +85,8 @@ pub struct Page {
     pub fields: Vec<Composer>,
     pub focus: usize,
     pub scroll: f32,
+    /// 上回画了多高（只有助手那两页记）
+    pub high: f32,
     /// 第几项等着再点一下确认、那项是谁（列表会自己变，序号对不上人就不算）
     pub confirm: Option<usize>,
     asked: String,
@@ -90,7 +94,7 @@ pub struct Page {
 
 impl Page {
     pub fn new(kind: Kind) -> Page {
-        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, confirm: None, asked: String::new() }
+        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, high: 0.0, confirm: None, asked: String::new() }
     }
 
     /// 设置里的（弹窗），不是占着对话那块的
@@ -327,7 +331,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -356,7 +360,7 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -559,6 +563,7 @@ impl State {
             Some(Kind::Prompts(_)) => self.prompt_version(i),
             Some(Kind::AideSettings) if i >= crate::timbre::VOICES => self.voice_name(i - crate::timbre::VOICES),
             Some(Kind::AideSettings) => self.aide.channels.get(i).map(id),
+            Some(Kind::Room(_)) => self.bound_name(i),
             Some(Kind::General) => b.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()),
             Some(Kind::Changes { .. }) if i != ALL => b.changes.get(i).map(|c| c.path.clone()),
             _ => None,
@@ -761,6 +766,7 @@ impl State {
             Some(Kind::Aide) => self.draw_aide(area, quads),
             Some(Kind::AideSettings) => self.draw_aide_settings(area, quads),
             Some(Kind::Channel(_)) => self.draw_channel_form(area, quads),
+            Some(Kind::Room(_)) => self.draw_room(area, quads),
             None => {}
         }
     }

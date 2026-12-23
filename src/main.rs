@@ -14,6 +14,7 @@ mod aide;
 mod aloud;
 mod brain;
 mod bring;
+mod channels;
 mod chat;
 mod code;
 mod composer;
@@ -132,6 +133,7 @@ struct Opts {
     quit_after: Option<f32>,
     /// 到第几秒在哪点一下：x,y,秒（测试用，和真的点击走同一个入口）
     click: Vec<(f64, f64, f32)>,
+    roll: Vec<(f32, f32)>,
     /// 到第几秒从哪拖到哪：x0,y0,x1,y1,秒（测试用）
     drag: Vec<[f64; 5]>,
     /// 配色,light / dark（测试用；平时按记着的、跟着系统）
@@ -191,6 +193,8 @@ fn opts() -> Opts {
                     o.click.push((x, y, t as f32));
                 }
             }
+            // 弹窗、占着对话那块的页往下滚几点：几点,第几秒
+            "--roll" => o.roll.extend(v.split_once(',').and_then(|(d, t)| Some((d.parse().ok()?, t.parse().ok()?)))),
             "--drag" => {
                 let p: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 o.drag.extend(<[f64; 5]>::try_from(p));
@@ -464,13 +468,17 @@ enum Hit {
     EditMemo,
     PinMemo,
     RemoveMemo,
-    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、什么时候叫、用第几个模型、批不批、选第几个、说话 / 挂断、装语音
+    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、用第几个模型、批不批、选第几个、说话 / 挂断、装语音
     Aide,
     AideInstall,
     AideRetry,
     AideStop,
     AideSwitch(&'static str),
-    AidePush(&'static str),
+    /// 设置里挑一个的（哪一项、挑了什么）、说话快慢（百分之几，0 是自动）、免打扰开关、哪头（到几点那头）挪几小时
+    AideSet(&'static str, &'static str),
+    AideSpeed(i64),
+    AideQuiet(bool),
+    AideHour(bool, i64),
     AideEngine(usize),
     AideDecide(bool),
     AideChoose(usize),
@@ -482,9 +490,13 @@ enum Hit {
     /// 听听第几个（在放的那个是停）
     TryVoice(usize),
     DropVoice(usize),
-    /// 聊天工具：开关第几个、要绑定码、删、加哪种
+    /// 聊天工具：开关第几个、点开、删、加哪种；点开的那个：要绑定码、开关哪一项、清掉证书、解绑第几个
     ChannelSwitch(usize),
-    ChannelCode(usize),
+    ChannelOpen(usize),
+    ChannelCode,
+    ChannelFlip(&'static str),
+    ChannelUnpin,
+    Unbind(usize),
     ChannelRemove(usize),
     ChannelAdd(&'static str),
     /// 自己画的窗口按钮
@@ -2850,6 +2862,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     let device_id = winit::event::DeviceId::dummy();
                     self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() });
                     return;
+                }
+                if let Some(i) = self.o.roll.iter().position(|r| t >= r.1) {
+                    let (dy, _) = self.o.roll.remove(i);
+                    st.page.iter_mut().for_each(|p| p.scroll += dy);
                 }
                 if let Some(i) = self.o.click.iter().position(|c| t >= c.2) {
                     let (x, y, _) = self.o.click.remove(i);

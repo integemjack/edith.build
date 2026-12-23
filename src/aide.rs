@@ -19,7 +19,7 @@ use crate::settings::Tab;
 use crate::text::Src;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
-use crate::{inside, look, wrap, Hit, Opts, State, UserEvent};
+use crate::{look, wrap, Hit, Opts, State, UserEvent};
 
 /// 一次要多少条
 const BATCH: usize = 60;
@@ -261,7 +261,7 @@ impl Aide {
         }
     }
 
-    fn tell(&mut self, what: &'static str, method: &str, params: Value) {
+    pub fn tell(&mut self, what: &'static str, method: &str, params: Value) {
         self.ask(method, params, Ask::Do(what));
     }
 
@@ -394,7 +394,7 @@ impl Aide {
             (Ask::Code(id), Ok(v)) => self.code = v["code"].as_str().map(|c| (id, c.to_string())),
             (Ask::Do(_), Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
-                    self.channels = list.clone();
+                    self.take_channels(&json!({ "channels": list }));
                 }
                 if v["config"].is_object() {
                     self.state["config"] = v["config"].clone();
@@ -477,7 +477,7 @@ impl Aide {
             }
             "assistant.state" => self.state = params,
             "assistant.board" => self.board(&params["board"]),
-            "assistant.channels" => self.channels = params["channels"].as_array().cloned().unwrap_or_default(),
+            "assistant.channels" => self.take_channels(&params),
             // 回到聊天工具里的不在这里再叫一遍
             "assistant.push" => self.alert |= params["targets"].as_array().is_none_or(Vec::is_empty),
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
@@ -809,7 +809,6 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        let channel = |st: &State, i: usize| st.aide.channels.get(i).map(|c| (c["id"].clone(), c["enabled"] != false));
         if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
             return true;
         }
@@ -827,7 +826,6 @@ impl State {
                 let on = config(self, key) == true;
                 self.aide.tell("改设置", "assistant.settings.update", json!({ key: !on }));
             }
-            Hit::AidePush(rule) => self.aide.tell("改设置", "assistant.settings.update", json!({ "pushRule": rule })),
             Hit::AideEngine(i) => {
                 let id = if i == 0 { json!("") } else { self.aide.state["engines"][i - 1]["id"].clone() };
                 self.aide.tell("换模型", "assistant.settings.update", json!({ "brainEngineID": id }));
@@ -853,44 +851,9 @@ impl State {
             Hit::AideSpeech => {
                 self.aide.tell("装语音", "powers.install", json!({ "id": "voice" }));
             }
-            Hit::ChannelSwitch(i) => {
-                if let Some((id, on)) = channel(self, i) {
-                    self.aide.tell("开关", "assistant.channels.update", json!({ "id": id, "enabled": !on }));
-                }
-            }
-            Hit::ChannelCode(i) => {
-                if let Some((id, _)) = channel(self, i) {
-                    self.aide.ask("assistant.channels.bindCode", json!({ "id": id }), Ask::Code(id.as_str().unwrap_or("").into()));
-                }
-            }
-            Hit::ChannelRemove(i) => {
-                if let Some((id, _)) = channel(self, i) {
-                    self.aide.tell("删掉", "assistant.channels.remove", json!({ "id": id }));
-                }
-                self.unconfirm();
-            }
-            Hit::ChannelAdd(kind) => {
-                let mut p = Page::new(Kind::Channel(kind));
-                p.fields = (0..if kind == "schat" { 2 } else { 1 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
-                p.fields.last_mut().unwrap().secret = true;
-                self.sheet(p);
-            }
-            _ => return false,
+            _ => return self.press_channel(hit),
         }
         true
-    }
-
-    /// 加聊天工具那张表填好了
-    pub fn save_channel(&mut self) {
-        let Some(Page { kind: Kind::Channel(kind), fields, .. }) = &self.page else { return };
-        let (kind, token) = (*kind, fields.last().unwrap().text.trim().to_string());
-        let server = if kind == "schat" { fields[0].text.trim().to_string() } else { String::new() };
-        if token.is_empty() || (kind == "schat" && server.is_empty()) {
-            return;
-        }
-        let options = if server.is_empty() { json!({}) } else { json!({ "server": server }) };
-        self.aide.tell("加聊天工具", "assistant.channels.add", json!({ "kind": kind, "options": options, "token": token }));
-        self.open_tab(Tab::Aide);
     }
 
     // ---------------- 画 ----------------
@@ -1056,50 +1019,31 @@ impl State {
         let (top, bottom) = (y - 6.0, area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let config = self.aide.state["config"].clone();
-        let channels = self.aide.channels.clone();
         let engines: Vec<String> = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| match self.brain.models.iter().find(|m| e["id"] == json!(m.id)) {
             Some(m) => self.brain.model_name(m),
             None => e["title"].as_str().unwrap_or("").to_string(),
         }).collect();
-        let total = 580.0 + self.aide.speech()["voices"].as_array().map_or(0, Vec::len) as f32 * 12.0 + channels.len() as f32 * 50.0 + engines.len() as f32 * 18.0;
-        let mut ry = top - self.scrolled(top, bottom, total);
+        // 上回画了多高，按它滚
+        let from = top - self.scrolled(top, bottom, self.page.as_ref().map_or(0.0, |p| p.high));
 
         let on = |key: &str| config[key] == true;
-        self.card([x, ry, w, 150.0], 50.0, clip, quads);
-        for (key, name, about) in [
-            ("enabled", "助手", "盯着这台机器上的会话，替你转达；关了它什么都不做"),
-            ("autoContinue", "没做到的让它接着做", "一轮做完它对照你的要求看一遍，差的直接让会话补上；关着先问你"),
-            ("confirmDestructive", "删除类的先问你", "你让它转达的活里有删东西、不好撤回的，先跟你确认"),
-        ] {
-            self.switch(x + w - 14.0, ry + 15.0, on(key), Hit::AideSwitch(key), clip, quads);
-            self.words(name, 14.0, false, x + 14.0, ry + 6.0, w - 84.0, clip, look::INK);
-            self.words(about, 11.5, false, x + 14.0, ry + 27.0, w - 84.0, clip, look::FAINT);
-            ry += 50.0;
-        }
+        let mut ry = self.switches(&[
+            (on("enabled"), "助手", "盯着这台机器上的会话，替你转达；关了它什么都不做", Hit::AideSwitch("enabled")),
+            (on("autoContinue"), "没做到的让它接着做", "一轮做完它对照你的要求看一遍，差的直接让会话补上；关着先问你", Hit::AideSwitch("autoContinue")),
+            (on("confirmDestructive"), "删除类的先问你", "你让它转达的活里有删东西、不好撤回的，先跟你确认", Hit::AideSwitch("confirmDestructive")),
+        ], [x, from, w], clip, quads);
 
         self.words("什么时候叫你", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-        ry += 40.0;
-        let mut bx = x;
-        for (rule, label) in [("important", "要紧的"), ("all", "都叫"), ("none", "不叫")] {
-            let bg = if config["pushRule"] == rule { look::TINT } else { look::FILL2 };
-            bx += self.button_in(bx, ry, label, bg, look::INK, Hit::AidePush(rule), clip, quads)[2] + 6.0;
-        }
-        ry += 40.0;
+        let rules = [("important", "要紧的"), ("all", "都叫"), ("none", "不叫")].map(|(v, label)| (label, config["pushRule"] == v, Hit::AideSet("pushRule", v)));
+        ry = self.picks(&rules, [x, ry + 40.0, w], clip, quads);
 
         self.words("用哪个模型", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-        ry += 40.0;
-        bx = x;
-        let now = config["brainEngineID"].as_str().unwrap_or("").to_string();
-        let ids: Vec<Value> = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| e["id"].clone()).collect();
-        for (i, label) in std::iter::once("跟新对话一样".to_string()).chain(engines).enumerate() {
-            let lw = self.text.label(&label, 13.0, false, None).1 + 22.0;
-            if bx > x && bx + lw > x + w {
-                (bx, ry) = (x, ry + 34.0);
-            }
-            let chosen = if i == 0 { now.is_empty() } else { ids[i - 1] == json!(now) };
-            bx += self.button_in(bx, ry, &label, if chosen { look::TINT } else { look::FILL2 }, look::INK, Hit::AideEngine(i), clip, quads)[2] + 6.0;
-        }
-        ry += 40.0;
+        let now = config["brainEngineID"].as_str().unwrap_or("");
+        let ids = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| e["id"] == now).collect::<Vec<_>>();
+        let models: Vec<(&str, bool, Hit)> = std::iter::once(("跟新对话一样", now.is_empty(), Hit::AideEngine(0)))
+            .chain(engines.iter().zip(ids).enumerate().map(|(i, (label, on))| (label.as_str(), on, Hit::AideEngine(i + 1))))
+            .collect();
+        ry = self.picks(&models, [x, ry + 40.0, w], clip, quads);
 
         self.words("语音", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += 36.0;
@@ -1118,40 +1062,10 @@ impl State {
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         ry = self.draw_voices(x, ry, w, confirm, clip, quads);
 
-        self.words("聊天工具", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-        self.buttons(x + w, ry + 8.0, &[("加 SChat", look::FILL2, Hit::ChannelAdd("schat")), ("加 Telegram", look::FILL2, Hit::ChannelAdd("telegram"))], clip, quads);
-        ry += 44.0;
-        if channels.is_empty() {
-            self.words("还没有。加上后不在电脑前也能在手机上跟它说话、批准", 12.5, false, x, ry, w, clip, look::FAINT);
-        }
-        self.card([x, ry, w, channels.len() as f32 * 50.0], 50.0, clip, quads);
-        let (x, w) = (x + 14.0, w - 28.0);
-        for (i, c) in channels.iter().enumerate() {
-            let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
-            let off = c["enabled"] == false;
-            let r = [x - 10.0, ry + 3.0, w + 20.0, 44.0];
-            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
-            if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
-            }
-            let asked = confirm == Some(i);
-            let all: &[(&str, u32, Hit)] = if asked {
-                &[("删掉", look::RED_BG, Hit::ChannelRemove(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-            } else {
-                &[("绑定码", look::FILL3, Hit::ChannelCode(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]
-            };
-            let left = if over || asked { self.buttons(x + w, ry + 10.0, all, clip, quads) } else { x + w };
-            let bad = s("status") == "error";
-            let owners: Vec<&str> = c["owners"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
-            let mut detail = match self.aide.code.as_ref().filter(|(id, _)| *id == s("id")) {
-                Some((_, code)) => format!("在 {} 里给机器人发：/bind {code}（30 分钟内，用一次）", s("title")),
-                None if owners.is_empty() => format!("{} · 还没绑人：点「绑定码」", s("statusText")),
-                None => format!("{} · 绑了 {}", s("statusText"), owners.join("、")),
-            };
-            detail = detail.trim_start_matches(" · ").to_string();
-            self.words(&s("title"), 14.0, false, x, ry + 5.0, left - x - 12.0, clip, if off { look::DIM } else { look::INK });
-            self.words(&detail, 11.5, false, x, ry + 26.0, left - x - 12.0, clip, if bad { look::RED } else { look::FAINT });
-            ry += 50.0;
+        ry = self.draw_speed([x, ry, w], clip, quads);
+        ry = self.draw_channels([x, ry, w], clip, quads) + 16.0;
+        if let Some(p) = self.page.as_mut() {
+            p.high = ry - from;
         }
     }
 
@@ -1162,20 +1076,6 @@ impl State {
         self.aide.powered = false;
     }
 
-    pub fn draw_channel_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(Kind::Channel(kind)) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let schat = *kind == "schat";
-        let (title, note) = if schat { ("加 SChat", "机器人的 token 存在那台机器的密钥库里") } else { ("加 Telegram", "找 @BotFather 建一个机器人，把它给的 token 填进来") };
-        let (x, w, mut y) = self.draw_head(area, 640.0, title, note, quads);
-        if schat {
-            self.words("服务器", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
-            self.draw_field(0, [x + 60.0, y, w - 60.0, 36.0], "https://…", NO_CLIP, quads);
-            y += 46.0;
-        }
-        self.words("token", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
-        self.draw_field(if schat { 1 } else { 0 }, [x + 60.0, y, w - 60.0, 36.0], "", NO_CLIP, quads);
-        self.draw_save(x, y + 50.0, w, quads);
-    }
 }
 
 #[cfg(test)]
