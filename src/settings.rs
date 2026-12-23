@@ -858,6 +858,10 @@ impl State {
             ry += tall(n);
         }
         self.words("定时任务", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+        if let Some(on) = self.aide.startup {
+            self.text_right("电脑重启后也照常到点", x + w - 46.0, ry + 15.0, clip, look::FAINT);
+            self.switch(x + w, ry + 13.0, on, Hit::Startup, clip, quads);
+        }
         ry += part;
         if loops == 0 {
             let note = self.loop_note();

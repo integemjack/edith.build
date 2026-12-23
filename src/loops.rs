@@ -83,6 +83,11 @@ impl State {
     }
 
     pub fn press_loop(&mut self, hit: Hit) -> bool {
+        if let Hit::Startup = hit {
+            let on = self.aide.startup != Some(true);
+            self.aide.ask("loops.setStartup", json!({ "on": on }), Ask::Loops);
+            return true;
+        }
         let (Hit::LoopPause(i) | Hit::LoopRun(i) | Hit::LoopRemove(i)) = hit else { return false };
         let Some(task) = self.aide.loops.as_ref().and_then(|l| l.get(i)) else { return true };
         let (id, paused) = (task["id"].clone(), task["paused"] == true);

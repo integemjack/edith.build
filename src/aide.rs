@@ -295,6 +295,8 @@ pub struct Aide {
     pub fresh: bool,
     /// 定时任务（没问过、问不到的是 None）；打了「/loop …」等着送的：哪段会话、那句话
     pub loops: Option<Vec<Value>>,
+    /// 那台开机后自动开始（旧的网关不会：None，不画开关）
+    pub startup: Option<bool>,
     looped: bool,
     /// 自我改进（没问到的是空的）；那头太旧、不会这个
     pub improve: Value,
@@ -598,7 +600,7 @@ impl Aide {
             (Ask::Attach(id), Ok(v)) => self.streams.push((id, v)),
             // 刚好没了：列表马上会来
             (Ask::Attach(_), Err(_)) => {}
-            (Ask::Loops, Ok(v)) => self.loops = v["tasks"].as_array().cloned(),
+            (Ask::Loops, Ok(v)) => (self.loops, self.startup) = (v["tasks"].as_array().cloned(), v["startup"].as_bool()),
             (Ask::Loop(id), Ok(_)) => {
                 self.noted = Some(id);
                 self.ask("loops.list", json!({}), Ask::Loops);
@@ -690,7 +692,7 @@ impl Aide {
             // 要人去网页里做点什么
             "browser.handOver" => self.alert = true,
             "term.output" => self.streams.push((String::new(), params)),
-            "loops" => self.loops = params["tasks"].as_array().cloned(),
+            "loops" => (self.loops, self.startup) = (params["tasks"].as_array().cloned(), params["startup"].as_bool()),
             "improve" => self.improve = params,
             "prompts" => self.prompts = params,
             "storage" => self.keep_storage(params),

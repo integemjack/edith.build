@@ -525,6 +525,8 @@ enum Hit {
     LoopPause(usize),
     LoopRun(usize),
     LoopRemove(usize),
+    /// 开机后自动开始
+    Startup,
     /// 记忆：点开第几条、记一条、改 / 常驻 / 删点开的那条
     Memo(usize),
     NewMemo,
