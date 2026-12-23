@@ -1477,6 +1477,7 @@ impl State {
                     if self.brain.cut(mi).is_some() {
                         items.push(("另开一段".into(), Some(Hit::Part(mi))));
                     }
+                    items.extend(m.spent.clone().map(|s| (s, None)));
                     wanted.push((true, r, items));
                     continue;
                 }
@@ -1505,7 +1506,8 @@ impl State {
                 items.reverse();
             }
             for (label, hit) in items {
-                let (k, lw, lh) = self.text.label(&label, 11.5, false, None);
+                let room = if left { list[0] + list[2] - x - 16.0 } else { r[2] };
+                let (k, lw, lh) = self.text.label(&label, 11.5, false, Some(room.max(40.0)));
                 let pad = if label.chars().count() == 1 { 7.0 } else { 5.0 };
                 let w = lw + pad * 2.0;
                 let b = [if left { x } else { x - w }, y, w, 19.0];

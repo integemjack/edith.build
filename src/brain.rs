@@ -73,11 +73,13 @@ pub struct Msg {
     /// 用户的话：是存档历史的第几条（改了重发从那里分开；正在干的这一轮还没有）、带的附件（在大脑那台上的路径）
     pub index: Option<usize>,
     pub files: Vec<String>,
+    /// 这一轮用了多少、多快（一轮最后那条回答才有）
+    pub spent: Option<String>,
 }
 
 impl Msg {
     pub fn new(id: String, user: bool, blocks: Vec<Block>) -> Msg {
-        Msg { id, user, blocks, at: 0, steps: Vec::new(), index: None, files: Vec::new() }
+        Msg { id, user, blocks, at: 0, steps: Vec::new(), index: None, files: Vec::new(), spent: None }
     }
 
     /// 用户说的一句：附件从话里拆出来
@@ -368,6 +370,33 @@ impl Usage {
     }
 }
 
+/// 一轮用了多少、多快，写成一行（stats 的 turn；老的大脑没有）
+fn spent(turn: &Value) -> Option<String> {
+    let count = |key: &str| turn[key].as_u64().unwrap_or(0);
+    let (out, input, took) = (count("generatedTokens"), count("promptTokens"), turn["generateTime"].as_f64().unwrap_or(0.0));
+    if out == 0 {
+        return None;
+    }
+    let mut parts = vec![turn["model"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string()];
+    // 太短的算不准
+    if took >= 0.1 {
+        parts.push(format!("每秒 {:.0} token", out as f64 / took));
+    }
+    if count("waits") > 0 {
+        parts.push(format!("首字 {:.1} 秒", turn["promptTime"].as_f64().unwrap_or(0.0) / count("waits") as f64));
+    }
+    parts.push(format!("输出 {}", tokens(out)));
+    if input > 0 {
+        let cached = count("cachedTokens") * 100 / input;
+        parts.push(format!("输入 {}{}", tokens(input), if cached > 0 { format!("（缓存 {cached}%）") } else { String::new() }));
+    }
+    if count("requests") > 1 {
+        parts.push(format!("请求 {} 次", count("requests")));
+    }
+    parts.retain(|p| !p.is_empty());
+    Some(parts.join(" · "))
+}
+
 /// 多少 token 写给人看
 pub fn tokens(n: u64) -> String {
     match n {
@@ -412,6 +441,12 @@ impl Live {
             "input" => {
                 let id = format!("{}-{}", self.turn, self.msgs.len() + 1);
                 self.msgs.push(Msg::said(id, text));
+            }
+            // 是整轮的合计：只写在最后那条下面
+            "stats" => {
+                self.msgs.iter_mut().for_each(|m| m.spent = None);
+                reply_of(self).spent = spent(&data["turn"]);
+                return;
             }
             _ => apply(reply_of(self), kind, data),
         }
@@ -2382,6 +2417,12 @@ impl Brain {
                 if here && let Some(usage) = Usage::new(data) {
                     self.conv.as_mut().unwrap().usage = Some(usage);
                 }
+                if let Some(live) = self.live.get_mut(session).filter(|l| l.turn == turn) {
+                    live.step(kind, data, at);
+                    if !live.whole {
+                        live.tail.push(p.clone());
+                    }
+                }
             }
             "usage" | "approval" => {}
             "agent.event" => {
@@ -2638,6 +2679,9 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                 }
             }
             _ => {}
+        }
+        if let Some(spent) = spent(&item["x_edith_stats"]["turn"]) {
+            reply(&mut out, base + i).spent = Some(spent);
         }
         // 一轮最后那条回答记着这一轮的每一步：增删行数、成败、怎么停的。说的、想的按先后对上这一轮里的话，取开头当名字
         let from = items[..=i].iter().rposition(|m| m["x_edith_at"].is_i64()).unwrap_or(0);
@@ -2968,6 +3012,29 @@ mod tests {
             all.into_iter().flat_map(|t| t.join().unwrap()).collect()
         });
         assert_eq!(ids.len(), 16000);
+    }
+
+    #[test]
+    fn says_how_fast_a_turn_was() {
+        let mut turn = json!({ "model": "zai/glm-5", "requests": 1, "promptTokens": 12000, "generatedTokens": 90, "cachedTokens": 0, "promptTime": 0.0, "generateTime": 3.0, "waits": 0 });
+        assert_eq!(spent(&turn).unwrap(), "glm-5 · 每秒 30 token · 输出 90 · 输入 12k");
+        for (key, v) in [("requests", json!(4)), ("cachedTokens", json!(9600)), ("promptTime", json!(2.4)), ("waits", json!(3))] {
+            turn[key] = v;
+        }
+        assert_eq!(spent(&turn).unwrap(), "glm-5 · 每秒 30 token · 首字 0.8 秒 · 输出 90 · 输入 12k（缓存 80%） · 请求 4 次");
+        assert_eq!(spent(&Value::Null), None);
+
+        // 正在干的一轮里只留最后的合计；存下来的也在最后那条上
+        let mut live = Live::new("t");
+        live.step("turn.started", &json!({ "text": "改" }), 1);
+        live.step("text", &json!({ "text": "好" }), 2);
+        live.step("stats", &json!({ "turn": turn }), 3);
+        live.step("input", &json!({ "text": "再加一句" }), 4);
+        live.step("text", &json!({ "text": "加了" }), 5);
+        live.step("stats", &json!({ "turn": turn }), 6);
+        assert_eq!(live.msgs.iter().map(|m| m.spent.is_some()).collect::<Vec<_>>(), [false, false, false, true]);
+        let items = [json!({ "role": "user", "content": "改", "x_edith_at": 1 }), json!({ "role": "assistant", "content": "好", "x_edith_stats": { "turn": turn } })];
+        assert_eq!(history(&items, 0)[1].spent, spent(&turn));
     }
 
     #[test]
