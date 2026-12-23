@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
+use crate::proto::text;
 use crate::composer::Composer;
 use crate::gfx::Quad;
 use crate::pages::{Kind, Page};
@@ -36,10 +37,6 @@ pub struct Able {
     due: Option<Instant>,
     asked: bool,
     pub error: Option<String>,
-}
-
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or("")
 }
 
 fn waiting(kind: &Value) -> bool {

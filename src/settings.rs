@@ -1027,8 +1027,8 @@ impl State {
 
     /// Agent 树下面选着的那个还在跑：能停、能补一句
     pub fn running_agent(&self) -> Option<&crate::agents::Agent> {
-        let r = &self.panel.replay;
-        r.s().agents.get(r.sel).filter(|a| self.panel.shown && self.panel.real && a.live && !a.main)
+        let r = &self.panel.tree;
+        r.s.agents.get(r.sel).filter(|a| self.panel.shown && a.live && !a.main)
     }
 
     pub fn tell_agent(&mut self) {

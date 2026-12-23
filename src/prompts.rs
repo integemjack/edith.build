@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::aide::Ask;
 use crate::gfx::{Quad, rgba};
-use crate::improve::{LINE, Line, changed, text};
+use crate::improve::{LINE, Line, changed};
+use crate::proto::text;
 use crate::pages::{Kind, Page};
 use crate::{Hit, State, look};
 

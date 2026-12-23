@@ -235,7 +235,7 @@ impl Scale {
 }
 
 /// 拼成 Agent 树要的一段会话。live：主智能体正在干；now：大脑那台现在几点
-pub fn assemble(title: String, main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
+pub fn assemble(main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
     let end_of = |s: &Entry| s.at + s.ms.unwrap_or((now - s.at).max(0));
     let mut busy: Vec<(i64, i64)> = main.steps.iter().map(|s| (s.at, end_of(s))).collect();
     // 一句话交过去到它开口之间也算在干
@@ -299,7 +299,7 @@ pub fn assemble(title: String, main: Track, recs: &[Rec], live: bool, now: i64) 
             steps: steps(&r.track),
         });
     }
-    Session { title, turns: main.turns.iter().map(|(at, said)| (scale.at(*at), said.clone())).collect(), agents, end }
+    Session { turns: main.turns.iter().map(|(at, said)| (scale.at(*at), said.clone())).collect(), agents, end }
 }
 
 #[cfg(test)]
@@ -331,7 +331,7 @@ mod tests {
         let agent = json!({ "id": "a1", "name": "小助手", "state": "done", "started": "2025-12-22T08:00:04Z", "finished": "2025-12-22T08:00:09Z", "transcript": [
             { "type": "tool", "call": "x", "name": "run_shell", "arguments": "{\"command\":\"ls\"}", "status": "failed", "at": t0 + 4500, "ms": 700 } ] });
         let draw = |main: Track| {
-            let s = assemble(String::new(), main, &[Rec::new(&agent, 0)], false, t0 + 99_000);
+            let s = assemble(main, &[Rec::new(&agent, 0)], false, t0 + 99_000);
             let steps = |i: usize| s.agents[i].steps.iter().map(|p| format!("{:.1}+{:.1} {}{}", p.t, p.d, p.label, if p.fail { " ✗" } else { "" })).collect::<Vec<_>>();
             (steps(0), steps(1), s.agents[1].start, s.agents[1].end, s.end, s.turns)
         };
@@ -345,7 +345,7 @@ mod tests {
         let mut short = Track::default();
         short.turn(t0, "干活");
         short.push("text", "", t0 + 1000, Some(0), "好了", true);
-        let s = assemble(String::new(), short, &[], false, t0 + 99_000);
+        let s = assemble(short, &[], false, t0 + 99_000);
         assert!(matches!(s.agents[0].state(s.end), crate::agents::St::Idle));
     }
 }

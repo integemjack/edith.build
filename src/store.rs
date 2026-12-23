@@ -8,7 +8,7 @@ use crate::brain::Space;
 use crate::composer::Composer;
 use crate::files::bytes;
 use crate::gfx::Quad;
-use crate::improve::text;
+use crate::proto::text;
 use crate::pages::{Kind, Page};
 use crate::{Hit, State, look};
 

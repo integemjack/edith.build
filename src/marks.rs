@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
-use crate::improve::text;
+use crate::proto::text;
 use crate::pages::Kind;
 use crate::{Opts, State};
 

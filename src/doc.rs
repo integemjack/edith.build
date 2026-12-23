@@ -819,7 +819,7 @@ impl<'a> Builder<'a> {
             }
             Line::File(path) => {
                 let base = sans(SMALL, SMALL_LINE, look::ACCENT);
-                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let name = crate::places::leaf(path);
                 let kind = if crate::brain::is_image(path) { Kind::Picture(path.clone()) } else { Kind::Flow { indent: 0.0 } };
                 let d = self.start(kind, 0.0, 0);
                 d.action = Some(format!("{FILE}{path}"));

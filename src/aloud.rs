@@ -3,7 +3,6 @@
 
 use std::sync::mpsc::{Receiver, channel};
 
-use base64::prelude::*;
 use serde_json::json;
 
 use crate::aide::Ask;
@@ -89,7 +88,7 @@ impl State {
                 Ok(v) => {
                     r.waiting = false;
                     r.parts = v["parts"].as_u64().unwrap_or(1) as usize;
-                    let pcm = BASE64_STANDARD.decode(v["pcm"].as_str().unwrap_or("")).unwrap_or_default();
+                    let pcm = crate::proto::bytes(&v["pcm"]);
                     let pcm = voice::retimed(&pcm, v["sampleRate"].as_u64().map_or(voice::SAID, |r| r as u32));
                     let proxy = self.proxy.clone();
                     let (talk, _) = r.sound.get_or_insert_with(|| {

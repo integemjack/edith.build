@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::places::leaf;
 use crate::{Hit, State, brain};
 
 /// 能交给系统打开的是什么；别的是 None
@@ -16,14 +17,6 @@ pub fn kind(path: &str) -> Option<&'static str> {
         "docx" | "xlsx" | "pptx" => "文档",
         _ => return None,
     })
-}
-
-pub fn size(bytes: u64) -> String {
-    match bytes as f64 / 1048576.0 {
-        mb if mb >= 1024.0 => format!("{:.1} GB", mb / 1024.0),
-        mb if mb >= 0.95 => format!("{mb:.1} MB"),
-        mb => format!("{:.0} KB", (mb * 1024.0).max(1.0)),
-    }
 }
 
 /// 正在从那台取回来的
@@ -46,7 +39,7 @@ impl Fetch {
                 let _ = std::fs::remove_file(old.path());
             }
         }
-        let name: String = path.rsplit(['/', '\\']).next().unwrap_or("").chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
+        let name: String = leaf(path).chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
         let to = dir.join(format!("{stamp}-{name}"));
         Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now() })
@@ -96,7 +89,7 @@ impl State {
             } else if fetch.path == path {
                 self.brain.fetch = Some(fetch);
             } else {
-                self.say(format!("还在取「{}」，取完再开这个", fetch.path.rsplit(['/', '\\']).next().unwrap_or("")));
+                self.say(format!("还在取「{}」，取完再开这个", leaf(&fetch.path)));
                 self.brain.fetch = Some(fetch);
             }
         } else if let Err(why) = self.brain.fetch_file(&path, &self.places.dir().join("opened")) {
@@ -166,7 +159,6 @@ mod tests {
     fn opens_media_and_never_programs() {
         assert_eq!(["a/演示.MP4", "b.mp3", "c.pdf", "d.xlsx"].map(kind), [Some("视频"), Some("声音"), Some("PDF"), Some("文档")]);
         assert!(["a.sh", "a.app", "a.command", "a.exe", "a.bat", "a.html", "a.docm", "mp4", "a.mp4.exe", "a.desktop"].iter().all(|p| kind(p).is_none()));
-        assert_eq!([0, 300 << 10, 12_900_000, 3 << 30].map(size), ["1 KB", "300 KB", "12.3 MB", "3.0 GB"]);
         // 名字像视频、其实指到脚本的不开
         let dir = std::env::temp_dir().join(format!("edith-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

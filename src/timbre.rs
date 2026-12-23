@@ -218,7 +218,7 @@ impl State {
         if let Some((_, result)) = self.aide.tried.take().filter(|r| r.0 == t.turn) {
             let why = match result {
                 Ok(v) => {
-                    let pcm = BASE64_STANDARD.decode(v["pcm"].as_str().unwrap_or("")).unwrap_or_default();
+                    let pcm = crate::proto::bytes(&v["pcm"]);
                     let pcm = voice::retimed(&pcm, v["sampleRate"].as_u64().map_or(voice::SAID, |r| r as u32));
                     let ((tx, over), proxy) = (channel(), self.proxy.clone());
                     let talk = Talk::start(false, true, move |told| {

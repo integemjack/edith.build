@@ -1,0 +1,29 @@
+# EDITH 桌面端
+
+Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https://github.com/integemjack/edith)：本机起 `edith --stdio attach 目录`，远程前面加一段 `ssh 主机`。没装 edith 的机器会自动装。
+
+```bash
+cargo run --release -- ~/code/shop          # 开一个目录
+cargo run --release -- root@host:/srv/shop  # 开远程的
+cargo test --release -- --include-ignored   # 全部测试（要旁边有编好的 ../edith）
+tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package.ps1
+```
+
+## 代码在哪
+
+每个文件头一行写着它管什么。先看这几个：
+
+| 文件 | 管什么 |
+|---|---|
+| `src/main.rs` | 窗口、鼠标键盘、一帧怎么画 |
+| `src/proto.rs`、`src/brain.rs` | 和大脑的连接；会话、正在干的、要批准的 |
+| `src/chat.rs`、`src/doc.rs`、`src/shaper.rs` | 长对话：切段、Markdown、后台排版 |
+| `src/aide.rs` | 助手，和它住的 edith-friday |
+| `src/agents.rs`、`src/scene3d.rs` | Agent 树的 2D 缩放图和 3D 总览 |
+| `src/look.rs` | 配色。颜色只从这里取 |
+
+## 测试用的开关
+
+`--config 目录`、`--home 目录` 换成隔离的配置和 `EDITH_HOME`；`--shot 图.png --quit-after 秒` 截图后退出；`--click x,y,秒`、`--type "秒,字"`、`--drag`、`--roll` 模拟操作；`--bench scroll|scrollslow|jump|resize|stream` 量帧耗时。环境变量 `EDITH_OPEN`、`EDITH_SSH`、`EDITH_MIC` 换掉打开程序、ssh、麦克风，`EDITH_NO_CLIPBOARD=1` 不碰剪贴板。
+
+每一步做了什么、怎么试的、没试什么：`docs/FINDINGS-*.md`。

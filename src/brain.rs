@@ -7,10 +7,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::Instant;
 
+use base64::prelude::*;
 use serde_json::{json, Value};
 
 use crate::chat::MsgView;
 use crate::doc::{Line, Tone};
+use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
 use crate::timeline::{self, Rec, Track};
 
@@ -955,7 +957,7 @@ impl Brain {
         if let Some(live) = self.current().and_then(|id| self.live.get(id)) {
             main.append(&live.track);
         }
-        timeline::assemble(self.title(), main, &self.agents, self.generating(), self.now())
+        timeline::assemble(main, &self.agents, self.generating(), self.now())
     }
 
     fn mark(&mut self, c: Changed) {
@@ -1115,7 +1117,6 @@ impl Brain {
 
     /// 传下一块；回话到了再传再下一块
     fn put(&mut self, id: &str) -> Result<(), String> {
-        use base64::Engine;
         let Some(i) = self.files.iter().position(|f| f.id == id) else { return Ok(()) };
         let f = &mut self.files[i];
         let chunk = match f.chunk() {
@@ -1125,7 +1126,7 @@ impl Brain {
                 return Err(format!("读不了 {name}：{e}"));
             }
         };
-        let params = json!({ "id": f.id, "name": f.name, "offset": f.sent, "data": base64::engine::general_purpose::STANDARD.encode(&chunk) });
+        let params = json!({ "id": f.id, "name": f.name, "offset": f.sent, "data": BASE64_STANDARD.encode(&chunk) });
         self.request("files.put", params, Req::Put { file: id.to_string(), len: chunk.len() as u64 });
         Ok(())
     }
@@ -1799,7 +1800,7 @@ impl Brain {
             "initialize" => {
                 let b = &p["brain"];
                 self.workspace = b["workspace"].as_str().unwrap_or("").to_string();
-                let dir = self.workspace.rsplit(['/', '\\']).next().unwrap_or("");
+                let dir = leaf(&self.workspace);
                 let version = format!("EDITH {}", b["version"].as_str().unwrap_or(""));
                 self.server = [dir, b["model"].as_str().unwrap_or(""), &version].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                 // 不报 senses、没有动作：只看事件的界面不进系统提示，连上断开都不影响别的会话的前缀缓存
@@ -1836,7 +1837,7 @@ impl Brain {
         }
     }
 
-    fn on_reply(&mut self, req: Req, result: Result<Value, (i64, String)>) {
+    fn on_reply(&mut self, req: Req, result: proto::Answer) {
         // 老的 edith 不会报选了什么：照发
         let result = if matches!(req, Req::Ready { .. }) { Ok(result.unwrap_or_default()) } else { result };
         let r = match result {
@@ -2155,7 +2156,7 @@ impl Brain {
                         let judged = Some(n("wins") + n("losses")).filter(|j| *j > 0).map(|j| format!("，判过 {j} 次成 {} 次", n("wins"))).unwrap_or_default();
                         let used = Some(n("uses")).filter(|u| *u > 0).map(|u| format!("用了 {u} 次{judged}"));
                         let gone = (m["state"] == "archived").then(|| format!("{} 归档：{}", day("archived_at"), text(&m["archive_reason"])));
-                        let of = project.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).map(|name| format!("只在 {name}"));
+                        let of = Some(leaf(&project)).filter(|name| !name.is_empty()).map(|name| format!("只在 {name}"));
                         Memo { id: text(&m["id"]), text: text(&m["text"]), note: [Some(gone.unwrap_or_else(|| day("updated_at"))), of, used].into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
                     }).collect();
                 }
@@ -2296,13 +2297,11 @@ impl Brain {
             // 停下的、停了又重新取的：晚到的那截不要
             Req::Fetch { path, offset } if !self.fetching(&path, offset) => {}
             Req::Fetch { .. } => {
-                use base64::Engine;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).unwrap_or_default();
+                let bytes = proto::bytes(&r["data"]);
                 self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0))));
             }
             Req::File { path } => {
-                use base64::Engine;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).unwrap_or_default();
+                let bytes = proto::bytes(&r["data"]);
                 let Some(all) = self.reading.get_mut(&path) else { return };
                 all.extend(&bytes);
                 let size = r["size"].as_u64().unwrap_or(0) as usize;
@@ -2363,8 +2362,7 @@ impl Brain {
 
     /// 已经在那边的文件挂上（改一条重发时原来带的）
     pub fn hold_files(&mut self, files: Vec<String>) {
-        let name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
-        self.files = files.into_iter().map(|path| Attachment { id: proto::new_id(), name: name(&path), path: Some(path), source: None, size: 0, sent: 0 }).collect();
+        self.files = files.into_iter().map(|path| Attachment { id: proto::new_id(), name: leaf(&path).into(), path: Some(path), source: None, size: 0, sent: 0 }).collect();
     }
 
     /// 中途才看到的一轮：先立起来，前面的部分做完后补上。原来没有回 true
@@ -2697,7 +2695,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     let said = item["x_edith_typed"].as_str().map_or_else(|| shown(&text), str::to_string);
                     // 「/loop …」不经过模型，记成一问一答
                     let (said, answer) = said.split_once(LOOP_REPLY).map_or((said.as_str(), None), |(a, b)| (a, Some(b.to_string())));
-                    out.push(Msg { at, index: Some(base + i).filter(|_| answer.is_none()), ..Msg::said(format!("h{}", base + i), said) });
+                    out.push(Msg { at, index: answer.is_none().then_some(base + i), ..Msg::said(format!("h{}", base + i), said) });
                     if let Some(answer) = answer {
                         out.push(Msg::new(format!("h{}.loop", base + i), false, vec![Block::Text(answer)]));
                     }
@@ -2860,7 +2858,7 @@ fn summary(s: &Value) -> Summary {
         id: text(&s["id"]),
         title,
         updated: parse_iso(s["updated"].as_str().unwrap_or("")),
-        dir: cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string(),
+        dir: leaf(&cwd).to_string(),
         cwd,
         working: s["working"] == true,
         pinned: s["pinned"] == true,
@@ -3889,7 +3887,7 @@ mod tests {
             f
         }
 
-        fn pump(&mut self) -> Option<(u64, Result<Value, (i64, String)>)> {
+        fn pump(&mut self) -> Option<(u64, proto::Answer)> {
             match self.conn.rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Incoming::Reply { id, result }) => return Some((id, result)),
                 Ok(Incoming::Event { method, params }) => self.events.push((method, params)),

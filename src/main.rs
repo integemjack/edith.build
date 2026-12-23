@@ -1,5 +1,5 @@
-//! EDITH 桌面端技术验证。
-//! 第 0 步：winit + wgpu + glyphon 画中文长对话、拼音输入框、Agent 树 2D / 3D（--replay 打开回放面板）。
+//! EDITH 桌面端：窗口、鼠标键盘、一帧怎么画。
+//! 第 0 步：winit + wgpu + glyphon 画中文长对话、拼音输入框、Agent 树 2D / 3D。
 //! 第 1 步：直接连 EDITH 的大脑——本机 `edith attach --stdio 目录`，远程前面加上 ssh（proto.rs、brain.rs）；
 //! 一个窗口 = 一个目录 = 一个大脑。左边会话列表，中间打开的会话（增量更新、后台排版），可以新建、发话、停下、批准。
 //! 第 2 步：Markdown（doc.rs）、展开工具和思考、选字复制、真的 Agent 树（timeline.rs → agents.rs）、界面里选目录和机器（places.rs）。
@@ -84,7 +84,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use agents::{Overview3d, Replay, Timeline2d};
+use agents::{Overview3d, Tree, Timeline2d};
 use chat::{Chat, Pos, Target};
 use composer::{Composer, Go};
 use windows::{Post, Want};
@@ -167,12 +167,7 @@ struct Opts {
     attach: Vec<PathBuf>,
     /// 到第几秒打什么字：秒,字（测试用，当输入法交来的）
     typing: Vec<(f32, String)>,
-    // 回放面板（第 0 步的 Agent 树）
-    replay: bool,
-    data: String,
     panel3d: bool,
-    session: usize,
-    t: Option<f32>,
 }
 
 fn opts() -> Opts {
@@ -182,7 +177,6 @@ fn opts() -> Opts {
         width: 1440.0,
         height: 900.0,
         dir: String::new(),
-        data: "data/sessions.json".into(),
         ..Default::default()
     };
     let a: Vec<String> = std::env::args().collect();
@@ -228,14 +222,7 @@ fn opts() -> Opts {
             "--attach" => o.attach.push(v.into()),
             "--type" => o.typing.extend(v.split_once(',').and_then(|(t, s)| Some((t.parse().ok()?, s.to_string())))),
             "--at" => o.at = v.parse().ok(),
-            "--data" => o.data = v,
             "--panel" => o.panel3d = v == "3d",
-            "--session" => o.session = v.parse().unwrap_or(0),
-            "--t" => o.t = v.parse().ok(),
-            "--replay" => {
-                o.replay = true;
-                took = false;
-            }
             dir if !dir.starts_with('-') => {
                 o.dir = dir.to_string();
                 took = false;
@@ -288,9 +275,6 @@ fn fmt_t(t: f32) -> String {
 enum Hit {
     Panel2d,
     Panel3d,
-    Play,
-    Speed,
-    Session,
     New,
     Row(usize),
     Stop,
@@ -603,15 +587,13 @@ struct OpenTiming {
 }
 
 struct Panel {
-    replay: Replay,
+    tree: Tree,
     tl: Timeline2d,
     ov: Overview3d,
     scene: Scene3d,
     panel3d: bool,
     view_rect: [f32; 4],
     shown: bool,
-    /// 画的是打开着的会话（不然是回放）
-    real: bool,
     /// 画的是哪段会话、拼到第几版
     conv: Option<String>,
     version: u64,
@@ -1817,23 +1799,23 @@ impl State {
     /// 让 Agent 树和打开着的会话一致
     fn sync_tree(&mut self) {
         let pn = &mut self.panel;
-        if !pn.real || !pn.shown || (pn.version == self.brain.timeline && !self.brain.moving()) {
+        if !pn.shown || (pn.version == self.brain.timeline && !self.brain.moving()) {
             return;
         }
         let s = self.brain.session();
         pn.version = self.brain.timeline;
         let id = self.brain.current().map(str::to_string);
-        let fresh = pn.conv != id || pn.replay.sessions[0].agents[0].steps.is_empty();
+        let fresh = pn.conv != id || pn.tree.s.agents[0].steps.is_empty();
         pn.conv = id;
-        pn.replay.now = s.end;
+        pn.tree.now = s.end;
         if fresh {
-            pn.replay.sel = 0;
-            pn.replay.follow = true;
+            pn.tree.sel = 0;
+            pn.tree.follow = true;
             pn.tl.fit = true;
         }
-        pn.replay.sel = pn.replay.sel.min(s.agents.len() - 1);
+        pn.tree.sel = pn.tree.sel.min(s.agents.len() - 1);
         pn.scene.set_statics(&self.gpu.device, &self.gpu.queue, &look::at_night(|| pn.ov.setup(&s)));
-        pn.replay.sessions = vec![s];
+        pn.tree.s = s;
         if self.brain.moving() {
             // 还在动：一秒画十五次就够看，不用跟着屏幕刷
             self.wake_at = Some(Instant::now() + Duration::from_millis(66));
@@ -1842,8 +1824,8 @@ impl State {
 
     /// Agent 树下面：选中的那个在干什么
     fn draw_agent_card(&mut self, p: [f32; 4], quads: &mut Vec<Quad>) {
-        let r = &self.panel.replay;
-        let Some(a) = r.s().agents.get(r.sel) else { return };
+        let r = &self.panel.tree;
+        let Some(a) = r.s.agents.get(r.sel) else { return };
         let st = a.state(r.now);
         let state = match st {
             agents::St::Run => "在跑",
@@ -1945,7 +1927,6 @@ impl State {
 
     fn render(&mut self, o: &Opts, proxy: &Post) -> bool {
         let t_frame = Instant::now();
-        let dt = (t_frame - self.last).as_secs_f32().min(0.1);
         if self.frame_no > 0 && (self.bench_ready || o.bench.is_none()) {
             self.stats.interval.push((t_frame - self.last).as_secs_f64() * 1000.0);
         }
@@ -1955,9 +1936,6 @@ impl State {
         self.dbg_poll_ms = tp.elapsed().as_secs_f64() * 1000.0;
         if let Some(b) = o.bench.clone() {
             self.bench_step(&b, o);
-        }
-        if !self.panel.real {
-            self.panel.replay.tick(dt);
         }
         self.drag_scroll();
         self.drag_code_scroll();
@@ -1996,7 +1974,7 @@ impl State {
         // ---- 中：对话 ----
         let title = self.brain.title();
         let mut right = cx + cw - 16.0 - if self.panel.shown { 0.0 } else { frame::right() };
-        if self.brain.conv.is_some() && self.panel.real {
+        if self.brain.conv.is_some() {
             let (all, busy) = (self.brain.agents.len(), self.brain.agents.iter().filter(|a| a.running()).count());
             let label = match (all, busy) {
                 (0, _) => "智能体".to_string(),
@@ -2075,7 +2053,7 @@ impl State {
             waited = tw.elapsed().as_secs_f64() * 1000.0;
             placed = self.chat.layout(list, &mut self.text.fs, &self.shaper);
         }
-        if std::env::var("EDITH_DEBUGCHAT").is_ok() && self.frame_no % 30 == 0 {
+        if std::env::var("EDITH_DEBUGCHAT").is_ok() && self.frame_no.is_multiple_of(30) {
             eprintln!("f{} at_bottom={} gen={} {}", self.frame_no, self.chat.at_bottom, self.brain.generating(), self.chat.debug_tail(&placed));
         }
         if picking {
@@ -2091,7 +2069,7 @@ impl State {
         }
         // 快翻到头了、Agent 树要从头画：把前面的取来
         if self.brain.has_older() {
-            let all = (self.panel.shown && self.panel.real) || self.find.wants_all();
+            let all = self.panel.shown || self.find.wants_all();
             if all || self.chat.near_top(list[3] * 2.0) {
                 self.brain.load_older(all);
             }
@@ -2112,10 +2090,10 @@ impl State {
                 self.chat.scroll_to_fraction(f);
                 self.window.request_redraw();
             }
-            if o.bench.is_none() {
-                if let Some(t) = o.send.clone() {
-                    self.send(t);
-                }
+            if o.bench.is_none()
+                && let Some(t) = o.send.clone()
+            {
+                self.send(t);
             }
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
@@ -2190,7 +2168,7 @@ impl State {
         self.draw_terminal([cx, h, cw, full - h], &mut under);
         let h = full;
 
-        // ---- 右：Agent 树（打开着的会话，或者 --replay 的回放） ----
+        // ---- 右：Agent 树 ----
         let time = self.started.elapsed().as_secs_f32();
         let mut scene_u = None;
         let mut card = None;
@@ -2210,41 +2188,21 @@ impl State {
                 self.hits.push((r, hit));
                 x += r[2] + 4.0;
             }
-            let play = if pn.replay.playing { "暂停" } else { "播放" };
-            let speed = format!("{}×", pn.replay.speed as u32);
-            let replay: &[(&str, Hit)] = if pn.real { &[] } else { &[(play, Hit::Play), (speed.as_str(), Hit::Speed)] };
-            for &(label, hit) in replay {
-                let (k, lw, lh) = self.text.label(label, 13.0, false, None);
-                let r = [x + 8.0, hy, lw + 20.0, 28.0];
-                under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, NO_CLIP));
-                self.text.push(Src::Label(k), r[0] + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, look::SOFT);
-                self.hits.push((r, hit));
-                x = r[0] + r[2] - 4.0;
-            }
             {
-                let s = pn.replay.s();
-                let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.replay.now) == agents::St::Run).count();
-                let line = if pn.real { format!("干了 {} · {busy} 个子智能体在跑", fmt_t(s.end)) } else { format!("{} · {}/{} · {} 个在跑", s.title, fmt_t(pn.replay.now), fmt_t(s.end), busy) };
+                let s = &pn.tree.s;
+                let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.tree.now) == agents::St::Run).count();
+                let line = format!("干了 {} · {busy} 个子智能体在跑", fmt_t(s.end));
                 let maxw = (p[0] + p[2] - frame::right() - x - 30.0).max(60.0);
-                let (k, lw, lh) = self.text.label(&line, 12.0, false, Some(maxw));
+                let (k, _, lh) = self.text.label(&line, 12.0, false, Some(maxw));
                 self.text.push(Src::Label(k), x + 18.0, hy + (28.0 - lh) / 2.0, NO_CLIP, look::DIM);
-                if !pn.real {
-                    self.hits.push(([x + 14.0, hy, lw + 8.0, 28.0], Hit::Session));
-                }
             }
-            let card_h = if pn.real { 160.0 } else { 0.0 } + if telling { 40.0 } else { 0.0 };
+            let card_h = 160.0 + if telling { 40.0 } else { 0.0 };
             let view = [p[0] + 1.0, HEADER_H + 2.0, p[2] - 1.0, p[3] - HEADER_H - 2.0 - card_h];
-            if pn.real {
-                card = Some([p[0] + 12.0, p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
-            }
+            card = Some([p[0] + 12.0, p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
             pn.view_rect = view;
-            let prog = (pn.replay.now / pn.replay.s().end).clamp(0.0, 1.0);
             under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
-            if !pn.real {
-                under.push(Quad::new(view[0], view[1] - 2.0, view[2] * prog, 2.0, rgba(look::ACCENT, 1.0), 0.0, NO_CLIP));
-            }
-            let s = pn.replay.s();
-            if pn.real && s.turns.is_empty() && s.agents.len() == 1 {
+            let s = &pn.tree.s;
+            if s.turns.is_empty() && s.agents.len() == 1 {
                 card = None;
                 let why = if self.chat.msg_count() == 0 { "发一句话，它干的每一步会画在这里" } else { "这段会话是旧版 EDITH 存的，没记每一步的时间" };
                 let (k, lw, _) = self.text.label(why, 13.0, false, Some(view[2] - 20.0));
@@ -2254,16 +2212,16 @@ impl State {
                 // 光是往上加的，浅色底上看不见：这一块一直是黑的
                 look::at_night(|| {
                     under.push(Quad::new(view[0], view[1], view[2], view[3], rgba(look::BG, 1.0), 0.0, NO_CLIP));
-                    let (u, inst) = pn.ov.frame(&pn.replay, view, scale, time, &mut self.text);
+                    let (u, inst) = pn.ov.frame(&pn.tree, view, scale, time, &mut self.text);
                     scene_u = Some((u, inst, view));
                     pn.ov.label_plates(&self.text, &mut over);
                 });
                 self.text.top = false;
             } else {
-                if pn.real && pn.tl.fit && pn.replay.follow {
-                    pn.tl.reset(view[2] - 40.0, pn.replay.s().end.max(5.0));
+                if pn.tl.fit && pn.tree.follow {
+                    pn.tl.reset(view[2] - 40.0, pn.tree.s.end.max(5.0));
                 }
-                pn.tl.draw(view, &pn.replay, &mut self.text, &mut under);
+                pn.tl.draw(view, &pn.tree, &mut self.text, &mut under);
             }
         }
         if let Some(r) = card {
@@ -2453,20 +2411,20 @@ impl State {
                 }
                 quit = true;
             }
-        } else if let Some(path) = &o.shot {
-            if self.frame_no == o.shot_after && self.gpu.can_capture {
-                gfx::capture(&self.gpu, &frame.texture, path);
-                quit = o.bench.is_none();
-            }
+        } else if let Some(path) = &o.shot
+            && self.frame_no == o.shot_after && self.gpu.can_capture
+        {
+            gfx::capture(&self.gpu, &frame.texture, path);
+            quit = o.bench.is_none();
         }
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.text.trim();
-        if let Some(b) = o.bench.as_deref() {
-            if self.bench_done(b, o) {
-                self.report(o);
-                quit = true;
-            }
+        if let Some(b) = o.bench.as_deref()
+            && self.bench_done(b, o)
+        {
+            self.report(o);
+            quit = true;
         }
         !quit
     }
@@ -2706,7 +2664,7 @@ impl State {
 
     fn needs_frames(&self, o: &Opts) -> bool {
         let dragging = matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() && (self.mouse.1 < self.list_rect[1] || self.mouse.1 > self.list_rect[1] + self.list_rect[3]);
-        dragging || self.hold == Hold::Code || (!self.panel.real && self.panel.replay.playing) || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
+        dragging || self.hold == Hold::Code || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
     }
 }
 
@@ -2758,20 +2716,13 @@ impl App {
             let _ = p.send_event(UserEvent::Wake);
         });
         let mut scene = Scene3d::new(&gpu.device, gpu.config.format);
-        let real = !o.replay;
-        let sessions = if real { vec![brain::Brain::new().session()] } else { agents::load(&o.data) };
-        let mut replay = Replay { cur: o.session % sessions.len(), sessions, now: 0.0, playing: !real, speed: 30.0, sel: 0, follow: true };
+        let tree = Tree { s: brain::Brain::new().session(), now: 0.0, sel: 0, follow: true };
         look::put_on("", true); // 3D 的底图先画上；用哪套下面再定
         let mut ov = Overview3d::new();
-        scene.set_statics(&gpu.device, &gpu.queue, &look::at_night(|| ov.setup(replay.s())));
+        scene.set_statics(&gpu.device, &gpu.queue, &look::at_night(|| ov.setup(&tree.s)));
         let mut tl = Timeline2d::new();
-        tl.reset(o.width as f32 * 0.34, replay.s().end);
-        if let Some(t) = o.t {
-            replay.now = replay.s().end * t;
-            replay.playing = false;
-        }
-        let shown = !real || o.tree;
-        let panel = Panel { replay, tl, ov, scene, panel3d: o.panel3d, view_rect: [0.0; 4], shown, real, conv: None, version: u64::MAX };
+        tl.reset(o.width as f32 * 0.34, tree.s.end);
+        let panel = Panel { tree, tl, ov, scene, panel3d: o.panel3d, view_rect: [0.0; 4], shown: o.tree, conv: None, version: u64::MAX };
         // 命令行给了就开那个；没给就接着开上次的
         let place = match (&o.ssh, o.dir.as_str()) {
             _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()),
@@ -3004,7 +2955,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         st.chat.seek(1);
                     } else if text == "\\n" {
                         if st.in_terminal() {
-                            st.terminal().map(|t| t.write("\r"));
+                            if let Some(t) = st.terminal() { t.write("\r") }
                         } else if st.word_key(NamedKey::Enter) {
                         } else if st.focus_id().is_some() {
                             if let Some(place) = st.enter() {
@@ -3078,7 +3029,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     if let Some(d) = pn.tl.drag.as_mut() {
                         if (x - d.0).abs() > 3.0 {
                             d.2 = true;
-                            pn.replay.follow = false;
+                            pn.tree.follow = false;
                             pn.tl.t0 = d.1 - (x - d.0) / pn.tl.pps;
                         }
                         redraw = true;
@@ -3088,7 +3039,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             d.5 = true;
                         }
                         if d.6 {
-                            pn.replay.follow = false;
+                            pn.tree.follow = false;
                             pn.ov.tz += (dx - dy) * 0.12;
                         } else {
                             pn.ov.theta -= dx * 0.006;
@@ -3117,8 +3068,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_terminal(mx, my, dy) {
-                } else if st.aide.shown && st.aide.board.wheel(mx, my, dy) {
+                } else if st.wheel_terminal(mx, my, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
@@ -3130,7 +3080,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         if pn.panel3d {
                             pn.ov.dist = (pn.ov.dist * (-dy * 0.0025).exp()).clamp(10.0, 160.0);
                         } else {
-                            pn.tl.wheel(&mut pn.replay, -dx, -dy, mx);
+                            pn.tl.wheel(&mut pn.tree, -dx, -dy, mx);
                         }
                     }
                 }
@@ -3256,8 +3206,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.panel.version = u64::MAX;
                             }
                             Some(Hit::StopAgent) => {
-                                let r = &st.panel.replay;
-                                let id = r.s().agents[r.sel].key.clone();
+                                let r = &st.panel.tree;
+                                let id = r.s.agents[r.sel].key.clone();
                                 st.brain.stop_agent(&id);
                             }
                             Some(Hit::Stop) => st.brain.stop(),
@@ -3294,23 +3244,6 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                     match other {
                                         Some(Hit::Panel2d) => pn.panel3d = false,
                                         Some(Hit::Panel3d) => pn.panel3d = true,
-                                        Some(Hit::Play) => {
-                                            if !pn.replay.playing && pn.replay.now >= pn.replay.s().end {
-                                                pn.replay.now = 0.0;
-                                            }
-                                            pn.replay.playing = !pn.replay.playing;
-                                        }
-                                        Some(Hit::Speed) => pn.replay.speed = if pn.replay.speed >= 100.0 { 10.0 } else if pn.replay.speed >= 30.0 { 100.0 } else { 30.0 },
-                                        Some(Hit::Session) => {
-                                            pn.replay.cur = (pn.replay.cur + 1) % pn.replay.sessions.len();
-                                            pn.replay.now = 0.0;
-                                            pn.replay.sel = 0;
-                                            pn.replay.follow = true;
-                                            pn.replay.playing = true;
-                                            let statics = look::at_night(|| pn.ov.setup(&pn.replay.sessions[pn.replay.cur]));
-                                            pn.scene.set_statics(&st.gpu.device, &st.gpu.queue, &statics);
-                                            pn.tl.reset(pn.view_rect[2], pn.replay.s().end);
-                                        }
                                         None if in_view => {
                                             if pn.panel3d {
                                                 pn.ov.drag = Some((mx, my, 0.0, 0.0, 0.0, false, button == MouseButton::Right || shift));
@@ -3329,19 +3262,17 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         st.release();
                         {
                             let pn = &mut st.panel;
-                            if let Some(d) = pn.tl.drag.take() {
-                                if !d.2 {
-                                    if let Some(id) = pn.tl.lane_at(my) {
-                                        pn.replay.sel = id;
-                                    }
-                                }
+                            if let Some(d) = pn.tl.drag.take()
+                                && !d.2
+                                && let Some(id) = pn.tl.lane_at(my)
+                            {
+                                pn.tree.sel = id;
                             }
-                            if let Some(d) = pn.ov.drag.take() {
-                                if !d.5 {
-                                    if let Some(id) = pn.ov.pick(mx, my) {
-                                        pn.replay.sel = id;
-                                    }
-                                }
+                            if let Some(d) = pn.ov.drag.take()
+                                && !d.5
+                                && let Some(id) = pn.ov.pick(mx, my)
+                            {
+                                pn.tree.sel = id;
                             }
                         }
                     }
@@ -3502,10 +3433,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         _ => {}
                     },
                     _ => {
-                        if let Some(t) = &event.text {
-                            if !cmd && t.chars().all(|c| !c.is_control()) {
-                                st.field().insert(t);
-                            }
+                        if let Some(t) = &event.text
+                            && !cmd && t.chars().all(|c| !c.is_control())
+                        {
+                            st.field().insert(t);
                         }
                     }
                 }

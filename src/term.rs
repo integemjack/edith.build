@@ -536,7 +536,7 @@ impl Terminals {
     pub fn attached(&mut self, id: &str, v: &Value) {
         let n = |key: &str, or: u64| v[key].as_u64().unwrap_or(or) as usize;
         if let Some((_, t)) = self.far.iter_mut().find(|f| f.0 == id) {
-            t.replay(n("cols", 80), n("rows", 24), &BASE64_STANDARD.decode(v["data"].as_str().unwrap_or("")).unwrap_or_default());
+            t.replay(n("cols", 80), n("rows", 24), &crate::proto::bytes(&v["data"]));
         }
     }
 

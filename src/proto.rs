@@ -9,10 +9,24 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::prelude::*;
 use serde_json::{json, Value};
 
+/// 对象里的一个字：没有就是空的
+pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+/// base64 的一段：读不懂就是空的
+pub fn bytes(v: &Value) -> Vec<u8> {
+    BASE64_STANDARD.decode(v.as_str().unwrap_or("")).unwrap_or_default()
+}
+
+/// 回来的：结果，或者（错误码, 说明）
+pub type Answer = Result<Value, (i64, String)>;
+
 pub enum Incoming {
-    Reply { id: u64, result: Result<Value, (i64, String)> },
+    Reply { id: u64, result: Answer },
     /// 大脑问的，要回（reply）
     Request { id: Value, method: String, params: Value },
     Event { method: String, params: Value },

@@ -14,7 +14,7 @@ use crate::chat::{self, Chat};
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pages::{Kind, Page};
-use crate::proto::{Conn, Incoming};
+use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
 use crate::text::Src;
 use crate::plugins::News;
@@ -181,13 +181,13 @@ pub struct Aide {
     /// 在试听的那个、点到第几次了、回来的那次
     pub trying: Option<crate::timbre::Trying>,
     pub tries: u64,
-    pub tried: Option<(u64, Result<Value, (i64, String)>)>,
+    pub tried: Option<(u64, Answer)>,
     /// 念好的一段
-    pub read: Option<(u64, Result<Value, (i64, String)>)>,
+    pub read: Option<(u64, Answer)>,
     pub added: Option<Result<String, String>>,
     /// 找模型问到第几次了、回来的那次
     pub hunts: u64,
-    pub hunted: Option<(u64, Result<Value, (i64, String)>)>,
+    pub hunted: Option<(u64, Answer)>,
     /// 各段会话在干什么（board.rs）
     pub board: crate::board::Board,
     /// 没连上时说什么（空的是连上了）；没装
@@ -367,7 +367,7 @@ impl Aide {
         self.storage = state;
     }
 
-    fn answered(&mut self, what: Ask, result: Result<Value, (i64, String)>) {
+    fn answered(&mut self, what: Ask, result: Answer) {
         match (what, result) {
             (Ask::Hello, Ok(v)) => {
                 self.terminals = v["state"]["terminals"]["terminals"].as_array().cloned().unwrap_or_default();

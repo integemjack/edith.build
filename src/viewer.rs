@@ -6,6 +6,7 @@ use std::ops::Range;
 use crate::code::{self, Hl, Tok};
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
+use crate::places::leaf;
 use crate::text::Src;
 use crate::{Hit, Hold, State, brain, look, opener};
 use winit::keyboard::NamedKey;
@@ -73,7 +74,7 @@ pub fn file_ref(text: &str) -> Option<(&str, usize)> {
         }
         (path, line) = (&text[..at], text[from..from + n].parse().unwrap_or(0));
     }
-    let name = path.rsplit(['/', '\\']).next()?;
+    let name = leaf(path);
     let whole = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
     let odd = |c: char| "<>|\"'*?{}$()=,;`".contains(c) || c.is_control() || (c.is_whitespace() && !whole);
     if path.contains("://") || path.contains(odd) || path.starts_with('~') || path.len() > 400 {
@@ -121,14 +122,14 @@ impl Viewer {
             }
         };
         if let Some(what) = opener::kind(&self.path) {
-            (self.note, self.opens) = (format!("{what} · {}", opener::size(size)), true);
+            (self.note, self.opens) = (format!("{what} · {}", crate::files::bytes(size)), true);
             return;
         }
         if bytes.iter().take(8000).any(|b| *b == 0) {
             self.note = "不是文字文件，这里看不了".into();
             return;
         }
-        let name = self.path.rsplit(['/', '\\']).next().unwrap_or("");
+        let name = leaf(&self.path);
         let mut hl = Hl::new(name.rsplit('.').next().unwrap_or(name));
         self.lines = String::from_utf8_lossy(&bytes)
             .lines()
@@ -378,7 +379,7 @@ impl State {
         let path = v.path.clone();
         let (n, note, line) = (v.lines.len(), v.note.clone(), v.line);
         let (missing, opens) = (v.missing, v.opens);
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+        let name = leaf(&path).to_string();
         let about = if n > 0 { format!("{path} · {n} 行") } else { path.clone() };
         let (x, w, top) = self.draw_head(area, 1100.0, &name, &about, quads);
         let open = if opens { self.open_label(&path) } else { None };

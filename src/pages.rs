@@ -1625,7 +1625,7 @@ impl State {
                 self.words("图看不了", 14.0, false, w / 2.0 - 30.0, h / 2.0, 200.0, NO_CLIP, look::DIM);
             }
         }
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+        let name = crate::places::leaf(&path).to_string();
         self.words(&name, 13.5, false, side.max(crate::frame::left() / self.zoom + 4.0), HEAD_Y + 5.0, w * 0.6, NO_CLIP, look::SOFT);
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         let label = if !here {

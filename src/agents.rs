@@ -1,32 +1,11 @@
-//! Agent 树：回放数据（同对比原型的 sessions.json）、2D 缩放图、3D 总览（相机、布局、标签、点选）。
+//! Agent 树：2D 缩放图、3D 总览（相机、布局、标签、点选）。
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use serde::Deserialize;
 
 use crate::look;
 use crate::gfx::{rgba, Quad};
 use crate::scene3d::{Inst, Uniform};
 use crate::text::{Src, TextSys};
-
-#[derive(Deserialize)]
-struct RawSession {
-    title: String,
-    turns: Vec<(f32, String, String)>,
-    agents: Vec<RawAgent>,
-    end: f32,
-}
-
-#[derive(Deserialize)]
-struct RawAgent {
-    id: usize,
-    parent: Option<usize>,
-    name: String,
-    kind: String,
-    status: String,
-    start: f32,
-    end: f32,
-    steps: Vec<serde_json::Value>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
@@ -46,12 +25,12 @@ pub struct Step {
 
 pub struct Agent {
     pub id: usize,
-    /// 大脑里的 id（主智能体、回放的是空的）
+    /// 大脑里的 id（主智能体是空的）
     pub key: String,
     pub parent: Option<usize>,
     pub name: String,
     pub main: bool,
-    /// 真的正在干（回放的按时间算）
+    /// 正在干
     pub live: bool,
     /// 派出去了，还在排队
     pub wait: bool,
@@ -64,7 +43,6 @@ pub struct Agent {
 }
 
 pub struct Session {
-    pub title: String,
     pub turns: Vec<(f32, String)>,
     pub agents: Vec<Agent>,
     pub end: f32,
@@ -104,51 +82,6 @@ impl Agent {
     }
 }
 
-pub fn load(path: &str) -> Vec<Session> {
-    let raw: Vec<RawSession> = serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("读不到 {path}：{e}"))).expect("解析回放数据");
-    raw.into_iter()
-        .map(|s| Session {
-            title: s.title,
-            turns: s.turns.into_iter().map(|t| (t.0, t.1)).collect(),
-            end: s.end,
-            agents: s
-                .agents
-                .into_iter()
-                .map(|a| Agent {
-                    id: a.id,
-                    key: String::new(),
-                    live: false,
-                    wait: false,
-                    task: String::new(),
-                    reply: String::new(),
-                    parent: a.parent,
-                    name: a.name,
-                    main: a.kind == "main",
-                    fail: a.status == "fail",
-                    start: a.start,
-                    end: a.end,
-                    steps: a
-                        .steps
-                        .iter()
-                        .map(|v| Step {
-                            t: v[0].as_f64().unwrap_or(0.0) as f32,
-                            d: v[1].as_f64().unwrap_or(0.0) as f32,
-                            kind: match v[2].as_str().unwrap_or("") {
-                                "think" => StepKind::Think,
-                                "text" => StepKind::Text,
-                                "spawn" => StepKind::Spawn,
-                                _ => StepKind::Tool,
-                            },
-                            label: v[3].as_str().unwrap_or("").to_string(),
-                            fail: v[4].as_str() == Some("fail"),
-                        })
-                        .collect(),
-                })
-                .collect(),
-        })
-        .collect()
-}
-
 pub const C_MAIN: u32 = look::MAIN;
 pub const C_RUN: u32 = look::BLUE;
 pub const C_DONE: u32 = look::DIM;
@@ -185,30 +118,13 @@ fn fmt_t(t: f32) -> String {
     format!("{}:{:02}", t / 60, t % 60)
 }
 
-pub struct Replay {
-    pub sessions: Vec<Session>,
-    pub cur: usize,
+/// 画着的那段会话
+pub struct Tree {
+    pub s: Session,
+    /// 画到第几秒
     pub now: f32,
-    pub playing: bool,
-    pub speed: f32,
     pub sel: usize,
     pub follow: bool,
-}
-
-impl Replay {
-    pub fn s(&self) -> &Session {
-        &self.sessions[self.cur]
-    }
-    pub fn tick(&mut self, dt: f32) {
-        if self.playing {
-            self.now += dt * self.speed;
-            let end = self.s().end;
-            if self.now >= end {
-                self.now = end;
-                self.playing = false;
-            }
-        }
-    }
 }
 
 // ---------------- 2D ----------------
@@ -241,7 +157,7 @@ impl Timeline2d {
         self.rect[0] + GUTTER + (t - self.t0) * self.pps
     }
 
-    pub fn wheel(&mut self, r: &mut Replay, dx: f32, dy: f32, mx: f32) {
+    pub fn wheel(&mut self, r: &mut Tree, dx: f32, dy: f32, mx: f32) {
         if dx.abs() > dy.abs() {
             self.t0 += dx / self.pps;
             r.follow = false;
@@ -264,9 +180,9 @@ impl Timeline2d {
         self.lanes.get(i as usize).copied()
     }
 
-    pub fn draw(&mut self, rect: [f32; 4], r: &Replay, text: &mut TextSys, quads: &mut Vec<Quad>) {
+    pub fn draw(&mut self, rect: [f32; 4], r: &Tree, text: &mut TextSys, quads: &mut Vec<Quad>) {
         self.rect = rect;
-        let s = r.s();
+        let s = &r.s;
         let now = r.now;
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let plot = [rect[0] + GUTTER, rect[1], rect[0] + rect[2], rect[1] + rect[3]];
@@ -440,8 +356,8 @@ impl Overview3d {
     }
 
     /// 跟随时自动取景：把最近 4 分钟（和其间开着的子智能体）整个装进画面；滚轮缩放是在这之上的倍数。
-    pub fn camera(&mut self, r: &Replay, aspect: f32) -> (Mat4, Vec3) {
-        let s = r.s();
+    pub fn camera(&mut self, r: &Tree, aspect: f32) -> (Mat4, Vec3) {
+        let s = &r.s;
         let zn = self.z(r.now);
         let from = (r.now - 240.0).max(0.0);
         let z0 = self.z(from);
@@ -472,9 +388,9 @@ impl Overview3d {
     }
 
     /// 每帧：会动的实例 + 标签；rect 是面板（逻辑像素）
-    pub fn frame(&mut self, r: &Replay, rect: [f32; 4], scale: f32, time: f32, text: &mut TextSys) -> (Uniform, Vec<Inst>) {
+    pub fn frame(&mut self, r: &Tree, rect: [f32; 4], scale: f32, time: f32, text: &mut TextSys) -> (Uniform, Vec<Inst>) {
         self.rect = rect;
-        let s = r.s();
+        let s = &r.s;
         let now = r.now;
         let (vp, eye) = self.camera(r, rect[2] / rect[3].max(1.0));
         self.vp = vp;

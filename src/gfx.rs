@@ -281,7 +281,7 @@ pub fn capture(gpu: &Gpu, texture: &wgpu::Texture, path: &str) {
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         let row = &data[(y * bpr) as usize..(y * bpr + w * 4) as usize];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             if bgra {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
             } else {

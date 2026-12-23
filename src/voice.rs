@@ -102,7 +102,7 @@ impl Talk {
     }
 
     pub fn play(&self, pcm: &[u8]) {
-        self.shared.queue.lock().unwrap().extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        self.shared.queue.lock().unwrap().extend(pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])));
         self.shared.fed.store(true, Relaxed);
     }
 
@@ -173,7 +173,7 @@ fn pipes(shared: &Arc<Shared>, mic: Option<&[String]>, speaker: Option<&[String]
         let Some(mut from) = from else { return };
         let mut bytes = [0u8; HEARD as usize / 25]; // 20 毫秒
         while from.read_exact(&mut bytes).is_ok() {
-            s.heard.lock().unwrap().extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            s.heard.lock().unwrap().extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])));
         }
         if !s.over.load(Relaxed) {
             *s.failed.lock().unwrap() = "麦克风断了".into();
@@ -278,7 +278,7 @@ fn devices(shared: &Arc<Shared>, mic: bool, speaker: bool) -> Result<Box<dyn std
 /// 换成喇叭要的采样率
 pub fn retimed(pcm: &[u8], from: u32) -> Vec<u8> {
     let (mut rate, mut out) = (Rate::new(from, SAID), Vec::new());
-    for b in pcm.chunks_exact(2) {
+    for b in pcm.as_chunks::<2>().0 {
         rate.push(i16::from_le_bytes([b[0], b[1]]) as f32, |v| out.extend((v as i16).to_le_bytes()));
     }
     out

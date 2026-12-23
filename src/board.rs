@@ -196,7 +196,7 @@ impl State {
         quads.push(Quad::new(x + 8.0, y + 12.0, 7.0, 7.0, rgba(color, 1.0), 3.5, clip));
         let right = if over { self.buttons(x + w - 6.0, y + 10.0, &[("发话", look::FILL3, Hit::BoardTell(Some(i)))], clip, quads) - 6.0 } else { x + w - 8.0 };
         self.words(&row.title, 13.5, false, x + 24.0, y + 6.0, right - x - 24.0, clip, look::INK);
-        let dir = row.dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+        let dir = crate::places::leaf(&row.dir);
         // 别的目录里的写上目录
         let line = if row.dir == here || dir.is_empty() { row.line.clone() } else { format!("{dir} · {}", row.line) };
         self.words(&line, 11.5, false, x + 24.0, y + 26.0, right - x - 24.0, clip, look::DIM);

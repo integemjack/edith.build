@@ -2,15 +2,12 @@
 //! 都在 edith-friday 那头（`assistant.channels.*`、`assistant.settings.update`，和 Friday 是同一份），走助手那条连接；变了它自己推过来。
 
 use crate::aide::{Aide, Ask};
+use crate::proto::text;
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pages::{Kind, Page};
 use crate::{inside, look, wrap, Hit, State};
 use serde_json::{json, Value};
-
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or("")
-}
 
 /// 绑着的人和群排成一串：是不是群、是谁、叫什么
 fn bound(channel: &Value) -> Vec<(bool, String, String)> {

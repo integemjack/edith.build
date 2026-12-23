@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
+use crate::proto::text;
 use crate::composer::Composer;
 use crate::diff::{self, Row};
 use crate::gfx::{Quad, rgba};
@@ -50,10 +51,6 @@ pub struct Shown {
 
 /// 改动里的一行：加的 +、删的 −、小标题 #、说明（空格）；是不是折下来的
 pub type Line = (char, String, bool);
-
-pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or("")
-}
 
 fn flat(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")

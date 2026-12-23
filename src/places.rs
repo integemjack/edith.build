@@ -4,6 +4,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// 路径最后一段的名字：两种斜杠都认（那台可能是 Windows）
+pub fn leaf(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("")
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Place {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14,7 +19,7 @@ pub struct Place {
 impl Place {
     /// 目录名（家目录、根目录就写它自己）
     pub fn name(&self) -> String {
-        let last = self.dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+        let last = leaf(&self.dir);
         if last.is_empty() { self.dir.clone() } else { last.to_string() }
     }
 

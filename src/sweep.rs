@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::gfx::{NO_CLIP, Quad, rgba};
-use crate::improve::text;
+use crate::proto::text;
 use crate::pages::{Kind, Page};
 use crate::{Hit, State, inside, look};
 
@@ -111,10 +111,10 @@ impl State {
             self.say(said);
         }
         // 打开着的那段里可能换了
-        if v["talks"].as_u64().unwrap_or(0) > 0 {
-            if let Some(id) = self.brain.current().map(str::to_string).filter(|id| !self.brain.busy(id)) {
-                self.brain.open(&id);
-            }
+        if v["talks"].as_u64().unwrap_or(0) > 0
+            && let Some(id) = self.brain.current().map(str::to_string).filter(|id| !self.brain.busy(id))
+        {
+            self.brain.open(&id);
         }
         if looking && left.is_empty() {
             self.back_to_list();

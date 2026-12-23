@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
+use crate::places::leaf;
 use crate::{Hit, Opts, State, UserEvent, inside, install, look, net};
 
 const GROUP: f32 = 44.0;
@@ -45,11 +46,10 @@ fn groups(found: &Value) -> Vec<Group> {
         let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
         let (from, kind, project) = (s("from"), s("kind"), s("project"));
         let flat = s("text").split_whitespace().collect::<Vec<_>>().join(" ");
-        let end = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
         // 从这台电脑带的没写从哪来
         let one = if kind == "memory" && from.is_empty() {
             (s("id"), flat, String::new())
-        } else if kind == "memory" { (s("id"), flat, end(&s("file"))) } else { (s("id"), s("name"), flat) };
+        } else if kind == "memory" { (s("id"), flat, leaf(&s("file")).into()) } else { (s("id"), s("name"), flat) };
         let key = (from, kind, project);
         let at = all.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
             let what = match key.1.as_str() {
@@ -62,7 +62,7 @@ fn groups(found: &Value) -> Vec<Group> {
                 "agent" => "子智能体",
                 _ => "技能",
             };
-            let of = if key.2.is_empty() { String::new() } else { format!(" · 只在 {}", end(&key.2)) };
+            let of = if key.2.is_empty() { String::new() } else { format!(" · 只在 {}", leaf(&key.2)) };
             let title = if key.0.is_empty() { what.trim().to_string() } else { format!("{} 的{what}{of}", key.0) };
             all.push((key, Group { title, count: String::new(), items: Vec::new() }));
             all.len() - 1
