@@ -75,6 +75,7 @@ mod update;
 mod usage;
 mod viewer;
 mod voice;
+mod web;
 mod when;
 mod windows;
 
@@ -467,6 +468,8 @@ enum Hit {
     /// 终端那条上：换到哪个、停掉看着的后台命令
     TerminalTab(usize),
     NewTerminal,
+    /// 智能体开的网页（web.rs）
+    Web(web::Do),
     CloseTerminal,
     StopJob,
     /// 默认权限选第几种
@@ -633,6 +636,8 @@ enum Hold {
     Terminal,
     TerminalEdge,
     TerminalMouse(u8),
+    /// 按在网页里：哪个键
+    Web(MouseButton),
     /// 拖滚动条：哪根、抓在滑块的哪
     Rail(rail::Of, f32),
 }
@@ -760,6 +765,7 @@ struct State {
     telling: bool,
     /// 页上没有输入框时打的字落在这里，不要
     sink: Composer,
+    web: web::Web,
     pictures: Pictures,
     quiz: quiz::Quiz,
     /// 放大看着哪张图
@@ -1821,6 +1827,7 @@ impl State {
     /// 输入框上面：附件、正在改哪句
     fn draw_attached(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let mut y = self.draw_chosen(cr, false, quads);
+        y = self.draw_handed(cr, y, quads);
         let bar = if self.editing.is_some() {
             Some(("正在改前面的一句：发出去就从那里重新开始，原来的留着", "取消", Hit::CancelEdit))
         } else {
@@ -1880,6 +1887,10 @@ impl State {
     fn update_ime_area(&self) {
         if self.behind {
             return; // 画完弹窗再算
+        }
+        if self.in_web() {
+            let (x, y) = self.web_cursor();
+            return self.ime_at(x, y, 18.0);
         }
         if self.in_terminal() {
             let [x, y] = self.terminal_cursor();
@@ -2299,6 +2310,14 @@ impl State {
             let bg = if self.terms.shown { look::FILL3 } else { look::FILL2 };
             right -= self.button_w(&label, Hit::Terminal, bg);
             self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Terminal, &mut under);
+            right -= 8.0;
+        }
+        // 智能体开着网页；等着人去里面做事的标出来
+        if self.at_web() || !self.web_tabs().is_empty() {
+            let bg = if self.at_web() { look::FILL3 } else { look::FILL2 };
+            let hit = Hit::Web(web::Do::Toggle);
+            right -= self.button_w("网页", hit, bg);
+            self.button(right, HEAD_Y, "网页", bg, if self.wants_hand() { look::AMBER } else { look::SOFT }, hit, &mut under);
             right -= 8.0;
         }
         // 没有列表：系统的三个按钮在这行左边
@@ -2917,12 +2936,13 @@ impl State {
 
     /// 动了鼠标；要重画回 true
     fn moved(&mut self, x: f32, y: f32) -> bool {
+        self.move_on_web(x, y);
         let icon = if self.hold != Hold::None {
             self.cursor
         } else {
             match self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
                 _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
-                Some(Hit::Sheet) => CursorIcon::Default,
+                Some(Hit::Sheet | Hit::Web(web::Do::Page)) => CursorIcon::Default,
                 _ if !self.in_sheet() && self.on_terminal_edge(x, y) => CursorIcon::RowResize,
                 _ if self.rail_at(x, y).is_some() => CursorIcon::Default,
                 Some(Hit::Composer | Hit::Field(_) | Hit::Code) => CursorIcon::Text,
@@ -2967,6 +2987,7 @@ impl State {
                 self.drag_terminal(x, y);
                 true
             }
+            Hold::Web(_) => false,
             hold => {
                 let at = self.text_at(&hold, x, y);
                 let c = self.field();
@@ -2999,6 +3020,7 @@ impl State {
     /// 松开：没拖动的点击在这里算
     fn release(&mut self) {
         self.release_terminal();
+        self.release_web();
         self.release_row();
         let Hold::Chat(Some(target)) = std::mem::replace(&mut self.hold, Hold::None) else { return };
         self.chat.sel = None;
@@ -3192,6 +3214,7 @@ impl App {
             tell,
             telling: false,
             sink,
+            web: Default::default(),
             pictures,
             viewing: None,
             quiz: quiz::Quiz::default(),
@@ -3395,6 +3418,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         if !st.word_key(key.1) && key.1 == NamedKey::Escape {
                             st.leave();
                         }
+                    } else if let Some(s) = text.strip_prefix("\\c") {
+                        // 输入法正在组的字
+                        self.window_event(el, id, WindowEvent::Ime(Ime::Preedit(s.into(), None)));
                     } else if text == "\\f" {
                         st.open_find(None);
                     } else if text == "\\g" {
@@ -3527,7 +3553,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_terminal(mx, my, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
+                } else if st.wheel_terminal(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
@@ -3569,6 +3595,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 }
                                 _ => st.menu = None,
                             }
+                            st.window.request_redraw();
+                            return;
+                        }
+                        if st.press_on_web(mx, my, button) {
                             st.window.request_redraw();
                             return;
                         }
@@ -3792,6 +3822,15 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.drop_ring();
                 }
                 st.move_preedit();
+                if st.in_web() {
+                    match ime {
+                        Ime::Preedit(s, _) => st.compose_web(s),
+                        Ime::Commit(s) => st.type_web(s),
+                        Ime::Disabled => st.compose_web(String::new()),
+                        Ime::Enabled => st.ime_area.set(None),
+                    }
+                    return;
+                }
                 let term = if st.in_terminal() { st.terminal() } else { None };
                 match ime {
                     Ime::Preedit(s, _) if term.is_some() => term.unwrap().preedit = s,
@@ -3813,6 +3852,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     st.let_go(Some(&event));
+                    if st.in_web() {
+                        st.web_key(&event);
+                        return;
+                    }
                     st.window.request_redraw();
                     return;
                 }
@@ -3847,6 +3890,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 if st.in_terminal() && st.menu.is_none() && st.viewing.is_none() && st.terminal_key(&event) {
                     st.window.request_redraw();
+                    return;
+                }
+                if act.is_none() && st.in_web() && st.menu.is_none() && st.viewing.is_none() && st.web_key(&event) {
                     return;
                 }
                 if let Some(act) = act {

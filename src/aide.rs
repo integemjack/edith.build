@@ -175,6 +175,8 @@ pub enum Ask {
     Restart,
     /// 输入框里能打的「/」命令
     Commands,
+    /// 网页里选着的字（web.rs）；是不是剪切
+    Picked(bool),
     /// 只看成没成
     Do(&'static str),
 }
@@ -185,6 +187,11 @@ pub struct Aide {
     asked: HashMap<u64, Ask>,
     /// 那台机器上开着的终端；它们说的、接上了的，等着交给 term.rs
     pub terminals: Vec<Value>,
+    /// 智能体开的网页（web.rs）：有哪些、来的一张画面、正看着哪个（它、多宽、多高）、复制来的
+    pub browser: Value,
+    pub frame: Option<Value>,
+    pub watching: Option<(String, u32, u32)>,
+    pub picked: Option<(String, bool)>,
     streams: Vec<(String, Value)>,
     /// 不在这页时，它的对话停在这里；在这页时停的是会话的那份
     chat: Option<Chat>,
@@ -391,7 +398,7 @@ impl Aide {
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
         (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.seen) = (false, false, false, false, false, None);
-        (self.stored, self.sized, self.marked) = (false, false, false);
+        (self.stored, self.sized, self.marked, self.watching) = (false, false, false, None);
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -475,6 +482,7 @@ impl Aide {
         match (what, result) {
             (Ask::Hello, Ok(v)) => {
                 self.terminals = v["state"]["terminals"]["terminals"].as_array().cloned().unwrap_or_default();
+                self.browser = v["state"]["browser"].clone();
                 self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe);
                 self.ask("voice.state", json!({}), Ask::Voice);
             }
@@ -523,6 +531,8 @@ impl Aide {
             (Ask::VoiceTry(n), r) => self.tried = Some((n, r)),
             (Ask::Read(n), r) => self.read = Some((n, r)),
             (Ask::Code(id), Ok(v)) => self.code = v["code"].as_str().map(|c| (id, c.to_string())),
+            (Ask::Picked(cut), Ok(v)) => self.picked = Some((v["text"].as_str().unwrap_or("").into(), cut)),
+            (Ask::Picked(_), Err(_)) => self.note = Some("这台的助手还太旧，网页里的字复制不出来".into()),
             (Ask::Do(_), Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
                     self.take_channels(&json!({ "channels": list }));
@@ -632,6 +642,10 @@ impl Aide {
             "modelsFailed" => self.unfetched = Some(format!("{} 没下成：{}", params["id"].as_str().unwrap_or(""), params["message"].as_str().unwrap_or(""))),
             "engines" => self.engines = true,
             "terminals" => self.terminals = params["terminals"].as_array().cloned().unwrap_or_default(),
+            "browser" => self.browser = params,
+            "browser.frame" => self.frame = Some(params),
+            // 要人去网页里做点什么
+            "browser.handOver" => self.alert = true,
             "term.output" => self.streams.push((String::new(), params)),
             "loops" => self.loops = params["tasks"].as_array().cloned(),
             "improve" => self.improve = params,
@@ -862,6 +876,7 @@ impl State {
         self.follow_sweep();
         self.follow_usage(o);
         self.follow_terminals(o);
+        self.follow_web();
         self.swap_chat();
         if let Some(note) = self.aide.note.take() {
             self.say(note);

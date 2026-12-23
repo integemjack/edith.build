@@ -73,7 +73,7 @@ fn stops(hits: &[([f32; 4], Hit)], zones: &[Zone]) -> Vec<usize> {
         .filter(|i| {
             let (r, hit) = hits[*i];
             let sliver = r[3] < 12.0 && zones.iter().any(|z| z.hits.contains(i) && (z.up || z.down));
-            let wall = matches!(hit, Hit::Sheet | Hit::Code | Hit::CloseView | Hit::Minimize | Hit::Maximize | Hit::CloseWindow) || hit == Hit::Keep && r[2] > 200.0;
+            let wall = matches!(hit, Hit::Sheet | Hit::Code | Hit::Web(crate::web::Do::Page) | Hit::CloseView | Hit::Minimize | Hit::Maximize | Hit::CloseWindow) || hit == Hit::Keep && r[2] > 200.0;
             !sliver && !wall && spot(hits, *i).is_some()
         })
         .collect();

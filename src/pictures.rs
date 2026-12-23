@@ -15,6 +15,9 @@ const KEEP: usize = 60;
 
 type Key = (String, bool);
 
+/// 网页的画面（web.rs）：一张张换的
+pub const LIVE: &str = "\0网页";
+
 struct Decoded {
     key: Key,
     image: Option<(u32, u32, Vec<u8>)>,
@@ -93,6 +96,11 @@ pub struct Pictures {
     frame: u64,
     /// 放大看的那张的文件原样（复制时再解一遍，不缩）
     raw: Option<Vec<u8>>,
+    /// 网页的画面放在哪张纹理上（一样大就接着用）；正在解一张、后面等着的只留最新的
+    live: Option<(u32, u32, wgpu::Texture)>,
+    watched: bool,
+    solving: bool,
+    next: Option<String>,
     /// 这一帧要画的：下面一层的、放大看的
     draws: Vec<(Key, Inst)>,
 }
@@ -153,12 +161,13 @@ impl Pictures {
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let (tx, rx) = channel();
-        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, draws: Vec::new() }
+        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, live: None, watched: false, solving: false, next: None, draws: Vec::new() }
     }
 
     /// 换了大脑：图都不是那边的了
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.drop_live();
     }
 
     /// 重新连上了：没读成的再试
@@ -171,10 +180,21 @@ impl Pictures {
         self.frame += 1;
         self.draws.clear();
         while let Ok(d) = self.rx.try_recv() {
+            if d.key.0 == LIVE {
+                self.solving = false;
+                if let Some(data) = self.next.take() {
+                    self.live(data);
+                }
+                // 不看了才解好的不要
+                if let Some((w, h, pixels)) = d.image.filter(|_| self.watched) {
+                    self.put_live(device, queue, w, h, &pixels);
+                }
+                continue;
+            }
             // 等的时候清掉了的不要
             if let Some(slot) = self.cache.get_mut(&d.key) {
                 *slot = match d.image {
-                    Some((w, h, pixels)) => Entry::Ready { bind: upload(device, queue, &self.layout, &self.sampler, w, h, &pixels), w: w as f32, h: h as f32, used: self.frame },
+                    Some((w, h, pixels)) => Entry::Ready { bind: upload(device, queue, &self.layout, &self.sampler, w, h, &pixels).1, w: w as f32, h: h as f32, used: self.frame },
                     None => Entry::Failed,
                 };
             }
@@ -201,6 +221,43 @@ impl Pictures {
         if self.draws.len() < MAX {
             self.draws.push(((path.to_string(), full), Inst { rect, clip, radius, _pad: [0.0; 3] }));
         }
+    }
+
+    /// 网页来了一张新的（base64）：后台解，解不过来的跳过
+    pub fn live(&mut self, data: String) {
+        self.watched = true;
+        if self.solving {
+            self.next = Some(data);
+            return;
+        }
+        self.solving = true;
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            use base64::Engine;
+            let image = base64::prelude::BASE64_STANDARD.decode(data).ok().and_then(|b| std::panic::catch_unwind(|| decode(&b, (3840, 3840))).ok().flatten());
+            let _ = tx.send(Decoded { key: (LIVE.into(), false), image });
+            wake();
+        });
+    }
+
+    fn put_live(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, pixels: &[u8]) {
+        if let Some((_, _, texture)) = self.live.as_ref().filter(|l| (l.0, l.1) == (w, h)) {
+            return fill(queue, texture, w, h, pixels);
+        }
+        let (texture, bind) = upload(device, queue, &self.layout, &self.sampler, w, h, pixels);
+        self.live = Some((w, h, texture));
+        self.cache.insert((LIVE.into(), false), Entry::Ready { bind, w: w as f32, h: h as f32, used: u64::MAX });
+    }
+
+    /// 有画面没有、多大
+    pub fn live_size(&self) -> Option<(f32, f32)> {
+        self.live.as_ref().map(|l| (l.0 as f32, l.1 as f32))
+    }
+
+    /// 不看了、换了一个网页
+    pub fn drop_live(&mut self) {
+        (self.live, self.next, self.watched) = (None, None, false);
+        self.cache.remove(&(LIVE.to_string(), false));
     }
 
     /// 放大看的关掉了：那张大的不留
@@ -273,7 +330,7 @@ impl Pictures {
     }
 }
 
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, w: u32, h: u32, pixels: &[u8]) -> wgpu::BindGroup {
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, w: u32, h: u32, pixels: &[u8]) -> (wgpu::Texture, wgpu::BindGroup) {
     let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("picture"),
@@ -285,16 +342,22 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLa
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(texture.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, size);
+    fill(queue, &texture, w, h, pixels);
     let view = texture.create_view(&Default::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("picture"),
         layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
         ],
-    })
+    });
+    (texture, bind)
+}
+
+fn fill(queue: &wgpu::Queue, texture: &wgpu::Texture, w: u32, h: u32, pixels: &[u8]) {
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    queue.write_texture(texture.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, size);
 }
 
 /// 解码、转正（照片里记的方向）、缩到用得着的大小

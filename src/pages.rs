@@ -114,6 +114,8 @@ pub enum Kind {
     /// 登记声纹（print.rs）
     Print,
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
+    /// 智能体开的网页（web.rs）
+    Web,
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
     /// 看一个文件（viewer.rs）
     File(Box<crate::viewer::Viewer>),
@@ -140,7 +142,7 @@ impl Page {
     pub fn in_sheet(&self) -> bool {
         match &self.kind {
             Kind::File(v) => v.from.as_ref().is_some_and(|p| p.in_sheet()),
-            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. }),
+            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. } | Kind::Web),
         }
     }
 
@@ -281,7 +283,7 @@ impl State {
         if self.side.keying && self.page.is_none() && self.wants_secret().is_some() {
             return Some(KEY);
         }
-        self.page.as_ref().filter(|p| !p.fields.is_empty()).map(|p| p.focus)
+        self.page.as_ref().filter(|p| p.focus < p.fields.len()).map(|p| p.focus)
     }
 
     pub fn field_at(&self, i: usize) -> Option<&Composer> {
@@ -393,6 +395,7 @@ impl State {
             _ if self.in_body() => self.field().insert("\n"),
             Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
+            Some(Kind::Web) => self.go_web(),
             _ => {}
         }
         None
@@ -590,6 +593,7 @@ impl State {
                 }
                 self.unconfirm();
             }
+            Hit::Web(what) => self.press_web(what),
             Hit::Changes => {
                 if self.page.as_ref().is_some_and(Page::is_changes) {
                     self.page = None;
@@ -883,6 +887,7 @@ impl State {
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),
             Some(Kind::Memory { .. }) => self.draw_memos(area, quads),
             Some(Kind::Aide) => self.draw_aide(area, quads),
+            Some(Kind::Web) => self.draw_web(area, quads),
             Some(Kind::AideSettings) => self.draw_aide_settings(area, quads),
             Some(Kind::Channel(_)) => self.draw_channel_form(area, quads),
             Some(Kind::Room(_)) => self.draw_room(area, quads),
