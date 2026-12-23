@@ -11,6 +11,7 @@
 mod abilities;
 mod agents;
 mod aide;
+mod aidemore;
 mod aloud;
 mod brain;
 mod bring;
@@ -470,7 +471,7 @@ enum Hit {
     EditMemo,
     PinMemo,
     RemoveMemo,
-    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、用第几个模型、批不批、选第几个、说话 / 挂断、装语音
+    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、哪样活用第几个模型、批不批、选第几个、说话 / 挂断、装语音
     Aide,
     AideInstall,
     AideRetry,
@@ -481,7 +482,12 @@ enum Hit {
     AideSpeed(i64),
     AideQuiet(bool),
     AideHour(bool, i64),
-    AideEngine(usize),
+    AideEngine(&'static str, usize),
+    /// 更多（aidemore.rs）：打开、展开第几样活、改一个数、清空说过的话
+    AideMore,
+    AideJob(usize),
+    AideNumber(&'static str, i64),
+    AideClear,
     AideDecide(bool),
     AideChoose(usize),
     AideTalk,

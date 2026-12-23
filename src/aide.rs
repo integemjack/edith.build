@@ -826,9 +826,9 @@ impl State {
                 let on = config(self, key) == true;
                 self.aide.tell("改设置", "assistant.settings.update", json!({ key: !on }));
             }
-            Hit::AideEngine(i) => {
+            Hit::AideEngine(key, i) => {
                 let id = if i == 0 { json!("") } else { self.aide.state["engines"][i - 1]["id"].clone() };
-                self.aide.tell("换模型", "assistant.settings.update", json!({ "brainEngineID": id }));
+                self.aide.tell("换模型", "assistant.settings.update", json!({ key: id }));
             }
             Hit::AideDecide(yes) => {
                 if let Some((event, id)) = self.aide.waiting().map(|e| (e.data["approvalEventID"].clone(), e.id.clone())) {
@@ -1019,10 +1019,6 @@ impl State {
         let (top, bottom) = (y - 6.0, area[1] + area[3]);
         let clip = [area[0], top, area[0] + area[2], bottom];
         let config = self.aide.state["config"].clone();
-        let engines: Vec<String> = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| match self.brain.models.iter().find(|m| e["id"] == json!(m.id)) {
-            Some(m) => self.brain.model_name(m),
-            None => e["title"].as_str().unwrap_or("").to_string(),
-        }).collect();
         // 上回画了多高，按它滚
         let from = top - self.scrolled(top, bottom, self.page.as_ref().map_or(0.0, |p| p.high));
 
@@ -1038,12 +1034,7 @@ impl State {
         ry = self.picks(&rules, [x, ry + 40.0, w], clip, quads);
 
         self.words("用哪个模型", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-        let now = config["brainEngineID"].as_str().unwrap_or("");
-        let ids = self.aide.state["engines"].as_array().into_iter().flatten().map(|e| e["id"] == now).collect::<Vec<_>>();
-        let models: Vec<(&str, bool, Hit)> = std::iter::once(("跟新对话一样", now.is_empty(), Hit::AideEngine(0)))
-            .chain(engines.iter().zip(ids).enumerate().map(|(i, (label, on))| (label.as_str(), on, Hit::AideEngine(i + 1))))
-            .collect();
-        ry = self.picks(&models, [x, ry + 40.0, w], clip, quads);
+        ry = self.pick_model("brainEngineID", "跟新对话一样", [x, ry + 40.0, w], clip, quads);
 
         self.words("语音", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += 36.0;
@@ -1063,7 +1054,9 @@ impl State {
         ry = self.draw_voices(x, ry, w, confirm, clip, quads);
 
         ry = self.draw_speed([x, ry, w], clip, quads);
-        ry = self.draw_channels([x, ry, w], clip, quads) + 16.0;
+        ry = self.draw_channels([x, ry, w], clip, quads) + 14.0;
+        self.button_in(x, ry, "更多：名字、另用的模型、放宽权限…", look::FILL2, look::INK, Hit::AideMore, clip, quads);
+        ry += 44.0;
         if let Some(p) = self.page.as_mut() {
             p.high = ry - from;
         }
@@ -1075,7 +1068,6 @@ impl State {
         self.sheet(Page::new(Kind::AideSettings));
         self.aide.powered = false;
     }
-
 }
 
 #[cfg(test)]

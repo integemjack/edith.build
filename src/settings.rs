@@ -156,7 +156,7 @@ impl State {
                 self.list_memos(query);
             }
             Some(Kind::Def { .. } | Kind::Improve(_) | Kind::Prompts(_)) => self.list_defs(),
-            Some(Kind::Channel(_) | Kind::Room(_)) => self.list_aide(),
+            Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_)) => self.list_aide(),
             Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. }) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
             Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),
@@ -202,6 +202,9 @@ impl State {
     pub fn save_page(&mut self) {
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Channel(_) | Kind::Room(_))) {
             return self.save_channel();
+        }
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::AideMore(_))) {
+            return self.save_name();
         }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Plugin { .. } | Kind::Hooks)) {
             return self.save_plugin();

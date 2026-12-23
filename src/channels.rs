@@ -132,7 +132,7 @@ impl State {
                     _ => {}
                 }
             }
-            _ => return false,
+            _ => return self.press_more(hit),
         }
         true
     }
