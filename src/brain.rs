@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::prelude::*;
 use serde_json::{json, Value};
@@ -523,6 +523,7 @@ struct Say {
     files: Vec<String>,
     /// 正在干就排在这一轮后面（平时是补充进这一轮）
     later: bool,
+    at: Instant,
 }
 
 pub struct Approval {
@@ -1198,7 +1199,7 @@ impl Brain {
     pub fn retry(&mut self, at: usize) {
         let Some(conv) = self.conv.as_ref().filter(|_| !self.generating()) else { return };
         let Some(m) = conv.history.iter().find(|m| m.index == Some(at)) else { return };
-        let (id, say) = (conv.id.clone(), Say { text: m.text().to_string(), files: m.files.clone(), later: false });
+        let (id, say) = (conv.id.clone(), Say { text: m.text().to_string(), files: m.files.clone(), later: false, at: Instant::now() });
         self.request("sessions.branch", json!({ "id": id, "at": at }), Req::Branch { id, say });
     }
 
@@ -1275,7 +1276,7 @@ impl Brain {
             return None;
         }
         let text = if text.trim().is_empty() { "看看附件".to_string() } else { text };
-        Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect(), later: false })
+        Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect(), later: false, at: Instant::now() })
     }
 
     /// 打开着的会话排着的几句
@@ -1284,12 +1285,32 @@ impl Brain {
         self.summaries.iter().find(|s| s.id == id).map_or(&[], |s| &s.queue)
     }
 
+    /// 发出去了、那边还没应的几句，先说的在前
+    fn sending(&self) -> Vec<&Say> {
+        let mut says: Vec<(&u64, &Say)> = self.pending.iter().filter_map(|(id, req)| match req {
+            Req::Create { say, .. } | Req::Branch { say, .. } | Req::Ready { say, .. } | Req::Sense { say } => Some((id, say)),
+            _ => None,
+        }).collect();
+        says.sort_by_key(|s| s.0);
+        says.into_iter().map(|s| s.1).collect()
+    }
+
+    /// 发出去好一会儿没应的：线多半僵住了。空的带着还要等多久再看
+    pub fn stuck(&self) -> Result<Vec<&str>, Option<Instant>> {
+        let says = self.sending();
+        let due = says.first().map(|s| s.at + Duration::from_secs(2));
+        if due.is_none_or(|at| at > Instant::now()) {
+            return Err(due);
+        }
+        Ok(says.into_iter().map(|s| s.text.as_str()).collect())
+    }
+
     /// 撤回排着的一句：真拿掉了，话才还回输入框
     pub fn unqueue(&mut self, i: usize) {
         let Some((turn, text)) = self.queued().get(i).cloned() else { return };
         let Some(id) = self.current().map(str::to_string) else { return };
         let (text, files) = split_files(&text);
-        let say = Say { text: text.into(), files, later: false };
+        let say = Say { text: text.into(), files, later: false, at: Instant::now() };
         self.request("sessions.dequeue", json!({ "id": id, "turn": turn }), Req::Unqueue { say });
     }
 
@@ -1809,12 +1830,11 @@ impl Brain {
                 Incoming::Closed(why) => {
                     closed = true;
                     // 不知道到没到的话：还回来，免得丢了
-                    let unsent = std::mem::take(&mut self.pending).into_values().find_map(|req| match req {
-                        Req::Create { say, .. } | Req::Branch { say, .. } | Req::Ready { say, .. } | Req::Sense { say } => Some(say),
-                        _ => None,
-                    });
-                    if let Some(say) = unsent {
-                        self.give_back(say);
+                    let unsent: Vec<Say> = self.sending().into_iter().cloned().collect();
+                    self.pending.clear();
+                    if let Some(first) = unsent.first() {
+                        let text = unsent.iter().map(|s| s.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+                        self.give_back(Say { text, files: unsent.iter().flat_map(|s| s.files.clone()).collect(), ..*first });
                     }
                     self.files.retain(|f| f.path.is_some());
                     self.aside.retain(|f| f.path.is_some());

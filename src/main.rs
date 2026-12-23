@@ -1809,6 +1809,17 @@ impl State {
             self.text.push(Src::Label(k), cr[0] + 16.0, y + (28.0 - lh) / 2.0, NO_CLIP, look::AMBER);
             self.button(cr[0] + 16.0 + lw + 10.0, y, label, look::FILL2, look::SOFT, hit, quads);
         }
+        // 发出去那边没应的
+        match self.brain.stuck().map(|says| says.join(" ")) {
+            Ok(text) => {
+                y -= 34.0;
+                quads.push(Quad::new(cr[0], y, cr[2], 30.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+                let lw = self.words("还没送到", 11.5, false, cr[0] + 14.0, y + 7.0, 80.0, NO_CLIP, look::AMBER);
+                self.words(&text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - 40.0, NO_CLIP, look::SOFT);
+            }
+            Err(Some(at)) => self.wake_by(at),
+            Err(None) => {}
+        }
         // 排在这一轮后面的几句：先干的在上面，放不下的只说还有几句
         let queue: Vec<String> = self.brain.queued().iter().map(|q| q.1.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
         let more = queue.len().saturating_sub(3);
@@ -3373,6 +3384,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::Focused(on) => {
                 st.focused = on;
                 st.popup = None;
+                // 断久了不再自己连的：人回来了就再试
+                if on && st.retries > 0 && !st.brain.has_conn() {
+                    st.retries = st.retries.min(7);
+                    st.connect(&o, &post);
+                }
                 if on && st.kept.borrow().every_dir() {
                     st.retry_aide();
                     st.brain.list_others();
