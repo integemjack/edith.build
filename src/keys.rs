@@ -8,6 +8,7 @@ use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
+use crate::cards::Card;
 use crate::gfx::Quad;
 use crate::windows::Want;
 use crate::{HOLD, Hit, State, look};
@@ -143,7 +144,7 @@ impl State {
             Act::Find if self.findable() => self.open_find(None),
             Act::Find | Act::Search if whole => self.search(),
             Act::Dictate if self.at_aide() && !self.in_sheet() => self.call_aide(),
-            Act::Dictate if self.page.is_none() => {
+            Act::Dictate if self.writing() => {
                 self.dictate();
                 if self.dictation.is_some() {
                     self.talking = Combo::pressed(self.mods, &event.key_without_modifiers()).map(|combo| Talking { since: Instant::now(), combo });
@@ -152,10 +153,7 @@ impl State {
                 }
             }
             Act::Terminal => self.toggle_terminal(),
-            Act::Agents => {
-                self.panel.shown = !self.panel.shown;
-                self.panel.version = u64::MAX;
-            }
+            Act::Agents => self.toggle_card(Card::Tree),
             Act::Fold => self.fold(!self.folded),
             Act::Open if !self.picking_place() && self.alone.is_none() => self.pick_place(),
             Act::Settings if self.alone.is_none() => self.open_settings(),

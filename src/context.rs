@@ -4,6 +4,7 @@
 use winit::event::MouseButton;
 use winit::keyboard::{Key, NamedKey};
 
+use crate::cards::Card;
 use crate::chat::Target;
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::text::Src;
@@ -73,10 +74,7 @@ impl State {
         }
         // 弹窗挡着的不算
         let on: Vec<Hit> = self.hits.iter().rev().filter(|h| inside(h.0, x, y)).map(|h| h.1).take_while(|h| *h != Hit::Sheet).collect();
-        if !self.in_sheet() && self.terms.shown && inside(self.terms.rect, x, y) {
-            if self.on_terminal_edge(x, y) {
-                return true;
-            }
+        if !self.in_sheet() && self.card_on(Card::Term) && inside(self.terms.rect, x, y) {
             let mut items = Vec::new();
             if self.press_terminal(x, y, MouseButton::Right) {
                 // 里面的程序自己要鼠标
@@ -106,7 +104,7 @@ impl State {
             self.pop_row(i);
         } else if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::File(_) | Hit::Leaf(_))) {
             self.pop_file(hit);
-        } else if self.panel.shown && inside(self.panel.view_rect, x, y) {
+        } else if self.card_on(Card::Tree) && inside(self.panel.view_rect, x, y) {
             return false;
         } else if (self.page.is_none() || self.aide.shown) && inside(self.list_rect, x, y) {
             self.pop_chat(x, y);
@@ -119,7 +117,7 @@ impl State {
         if self.ring.is_none() {
             let r = match self.focus_id() {
                 Some(i) => self.hits.iter().rev().find(|h| h.1 == Hit::Field(i)).map(|h| h.0),
-                None => (self.page.is_none()).then(|| self.composer_rect()),
+                None => self.writing().then(|| self.composer_rect()),
             };
             let Some(r) = r else { return };
             let had = self.field().selection().map(|s| (s.start, s.end)).unwrap_or((self.field().cursor, self.field().cursor));

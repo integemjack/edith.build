@@ -175,7 +175,7 @@ impl State {
             0
         } else if y > chat[1] + chat[3] {
             TERM
-        } else if y > self.composer_rect()[1] - 1.0 && (self.page.is_none() || self.aide.shown) {
+        } else if y > self.composer_rect()[1] - 1.0 && (self.page.is_none() || self.aide.shown) && !self.card_full() {
             3
         } else {
             2
@@ -244,7 +244,7 @@ impl State {
         };
         // ---- 能按的 ----
         let mut at = None;
-        let (ring, field) = (self.ring_at(), self.focus_id().map(Hit::Field).or(self.page.is_none().then_some(Hit::Composer)));
+        let (ring, field) = (self.ring_at(), self.focus_id().map(Hit::Field).or(self.writing().then_some(Hit::Composer)));
         for (i, &(r, hit)) in stops.iter().enumerate() {
             let key = id(hit, &mut seen);
             words[i].sort();
@@ -357,7 +357,7 @@ impl State {
         let mut groups: [Vec<NodeId>; 9] = Default::default();
         let mut talks: Vec<(NodeId, Node, Vec<NodeId>)> = Vec::new();
         let (msgs, _) = self.brain.messages();
-        let chatting = self.page.is_none();
+        let chatting = self.writing();
         for Bit { id: key, mut node, r, group, loose } in bits {
             node.set_bounds(rect(r));
             // 一句话一组：谁说的

@@ -269,7 +269,7 @@ impl App {
                 let row = id.split_once(':').and_then(|(g, i)| Some((g.parse::<usize>().ok()?, i.parse::<usize>().ok()?)));
                 let Some((place, id, _)) = row.and_then(|(g, i)| self.tray.shown.as_ref()?.groups().get(g)?.1.get(i).cloned()) else { return };
                 let here = |s: &&mut State| s.place == place;
-                if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id)) {
+                if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id) && s.cards.only.is_none()) {
                     return st.come_back();
                 }
                 let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.is_none()) else { return };

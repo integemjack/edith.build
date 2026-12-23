@@ -259,9 +259,11 @@ impl Timeline2d {
                         let hh = if sp.kind == StepKind::Spawn { bh * 0.3 } else if a.main && !fine { bh * 0.5 } else { bh };
                         let al = if st == St::Run || a.main { 0.95 } else { 0.55 };
                         quads.push(Quad::new(sx, y + (lh - hh) / 2.0, sw, hh, rgba(step_color(sp), al), 1.5, plot));
-                        if fine && sw > 54.0 && lh >= 15.0 {
-                            let (k, _, lh2) = text.label(&sp.label, 11.0, false, Some(sw - 6.0));
-                            text.push(Src::Label(k), sx + 3.0, y + (lh - lh2) / 2.0, [sx, y, sx + sw - 2.0, y + lh], look::BG);
+                        // 头在左边外面的：字从看得见的地方写起，不压到名字上
+                        let (lx, lw) = (sx.max(plot[0]), sx + sw - sx.max(plot[0]));
+                        if fine && lw > 54.0 && lh >= 15.0 {
+                            let (k, _, lh2) = text.label(&sp.label, 11.0, false, Some(lw - 6.0));
+                            text.push(Src::Label(k), lx + 3.0, y + (lh - lh2) / 2.0, [lx, y, lx + lw - 2.0, y + lh], look::BG);
                         }
                     }
                 }

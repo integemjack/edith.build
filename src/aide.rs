@@ -896,7 +896,7 @@ impl State {
         // 正看着哪段：它就不用再来说一遍
         if self.aide.connected() {
             self.update_aide(o);
-            let now = self.brain.current().filter(|_| self.focused && self.page.is_none()).map(str::to_string);
+            let now = self.brain.current().filter(|_| self.focused && self.page.is_none() && !self.card_full()).map(str::to_string);
             if now != self.aide.seen {
                 self.aide.tell("报在看哪段", "assistant.presence", json!({ "conversationID": now }));
                 self.aide.seen = now;

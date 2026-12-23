@@ -224,7 +224,7 @@ impl State {
         if stops.is_empty() {
             return;
         }
-        let field = self.focus_id().map(Hit::Field).or(self.page.is_none().then_some(Hit::Composer));
+        let field = self.focus_id().map(Hit::Field).or(self.writing().then_some(Hit::Composer));
         let find = |hit| nearest(&hits, &stops, self.mouse, Some(hit));
         let at = match &self.ring {
             Some(r) if r.live => find(r.hit),

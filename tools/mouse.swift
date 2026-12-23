@@ -1,16 +1,19 @@
 // 往指定进程发真的鼠标事件（不动用户的光标），看窗口怎么响应：mouse <pid> 步骤…
-// 步骤：click:x,y / right:x,y（右键）/ cmdclick:x,y / ctrlclick:x,y / double:x,y / drag:x0,y0,x1,y1 / wheel:x,y,dy（往下滚是负的）（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ id（窗口号，截图用）
+// 步骤：click:x,y / right:x,y（右键）/ cmdclick:x,y / ctrlclick:x,y / double:x,y / drag:x0,y0,x1,y1 / wheel:x,y,dy（往下滚是负的）（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ win:<几>（后面的给第几大的窗口，0 是最大的）/ id（窗口号，截图用）
 import AppKit
 import Foundation
 
 let args = CommandLine.arguments
 guard args.count > 2, let pid = pid_t(args[1]) else { print("mouse <pid> 步骤..."); exit(1) }
 
+/// 开着几个窗口时给第几大的（win: 换）
+var nth = 0
 func window() -> (Int, CGRect) {
     let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as! [[String: Any]]
     let mine = all.filter { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
         .map { ($0[kCGWindowNumber as String] as! Int, CGRect(dictionaryRepresentation: $0[kCGWindowBounds as String] as! CFDictionary)!) }
-    return mine.max { $0.1.width * $0.1.height < $1.1.width * $1.1.height } ?? (0, .zero)
+    let sorted = mine.sorted { $0.1.width * $0.1.height > $1.1.width * $1.1.height }
+    return nth < sorted.count ? sorted[nth] : (0, .zero)
 }
 typealias Place = @convention(c) (CGEvent, CGPoint) -> Void
 let place = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")!, to: Place.self)
@@ -31,6 +34,7 @@ for step in args[2...] {
     let n = (parts.count > 1 ? parts[1] : "").split(separator: ",").compactMap { Double($0) }
     switch parts[0] {
     case "sleep": usleep(useconds_t(n[0] * 1000))
+    case "win": nth = Int(n[0])
     case "id": print(window().0)
     case "rect": let r = window().1; print("窗口 \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))")
     case "cmdclick", "ctrlclick":

@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -24,18 +25,18 @@ use serde_json::{Value, json};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::cards::{BAR, Card};
 use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
 use crate::look;
 use crate::places::Place;
 use crate::icon::Icon;
 use crate::text::{Src, TextSys};
-use crate::{HEADER_H, Hit, Hold, NO_CLIP, State, inside};
+use crate::{Hit, Hold, NO_CLIP, State, inside};
 
 const FONT: f32 = 13.0;
 const CELL_H: f32 = 18.0;
 /// 上面那条（名字、关掉）
-const BAR: f32 = 30.0;
 const PAD: f32 = 14.0;
 
 /// 终端那边来的事：攒着，画之前处理
@@ -491,8 +492,10 @@ fn bytes_of(key: &Key, text: Option<&str>, mods: ModifiersState, mode: TermMode)
 }
 
 /// 自己开的一个
-struct Mine {
+pub struct Mine {
     place: Place,
+    /// 有动静了叫醒哪个窗口：能搬到别的窗口去
+    win: Arc<AtomicU32>,
     /// 越大越是刚看过的：回到这个目录就接着看它
     seen: u64,
     born: Instant,
@@ -517,8 +520,8 @@ pub struct Terminals {
     tab: Option<String>,
     pub shown: bool,
     pub focused: bool,
-    /// 多高（拖上边改）
-    height: f32,
+    /// 从别的窗口搬过来时看着的后台命令：连上助手之前先等着
+    awaited: Option<Instant>,
     /// 这一帧画在哪
     pub rect: [f32; 4],
     body: [f32; 4],
@@ -644,7 +647,12 @@ impl State {
         }
         self.terms.far.retain(|(id, _)| self.aide.terminals.iter().any(|t| t["id"] == id.as_str()));
         let Some(id) = self.terms.tab.clone() else { return };
-        let Some(job) = jobs.iter().find(|j| j.id == id) else {
+        let found = jobs.iter().find(|j| j.id == id);
+        if found.is_none() && self.terms.awaited.is_some_and(|t| t.elapsed().as_secs() < 20) {
+            return;
+        }
+        self.terms.awaited = None;
+        let Some(job) = found else {
             // 收掉了、换了会话：回自己的终端，没开过就收起来
             self.terms.tab = None;
             if self.shell().is_none() {
@@ -663,17 +671,24 @@ impl State {
 
     /// 键盘归终端吗
     pub fn in_terminal(&self) -> bool {
-        self.terms.shown && self.terms.focused && !self.in_sheet()
+        self.card_on(Card::Term) && self.terms.focused && !self.in_sheet()
     }
 
+    /// 快捷键：开着但没在里面打字就先进去
     pub fn toggle_terminal(&mut self) {
-        // 开着但没在里面打字：先进去
-        if self.terms.shown && !self.terms.focused {
+        if self.card_on(Card::Term) && !self.terms.focused {
+            self.web.keys = None;
             self.terms.focused = true;
-            return;
+        } else {
+            self.toggle_card(Card::Term);
         }
-        self.terms.shown = !self.terms.shown && self.place.is_some();
+    }
+
+    /// 终端那张卡片打开了
+    pub fn enter_terminal(&mut self) {
+        self.terms.shown = self.place.is_some();
         self.terms.focused = self.terms.shown;
+        self.web.keys = None;
         if !self.terms.shown {
             return;
         }
@@ -691,12 +706,13 @@ impl State {
         let Some(place) = self.place.clone() else { return };
         let gone = self.shell_at().filter(|at| self.terms.all[*at].t.ended);
         let seen = self.next_seen();
-        let proxy = self.proxy.clone();
+        let win = Arc::new(AtomicU32::new(self.proxy.win));
+        let (proxy, to) = (self.proxy.proxy.clone(), win.clone());
         match Terminal::open(&place, move || {
-            let _ = proxy.send_event(crate::UserEvent::Wake);
+            let _ = proxy.send_event((to.load(Ordering::Relaxed), crate::UserEvent::Wake));
         }) {
             Ok(t) => {
-                let mine = Mine { place, seen, born: Instant::now(), brief: false, t };
+                let mine = Mine { place, win, seen, born: Instant::now(), brief: false, t };
                 match gone {
                     Some(at) => self.terms.all[at] = mine,
                     None => self.terms.all.push(mine),
@@ -710,8 +726,23 @@ impl State {
         }
     }
 
-    /// 占下面多高；换了地方、还没开过的现开
-    pub fn terminal_height(&mut self, h: f32) -> f32 {
+    /// 搬去别的窗口：自己开的这几个，和正看着的后台命令
+    pub fn hand_terminals(&mut self) -> (Vec<Mine>, Option<String>) {
+        let here = self.place.clone();
+        let (go, stay) = std::mem::take(&mut self.terms.all).into_iter().partition(|m| Some(&m.place) == here.as_ref());
+        self.terms.all = stay;
+        (go, self.terms.tab.clone())
+    }
+
+    pub fn take_terminals(&mut self, (all, tab): (Vec<Mine>, Option<String>)) {
+        all.iter().for_each(|m| m.win.store(self.proxy.win, Ordering::Relaxed));
+        self.terms.all.extend(all);
+        self.terms.awaited = tab.is_some().then(Instant::now);
+        self.terms.tab = tab;
+    }
+
+    /// 每帧：退了的收掉；换了地方、还没开过的现开
+    pub fn follow_shells(&mut self) {
         // shell 自己退的（打了 exit）：收掉
         let had = self.shell_at().is_some();
         self.terms.all.retain_mut(|m| {
@@ -724,25 +755,15 @@ impl State {
             (self.terms.shown, self.terms.focused) = (false, false);
         }
         self.follow_jobs();
-        if !self.terms.shown {
-            return 0.0;
-        }
-        if self.terms.tab.is_none() && self.place.is_some() && self.shell().is_none() {
+        if self.terms.shown && self.terms.tab.is_none() && self.place.is_some() && self.shell().is_none() {
             let focused = self.terms.focused;
             self.open_terminal();
             self.terms.focused &= focused;
         }
-        let want = if self.terms.height > 0.0 { self.terms.height } else { 300.0 };
-        want.min(h - HEADER_H - 200.0).max(120.0).round()
     }
 
-    pub fn draw_terminal(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
-        self.terms.rect = if self.terms.shown { r } else { [0.0; 4] };
-        if !self.terms.shown {
-            return;
-        }
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::BG, 1.0), 0.0, NO_CLIP));
-        quads.push(Quad::new(r[0], r[1], r[2], 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+    pub fn draw_terminal(&mut self, r: [f32; 4], right: f32, quads: &mut Vec<Quad>) {
+        self.terms.rect = r;
         let (name, ended) = match self.shell() {
             Some(t) => (t.title.clone(), t.ended),
             None => (String::new(), false),
@@ -755,7 +776,8 @@ impl State {
         let shells = self.shells();
         let own = shells.len().max(1);
         let single = own + jobs.len() == 1;
-        let each = if single { r[2] - 160.0 } else { ((r[2] - 190.0) / (own + jobs.len()) as f32).min(240.0) };
+        let room = right - r[0] - PAD - if single && at.is_none() { 34.0 } else { 62.0 };
+        let each = if single { room } else { (room / (own + jobs.len()) as f32).min(240.0) };
         let mine = self.shell_at().and_then(|at| shells.iter().position(|i| *i == at)).unwrap_or(0);
         let names: Vec<String> = shells.iter().map(|i| tab_name(&self.terms.all[*i].t.title).to_string()).collect();
         let mut tx = r[0] + PAD;
@@ -769,7 +791,7 @@ impl State {
             };
             let left = if dot.is_some() { 13.0 } else { 0.0 };
             let (k, lw, lh) = self.text.label(label, 12.0, false, Some((each - left - 18.0).max(20.0)));
-            let tab = [tx - 8.0, r[1] + 4.0, left + lw + 16.0, BAR - 7.0];
+            let tab = [tx - 8.0, r[1] + 6.0, left + lw + 16.0, BAR - 12.0];
             if !single {
                 if on || inside(tab, self.mouse.0, self.mouse.1) {
                     quads.push(Quad::new(tab[0], tab[1], tab[2], tab[3], rgba(if on { look::FILL2 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
@@ -783,11 +805,11 @@ impl State {
             tx += tab[2] + 4.0;
         }
         let running = at.is_some_and(|i| jobs[i].running);
-        let mut x = r[0] + r[2] - 10.0;
-        for (icon, label, hit, on) in [(Icon::Expand, "收起", Hit::Terminal, true), (Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Close, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Close, "关掉", Hit::StopJob, at.is_some() && !running)] {
+        let mut x = right;
+        for (icon, label, hit, on) in [(Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Power, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Power, "关掉", Hit::StopJob, at.is_some() && !running)] {
             if on {
                 x -= 28.0;
-                let b = [x, r[1] + 3.0, 28.0, BAR - 5.0];
+                let b = [x, r[1] + 5.0, 28.0, 28.0];
                 self.small_sign(icon, label, b, NO_CLIP, look::SOFT);
                 self.hits.push((b, hit));
             }
@@ -796,9 +818,9 @@ impl State {
             self.terms.cw = self.text.mono_in(&"M".repeat(100), FONT, false).1 / 100.0;
         }
         let cw = self.terms.cw;
-        let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 6.0];
+        let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 10.0];
         self.terms.body = body;
-        let focused = self.terms.focused && self.focused && self.page.is_none() && !self.behind;
+        let focused = self.terms.focused && self.focused && !self.behind;
         let (own_at, tab) = (self.shell_at(), self.terms.tab.clone());
         let found = match &tab {
             Some(id) => self.terms.far.iter_mut().find(|f| f.0 == *id).map(|(_, t)| t),
@@ -812,7 +834,7 @@ impl State {
                 (term.grid().history_size() as f32, term.grid().display_offset() as f32)
             };
             let rails = self.rail_count();
-            self.rail(Of::Term, [r[1] + BAR, r[1] + r[3], r[0] + r[2]], body[3], past * CELL_H + body[3], (past - back) * CELL_H);
+            self.rail(Of::Term, [r[1] + BAR, r[1] + r[3] - 12.0, r[0] + r[2] - 2.0], body[3], past * CELL_H + body[3], (past - back) * CELL_H);
             self.draw_rails(rails, quads);
         }
     }
@@ -830,20 +852,10 @@ impl State {
         self.terms.cursor
     }
 
-    /// 上边那条线附近：能拖
-    pub fn on_terminal_edge(&self, x: f32, y: f32) -> bool {
-        let r = self.terms.rect;
-        self.terms.shown && x >= r[0] && x <= r[0] + r[2] && (y - r[1]).abs() < 4.0
-    }
-
-    /// 按在终端里（或上边线上）了回 true
+    /// 按在终端里了回 true
     pub fn press_terminal(&mut self, x: f32, y: f32, button: MouseButton) -> bool {
-        if self.on_terminal_edge(x, y) {
-            self.hold = Hold::TerminalEdge;
-            return true;
-        }
         let r = self.terms.rect;
-        self.terms.focused = self.terms.shown && inside(r, x, y);
+        self.terms.focused = self.card_on(Card::Term) && inside(r, x, y);
         if !self.terms.focused || y < r[1] + BAR {
             return false;
         }
@@ -890,7 +902,6 @@ impl State {
     pub fn drag_terminal(&mut self, x: f32, y: f32) {
         let (body, cw) = (self.terms.body, self.terms.cw);
         match self.hold {
-            Hold::TerminalEdge => self.terms.height = (self.logical().1 - y).max(120.0),
             Hold::Terminal => {
                 let Some(t) = self.terminal() else { return };
                 // 拖出上下边：跟着滚
@@ -923,7 +934,7 @@ impl State {
 
     /// 滚轮；不在终端上回 false
     pub fn wheel_terminal(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if !self.terms.shown || !inside(self.terms.rect, x, y) {
+        if !self.card_on(Card::Term) || !inside(self.terms.rect, x, y) {
             return false;
         }
         let (body, cw) = (self.terms.body, self.terms.cw);

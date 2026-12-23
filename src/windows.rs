@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
+use crate::cards::Card;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
 use crate::{App, Hold, Opts, SIDEBAR_W, State, UserEvent, look};
@@ -30,6 +31,8 @@ pub enum Want {
     Alone(String, Option<PhysicalPosition<f64>>),
     /// 已经单独开着的：叫到前面来
     Front(String),
+    /// 这张卡片在新窗口中打开；开着的叫到前面来
+    Card(Card),
     /// 再开一个完整的
     Another,
 }
@@ -116,7 +119,7 @@ impl State {
 
     /// 单独一段的窗口：那段没了（在别处删了）就该关了
     fn orphaned(&self) -> bool {
-        self.alone.as_ref().is_some_and(|id| self.picked && self.brain.current() != Some(id))
+        self.alone.as_ref().is_some_and(|id| self.picked && !id.is_empty() && self.brain.current() != Some(id))
     }
 }
 
@@ -172,6 +175,16 @@ impl App {
         if !self.windows.is_empty() && self.windows.iter().all(|s| s.closing) {
             return el.exit(); // 最后一个：留着它，退之前还要存
         }
+        // 关了单开着的终端：里面在跑的还给原来那个窗口
+        for i in 0..self.windows.len() {
+            if self.windows[i].closing && self.windows[i].cards.only == Some(Card::Term) {
+                let place = self.windows[i].place.clone();
+                if let Some(to) = self.windows.iter().position(|s| !s.closing && s.cards.only.is_none() && s.place == place) {
+                    let (all, _) = self.windows[i].hand_terminals();
+                    self.windows[to].take_terminals((all, None));
+                }
+            }
+        }
         self.windows.retain_mut(|st| {
             if st.closing {
                 st.keep(!sized && st.alone.is_none());
@@ -198,11 +211,25 @@ impl App {
                         st.window.request_redraw();
                     }
                     if !self.front(i, &id) {
-                        self.open_window(el, Some(i), Some(id), at);
+                        self.open_window(el, Some(i), Some(id), None, at);
                     }
                 }
                 Some(Want::Front(id)) => drop(self.front(i, &id)),
-                Some(Want::Another) => self.open_window(el, Some(i), None, None),
+                Some(Want::Card(c)) => match self.popped(i, c) {
+                    Some(at) => self.windows[at].come_back(),
+                    None => {
+                        let st = &mut self.windows[i];
+                        let had = (c == Card::Term).then(|| st.hand_terminals());
+                        let id = st.brain.current().unwrap_or_default().to_string();
+                        st.shut_card(c);
+                        st.window.request_redraw();
+                        self.open_window(el, Some(i), Some(id), Some(c), None);
+                        if let (Some(had), Some(st)) = (had, self.windows.last_mut()) {
+                            st.take_terminals(had);
+                        }
+                    }
+                },
+                Some(Want::Another) => self.open_window(el, Some(i), None, None, None),
                 None => {}
             }
         }
@@ -210,7 +237,9 @@ impl App {
         // 哪些会话单独开着：列表里点它是叫到前面；做完了也不算没看过
         for i in 0..self.windows.len() {
             let place = self.windows[i].place.clone();
-            let out: HashSet<String> = self.windows.iter().filter(|s| s.place == place).filter_map(|s| s.alone.clone()).collect();
+            let popped: Vec<Card> = [Card::Tree, Card::Web, Card::Term].into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
+            self.windows[i].cards.out = popped;
+            let out: HashSet<String> = self.windows.iter().filter(|s| s.place == place && s.cards.only.is_none()).filter_map(|s| s.alone.clone()).collect();
             let st = &mut self.windows[i];
             if st.alone.is_none() {
                 st.brain.unseen.retain(|id| !out.contains(id));
@@ -222,10 +251,17 @@ impl App {
         }
     }
 
+    /// 从第 i 个窗口看，这张卡片单独开着的窗口是哪个：终端看目录，别的看会话
+    fn popped(&self, i: usize, c: Card) -> Option<usize> {
+        let me = &self.windows[i];
+        let same = |s: &State| c == Card::Term || s.alone.as_deref() == Some(me.brain.current().unwrap_or_default());
+        self.windows.iter().position(|s| s.cards.only == Some(c) && !s.closing && s.place == me.place && same(s))
+    }
+
     /// 这段会话单独开着的窗口叫到前面；没有回 false
     fn front(&self, from: usize, id: &str) -> bool {
         let place = &self.windows[from].place;
-        let Some(st) = self.windows.iter().find(|s| s.alone.as_deref() == Some(id) && s.place == *place) else { return false };
+        let Some(st) = self.windows.iter().find(|s| s.alone.as_deref() == Some(id) && s.place == *place && s.cards.only.is_none()) else { return false };
         st.window.set_minimized(false);
         st.window.focus_window();
         true

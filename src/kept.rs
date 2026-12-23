@@ -35,6 +35,8 @@ struct Data {
     every_dir: bool,
     /// 会话列表收着
     folded: bool,
+    /// 右边那列卡片占窗口的几成（拖过才有）
+    cards: Option<f32>,
     /// 改过的快捷键（keys.rs）
     keys: BTreeMap<String, String>,
 }
@@ -96,6 +98,15 @@ impl Kept {
     pub fn fold(&mut self, on: bool) {
         self.data.folded = on;
         self.save();
+    }
+
+    pub fn cards(&self) -> Option<f32> {
+        self.data.cards
+    }
+
+    /// 拖着的时候不存，关窗口时一起存
+    pub fn widen_cards(&mut self, part: f32) {
+        self.data.cards = Some(part);
     }
 
     pub fn key(&self, id: &str) -> Option<&str> {

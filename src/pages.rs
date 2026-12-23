@@ -16,12 +16,16 @@ use crate::places::{self, Place};
 use crate::settings::TELL;
 use crate::icon::Icon;
 use crate::text::Src;
+use crate::web::{Keys, Web};
 use crate::when;
 use crate::{inside, local, reveal, wrap, Hit, Hold, Opts, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
 
 /// 侧边栏的两个输入框（页上的从 0 数）
 const SEARCH: usize = 100;
 const RENAME: usize = 101;
+/// 网页那张卡片上的：地址栏、回网页问的话
+pub const URL: usize = 105;
+pub const REPLY: usize = 106;
 /// 填智能体要的密钥（quiz.rs）
 pub const KEY: usize = 104;
 /// 被设置盖着的那页上的输入框，从这里数
@@ -114,8 +118,6 @@ pub enum Kind {
     /// 登记声纹（print.rs）
     Print,
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
-    /// 智能体开的网页（web.rs）
-    Web,
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
     /// 看一个文件（viewer.rs）
     File(Box<crate::viewer::Viewer>),
@@ -142,7 +144,7 @@ impl Page {
     pub fn in_sheet(&self) -> bool {
         match &self.kind {
             Kind::File(v) => v.from.as_ref().is_some_and(|p| p.in_sheet()),
-            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. } | Kind::Web),
+            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. }),
         }
     }
 
@@ -191,13 +193,14 @@ impl Side {
     }
 }
 
-pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Side, find: &'a Find, tell: &'a Composer, i: usize) -> Option<&'a Composer> {
+pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Side, find: &'a Find, tell: &'a Composer, web: &'a Web, i: usize) -> Option<&'a Composer> {
     match i {
         SEARCH => Some(&side.search),
         FIND => Some(&find.field),
         TELL => Some(tell),
         KEY => Some(&side.key),
         RENAME => side.rename.as_ref().map(|r| &r.1),
+        URL | REPLY => web.fields.get(i - URL),
         i if i >= BACK => back.as_ref()?.fields.get(i - BACK),
         _ => page.as_ref()?.fields.get(i),
     }
@@ -283,22 +286,30 @@ impl State {
         if self.side.keying && self.page.is_none() && self.wants_secret().is_some() {
             return Some(KEY);
         }
+        match self.web.keys.filter(|_| self.at_web()) {
+            Some(Keys::Field(i)) => return Some(i),
+            Some(Keys::Page) => return None,
+            None => {}
+        }
         self.page.as_ref().filter(|p| p.focus < p.fields.len()).map(|p| p.focus)
     }
 
     pub fn field_at(&self, i: usize) -> Option<&Composer> {
-        field_of(&self.page, &self.back, &self.side, &self.find, &self.tell, i)
+        field_of(&self.page, &self.back, &self.side, &self.find, &self.tell, &self.web, i)
     }
 
     pub fn field(&mut self) -> &mut Composer {
+        let full = self.card_full();
         match (self.focus_id(), &mut self.page) {
             (Some(RENAME), _) => &mut self.side.rename.as_mut().unwrap().1,
             (Some(SEARCH), _) => &mut self.side.search,
             (Some(FIND), _) => &mut self.find.field,
             (Some(TELL), _) => &mut self.tell,
             (Some(KEY), _) => &mut self.side.key,
+            (Some(i @ (URL | REPLY)), _) => &mut self.web.fields[i - URL],
             (Some(i), Some(p)) => &mut p.fields[i],
             (None, Some(_)) => &mut self.sink,
+            _ if full => &mut self.sink,
             _ => &mut self.composer,
         }
     }
@@ -361,6 +372,10 @@ impl State {
             self.press_quiz(Hit::Chosen);
             return None;
         }
+        if matches!(self.focus_id(), Some(URL | REPLY)) {
+            self.go_web();
+            return None;
+        }
         if let Some((id, name)) = self.side.rename.take() {
             let name = name.text.trim();
             if !name.is_empty() {
@@ -395,7 +410,6 @@ impl State {
             _ if self.in_body() => self.field().insert("\n"),
             Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
-            Some(Kind::Web) => self.go_web(),
             _ => {}
         }
         None
@@ -414,6 +428,8 @@ impl State {
             self.telling = false;
         } else if self.focus_id() == Some(KEY) {
             self.side.keying = false;
+        } else if matches!(self.focus_id(), Some(URL | REPLY)) {
+            self.enter_web();
         } else if self.find.open && self.findable() {
             self.close_find();
         } else if let Some(p) = self.page.as_mut() {
@@ -480,6 +496,8 @@ impl State {
                     self.telling = true;
                 } else if i == KEY {
                     self.side.keying = true;
+                } else if i == URL || i == REPLY {
+                    self.web.keys = Some(Keys::Field(i));
                 } else if i != RENAME
                     && let Some(p) = self.page.as_mut()
                 {
@@ -767,13 +785,14 @@ impl State {
         self.hit_in(r, clip, Hit::Field(i));
         let source = self.source(i);
         let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
-        let State { page, side, find, tell, text, .. } = self;
+        let State { page, side, find, tell, web, text, .. } = self;
         let field = match i {
             SEARCH => &mut side.search,
             FIND => &mut find.field,
             TELL => tell,
             KEY => &mut side.key,
             RENAME => &mut side.rename.as_mut().unwrap().1,
+            URL | REPLY => &mut web.fields[i - URL],
             _ => &mut page.as_mut().unwrap().fields[i],
         };
         if field.wide.is_some() {
@@ -887,7 +906,6 @@ impl State {
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),
             Some(Kind::Memory { .. }) => self.draw_memos(area, quads),
             Some(Kind::Aide) => self.draw_aide(area, quads),
-            Some(Kind::Web) => self.draw_web(area, quads),
             Some(Kind::AideSettings) => self.draw_aide_settings(area, quads),
             Some(Kind::Channel(_)) => self.draw_channel_form(area, quads),
             Some(Kind::Room(_)) => self.draw_room(area, quads),
