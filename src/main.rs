@@ -21,6 +21,8 @@ mod chat;
 mod code;
 mod composer;
 mod context;
+#[cfg(target_os = "linux")]
+mod desktop_theme;
 mod dictate;
 mod diff;
 mod doc;
@@ -145,6 +147,9 @@ enum UserEvent {
     Update(update::Ready),
     /// 点了菜单栏图标里的哪条
     Tray(String),
+    /// 桌面换成深色 / 浅色了（别的系统走窗口事件）
+    #[cfg(target_os = "linux")]
+    Dark(bool),
 }
 
 #[derive(Clone, Default)]
@@ -3102,7 +3107,7 @@ impl App {
         let (scheme, dark) = match o.look.as_deref().and_then(|l| l.split_once(',')) {
             _ if from.is_some() => from.map(|i| (self.windows[i].scheme.clone(), self.windows[i].dark)).unwrap(),
             Some((name, mode)) => (name.to_string(), mode == "dark"),
-            None => (places.scheme(), window.theme() != Some(winit::window::Theme::Light)),
+            None => (places.scheme(), system_dark(&window)),
         };
         look::put_on(&scheme, dark);
         let mut st = State {
@@ -3226,6 +3231,16 @@ impl App {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn system_dark(_: &Window) -> bool {
+    desktop_theme::dark()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_dark(window: &Window) -> bool {
+    window.theme() == Some(winit::window::Theme::Dark)
+}
+
 impl ApplicationHandler<(u32, UserEvent)> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.windows.is_empty() {
@@ -3256,6 +3271,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 Some(UserEvent::Update(ready)) => {
                     st.update = Some(ready.clone());
                     ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
+                }
+                #[cfg(target_os = "linux")]
+                Some(UserEvent::Dark(on)) if o.look.is_none() => {
+                    st.dark = on;
+                    st.dress();
+                    ev = Some(UserEvent::Dark(on));
                 }
                 Some(UserEvent::Setup(text)) if st.setup.is_some() => st.setup = Some(text),
                 Some(UserEvent::LoggedIn(host, done)) => {
@@ -4014,6 +4035,11 @@ fn main() {
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
     tray::listen(&proxy);
+    #[cfg(target_os = "linux")]
+    {
+        let p = proxy.clone();
+        desktop_theme::watch(move |on| drop(p.send_event((0, UserEvent::Dark(on)))));
+    }
     if alone {
         let p = proxy.clone();
         if let Err(e) = tray::answer(&dir, move || drop(p.send_event((0, UserEvent::Tray("show".into()))))) {

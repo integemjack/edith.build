@@ -990,6 +990,7 @@ dependencies = [
  "wgpu",
  "winit",
  "winresource",
+ "zbus",
 ]
 
 [[package]]
