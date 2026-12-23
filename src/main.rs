@@ -79,7 +79,7 @@ mod when;
 mod windows;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -125,6 +125,8 @@ const TEXT_X: f32 = 9.0 + KEY + 7.0;
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
 const MANAGE: &str = "+";
+/// 多久看一次大脑有没有新版
+const UPGRADE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -789,8 +791,10 @@ struct State {
     dropping: bool,
     /// 正在给那头装 edith：到哪一步了
     setup: Option<String>,
-    /// 这次开着时哪几台装过、看过有没有更新的
-    installed: HashSet<(Option<String>, install::Want)>,
+    /// 这次开着时替哪几台装过
+    installed: HashSet<Option<String>>,
+    /// 上次替哪台看有没有新的 edith、什么时候
+    upgraded: HashMap<Option<String>, Instant>,
     /// 客户端的新版本：点了就换上重开，没点就退出时换
     update: Option<update::Ready>,
     relaunch: bool,
@@ -1010,9 +1014,20 @@ impl State {
     /// 那头没有能用的 edith：装一个再连。命令行点名了用哪个的不替它装；装过还不行的不再装
     fn install_if_missing(&mut self, o: &Opts, proxy: &Post) {
         let Some(place) = self.place.as_ref().filter(|_| self.brain.missing && o.edith.is_none()) else { return };
-        if self.setup.is_none() && self.installed.insert((place.host.clone(), install::Want::Install)) {
+        if self.setup.is_none() && self.installed.insert(place.host.clone()) {
             self.setup = Some("正在看那边有没有 edith…".into());
             self.install(place.host.clone(), install::Want::Install, proxy);
+        }
+    }
+
+    /// 每台一天看一次：有更新的 edith 就装上（窗口能一直开着，不能只在头一次连上时看）。开发时编的客户端不替人升级，除非给了包
+    fn keep_new(&mut self, o: &Opts, proxy: &Post) {
+        let ours = update::TAG.is_some() || std::env::var_os("EDITH_PACKAGES").is_some();
+        let Some(place) = self.place.as_ref().filter(|_| ours && o.edith.is_none()) else { return };
+        if self.upgraded.get(&place.host).is_none_or(|t| t.elapsed() > UPGRADE_EVERY) {
+            let host = place.host.clone();
+            self.upgraded.insert(host.clone(), Instant::now());
+            self.install(host, install::Want::Upgrade, proxy);
         }
     }
 
@@ -1213,12 +1228,8 @@ impl State {
             }
             if !was && let Some(place) = &self.place {
                 self.places.opened(place);
-                // 每台一次：有更新的 edith 就装上（开发时编的客户端不替人升级，除非给了包）
-                let ours = option_env!("EDITH_DESKTOP_TAG").is_some() || std::env::var_os("EDITH_PACKAGES").is_some();
-                if ours && o.edith.is_none() && self.installed.insert((place.host.clone(), install::Want::Upgrade)) {
-                    self.install(place.host.clone(), install::Want::Upgrade, proxy);
-                }
             }
+            self.keep_new(o, proxy);
         }
         self.follow_aide(o);
         self.follow_dictation(o);
@@ -3199,6 +3210,7 @@ impl App {
             dropping: false,
             setup: None,
             installed: HashSet::new(),
+            upgraded: HashMap::new(),
             update: from.and_then(|i| self.windows[i].update.clone()),
             relaunch: false,
             zoom,
@@ -3709,7 +3721,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Connect) => {
                                 // 上次没装成的，再点就再试
                                 let host = st.place.as_ref().and_then(|p| p.host.clone());
-                                st.installed.remove(&(host, install::Want::Install));
+                                st.installed.remove(&host);
                                 st.connect(&o, &post);
                             }
                             Some(Hit::Row(i)) => st.press_row(i),

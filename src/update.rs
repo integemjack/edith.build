@@ -9,6 +9,12 @@ use std::time::Duration;
 use crate::net;
 
 pub const TAG: Option<&str> = option_env!("EDITH_DESKTOP_TAG");
+
+/// 报给大脑、助手的版本：发布的是标签，自己编的是工程里写的
+pub fn version() -> &'static str {
+    TAG.map_or(env!("CARGO_PKG_VERSION"), |t| t.trim_start_matches('v'))
+}
+
 const RELEASES: &str = "https://github.com/integemjack/edith.build/releases";
 const EXE: &str = if cfg!(windows) { "edith-desktop.exe" } else { "edith-desktop" };
 

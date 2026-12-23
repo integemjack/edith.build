@@ -392,7 +392,7 @@ impl Aide {
             Ok(conn) => {
                 self.conn = Some(conn);
                 self.status = "正在连助手…".into();
-                let client = json!({ "name": "EDITH", "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS, "kind": "desktop" });
+                let client = json!({ "name": "EDITH", "version": crate::update::version(), "platform": std::env::consts::OS, "kind": "desktop" });
                 self.ask("hello", json!({ "protocol": 1, "client": client, "features": [] }), Ask::Hello);
             }
             Err(e) => self.status = format!("起不了助手的连接：{e}"),

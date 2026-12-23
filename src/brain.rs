@@ -1894,7 +1894,7 @@ impl Brain {
                 // 不报 senses、没有动作：只看事件的界面不进系统提示，连上断开都不影响别的会话的前缀缓存
                 Ok(json!({
                     "protocolVersion": "1", "name": "desktop",
-                    "capability": { "title": "EDITH 桌面端", "version": env!("CARGO_PKG_VERSION") },
+                    "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
                     "senses": [], "actions": [], "receives": ["*"], "sessions": "all", "approves": true, "asks": true, "secrets": true,
                 }))
             }
