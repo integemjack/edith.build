@@ -1294,7 +1294,7 @@ impl Brain {
     pub fn failed(&self) -> Option<(usize, bool, Option<usize>)> {
         let conv = self.conv.as_ref().filter(|c| c.loaded && self.connected() && !self.generating())?;
         let last = conv.history.last().filter(|m| !m.user)?;
-        let Some(Block::Note(why)) = last.blocks.last().filter(|b| matches!(b, Block::Note(t) if t.starts_with(FAILED) || t.contains("没收完"))) else { return None };
+        let Some(Block::Note(why)) = last.blocks.last().filter(|b| matches!(b, Block::Note(t) if t.starts_with(FAILED) || t.starts_with("EDITH 中途退出") || t.contains("没收完"))) else { return None };
         let at = conv.history.iter().rev().find(|m| m.user)?.index?;
         let begun = last.blocks.iter().any(|b| matches!(b, Block::Text(_) | Block::Tool(_)));
         // 密钥、名字、地址不对的，再试也一样：先去改
@@ -2906,7 +2906,8 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                 let text = content(item);
                 let id = item["tool_call_id"].as_str().unwrap_or("");
                 if let Some(t) = out.last_mut().and_then(|m| tool_mut(m, id)) {
-                    t.status = result_status(&text).unwrap_or("完成");
+                    // 中途断了的一轮，成败记在叫工具的那条上，比结果先到
+                    t.status = result_status(&text).unwrap_or(if t.status == "失败" { "失败" } else { "完成" });
                     t.result = text;
                 }
             }
@@ -2930,7 +2931,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                 Some("tool") => {
                     if let Some(t) = tool {
                         t.lines = lines_of(&step["lines"]);
-                        if step["ok"] == false && t.status == "完成" {
+                        if step["ok"] == false && ["完成", "没做完"].contains(&t.status) {
                             t.status = "失败";
                         }
                     }
@@ -2980,6 +2981,10 @@ fn aside(text: &str, id: &str) -> Option<Block> {
     }
     if text.starts_with("[工作流（") {
         return note(if text.lines().next().is_some_and(|line| line.contains("被用户停下了")) { "工作流停掉了" } else { "工作流做完，交回了" }.into());
+    }
+    if text.starts_with("[EDITH 中途退出过") {
+        let cut: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("- 「")?.split_once("」没做完").map(|(name, _)| name)).collect();
+        return note(format!("EDITH 中途退出了，派出去的没做完：{}", cut.join("、")));
     }
     if ["[并联派出的", "[打回的"].iter().any(|p| text.starts_with(p)) {
         return note("子智能体交回了".into());
@@ -3766,6 +3771,14 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_turn_keeps_what_failed() {
+        let call = json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "a", "function": { "name": "edit_file", "arguments": "{}" } }],
+            "x_edith_steps": [{ "type": "tool", "call": "a", "ok": false }, { "type": "end", "stopped": false, "error": "EDITH 中途退出了，这一轮没做完" }] });
+        let mut msgs = history(&[json!({ "role": "user", "content": "改", "x_edith_at": 1 }), call, json!({ "role": "tool", "tool_call_id": "a", "content": "未能打开文件" })], 0);
+        assert_eq!(tool_mut(msgs.last_mut().unwrap(), "a").unwrap().status, "失败");
+    }
+
+    #[test]
     fn the_row_follows_who_is_still_out() {
         let mut b = Brain::new();
         b.summaries.push(summary(&json!({ "id": "s", "title": "派两个", "team": 2 })));
@@ -3788,6 +3801,10 @@ mod tests {
         assert_eq!(said("子 Agent「甲」没做成（运行记录 id：1a2b）：被停掉了。停下前写到：\n先"), "子智能体「甲」停掉了");
         assert_eq!(said("[工作流（id：1a2b）的步骤全部结束了，等你验收]\n……"), "工作流做完，交回了");
         assert_eq!(said("[工作流（id：1a2b）半路被用户停下了，没做完的别自己接着做，等用户说]\n……"), "工作流停掉了");
+        assert_eq!(
+            said("[EDITH 中途退出过，派出去的没做完]\n- 「甲」做完了，结果：好\n- 「乙」没做完。任务：看\n- 「丙」没做完。任务：改\n它们都不在跑了"),
+            "EDITH 中途退出了，派出去的没做完：乙、丙"
+        );
     }
 
     #[test]

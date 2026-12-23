@@ -136,6 +136,9 @@ impl State {
         let going = doing.is_some();
         // 停在一句话上才叫做完（出错、停下的不是）
         let fine = going || aide || self.brain.messages().0.last().is_some_and(|m| matches!(m.blocks.last(), Some(Block::Text(t)) if !m.user && !t.trim().is_empty()));
+        // 大脑中途没了：派出去的跟着没做完；它自己那一轮要等重新取来才知道，先不说
+        let cut = !aide && self.strip.sign.shape == Shape::Team && self.brain.agents.iter().any(|a| a.reply.starts_with("EDITH 中途退出"));
+        let known = aide || self.brain.connected();
         let now = Instant::now();
         // 换了一段：直接是那段的样子。新对话发出第一句才有编号，不算换
         if self.strip.of != of {
@@ -156,9 +159,9 @@ impl State {
             }
             None if s.open > 0.0 && s.ended.is_none() => {
                 // 你让它停下的（Wait）不用说
-                let told = s.sign.shape != Shape::Wait;
+                let told = known && s.sign.shape != Shape::Wait;
                 if told {
-                    (s.sign.shape, s.words) = if fine { (Shape::Done, "做完了".into()) } else { (Shape::Fail, "没做完".into()) };
+                    (s.sign.shape, s.words) = if fine && !cut { (Shape::Done, "做完了".into()) } else { (Shape::Fail, "没做完".into()) };
                 }
                 s.ended = Some(if told { now } else { now.checked_sub(STAY).unwrap_or(now) });
             }
