@@ -15,10 +15,11 @@ pub enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Up,
 }
 
-pub const ALL: [Icon; 11] =
-    [Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize, Icon::Restore];
+pub const ALL: [Icon; 12] =
+    [Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize, Icon::Restore, Icon::Up];
 
 impl Icon {
     /// 在字形图集里的编号：公式从 0 往上排，这里从最大的往下
@@ -50,6 +51,7 @@ impl Icon {
             }
             Icon::Close => "M6 6L18 18 M18 6L6 18",
             Icon::Compose => "M12.5 5H7A2 2 0 0 0 5 7V17A2 2 0 0 0 7 19H17A2 2 0 0 0 19 17V11.5 M10 14L10.7 11.2L18 3.9L20.1 6L12.8 13.3Z",
+            Icon::Up => "M12 19V5.5 M6 11.5L12 5.5L18 11.5",
             Icon::Minimize => "M5 12H19",
             Icon::Maximize => "M6 6H18V18H6Z",
             Icon::Restore => "M5 8.5H15.5V19H5Z M8.5 8.5V5H19V15.5H15.5",

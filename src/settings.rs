@@ -171,7 +171,7 @@ impl State {
                 self.list_memos(query);
             }
             Some(Kind::Def { .. } | Kind::Own | Kind::Improve(_) | Kind::Prompts(_)) => self.list_defs(),
-            Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_)) => self.list_aide(),
+            Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Print) => self.list_aide(),
             Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. }) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
             Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),

@@ -1,6 +1,8 @@
 //! 输入框的语音输入：点「语音」（或按 ⌘D）开始说，字边说边写进输入框，再点一下停；按住 ⌘D 说，松开就停（keys.rs）。
 //! 听写在大脑那台做（edith-friday 接本地语音），走助手那条连接；这边只管麦克风和把字写到哪。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, channel};
 
 use base64::prelude::*;
@@ -116,7 +118,7 @@ impl State {
         if d.talk.is_none() && !d.finishing {
             if self.aide.connected() {
                 self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD }), Ask::Dictate);
-                let (talk, told) = listen(self.aide.sender(), self.proxy.clone());
+                let (talk, told) = listen(self.aide.sender(), self.proxy.clone(), None);
                 (d.talk, d.told) = (talk, Some(told));
             } else if self.aide.sender().is_none() && !self.aide.status.is_empty() {
                 let why = if self.aide.missing { "语音输入要用助手那份程序：点左上角「助手」装上".into() } else { self.aide.status.clone() };
@@ -154,11 +156,15 @@ impl State {
     }
 }
 
-fn listen(sender: Option<crate::proto::Sender>, post: Post) -> (Option<Talk>, Receiver<String>) {
+/// 开麦克风，听到的交给那头；level 记现在多响
+pub fn listen(sender: Option<crate::proto::Sender>, post: Post, level: Option<Arc<AtomicU32>>) -> (Option<Talk>, Receiver<String>) {
     let (tx, rx) = channel();
     let talk = sender.map(|sender| {
         Talk::start(true, false, move |told| match told {
             Told::Heard(pcm) => {
+                if let Some(level) = &level {
+                    level.store(crate::print::loud(pcm).to_bits(), Relaxed);
+                }
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.dictateFeed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
             }

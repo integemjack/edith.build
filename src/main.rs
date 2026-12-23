@@ -31,6 +31,7 @@ mod gfx;
 mod give;
 mod icon;
 mod improve;
+mod print;
 mod prompts;
 mod qr;
 mod store;
@@ -105,6 +106,8 @@ const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
 /// 标题行里的按钮从哪开始（高 28，居中）
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
+/// 输入框里发送、停下多宽多高
+const KEY: [f32; 2] = [36.0, 28.0];
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
 const MANAGE: &str = "+";
@@ -289,6 +292,9 @@ enum Hit {
     New,
     Row(usize),
     Stop,
+    /// 输入框里的发送：会话的、助手那页的
+    Send,
+    AideSay,
     /// 撤回排着的第几句
     Unqueue(usize),
     Answer(&'static str),
@@ -507,6 +513,9 @@ enum Hit {
     AideMore,
     AideJob(usize),
     AideNumber(&'static str, i64),
+    /// 声纹（print.rs）：开始登记；恢复成登记时的、删掉
+    PrintStart,
+    PrintDo(&'static str),
     AideClear,
     AideDecide(bool),
     AideChoose(usize),
@@ -834,6 +843,11 @@ fn open_url(url: &str) {
     if let Err(e) = net::command(program).args(args).arg(url).spawn() {
         eprintln!("打不开 {url}：{e}");
     }
+}
+
+/// 输入框右边给按钮留多宽
+fn keys_w(stop: bool) -> f32 {
+    if stop { KEY[0] * 2.0 + 26.0 } else { KEY[0] + 20.0 }
 }
 
 fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
@@ -1650,7 +1664,7 @@ impl State {
     }
 
     fn relayout_composer(&mut self) {
-        let w = self.composer_rect()[2] - 32.0;
+        let w = self.composer_rect()[2] - 16.0 - keys_w(self.brain.generating());
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
@@ -1752,6 +1766,24 @@ impl State {
         self.text.push(Src::Label(k), x + 11.0, y + (28.0 - lh) / 2.0, clip, fg);
         self.hit_in(r, clip, hit);
         r
+    }
+
+    /// 输入框右下角：发送（没什么可发是淡的）；在干活时左边多一个停下（点了还没停是淡的）
+    pub fn draw_sends(&mut self, r: [f32; 4], (send, can): (Hit, bool), stop: Option<(Hit, bool)>, quads: &mut Vec<Quad>) {
+        let [w, h] = KEY;
+        let (x, y) = (r[0] + r[2] - 10.0 - w, r[1] + r[3] - 24.0 - h / 2.0);
+        let over = |st: &State, x: f32| inside([x, y, w, h], st.mouse.0, st.mouse.1);
+        let bg = if can { look::ACCENT } else { look::FILL2 };
+        quads.push(Quad::new(x, y, w, h, rgba(bg, if can && over(self, x) { 0.85 } else { 1.0 }), 6.0, NO_CLIP));
+        self.text.push(Src::Icon(icon::Icon::Up, 18), x + (w - 18.0) / 2.0, y + (h - 18.0) / 2.0, NO_CLIP, if can { look::BG } else { look::FAINT });
+        self.hits.push(([x, y, w, h], send));
+        if let Some((hit, going)) = stop {
+            let x = x - w - 6.0;
+            quads.push(Quad::new(x, y, w, h, rgba(if over(self, x) { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
+            let s = 10.0;
+            quads.push(Quad::new(x + (w - s) / 2.0, y + (h - s) / 2.0, s, s, rgba(if going { look::FAINT } else { look::INK }, 1.0), 2.0, NO_CLIP));
+            self.hits.push(([x, y, w, h], hit));
+        }
     }
 
     /// 能点的地方；滚到外面的一截点不着
@@ -1976,11 +2008,6 @@ impl State {
             self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Terminal, &mut under);
             right -= 8.0;
         }
-        if self.brain.generating() {
-            let (_, lw, _) = self.text.label("停下", 13.0, false, None);
-            right -= lw + 22.0;
-            self.button(right, HEAD_Y, "停下", look::FILL2, look::ACCENT, Hit::Stop, &mut under);
-        }
         if !title.is_empty() {
             // 单独一段的窗口：系统的三个按钮在这行左边
             let tx = if self.alone.is_some() { frame::left() / self.zoom + 8.0 } else { cx + 24.0 };
@@ -2085,7 +2112,7 @@ impl State {
         }
         if !picking {
             under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
-            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2], cr[1] + cr[3] - 6.0];
+            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(self.brain.generating()), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
@@ -2097,6 +2124,10 @@ impl State {
             };
             self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
             self.hits.push((cr, Hit::Composer));
+            let c = &self.composer;
+            let can = self.brain.connected() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
+            let stop = self.brain.generating().then(|| (Hit::Stop, self.brain.stopping()));
+            self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
             self.draw_options(cr, &mut under);
             self.text.top = true;
             self.draw_menu(&mut over);
@@ -3198,6 +3229,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.brain.stop_agent(&id);
                             }
                             Some(Hit::Stop) => st.brain.stop(),
+                            Some(Hit::Send) => {
+                                let text = st.composer.text.clone();
+                                if st.composer.preedit.is_none() {
+                                    st.send(text);
+                                }
+                            }
                             Some(Hit::Answer(decision)) => st.brain.answer(decision),
                             Some(hit @ (Hit::Choose(_) | Hit::Chosen | Hit::SkipAsk | Hit::BackAsk)) => st.press_quiz(hit),
                             Some(Hit::Connect) => {

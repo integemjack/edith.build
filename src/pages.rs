@@ -80,6 +80,8 @@ pub enum Kind {
     AideMore(Option<usize>),
     /// 给它加一个声音：哪个文件（timbre.rs）
     Timbre(std::path::PathBuf),
+    /// 登记声纹（print.rs）
+    Print,
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
     Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
     /// 看一个文件（viewer.rs）
@@ -375,7 +377,7 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -794,6 +796,7 @@ impl State {
             Some(Kind::Prompts(_)) => self.draw_prompts(area, quads),
             Some(Kind::Store) => self.draw_store(area, quads),
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
+            Some(Kind::Print) => self.draw_enroll(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Sweep(_)) => self.draw_sweep(area, quads),
             Some(Kind::Tools { form: Some(_) }) => self.draw_server_form(area, quads),

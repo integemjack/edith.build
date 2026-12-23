@@ -91,6 +91,9 @@ pub enum Ask {
     Loop(String),
     /// 语音输入
     Dictate,
+    /// 登记声纹、登记过没有（print.rs）
+    Enroll,
+    Print,
     /// 插件、钩子（plugins.rs）：列、看一眼要装的、装、存
     Plugins,
     PluginLook,
@@ -196,6 +199,11 @@ pub struct Aide {
     told: Option<Receiver<String>>,
     /// 语音输入那头最近报的（dictate.rs 来取）
     pub dictated: Option<Value>,
+    /// 声纹：问来的；问过了；正在登记的、它报来的还没看的
+    pub print: Value,
+    pub printed: bool,
+    pub enroll: Option<crate::print::Enroll>,
+    pub enrolled: Vec<Value>,
     /// 插件（没问过的是 None）、钩子；问过了；有一件在等着；那头回来的
     pub plugins: Option<Vec<Value>>,
     /// 脚本工具（没有是那头太旧）；存好了、以前的几版回来了
@@ -332,6 +340,8 @@ impl Aide {
                     self.terminals.clear();
                     self.stop_talk();
                     self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
+                    self.enrolled.push(json!({ "active": false, "error": "和助手断开了" }));
+                    self.printed = false;
                     self.missing = why.contains("没装 edith-friday");
                     self.status = if self.moving {
                         String::new()
@@ -447,7 +457,10 @@ impl Aide {
                 self.voice["error"] = json!(e);
             }
             (Ask::Dictate, Err((code, e))) => self.dictated = Some(json!({ "active": false, "error": if code == -32601 { "那台的助手程序太旧，等它自己升级" } else { &e } })),
-            (Ask::Dictate, Ok(_)) => {}
+            (Ask::Dictate | Ask::Enroll, Ok(_)) => {}
+            (Ask::Enroll, Err((_, e))) => self.enrolled.push(json!({ "active": false, "error": e })),
+            (Ask::Print, Ok(v)) => self.print = v,
+            (Ask::Print, Err(_)) => self.print = Value::Null,
             (Ask::Plugins, Ok(v)) => self.plugins = v["plugins"].as_array().cloned(),
             (Ask::Plugins, Err((_, e))) => {
                 self.note = Some(e);
@@ -529,6 +542,7 @@ impl Aide {
             }
             // 装了、关了插件
             "scripts" => self.plugged = false,
+            "voice.dictation" if params["count"].is_u64() => self.enrolled.push(params),
             "voice.dictation" => self.dictated = Some(params),
             "voice.audio" => {
                 if let (Some(talk), Ok(pcm)) = (&self.talk, BASE64_STANDARD.decode(params["pcm"].as_str().unwrap_or(""))) {
@@ -703,6 +717,7 @@ impl State {
         self.follow_local(o);
         self.follow_abilities();
         self.follow_timbre();
+        self.follow_print();
         self.follow_bring(o);
         self.follow_give(o);
         self.follow_sweep();
@@ -842,7 +857,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {
@@ -850,6 +865,11 @@ impl State {
             Hit::Aide => self.open_aide(o),
             Hit::AideInstall => self.install_aide(o),
             Hit::AideRetry => self.reach_aide(o),
+            Hit::AideSay => {
+                if self.page.as_ref().is_some_and(|p| p.fields.first().is_some_and(|f| f.preedit.is_none())) {
+                    self.say_to_aide();
+                }
+            }
             Hit::AideStop => {
                 self.aide.talk.iter().for_each(Talk::clear);
                 let method = if self.aide.talking() { "voice.interrupt" } else { "assistant.stop" };
@@ -955,8 +975,10 @@ impl State {
         if connected && self.aide.enabled() && self.aide.talk.is_none() {
             all.insert(0, ("说话", look::FILL2, Hit::AideTalk));
         }
-        if reacting && self.aide.talk.is_none() {
-            all.insert(0, ("停下", look::FILL2, Hit::AideStop));
+        // 有以前说过的话时，关着这件事写在标题旁边，不压在话上
+        let off = connected && !self.aide.enabled() && !self.aide.entries.is_empty();
+        if off {
+            all.insert(0, ("打开助手", look::TINT, Hit::AideSwitch("enabled")));
         }
         if !connected {
             all.remove(0);
@@ -964,6 +986,7 @@ impl State {
         let left = self.buttons(right, y, &all, NO_CLIP, quads);
         let w = self.words("助手", 15.0, true, x, y + 4.0, 80.0, NO_CLIP, look::INK);
         let note = match (connected && self.aide.enabled(), reacting, self.aide.working) {
+            (false, ..) if off => "现在关着，不盯会话、也不回话".into(),
             (false, ..) => String::new(),
             (_, true, _) => "在想…".into(),
             (_, _, 0) => "没有会话在干活".into(),
@@ -982,7 +1005,7 @@ impl State {
                 None
             };
             Some((self.aide.status.clone(), next))
-        } else if !self.aide.enabled() {
+        } else if !self.aide.enabled() && self.aide.entries.is_empty() {
             Some(("助手现在关着。打开后它盯着这台机器上的会话：做完了、等你批准了告诉你，你说一句它替你转达".into(), Some(("打开助手", Hit::AideSwitch("enabled")))))
         } else if self.aide.entries.is_empty() {
             Some(("跟它说一句试试，比如「现在都在忙什么」".into(), None))
@@ -1025,13 +1048,16 @@ impl State {
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + 6.0, r[1] + 4.0, r[2] - 12.0, r[3] - 8.0], Hit::Field(0)));
         let on = self.focus_id() == Some(0) && !self.in_terminal();
-        let clip = [r[0], r[1] + 6.0, r[0] + r[2], r[1] + r[3] - 6.0];
+        let stop = reacting && self.aide.talk.is_none();
+        let clip = [r[0], r[1] + 6.0, r[0] + r[2] - crate::keys_w(stop), r[1] + r[3] - 6.0];
         let source = self.source(0);
         let State { page, text, aide, .. } = self;
         let field = &mut page.as_mut().unwrap().fields[0];
-        field.wide = Some(r[2] - 32.0);
+        field.wide = Some(r[2] - 16.0 - crate::keys_w(stop));
+        let can = aide.enabled() && field.preedit.is_none() && !field.text.trim().is_empty();
         aide.draft.clone_from(&field.text);
         field.draw(Src::Field(source), r[0] + 16.0, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  Enter 发送，Shift+Enter 换行", on);
+        self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         if self.chat.near_top(area[3]) {
             self.aide.load_older();
         }
@@ -1087,6 +1113,7 @@ impl State {
         ry = self.draw_voices(x, ry, w, confirm, clip, quads);
 
         ry = self.draw_speed([x, ry, w], clip, quads);
+        ry = self.draw_print([x, ry, w], confirm, clip, quads);
         ry = self.draw_channels([x, ry, w], clip, quads) + 14.0;
         self.button_in(x, ry, "更多：名字、另用的模型、放宽权限…", look::FILL2, look::INK, Hit::AideMore, clip, quads);
         ry += 44.0;

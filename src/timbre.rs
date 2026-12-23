@@ -159,7 +159,7 @@ impl Aide {
         self.speech()["userVoices"].as_array().is_some_and(|l| l.iter().any(|v| v == name))
     }
 
-    fn has_speech(&self) -> bool {
+    pub fn has_speech(&self) -> bool {
         self.speech()["installedVersion"].as_str().is_some_and(|v| !v.is_empty())
     }
 

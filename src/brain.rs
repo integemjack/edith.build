@@ -612,6 +612,8 @@ pub struct Brain {
     pub defs: Vec<Def>,
     /// 会话上没选过权限的按哪个（空的：还没报，或者那台旧了不会）
     pub usual: String,
+    /// 点了停、还没停下来的那段
+    stopping: Option<String>,
     /// 自己写的那段系统提示（None：还没报，或者那台旧了不会）
     pub own: Option<String>,
     /// 刚另开出来的那段：打开它
@@ -721,6 +723,7 @@ impl Brain {
             skills: Vec::new(),
             defs: Vec::new(),
             usual: String::new(),
+            stopping: None,
             own: None,
             parted: None,
             eased: false,
@@ -1561,8 +1564,17 @@ impl Brain {
     pub fn stop(&mut self) {
         if self.generating() {
             let id = self.current().unwrap().to_string();
+            self.stopping = Some(id.clone());
             self.request("sessions.stop", json!({ "id": id }), Req::Other);
         }
+    }
+
+    /// 打开着的这段点了停、还没停下来
+    pub fn stopping(&mut self) -> bool {
+        if self.stopping.is_some() && self.stopping.as_deref() == self.current() && !self.generating() {
+            self.stopping = None;
+        }
+        self.stopping.is_some() && self.stopping.as_deref() == self.current()
     }
 
     pub fn stop_agent(&mut self, id: &str) {
