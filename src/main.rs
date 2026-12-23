@@ -538,7 +538,9 @@ enum Hit {
     MoreIn(Option<usize>),
     AideDecide(bool),
     AideChoose(usize),
-    /// 会话问你的先不答：卡片收起来，接着跟助手说话
+    /// 多选的这一题勾好了
+    AideChosen,
+    /// 问你的先不答：卡片收起来，接着跟助手说话
     AideLater,
     AideTalk,
     AideSpeech,
