@@ -229,6 +229,8 @@ pub struct Aide {
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
     pub missing: bool,
+    /// 大脑这回连上后招呼过它了
+    hailed: bool,
     installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     talk: Option<Talk>,
@@ -730,6 +732,17 @@ impl State {
         }
     }
 
+    /// 大脑一连上就把它也叫起来（断了重连的再叫一次）：浏览器、画图这些工具和定时任务都是它带来的，
+    /// 等人打开它那页才连，前面聊的就都没有。那台没装的当没这回事
+    fn hail_aide(&mut self, o: &Opts) {
+        if !self.brain.connected() {
+            self.aide.hailed = false;
+        } else if !self.aide.moving && !std::mem::replace(&mut self.aide.hailed, true) {
+            self.retry_aide();
+            self.reach_aide(o);
+        }
+    }
+
     /// 没连着就连
     pub fn reach_aide(&mut self, o: &Opts) {
         if self.aide.conn.is_some() || self.aide.missing || self.aide.installing.is_some() {
@@ -804,6 +817,7 @@ impl State {
 
     /// 每帧、每次醒来：收它说的，画着的对话跟着变
     pub fn follow_aide(&mut self, o: &Opts) {
+        self.hail_aide(o);
         let installing = self.aide.installing.is_some();
         self.aide.poll();
         if installing && self.aide.installing.is_none() && self.at_aide() {

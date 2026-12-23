@@ -56,11 +56,11 @@ impl Track {
                     _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(text("text")), ok: true }),
                 }
             }
-            "tool" => self.tool(text("id"), at, None, format!("{} {}", text("name"), brain::brief(&d["arguments"])), true),
+            "tool" => self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(&text("name")), brain::brief(&d["arguments"])), true),
             "result" => self.settle(text("id"), at, d["ok"] == true),
             "external" => {
                 if !self.steps.iter().any(|s| s.kind == "tool" && s.call == text("id")) {
-                    self.tool(text("id"), at, None, format!("{} {}", text("name"), brain::brief(&d["input"])), true);
+                    self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(&text("name")), brain::brief(&d["input"])), true);
                 }
                 if text("status") != "running" {
                     self.settle(text("id"), at, text("status") == "success");
@@ -134,7 +134,7 @@ impl Rec {
         for p in v["transcript"].as_array().into_iter().flatten() {
             let kind = p["type"].as_str().unwrap_or("");
             let label = match kind {
-                "tool" => format!("{} {}", p["name"].as_str().unwrap_or(""), brain::brief(&brain::parsed(&p["arguments"]))),
+                "tool" => format!("{} {}", brain::tool_title(p["name"].as_str().unwrap_or("")), brain::brief(&brain::parsed(&p["arguments"]))),
                 _ => p["text"].as_str().unwrap_or("").to_string(),
             };
             rec.track.push(kind, p["call"].as_str().unwrap_or(""), p["at"].as_i64().unwrap_or(0), p["ms"].as_i64(), &label, p["status"] != "failed");
@@ -336,8 +336,8 @@ mod tests {
             (steps(0), steps(1), s.agents[1].start, s.agents[1].end, s.end, s.turns)
         };
         let got = draw(live);
-        assert_eq!(got.0, ["1.0+1.0 先想想", "2.5+1.5 read_file a.md ✗", "4.0+1.0 delegate_task 小助手"]);
-        assert_eq!(got.1, ["4.5+0.7 run_shell ls ✗"]);
+        assert_eq!(got.0, ["1.0+1.0 先想想", "2.5+1.5 读文件 a.md ✗", "4.0+1.0 派子智能体 小助手"]);
+        assert_eq!(got.1, ["4.5+0.7 跑命令 ls ✗"]);
         assert_eq!((got.2, got.3, got.4), (4.0, 9.0, 9.0));
         assert_eq!(got, draw(again));
 

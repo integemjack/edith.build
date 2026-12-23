@@ -595,6 +595,7 @@ enum Req {
     Take,
     SaveDef { gone: bool },
     Own { new: bool },
+    Stops { new: bool },
     Part { title: String, prefs: Value },
     Parted { id: String },
     Memos { what: (String, bool) },
@@ -696,6 +697,8 @@ pub struct Brain {
     stopping: Option<String>,
     /// 自己写的那段系统提示（None：还没报，或者那台旧了不会）
     pub own: Option<String>,
+    /// 哪些事停下来交给用户：键、名字、停不停（空的：还没报，或者那台旧了不会）
+    pub stops: Vec<(String, String, bool)>,
     /// 刚另开出来的那段：打开它
     pub parted: Option<String>,
     /// 刚改了它：别的窗口也重新问
@@ -815,6 +818,7 @@ impl Brain {
             usual: String::new(),
             stopping: None,
             own: None,
+            stops: Vec::new(),
             parted: None,
             eased: false,
             def: None,
@@ -1511,6 +1515,14 @@ impl Brain {
         self.ask_models("prompt.own", json!({ "text": text }), Req::Own { new: true });
     }
 
+    pub fn look_stops(&mut self) {
+        self.request("prompt.stops", json!({}), Req::Stops { new: false });
+    }
+
+    pub fn set_stop(&mut self, key: &str, on: bool) {
+        self.ask_models("prompt.stops", json!({ "key": key, "on": on }), Req::Stops { new: true });
+    }
+
     /// 打开着的这段没选过权限的话，跟着新的默认走
     pub fn reask(&mut self) {
         if let Some(id) = self.current().map(str::to_string) {
@@ -1942,7 +1954,7 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Own { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Own { new: true } | Req::Stops { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
                 let bare = matches!(req, Req::Offered) && self.asked.1.is_empty() && msg.contains("401");
@@ -1954,6 +1966,7 @@ impl Brain {
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
             Err(_) if matches!(req, Req::Own { new: false }) => return self.own = None,
+            Err(_) if matches!(req, Req::Stops { new: false }) => return self.stops.clear(),
             // 选过的没带过去也先打开
             Err(_) if matches!(req, Req::Parted { .. }) => {
                 let Req::Parted { id } = req else { return };
@@ -2274,6 +2287,13 @@ impl Brain {
                 self.own = Some(r["text"].as_str().unwrap_or("").to_string());
                 if new {
                     (self.waiting, self.saved) = (false, true);
+                }
+            }
+            Req::Stops { new } => {
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                self.stops = r["items"].as_array().into_iter().flatten().map(|s| (text(&s["key"]), text(&s["title"]), s["on"] == true)).collect();
+                if new {
+                    self.waiting = false;
                 }
             }
             Req::Part { title, mut prefs } => {
@@ -2705,7 +2725,7 @@ fn stored_steps(track: &mut Track, blocks: &[&Block], steps: &[Value]) {
             "tool" if step["label"].is_null() => blocks
                 .iter()
                 .find_map(|b| match *b {
-                    Block::Tool(t) if step["call"] == t.id.as_str() => Some(format!("{} {}", t.name, t.brief)),
+                    Block::Tool(t) if step["call"] == t.id.as_str() => Some(format!("{} {}", tool_title(&t.name), t.brief)),
                     _ => None,
                 })
                 .unwrap_or_else(|| "工具".into()),
@@ -3008,6 +3028,8 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
                     gap(&mut lines);
                 }
                 row(&mut lines, t, open);
+                let told = |path: &str| m.blocks.iter().any(|b| matches!(b, Block::Text(t) if t.lines().any(|l| picture(l).is_some_and(|p| matches!(p, Line::Picture { path: own, .. } if own == path)))));
+                lines.extend(drawn(t).filter(|p| !told(p)).map(|p| Line::Picture { path: p.to_string(), alt: String::new() }));
             }
             Block::Note(t) => lines.push(Line::Note(t.lines().next().unwrap_or("").to_string())),
         }
@@ -3022,6 +3044,12 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
     MsgView { id: m.id.clone(), user: m.user, lines }
 }
 
+/// 画出来的图（结果里「文件：…」那几行）：不用等它在回答里贴，就画在那行下面
+fn drawn(t: &Tool) -> impl Iterator<Item = &str> {
+    let lines = if t.name.ends_with("generate_image") { t.result.as_str() } else { "" };
+    lines.lines().filter_map(|l| l.strip_prefix("文件：")).map(str::trim).filter(|p| is_image(p))
+}
+
 /// 一次工具调用、一个子智能体的那行，展开着就接上里面的
 fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
     let on = open.contains(&t.id);
@@ -3031,11 +3059,55 @@ fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
         asked(t)
     } else if t.name == "request_secret" {
         format!("要密钥 {} · {}", t.brief, if t.status == "在跑" { "等你填" } else if t.result.contains("没给密钥") { "没给" } else { t.status })
-    } else { format!("{}{brief} · {}{changed}", t.name, t.status) };
+    } else { format!("{}{brief} · {}{changed}", tool_title(&t.name), t.status) };
     lines.push(Line::Head { key: t.id.clone(), text, open: on, think: false });
     if on {
         opened(lines, t);
     }
+}
+
+/// 常用工具给人看的名字（同网关给 Friday 的那张表）；不认得的照原名，服务带来的写成「服务 · 工具」
+pub fn tool_title(name: &str) -> String {
+    let (owner, action) = name.split_once("__").unwrap_or(("", name));
+    if !owner.is_empty() && !owner.starts_with("friday") {
+        return format!("{owner} · {action}");
+    }
+    let title = match action {
+        "read_file" => "读文件",
+        "write_file" => "写文件",
+        "edit_file" => "改文件",
+        "list_directory" => "列目录",
+        "find_files" => "找文件",
+        "search_files" | "search_keywords" => "搜内容",
+        "run_shell" => "跑命令",
+        "run_in_terminal" => "在终端里跑",
+        "read_terminal" => "看终端",
+        "close_terminal" => "关终端",
+        "web_search" => "搜网页",
+        "fetch_url" | "browser_navigate" => "打开网页",
+        "browser_read" => "读网页",
+        "browser_act" => "操作网页",
+        "browser_screenshot" => "网页截图",
+        "browser_resize" => "调网页大小",
+        "browser_tabs" => "浏览器标签",
+        "browser_hand_over" => "请你在浏览器里操作",
+        "browser_run_js" => "在网页里跑脚本",
+        "delegate_task" | "run_parallel_tasks" | "run_workflow" => "派子智能体",
+        "rework_agent" => "打回重做",
+        "message_agent" => "给子智能体补一句",
+        "read_agent_log" => "看子智能体的记录",
+        "load_tools" => "取回工具",
+        "use_skill" => "用技能",
+        "save_memory" => "记住",
+        "search_memory" => "查记忆",
+        "read_history" => "翻前面的对话",
+        "get_current_time" => "看时间",
+        "generate_image" => "画图",
+        "generate_video" => "做视频",
+        "loop" => "定时任务",
+        _ => action,
+    };
+    title.to_string()
 }
 
 /// 展开的一次工具调用：参数一项一行（改文件的旧内容 / 新内容画成 − / +），空一行接结果
@@ -3202,7 +3274,7 @@ mod tests {
             json!({ "role": "user", "content": "/loop 1h 看看\n\n［/loop 的回复］\n建好了" }),
         ];
         let got: Vec<_> = history(&items, 0).iter().map(|m| (m.user, lines(m, &[]))).collect();
-        let want = vec!["思考 · 2 字", "read_file a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
+        let want = vec!["思考 · 2 字", "读文件 a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
         assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()]), (true, vec!["/loop 1h 看看".to_string()]), (false, vec!["建好了".to_string()])]);
     }
 
@@ -3452,6 +3524,16 @@ mod tests {
 
     #[test]
     fn pictures_in_answers_and_asked_rows() {
+        // 画的图直接画出来；回答里贴了同一张的不画两遍；工具行写人看的名字
+        let draw = |answer: &str| {
+            let t = Tool { id: "t".into(), name: "friday__generate_image".into(), status: "完成", result: "生成 1 张。\n/m/猫 1.png\n文件：/m/猫 1.png".into(), ..Tool::default() };
+            let m = Msg::new("m".into(), false, vec![Block::Tool(Box::new(t)), Block::Text(answer.into())]);
+            let v = view(&m, &[], &HashSet::new());
+            assert!(matches!(&v.lines[0], Line::Head { text, .. } if text == "画图 · 完成"));
+            v.lines.iter().filter(|l| matches!(l, Line::Picture { path, .. } if path == "/m/猫 1.png")).count()
+        };
+        assert_eq!((draw("好了"), draw("好了\n![猫](/m/猫%201.png)")), (1, 1));
+        assert_eq!((tool_title("github__list_issues"), tool_title("run_shell"), tool_title("friday__别的")), ("github · list_issues".into(), "跑命令".into(), "别的".into()));
         assert_eq!(picture("  ![图 一](<out/a b.png>)"), Some(Line::Picture { path: "out/a b.png".into(), alt: "图 一".into() }));
         assert_eq!(picture("![x](file:///w/a%20b.jpg \"题\")"), Some(Line::Picture { path: "/w/a b.jpg".into(), alt: "x".into() }));
         for other in ["![x](https://a.com/x.png)", "看 ![x](a.png)", "![x](a.txt)", "![x](a.png", "![a](a.png) ![b](b.png)"] {
@@ -3719,7 +3801,7 @@ mod tests {
         };
         let live = picture(&a);
         assert_eq!((live.0.len(), live.0[1].0.as_str(), live.0[1].1, live.0[1].2), (2, "小助手", Some(0), false), "{live:?}");
-        assert!(live.0[0].3.iter().any(|s| s.0.starts_with("delegate_task")) && !live.0[1].3.is_empty(), "{live:?}");
+        assert!(live.0[0].3.iter().any(|s| s.0.starts_with("派子智能体")) && !live.0[1].3.is_empty(), "{live:?}");
         for pid in w.pids() {
             Command::new("kill").arg("-9").arg(pid).status().unwrap();
         }
@@ -3734,7 +3816,7 @@ mod tests {
             assert!(!shows(b).iter().any(|m| m.contains("交回结果")), "交回的原文不该出现：{:?}", shows(b));
         }
         // 对话里子智能体那行也还在，接在派它的那次调用后面
-        let row = |b: &Brain| shows(b).iter().flat_map(|m| m.lines()).skip_while(|l| !l.starts_with("delegate_task")).nth(1).unwrap_or("").to_string();
+        let row = |b: &Brain| shows(b).iter().flat_map(|m| m.lines()).skip_while(|l| !l.starts_with("派子智能体")).nth(1).unwrap_or("").to_string();
         assert!(row(&b).starts_with("子智能体「小助手」") && row(&b).ends_with("交回了"), "{:?}", shows(&b));
         assert_eq!(row(&a), row(&b));
         assert_eq!(live.1[0], again.1[0]);
@@ -4199,6 +4281,16 @@ mod tests {
         b.set_own("");
         done(&mut b, "清掉系统提示");
         assert!(std::mem::take(&mut b.saved) && b.own.as_deref() == Some(""));
+
+        // 停下来交给你的几样：关一样、打开付费前先问
+        b.look_stops();
+        until(&mut [&mut b], "哪些事停下来", |b| b[0].stops.len() == 8);
+        assert!(b.stops.iter().all(|s| s.2 == (s.0 != "paid")));
+        b.set_stop("account", false);
+        done(&mut b, "关一样");
+        b.set_stop("paid", true);
+        done(&mut b, "付费前先问");
+        assert!(b.stops.iter().all(|s| s.2 == (s.0 != "account")));
 
         // 子智能体、命令：加、改名、删；名字撞了说清楚
         b.save_def(Made::Agent, "", ["reviewer", "改完代码看一遍", "Read, Grep", "你只看\n不改"]);

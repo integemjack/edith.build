@@ -499,6 +499,9 @@ enum Hit {
     SwitchTool(usize),
     /// 子智能体、命令、技能：加一个；前两样：改第几个、看它的文件、删
     EditOwn,
+    /// 哪些事停下来交给用户：打开那页、改第几样
+    Stops,
+    Halt(usize),
     NewDef(brain::Made),
     EditDef(usize),
     DefFile(usize),

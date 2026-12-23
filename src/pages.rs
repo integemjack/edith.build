@@ -68,6 +68,8 @@ pub enum Kind {
     Def { made: brain::Made, old: String },
     /// 在写自己的那段系统提示
     Own,
+    /// 哪些事停下来交给用户
+    Stops,
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字；fine：展开着的细项（能不能看图、思考怎么开）
     /// 用密码登录一次（login.rs）：哪台、从哪页来的、正在登录
     Login { host: String, from: Option<Box<Page>>, busy: bool },
@@ -419,7 +421,7 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -861,6 +863,7 @@ impl State {
             Some(Kind::Agents) => self.draw_agents(area, quads),
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
             Some(Kind::Own) => self.draw_own_form(area, quads),
+            Some(Kind::Stops) => self.draw_stops(area, quads),
             Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch(_)) => self.draw_fetch(area, quads),

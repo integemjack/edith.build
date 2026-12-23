@@ -100,6 +100,7 @@ impl State {
         self.brain.look_defs();
         self.brain.look_usual();
         self.brain.look_own();
+        self.brain.look_stops();
         self.retry_aide();
         self.sheet(Page::new(Kind::Agents));
     }
@@ -170,7 +171,7 @@ impl State {
                 let query = query.clone();
                 self.list_memos(query);
             }
-            Some(Kind::Def { .. } | Kind::Own | Kind::Improve(_) | Kind::Prompts(_)) => self.list_defs(),
+            Some(Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Improve(_) | Kind::Prompts(_)) => self.list_defs(),
             Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Print) => self.list_aide(),
             Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. }) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
@@ -359,6 +360,15 @@ impl State {
             }
             Hit::NewDef(made) => self.edit_def(made, None),
             Hit::EditOwn => self.edit_own(),
+            Hit::Stops => {
+                self.brain.page_error.clear();
+                self.sheet(Page::new(Kind::Stops));
+            }
+            Hit::Halt(i) => {
+                if let Some((key, _, on)) = self.brain.stops.get(i).cloned() {
+                    self.brain.set_stop(&key, !on);
+                }
+            }
             Hit::EditDef(i) | Hit::RemoveDef(i) | Hit::DefFile(i) => {
                 if let Some(d) = self.brain.defs.get(i).cloned() {
                     let made = if d.agent { Made::Agent } else { Made::Command };
@@ -790,7 +800,7 @@ impl State {
         let own = self.brain.own.clone();
         // 定时任务要助手那头的本事（那台的 edith 旧了、管不了设置的就不列）
         let loops = self.loop_count();
-        let mut ry = top - self.scrolled(top, bottom, part * 4.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + ROW * 2.0 + 20.0 + if usual.is_some() { part + ROW } else { 0.0 } + if own.is_some() { part + ROW } else { 0.0 });
+        let mut ry = top - self.scrolled(top, bottom, part * 4.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + ROW * 2.0 + 20.0 + if usual.is_some() { part + ROW } else { 0.0 } + if own.is_some() { part + ROW } else { 0.0 } + if self.brain.stops.is_empty() { 0.0 } else { part + ROW });
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         if let Some(now) = usual {
             self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
@@ -809,6 +819,16 @@ impl State {
             let line = own.split_whitespace().take(80).collect::<Vec<_>>().join(" ");
             let (say, go) = if own.is_empty() { ("还没写。要它一直记着的规矩写在这里", "写") } else { (line.as_str(), "改") };
             self.draw_row(x, ry, w, "你写的", ("", look::DIM), (say, look::FAINT), false, true, &[(go, look::FILL3, Hit::EditOwn)], clip, quads);
+            ry += ROW;
+        }
+        if !self.brain.stops.is_empty() {
+            let on: Vec<&str> = self.brain.stops.iter().filter(|s| s.2).map(|s| s.1.as_str()).collect();
+            let say = if on.is_empty() { "都不停，自己想办法办成".to_string() } else { on.join("、") };
+            self.words("停下来交给你", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.text_right("别的它自己想办法", x + w, ry + 15.0, clip, look::FAINT);
+            ry += part;
+            self.card([x, ry, w, ROW], ROW, clip, quads);
+            self.draw_row(x, ry, w, "遇到这些", ("", look::DIM), (&say, look::FAINT), false, true, &[("改", look::FILL3, Hit::Stops)], clip, quads);
             ry += ROW;
         }
         for (made, title, none, from, n) in [
@@ -885,6 +905,28 @@ impl State {
         let hint = if cfg!(target_os = "macos") { hint.to_string() } else { hint.replace('⌘', "Ctrl+") };
         self.draw_wide(hints.len(), x + left, y, w - left, h, &hint, quads);
         self.draw_save(x + left, y + h + 10.0, w - left, quads);
+    }
+
+    /// 哪些事停下来交给用户
+    pub fn draw_stops(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, y) = self.draw_head(area, 640.0, "停下来交给你", "开着的遇到就停下，告诉你缺什么；关着的它自己想办法办成。下一句话起生效", quads);
+        let top = self.draw_page_error(x, y, w);
+        let clip = [area[0], top, area[0] + area[2], area[1] + area[3]];
+        let stops = self.brain.stops.clone();
+        let about = |key: &str| match key {
+            "money" => "网页里点付款、下单也停",
+            "account" => "网页里点登录、注册、填密码也停",
+            "secret" => "关掉就让它自己去申请",
+            "authorization" => "你没说过可以的事",
+            "decision" => "选哪个会明显不一样的",
+            "handsOn" => "真实键盘和输入法、拖动窗口、肉眼看效果",
+            "system" => "自动权限下，这类命令也先问你",
+            _ => "自动权限下也先问你一声",
+        };
+        let all: Vec<_> = stops.iter().enumerate().map(|(i, (key, title, on))| (*on, title.as_str(), about(key), Hit::Halt(i))).collect();
+        let high = all.len() as f32 * 50.0 + 20.0;
+        let ry = top - self.scrolled(top, clip[3], high);
+        self.switches(&all, [x, ry, w], clip, quads);
     }
 
     pub fn draw_own_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
