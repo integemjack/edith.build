@@ -149,7 +149,7 @@ fn shell_for(place: &Place) -> (Option<Shell>, Option<std::path::PathBuf>) {
         Some(host) => {
             let ssh = std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into());
             let there = format!("cd {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
-            let args = ["-t", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &there];
+            let args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &there];
             (Some(Shell::new(ssh, args.map(str::to_string).to_vec())), None)
         }
         None => {

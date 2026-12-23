@@ -660,6 +660,8 @@ pub struct Brain {
     pub listed: bool,
     listing: bool,
     relist: bool,
+    /// 刚连上：头一份列表是全部
+    relisting: bool,
     live: HashMap<String, Live>,
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
@@ -792,6 +794,7 @@ impl Brain {
             listed: false,
             listing: false,
             relist: false,
+            relisting: true,
             live: HashMap::new(),
             conv: None,
             approvals: Vec::new(),
@@ -873,6 +876,7 @@ impl Brain {
         self.pending.clear();
         self.listing = false;
         self.relist = false;
+        self.relisting = true;
         self.approvals.clear();
         self.questions.clear();
         self.looked = (String::new(), true);
@@ -1023,7 +1027,8 @@ impl Brain {
             return;
         }
         self.listing = true;
-        self.request("sessions.list", json!({}), Req::List);
+        // 只要变了的几行；老的 edith 不认，回的是全部
+        self.request("sessions.list", json!({ "delta": true }), Req::List);
     }
 
     /// /loop 要全权的连接才有；是不是全权、有哪些命令，哪个先到都行
@@ -2037,9 +2042,16 @@ impl Brain {
                 if !std::mem::replace(&mut self.listed, true) {
                     self.list_others();
                 }
-                self.summaries = r.as_array().into_iter().flatten().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary).collect();
+                let rows = r.as_array().or(r["sessions"].as_array()).map_or(&[][..], |v| v);
+                if r.is_array() || std::mem::take(&mut self.relisting) {
+                    self.summaries.clear();
+                }
+                let old: HashSet<&str> = rows.iter().map(|s| &s["id"]).chain(r["gone"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+                self.summaries.retain(|s| !old.contains(s.id.as_str()));
+                self.summaries.extend(rows.iter().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary));
+                self.summaries.sort_by(|a, b| b.updated.cmp(&a.updated)); // 新的在前
                 // 连上时已经在干的几轮：交来的那句在这里
-                for s in r.as_array().into_iter().flatten() {
+                for s in rows {
                     if let (Some(id), Some(turn)) = (s["id"].as_str(), s["turn"]["id"].as_str())
                         && let Some(live) = self.live.get_mut(id)
                         && live.turn == turn

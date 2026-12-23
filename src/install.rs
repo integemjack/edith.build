@@ -131,8 +131,9 @@ exit 0"#;
 
 /// 连远程用的 ssh（测试时换成假的）和它的参数；没连过的机器记下它的主机密钥，和记着的不一样就不连。script 是交给那台登录 shell 的一整句
 pub fn ssh(host: &str, script: &str) -> (String, Vec<String>) {
+    // -C 压着传：Ubuntu 的 sshd 只压得掉三成左右，也有用
     // -- 之后才是主机：名字以 - 开头的不会被当成 ssh 的选项
-    let args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, script];
+    let args = ["-T", "-C", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, script];
     (std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into()), args.map(str::to_string).to_vec())
 }
 
