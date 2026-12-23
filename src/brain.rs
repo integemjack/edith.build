@@ -1002,6 +1002,13 @@ impl Brain {
         self.request("sessions.list", json!({}), Req::List);
     }
 
+    /// /loop 要全权的连接才有；是不是全权、有哪些命令，哪个先到都行
+    fn offer_loop(&mut self) {
+        if self.manage && self.completes && !self.commands.iter().any(|c| c.name == "loop") {
+            self.commands.push(Command { name: "loop".into(), about: "定时做：到点了自己在这段会话里做".into(), hint: "[多久 / 几点] 要做的事".into() });
+        }
+    }
+
     pub fn list_others(&mut self) {
         if self.manage {
             self.request("sessions.elsewhere", json!({}), Req::Others);
@@ -2041,6 +2048,7 @@ impl Brain {
                 // 老的 edith 没配模型就起不来，所以空的也是新的
                 self.modern = true;
                 self.manage = all.iter().all(|m| m["fixed"].is_boolean());
+                self.offer_loop();
                 self.unset = all.is_empty();
                 let model = |m: &Value| Model {
                     tune: m["tune"].clone(),
@@ -2120,9 +2128,7 @@ impl Brain {
             Req::Commands => {
                 self.completes = true;
                 self.commands = r.as_array().into_iter().flatten().map(Command::of).collect();
-                if self.manage && !self.commands.iter().any(|c| c.name == "loop") {
-                    self.commands.push(Command { name: "loop".into(), about: "定时做：到点了自己在这段会话里做".into(), hint: "[多久 / 几点] 要做的事".into() });
-                }
+                self.offer_loop();
             }
             Req::Named { query } => {
                 self.naming.1 = true;

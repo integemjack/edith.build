@@ -3238,6 +3238,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::Focused(on) => {
                 st.focused = on;
                 if on && st.kept.borrow().every_dir() {
+                    st.retry_aide();
                     st.brain.list_others();
                 }
                 if !on {

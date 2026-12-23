@@ -1,5 +1,7 @@
 //! 助手页右边的「会话」：这台机器上各段会话在干什么（助手自己看的也是这一份）。点一行打开那段，「发话」直接发给它，不经过助手。
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::composer::Go;
@@ -7,9 +9,10 @@ use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::{Hit, Opts, State, inside, look};
 
 const ROW: f32 = 48.0;
+const UNNAMED: &str = "新对话";
 
 #[derive(Clone, Default)]
-struct Row {
+pub struct Row {
     id: String,
     /// 「#3f2a」
     short: String,
@@ -17,7 +20,24 @@ struct Row {
     dir: String,
     status: String,
     /// 在干什么：一行
-    line: String,
+    pub line: String,
+}
+
+impl Row {
+    /// 在忙的：在跑、在等你、等额度
+    pub fn busy(&self) -> bool {
+        !matches!(self.status.as_str(), "idle" | "error" | "")
+    }
+
+    /// 前面那个点
+    pub fn color(&self) -> u32 {
+        match self.status.as_str() {
+            "running" => look::BLUE,
+            "approval" | "question" | "quota" => look::AMBER,
+            "error" => look::RED,
+            _ => look::FILL3,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -30,15 +50,18 @@ pub struct Board {
     pub scroll: f32,
     /// 上回画在哪（没画是空的）
     at: [f32; 4],
-    /// 有一段刚跑完：左边列着别的目录的话要重新列一遍
-    pub done: bool,
+    /// 有一段开始忙、忙完了：左边列着别的目录的话要重新列一遍
+    pub moved: bool,
+    /// 连上之后忙完的，还没又忙起来
+    pub finished: HashSet<String>,
 }
 
 impl Board {
     pub fn set(&mut self, board: &Value) {
         let text = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
         let all = board["machines"].as_array().into_iter().flatten().flat_map(|m| m["entries"].as_array().into_iter().flatten());
-        let was: Vec<String> = self.rows.iter().filter(|r| r.status == "running").map(|r| r.id.clone()).collect();
+        let was = self.busy();
+        let before = std::mem::take(&mut self.rows);
         self.rows = all
             .map(|e| {
                 let mut line = vec![text(e, "statusText")];
@@ -46,11 +69,24 @@ impl Board {
                 if e["dispatched"] == true {
                     line.push("助手派的".into());
                 }
-                let title = Some(text(e, "title")).filter(|t| !t.is_empty()).unwrap_or("新对话".into());
+                let title = Some(text(e, "title")).filter(|t| !t.is_empty()).unwrap_or(UNNAMED.into());
                 Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), line: line.join(" · ") }
             })
             .collect();
-        self.done |= was.iter().any(|id| !self.rows.iter().any(|r| r.id == *id && r.status == "running"));
+        let now = self.busy();
+        // 刚开的头一轮还没名字：它每动一下重新列一遍，存档里有名字了就换上
+        let named = |r: &Row| r.title != UNNAMED || !r.busy() || before.iter().any(|b| b.id == r.id && b.line == r.line);
+        self.moved |= was != now || !self.rows.iter().all(named);
+        self.finished.extend(was.difference(&now).cloned());
+        self.finished.retain(|id| !now.contains(id));
+    }
+
+    fn busy(&self) -> HashSet<String> {
+        self.rows.iter().filter(|r| r.busy()).map(|r| r.id.clone()).collect()
+    }
+
+    pub fn of(&self, id: &str) -> Option<&Row> {
+        self.rows.iter().find(|r| r.id.eq_ignore_ascii_case(id))
     }
 
     /// 名字、短号里有这几个字的：叫什么、在干什么、短号；在忙的先
@@ -92,6 +128,19 @@ fn rest(text: &str) -> &str {
 }
 
 impl State {
+    /// 列着别的目录：哪段在跑、在等你，助手那边的状态板知道（助手关着也记）；没连就悄悄连上
+    pub fn follow_board(&mut self, o: &Opts) {
+        if !self.every_dir() {
+            return;
+        }
+        if self.aide.sender().is_none() && self.aide.status.is_empty() {
+            self.reach_aide(o);
+        }
+        if std::mem::take(&mut self.aide.board.moved) {
+            self.brain.list_others();
+        }
+    }
+
     /// 助手页分成两半：说话的、列会话的（没开是 None）
     pub fn split_aide(&self, area: [f32; 4]) -> ([f32; 4], Option<[f32; 4]>) {
         let b = &self.aide.board;
@@ -197,13 +246,7 @@ impl State {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
         }
         self.hit_in(r, clip, Hit::BoardOpen(i));
-        let color = match row.status.as_str() {
-            "running" => look::BLUE,
-            "approval" | "question" | "quota" => look::AMBER,
-            "error" => look::RED,
-            _ => look::FILL3,
-        };
-        quads.push(Quad::new(x + 8.0, y + 12.0, 7.0, 7.0, rgba(color, 1.0), 3.5, clip));
+        quads.push(Quad::new(x + 8.0, y + 12.0, 7.0, 7.0, rgba(row.color(), 1.0), 3.5, clip));
         let right = if over { self.buttons(x + w - 6.0, y + 10.0, &[("发话", look::FILL3, Hit::BoardTell(Some(i)))], clip, quads) - 6.0 } else { x + w - 8.0 };
         self.words(&row.title, 13.5, false, x + 24.0, y + 6.0, right - x - 24.0, clip, look::INK);
         let dir = crate::places::leaf(&row.dir);
@@ -229,10 +272,22 @@ mod tests {
         assert_eq!(b.told("#3F2A11112222 好").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
         // 对上两段、没写完、太短、不是开头的
         assert!(["#3f2 好", "#3f2a", "#3f 好", "看看 #3f2a 的", "#beef 好"].iter().all(|t| b.told(t).is_none()));
-        // 跑着的那段停了才算跑完一段
-        assert!(!b.done);
+        assert!(std::mem::take(&mut b.moved) && b.finished.is_empty() && b.of("3F2A1111-2222").is_some_and(Row::busy));
+        // 没变的不重新列；换了一段在跑：停了的那段算忙完，又跑起来就不算了
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "approval"), one("3F2B1111-2222", "error")] }] }));
+        assert!(!b.moved);
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "running")] }] }));
-        assert!(std::mem::take(&mut b.done));
+        assert!(std::mem::take(&mut b.moved) && b.finished.iter().eq(["3f2a1111-2222"]));
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "question"), one("3F2B1111-2222", "idle")] }] }));
+        assert!(b.finished.iter().eq(["3f2b1111-2222"]));
+        // 没名字的在跑：动一下就重新列，没动不列
+        b.moved = false;
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "question"), one("3F2B1111-2222", "idle")] }] }));
+        assert!(!b.moved);
+        let mut asks = one("3F2A1111-2222", "question");
+        asks["line"] = json!("换了一句");
+        b.set(&json!({ "machines": [{ "entries": [asks, one("3F2B1111-2222", "idle")] }] }));
+        assert!(b.moved);
         assert_eq!([rest("#3f2a 再跑一遍"), rest("再跑一遍"), rest("#标题 好")], ["再跑一遍", "再跑一遍", "#标题 好"]);
     }
 

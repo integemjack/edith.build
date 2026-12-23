@@ -694,9 +694,6 @@ impl State {
         self.follow_def();
         self.follow_viewer();
         self.follow_fetch();
-        if std::mem::take(&mut self.aide.board.done) && self.kept.borrow().every_dir() {
-            self.brain.list_others();
-        }
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
         }
@@ -1349,7 +1346,7 @@ impl State {
         }
     }
 
-    fn every_dir(&self) -> bool {
+    pub fn every_dir(&self) -> bool {
         self.kept.borrow().every_dir() && self.brain.others.as_ref().is_some_and(|o| !o.is_empty())
     }
 
@@ -1379,8 +1376,11 @@ impl State {
             let most = if !q.is_empty() || self.side.wide.contains(dir) { rows.len() } else { FEW };
             out.push(Line::Dir(d));
             // 只多一段的不折
-            let (shown, more) = if rows.len() <= most + 1 { (rows.len(), 0) } else { (most, rows.len() - most) };
-            out.extend(rows.into_iter().take(shown));
+            let most = if rows.len() <= most + 1 { rows.len() } else { most };
+            let (all, from) = (rows.len(), out.len());
+            // 在忙的不折进去
+            out.extend(rows.into_iter().enumerate().filter(|(n, line)| *n < most || self.busy_line(line, found)).map(|(_, line)| line));
+            let more = all - (out.len() - from);
             if more > 0 {
                 out.push(Line::More(d, more));
             }
@@ -1392,6 +1392,17 @@ impl State {
             group(Some(d), dir, all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(n, _)| Line::There(d, n)).collect());
         }
         out
+    }
+
+    fn busy_line(&self, line: &Line, found: &[(usize, Option<String>)]) -> bool {
+        match *line {
+            Line::Here(n) => self.brain.busy(&self.brain.summaries[found[n].0].id),
+            Line::There(d, n) => {
+                let id = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)).map(|s| s.id.as_str());
+                id.and_then(|id| self.aide.board.of(id)).is_some_and(|r| r.busy())
+            }
+            _ => false,
+        }
     }
 
     /// 段名、目录名、别的目录里的会话、「还有几段」
@@ -1420,8 +1431,18 @@ impl State {
                 if over {
                     quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, list));
                 }
-                self.words(&s.title, 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0, list, look::SOFT);
-                self.words(&brain::ago(s.updated, now), 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, list, look::FAINT);
+                // 忙着的写在干什么；忙完了还没看的，和这个目录的一样是绿点
+                let busy = self.aide.board.of(&s.id).filter(|r| r.busy()).map(|r| (r.color(), r.line.clone()));
+                let done = self.aide.board.finished.iter().any(|id| id.eq_ignore_ascii_case(&s.id)) && !self.elsewhere.contains(&s.id);
+                let (dot, line) = match busy {
+                    Some((color, line)) => (Some(color), line),
+                    None => (done.then_some(look::GREEN), brain::ago(s.updated, now)),
+                };
+                self.words(&s.title, 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0 - if dot.is_some() { 14.0 } else { 0.0 }, list, look::SOFT);
+                if let Some(color) = dot {
+                    quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(color, 1.0), 3.5, list));
+                }
+                self.words(&line, 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, list, look::FAINT);
                 self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::There(d, n));
             }
             Line::More(d, n) => {

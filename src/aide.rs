@@ -520,7 +520,7 @@ impl Aide {
                 match self.entries.iter_mut().rev().find(|e| e.id == entry.id) {
                     Some(old) => *old = entry,
                     None => {
-                        self.fresh |= !self.shown && entry.kind != "user" && entry.data["silent"] != true;
+                        self.fresh |= self.enabled() && !self.shown && entry.kind != "user" && entry.data["silent"] != true;
                         self.entries.push(entry);
                     }
                 }
@@ -724,6 +724,7 @@ impl State {
         self.follow_store(o);
         self.follow_plugins(o);
         self.follow_marks(o);
+        self.follow_board(o);
         self.follow_scan();
         self.follow_script();
         self.follow_local(o);
