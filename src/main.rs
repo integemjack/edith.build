@@ -53,6 +53,7 @@ mod plugins;
 mod places;
 mod proto;
 mod quiz;
+mod ring;
 mod scene3d;
 mod scripts;
 mod settings;
@@ -647,6 +648,11 @@ struct State {
     mods: ModifiersState,
     mouse: (f32, f32),
     hits: Vec<([f32; 4], Hit)>,
+    /// 键盘走到哪了（ring.rs）；要在那里点一下；滚完接着走；能滚的几块
+    ring: Option<ring::Ring>,
+    poke: bool,
+    stepping: Option<ring::Next>,
+    zones: Vec<ring::Zone>,
     stats: Stats,
     frame_no: usize,
     last: Instant,
@@ -1927,6 +1933,8 @@ impl State {
         self.hits.push((r, Hit::New));
         let bottom = h - if self.update.is_some() { 84.0 } else { 36.0 };
         self.draw_conversations(bottom, quads);
+        let n = self.hits.len();
+        self.zones.iter_mut().filter(|z| z.side).for_each(|z| z.hits.end = n);
         // 底部：新版本、连接状态
         if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
             let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
@@ -1986,6 +1994,7 @@ impl State {
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
+        self.zones.clear();
         // 设置开着：先把它盖着的照常画上（鼠标不算在上面），最后画它
         let (sheet, mouse) = (self.in_sheet(), self.mouse);
         if sheet {
@@ -2308,6 +2317,7 @@ impl State {
             }
         }
 
+        self.draw_ring(&mut top);
         self.draw_tip(w, full, &mut top);
         (self.text.top, self.text.sheet) = (false, false);
         for path in self.pictures.wanted() {
@@ -2818,6 +2828,10 @@ impl App {
             mods: ModifiersState::empty(),
             mouse: (0.0, 0.0),
             hits: Vec::new(),
+            ring: None,
+            poke: false,
+            stepping: None,
+            zones: Vec::new(),
             stats: Stats::default(),
             frame_no: 0,
             last: Instant::now(),
@@ -3076,6 +3090,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let s = st.scale();
                 let (x, y) = (position.x as f32 / s, position.y as f32 / s);
+                if st.ring_stays((x, y)) {
+                    return;
+                }
+                st.drop_ring();
                 let (dx, dy) = (x - st.mouse.0, y - st.mouse.1);
                 st.mouse = (x, y);
                 redraw = st.moved(x, y);
@@ -3106,6 +3124,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                st.drop_ring();
                 let s = st.scale();
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
@@ -3142,6 +3161,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed && !std::mem::take(&mut st.poke) {
+                    st.drop_ring();
+                }
                 let (mx, my) = st.mouse;
                 match state {
                     ElementState::Pressed => {
@@ -3405,6 +3427,18 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                     return;
                 }
+                // 「/」「@」的单子、菜单开着时这几个键归它们
+                if st.menu.is_none() && !st.words.open() && st.ring_key(&event.logical_key, event.repeat) {
+                    st.relayout_composer();
+                    st.window.request_redraw();
+                    if st.poke {
+                        let device_id = winit::event::DeviceId::dummy();
+                        for state in [ElementState::Pressed, ElementState::Released] {
+                            self.window_event(el, id, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+                        }
+                    }
+                    return;
+                }
                 let (cmd, shift, alt) = (st.mods.super_key() || st.mods.control_key(), st.mods.shift_key(), st.mods.alt_key());
                 let picking = st.page.is_some() || st.focus_id().is_some();
                 let by = |plain: Go, word: Go, line: Go| if cmd { line } else if alt { word } else { plain };
@@ -3432,9 +3466,6 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::Enter) => {
                         let t = st.composer.text.clone();
                         st.send_as(t, cmd);
-                    }
-                    Key::Named(NamedKey::Tab) => {
-                        st.next_field(shift);
                     }
                     Key::Named(NamedKey::Escape) if st.leave() => {}
                     Key::Named(NamedKey::Escape) if st.dictation.is_some() => st.finish_dictation(),

@@ -413,6 +413,7 @@ impl State {
     /// 弹窗：后面的压暗，左栏几组，右边标题行、当前那页
     pub fn draw_sheet(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
         self.hits.clear(); // 后面的都点不着
+        self.zones.clear();
         self.hits.push(([0.0, 0.0, w, h], Hit::Sheet));
         quads.push(Quad::new(0.0, 0.0, w, h, rgba(0, if self.dark { 0.5 } else { 0.28 }), 0.0, NO_CLIP));
         let (sw, sh) = ((w - 80.0).min(1040.0), (h - 80.0).min(740.0));

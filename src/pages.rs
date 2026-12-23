@@ -1,6 +1,7 @@
 //! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
 //! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
 
+use crate::ring::Zone;
 use crate::look;
 use crate::brain::{self, Change};
 use crate::chat;
@@ -165,7 +166,7 @@ pub struct Side {
     /// 正在改哪段会话的名字
     pub rename: Option<(String, Composer)>,
     /// 问着要不要删的
-    confirm: Option<String>,
+    pub confirm: Option<String>,
     /// 按目录分时，全列出来的目录
     wide: std::collections::HashSet<String>,
 }
@@ -338,13 +339,6 @@ impl State {
         self.side.searching = true;
         let end = self.side.search.text.len();
         self.side.search.select(0, end);
-    }
-
-    pub fn next_field(&mut self, back: bool) {
-        if let Some(p) = self.page.as_mut().filter(|p| !p.fields.is_empty()) {
-            let n = p.fields.len();
-            p.focus = (p.focus + if back { n - 1 } else { 1 }) % n;
-        }
     }
 
     /// 在小输入框、页上按回车；要去哪个目录就回它
@@ -816,11 +810,20 @@ impl State {
     /// 能滚的一块：total 是里面一共多高，返回滚了多少
     pub fn scrolled(&mut self, top: f32, bottom: f32, total: f32) -> f32 {
         let Some(p) = self.page.as_mut() else { return 0.0 };
-        p.scroll = p.scroll.clamp(0.0, (total - (bottom - top)).max(0.0));
+        let most = (total - (bottom - top)).max(0.0);
+        p.scroll = p.scroll.clamp(0.0, most);
+        let from = self.hits.len();
+        self.zones.push(Zone { hits: from..from, top, bottom, up: p.scroll > 0.5, down: p.scroll < most - 0.5, side: false });
         p.scroll
     }
 
     pub fn draw_page(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        self.draw_kind(area, quads);
+        let n = self.hits.len();
+        self.zones.iter_mut().filter(|z| !z.side).for_each(|z| z.hits.end = n);
+    }
+
+    fn draw_kind(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::General) => self.draw_general(area, quads),
             Some(Kind::Place { .. }) => self.draw_places(area, quads),
@@ -1497,7 +1500,10 @@ impl State {
             self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, look::FAINT);
         }
         let total: f32 = lines.iter().map(Line::high).sum();
-        self.side_scroll = self.side_scroll.clamp(0.0, (total - (bottom - top)).max(0.0));
+        let most = (total - (bottom - top)).max(0.0);
+        self.side_scroll = self.side_scroll.clamp(0.0, most);
+        let from = self.hits.len();
+        self.zones.push(Zone { hits: from..from, top, bottom, up: self.side_scroll > 0.5, down: self.side_scroll < most - 0.5, side: true });
         let numbered = self.numbered();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let mut below = top - self.side_scroll;

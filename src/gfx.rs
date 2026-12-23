@@ -76,12 +76,14 @@ pub struct Quad {
     pub color: [f32; 4],
     pub clip: [f32; 4],
     pub radius: f32,
-    pub _pad: [f32; 3],
+    /// 大于 0：只画这么宽的一圈边
+    pub line: f32,
+    pub _pad: [f32; 2],
 }
 
 impl Quad {
     pub fn new(x: f32, y: f32, w: f32, h: f32, color: [f32; 4], radius: f32, clip: [f32; 4]) -> Quad {
-        Quad { rect: [x, y, w, h], color, clip, radius, _pad: [0.0; 3] }
+        Quad { rect: [x, y, w, h], color, clip, radius, line: 0.0, _pad: [0.0; 2] }
     }
 
     /// 边对到屏幕的像素上：放大 1.25、1.5 倍时细线不会摊成两行、一根深一根浅。细的（至少一行）、方的（圆点不能扁）按多大取整，别的四边各自取整，挨着的不留缝
@@ -123,7 +125,7 @@ struct QuadUniform {
 const QUAD_WGSL: &str = r#"
 struct U { screen: vec2<f32>, scale: f32, _p: f32 };
 @group(0) @binding(0) var<uniform> u: U;
-struct I { @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>, @location(2) clip: vec4<f32>, @location(3) radius: f32 };
+struct I { @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>, @location(2) clip: vec4<f32>, @location(3) radius: f32, @location(4) line: f32 };
 struct O {
   @builtin(position) pos: vec4<f32>,
   @location(0) p: vec2<f32>,
@@ -131,6 +133,7 @@ struct O {
   @location(2) rect: vec4<f32>,
   @location(3) clip: vec4<f32>,
   @location(4) radius: f32,
+  @location(5) line: f32,
 };
 @vertex fn vs(@builtin(vertex_index) vi: u32, i: I) -> O {
   let c = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
@@ -139,7 +142,7 @@ struct O {
   let p = i.rect.xy - vec2<f32>(grow) + c * (i.rect.zw + vec2<f32>(2.0 * grow));
   var o: O;
   o.pos = vec4<f32>(p.x / u.screen.x * 2.0 - 1.0, 1.0 - p.y / u.screen.y * 2.0, 0.0, 1.0);
-  o.p = p; o.color = i.color; o.rect = i.rect; o.clip = i.clip; o.radius = i.radius;
+  o.p = p; o.color = i.color; o.rect = i.rect; o.clip = i.clip; o.radius = i.radius; o.line = i.line;
   return o;
 }
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
@@ -148,7 +151,8 @@ struct O {
   let r = min(o.radius, min(half.x, half.y));
   let q = abs(o.p - (o.rect.xy + half)) - half + vec2<f32>(r);
   let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
-  let a = clamp(0.5 - d * u.scale, 0.0, 1.0) * o.color.a;
+  let hole = select(1.0, clamp(0.5 + (d + o.line) * u.scale, 0.0, 1.0), o.line > 0.0);
+  let a = clamp(0.5 - d * u.scale, 0.0, 1.0) * hole * o.color.a;
   return vec4<f32>(o.color.rgb * a, a);
 }
 "#;
@@ -187,7 +191,7 @@ impl QuadRenderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&layout)], ..Default::default() });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32, 4 => Float32];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quad pipeline"),
             layout: Some(&pl),
