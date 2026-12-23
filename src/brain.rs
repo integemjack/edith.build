@@ -660,6 +660,8 @@ enum Req {
 
 pub struct Brain {
     conn: Option<Conn>,
+    /// 刚才是线路没反应了断的
+    pub silent: bool,
     pending: HashMap<u64, Req>,
     pace: Pace,
     /// 连上的是谁（空的 = 还没连上）
@@ -802,6 +804,7 @@ impl Brain {
     pub fn new() -> Brain {
         Brain {
             conn: None,
+            silent: false,
             pending: HashMap::new(),
             pace: Pace(64 << 10),
             server: String::new(),
@@ -921,6 +924,11 @@ impl Brain {
 
     pub fn connected(&self) -> bool {
         self.conn.is_some() && self.ready
+    }
+
+    /// 看着这条线路的（只有远程）
+    pub fn watch(&self) -> Option<crate::proto::Watch> {
+        self.conn.as_ref()?.watch.clone()
     }
 
     pub fn has_conn(&self) -> bool {
@@ -1896,6 +1904,7 @@ impl Brain {
                 },
                 Incoming::Closed(why) => {
                     closed = true;
+                    self.silent = why == crate::proto::SILENT;
                     // 不知道到没到的话：还回来，免得丢了
                     let unsent: Vec<Say> = self.sending().into_iter().cloned().collect();
                     self.pending.clear();

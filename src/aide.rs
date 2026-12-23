@@ -409,6 +409,19 @@ impl Aide {
         self.conn.as_ref().map(Conn::sender)
     }
 
+    /// 发请求时顺便看着大脑那条线路：网关是排着做的，忙的时候问它不会马上回
+    pub fn watched_by(&mut self, watch: Option<crate::proto::Watch>) {
+        if let Some(conn) = self.conn.as_mut() {
+            conn.watch = watch;
+        }
+    }
+
+    pub fn cut(&self) {
+        if let Some(conn) = &self.conn {
+            conn.cut();
+        }
+    }
+
     pub fn ask(&mut self, method: &str, params: Value, what: Ask) {
         if let Some(conn) = self.conn.as_mut() {
             let id = conn.request(method, params);
@@ -824,6 +837,7 @@ impl State {
         self.aide.attach(Conn::spawn(&program, &args, &envs, "助手".into(), move || {
             let _ = proxy.send_event(UserEvent::Wake);
         }));
+        self.aide.watched_by(self.brain.watch());
     }
 
     /// 连着助手时每台一天悄悄看一次有没有新版（没有就什么也不做；装上的下回生效）

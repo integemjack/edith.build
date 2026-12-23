@@ -1,11 +1,11 @@
 //! 和大脑的连接：EDITH 能力协议（edith 仓库 docs/CAPABILITY-PROTOCOL.md），一条双向字节流，每行一条 JSON-RPC。
 //! 传输只有一种——子进程的标准输入 / 输出：本机 `edith attach --stdio 目录`，远程前面加上 ssh。找大脑、起大脑、报令牌都在那头做。
-//! 读在后台线程（解析好的 JSON 经通道交给主线程、顺便叫醒事件循环），写在主线程（请求都很小）。
+//! 读、写都在后台线程：解析好的 JSON 经通道交给主线程、顺便叫醒事件循环；要写的排着，线路堵住了界面不跟着卡。
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ pub enum Incoming {
 
 /// 能带到别的线程去的一头：只发不用回的（麦克风的声音）
 #[derive(Clone)]
-pub struct Sender(Arc<Mutex<ChildStdin>>);
+pub struct Sender(std::sync::mpsc::Sender<String>);
 
 impl Sender {
     pub fn tell(&self, method: &str, params: Value) {
@@ -49,14 +49,41 @@ impl Sender {
             eprintln!("→ {}", line.chars().take(300).collect::<String>());
         }
         // 写不进去就是断了：读的那头会报
-        let mut stdin = self.0.lock().unwrap();
-        let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush());
+        let _ = self.0.send(line + "\n");
     }
+}
+
+/// 数着读了多少字节：慢的线路上一行要读很久，字节在动就是活着
+struct Counted<R>(R, Arc<AtomicU64>);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// 发了请求多久没动静就问一声、再多久没动静就当线路死了
+const QUIET: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(20));
+/// 这样断开的说的话
+pub const SILENT: &str = "线路没反应了";
+
+/// 看着一条线路。同一台的另一条连接可以借它看（发请求时看的是这条）
+#[derive(Clone)]
+pub struct Watch {
+    bytes: Arc<AtomicU64>,
+    /// 发请求时收到了多少字节
+    mark: Arc<AtomicU64>,
+    wake: SyncSender<()>,
 }
 
 pub struct Conn {
     stdin: Sender,
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    /// 那头最后说的一句
+    said: Arc<Mutex<String>>,
+    pub watch: Option<Watch>,
     next: u64,
     pub rx: Receiver<Incoming>,
     pub bytes_in: Arc<AtomicU64>,
@@ -72,15 +99,24 @@ impl Conn {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
-        let stdin = Sender(Arc::new(Mutex::new(child.stdin.take().unwrap())));
+        let mut pipe = child.stdin.take().unwrap();
+        let (stdin, lines) = channel::<String>();
+        std::thread::Builder::new().name("proto-write".into()).spawn(move || {
+            for line in lines {
+                if pipe.write_all(line.as_bytes()).and_then(|_| pipe.flush()).is_err() {
+                    return;
+                }
+            }
+        })?;
+        let stdin = Sender(stdin);
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = channel();
         let bytes_in = Arc::new(AtomicU64::new(0));
-        let counter = bytes_in.clone();
+        let stdout = Counted(stdout, bytes_in.clone());
+        let told = Arc::new(Mutex::new(String::new()));
+        let (said, last_said) = (told.clone(), told.clone());
         let trace = std::env::var("EDITH_TRACE").is_ok();
-        let said = Arc::new(Mutex::new(String::new()));
-        let last_said = said.clone();
         std::thread::Builder::new()
             .name("proto-read".into())
             .spawn(move || {
@@ -95,8 +131,7 @@ impl Conn {
                             wake();
                             return;
                         }
-                        Ok(n) => {
-                            counter.fetch_add(n as u64, Ordering::Relaxed);
+                        Ok(_) => {
                             let v: Value = match serde_json::from_str(line.trim_end()) {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -145,13 +180,56 @@ impl Conn {
                 }
             }
         })?;
-        Ok(Conn { stdin, child, next: 1, rx, bytes_in, label })
+        Ok(Conn { stdin, child: Arc::new(Mutex::new(child)), said: told, watch: None, next: 1, rx, bytes_in, label })
+    }
+
+    /// 看着线路：合上盖子再打开、换了网，连接其实已经没了，ssh 自己要近一分钟才发现，这段时间说的话石沉大海。
+    /// 发了请求没动静就问一声，还没动静就断开（重连由上面管）。不发请求时不醒
+    pub fn watched(self) -> Conn {
+        self.watched_for(QUIET)
+    }
+
+    fn watched_for(mut self, (quiet, dead): (Duration, Duration)) -> Conn {
+        let (tx, rx) = sync_channel(1);
+        let mark = Arc::new(AtomicU64::new(0));
+        self.watch = Some(Watch { bytes: self.bytes_in.clone(), mark: mark.clone(), wake: tx });
+        let (bytes, child, said, stdin) = (self.bytes_in.clone(), self.child.clone(), self.said.clone(), self.stdin.clone());
+        std::thread::spawn(move || {
+            for () in rx {
+                let had = mark.load(Ordering::Relaxed);
+                let moved = |wait: Duration| {
+                    let step = wait / 20;
+                    (0..20).any(|_| {
+                        let moved = bytes.load(Ordering::Relaxed) != had;
+                        if !moved {
+                            std::thread::sleep(step);
+                        }
+                        moved
+                    })
+                };
+                if moved(quiet) {
+                    continue;
+                }
+                stdin.write(json!({"jsonrpc": "2.0", "id": 0, "method": "ping"}));
+                if !moved(dead) {
+                    *said.lock().unwrap() = SILENT.into();
+                    let _ = child.lock().unwrap().kill();
+                    return;
+                }
+            }
+        });
+        self
+    }
+
+    /// 掐断（读的那头会报断了）
+    pub fn cut(&self) {
+        let _ = self.child.lock().unwrap().kill();
     }
 
     /// 断开之后：那头是怎么退的（126 / 127 是 shell 说没有这个程序、跑不起来）
     pub fn exit_code(&mut self) -> Option<i32> {
         for _ in 0..20 {
-            if let Ok(Some(status)) = self.child.try_wait() {
+            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
                 return status.code();
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -163,6 +241,10 @@ impl Conn {
     pub fn request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
+        if let Some(w) = &self.watch {
+            w.mark.store(w.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+            let _ = w.wake.try_send(());
+        }
         self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         id
     }
@@ -186,8 +268,9 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -201,4 +284,35 @@ pub fn new_id() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|v| format!("{v:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// 线路死了自己断开；慢吞吞、但在动的不断；不发请求不断
+    #[test]
+    fn a_dead_line_is_noticed() {
+        let start = |script: &str| Conn::spawn("sh", &["-c".into(), script.into()], &[], "测试".into(), || {}).unwrap().watched_for((Duration::from_millis(200), Duration::from_millis(600)));
+        let closed = |c: &Conn, ms: u64| match c.rx.recv_timeout(Duration::from_millis(ms)) {
+            Ok(Incoming::Closed(why)) => Some(why),
+            Ok(_) => panic!("不该有别的"),
+            Err(_) => None,
+        };
+        let mut dead = start("exec sleep 30");
+        assert_eq!(closed(&dead, 1200), None, "没发请求");
+        let t = std::time::Instant::now();
+        dead.request("files.put", json!("长".repeat(1 << 20)));
+        assert!(t.elapsed() < Duration::from_millis(150), "堵着的线路把界面卡住了");
+        assert_eq!(closed(&dead, 3000).as_deref(), Some("线路没反应了"));
+        // 一行慢慢来：读不成一行，字节在动
+        let mut slow = start("read x; for i in 1 2 3 4 5 6 7 8 9; do printf ' '; sleep 0.3; done; echo '{\"id\":1,\"result\":1}'; exec sleep 30");
+        slow.request("sessions.get", Value::Null);
+        assert!(matches!(slow.rx.recv_timeout(Duration::from_secs(6)), Ok(Incoming::Reply { id: 1, result: Ok(_) })));
+        // 自己不说话、问了会答的
+        let mut busy = start("read x; read y; echo '{\"id\":0,\"result\":{}}'; sleep 1; echo '{\"id\":1,\"result\":1}'; exec sleep 30");
+        busy.request("mcp.check", Value::Null);
+        let ids: Vec<u64> = (0..2).filter_map(|_| match busy.rx.recv_timeout(Duration::from_secs(6)) { Ok(Incoming::Reply { id, .. }) => Some(id), _ => None }).collect();
+        assert_eq!(ids, [0, 1]);
+    }
 }

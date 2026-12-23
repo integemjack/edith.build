@@ -1046,7 +1046,9 @@ impl State {
         if matches!(o.bench.as_deref(), Some("scroll" | "scrollslow" | "jump" | "resize")) {
             self.brain.page = usize::MAX; // 量的是整段会话
         }
-        self.brain.attach(Conn::spawn(&program, &args, &envs, label, wake));
+        let conn = Conn::spawn(&program, &args, &envs, label, wake);
+        self.brain.attach(if place.host.is_some() { conn.map(Conn::watched) } else { conn });
+        self.aide.watched_by(self.brain.watch());
         self.install_if_missing(o, proxy);
     }
 
@@ -1256,7 +1258,11 @@ impl State {
         let t = Instant::now();
         let was = self.brain.connected();
         // 用着用着断了（断网、大脑换了新版本）：自己重连，越隔越久；一开始就连不上的不重试，点状态那行再连
-        if self.brain.poll() && (was || (1..8).contains(&self.retries)) {
+        let closed = self.brain.poll();
+        if std::mem::take(&mut self.brain.silent) {
+            self.aide.cut(); // 同一台机器：它那条也没了
+        }
+        if closed && (was || (1..8).contains(&self.retries)) {
             self.retry_later(proxy);
         } else if self.brain.missing {
             self.install_if_missing(o, proxy);
