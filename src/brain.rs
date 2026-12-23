@@ -317,22 +317,34 @@ pub struct Attachment {
     sent: u64,
 }
 
+/// 传文件一块多大：和对话走同一条线，一块在路上时别的都排在它后面。照上一块花的时间定，一块来回大约半秒多；快的线路很快就到 1 MB（那头最多收这么大）
+struct Pace(usize);
+
+impl Pace {
+    fn took(&mut self, bytes: usize, t: Duration) {
+        let fit = (bytes as f64 * 0.7 / t.as_secs_f64().max(0.001)) as usize;
+        // 末尾那块小，看不出还能多快
+        if bytes >= self.0 || fit < self.0 {
+            self.0 = fit.clamp(self.0 / 4, self.0 * 4).clamp(32 << 10, 1 << 20);
+        }
+    }
+}
+
 impl Attachment {
     /// 传了几成
     pub fn progress(&self) -> f32 {
         if self.path.is_some() { 1.0 } else { self.sent as f32 / self.size.max(1) as f32 }
     }
 
-    /// 下一块（最多 1 MB）
-    fn chunk(&mut self) -> std::io::Result<Vec<u8>> {
-        const CHUNK: usize = 1 << 20;
+    /// 下一块（最多 most 字节）
+    fn chunk(&mut self, most: usize) -> std::io::Result<Vec<u8>> {
         match self.source.as_ref() {
-            Some(Source::Bytes(all)) => Ok(all[(self.sent as usize).min(all.len())..].iter().take(CHUNK).copied().collect()),
+            Some(Source::Bytes(all)) => Ok(all[(self.sent as usize).min(all.len())..].iter().take(most).copied().collect()),
             Some(Source::File(path)) => {
                 let mut file = std::fs::File::open(path)?;
                 file.seek(SeekFrom::Start(self.sent))?;
                 let mut out = Vec::new();
-                file.take(CHUNK as u64).read_to_end(&mut out)?;
+                file.take(most as u64).read_to_end(&mut out)?;
                 Ok(out)
             }
             None => Ok(Vec::new()),
@@ -568,7 +580,7 @@ enum Req {
     /// 别的目录里的会话
     Others,
     /// 取回来的一截
-    Fetch { path: String, offset: u64 },
+    Fetch { path: String, offset: u64, t: Instant },
     /// 按内容找会话
     Search { query: String },
     /// 能打的「/」、按名字找的文件
@@ -626,7 +638,7 @@ enum Req {
     /// 切到另一支
     Select { id: String },
     /// 传了一块附件：哪个、这块多长
-    Put { file: String, len: u64 },
+    Put { file: String, len: u64, t: Instant },
     /// 模型设置：存、定默认、删，做完重新要一遍；问接口报哪些
     SaveModel,
     SetModel,
@@ -638,13 +650,14 @@ enum Req {
     Diff { id: String, path: String },
     Revert { id: String },
     /// 读大脑那台的一个文件（图片），一块一块来
-    File { path: String },
+    File { path: String, t: Instant },
     Other,
 }
 
 pub struct Brain {
     conn: Option<Conn>,
     pending: HashMap<u64, Req>,
+    pace: Pace,
     /// 连上的是谁（空的 = 还没连上）
     pub server: String,
     /// 握手走完了（之前发的会被拒）
@@ -784,6 +797,7 @@ impl Brain {
         Brain {
             conn: None,
             pending: HashMap::new(),
+            pace: Pace(64 << 10),
             server: String::new(),
             ready: false,
             workspace: String::new(),
@@ -877,6 +891,7 @@ impl Brain {
         self.listing = false;
         self.relist = false;
         self.relisting = true;
+        self.pace = Pace(64 << 10); // 换了线路
         self.approvals.clear();
         self.questions.clear();
         self.looked = (String::new(), true);
@@ -1179,7 +1194,7 @@ impl Brain {
         let list = if self.files.iter().any(|f| f.id == id) { &mut self.files } else { &mut self.aside };
         let Some(i) = list.iter().position(|f| f.id == id) else { return Ok(()) };
         let f = &mut list[i];
-        let chunk = match f.chunk() {
+        let chunk = match f.chunk(self.pace.0) {
             Ok(chunk) => chunk,
             Err(e) => {
                 let name = list.remove(i).name;
@@ -1187,7 +1202,7 @@ impl Brain {
             }
         };
         let params = json!({ "id": f.id, "name": f.name, "offset": f.sent, "data": BASE64_STANDARD.encode(&chunk) });
-        self.request("files.put", params, Req::Put { file: id.to_string(), len: chunk.len() as u64 });
+        self.request("files.put", params, Req::Put { file: id.to_string(), len: chunk.len() as u64, t: Instant::now() });
         Ok(())
     }
 
@@ -1716,12 +1731,12 @@ impl Brain {
 
     pub fn fetch_on(&mut self) {
         let Some((path, offset)) = self.fetch.as_ref().map(|f| (f.path.clone(), f.got)) else { return };
-        self.request("files.get", json!({ "path": path, "offset": offset }), Req::Fetch { path, offset });
+        self.request("files.get", json!({ "path": path, "offset": offset, "limit": self.pace.0 }), Req::Fetch { path, offset, t: Instant::now() });
     }
 
     fn read_on(&mut self, path: &str) {
         let offset = self.reading.get(path).map_or(0, Vec::len);
-        self.request("files.get", json!({ "path": self.full(path), "offset": offset }), Req::File { path: path.to_string() });
+        self.request("files.get", json!({ "path": self.full(path), "offset": offset, "limit": self.pace.0 }), Req::File { path: path.to_string(), t: Instant::now() });
     }
 
     pub fn stop(&mut self) {
@@ -1984,7 +1999,7 @@ impl Brain {
                 return;
             }
             Err((_, msg)) if matches!(req, Req::Fetch { .. }) => {
-                let Req::Fetch { path, offset } = req else { return };
+                let Req::Fetch { path, offset, .. } = req else { return };
                 if self.fetching(&path, offset) {
                     self.fetch_got(Err(msg));
                 }
@@ -2012,7 +2027,7 @@ impl Brain {
             Err((_, msg)) if matches!(req, Req::Diff { .. } | Req::File { .. }) => {
                 match req {
                     Req::Diff { id, path } if self.current() == Some(&id) => self.diff = Some((path, Err(msg))),
-                    Req::File { path } => {
+                    Req::File { path, .. } => {
                         self.reading.remove(&path);
                         self.read.push((path, Err(msg)));
                     }
@@ -2178,7 +2193,8 @@ impl Brain {
                 self.forked(&id, &r);
                 self.reload(&id);
             }
-            Req::Put { file, len } => {
+            Req::Put { file, len, t } => {
+                self.pace.took(len as usize, t.elapsed());
                 let Some(f) = self.files.iter_mut().chain(&mut self.aside).find(|f| f.id == file) else { return };
                 f.sent += len;
                 if f.sent < f.size && len > 0 {
@@ -2423,13 +2439,15 @@ impl Brain {
                 }
             }
             // 停下的、停了又重新取的：晚到的那截不要
-            Req::Fetch { path, offset } if !self.fetching(&path, offset) => {}
-            Req::Fetch { .. } => {
+            Req::Fetch { path, offset, .. } if !self.fetching(&path, offset) => {}
+            Req::Fetch { t, .. } => {
                 let bytes = proto::bytes(&r["data"]);
+                self.pace.took(bytes.len(), t.elapsed());
                 self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0))));
             }
-            Req::File { path } => {
+            Req::File { path, t } => {
                 let bytes = proto::bytes(&r["data"]);
+                self.pace.took(bytes.len(), t.elapsed());
                 let Some(all) = self.reading.get_mut(&path) else { return };
                 all.extend(&bytes);
                 let size = r["size"].as_u64().unwrap_or(0) as usize;
@@ -3226,6 +3244,25 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn a_piece_takes_about_half_a_second() {
+        // 每秒几字节、来回多久的线路上传 16 MB：最后一块多大、最慢的一块占了多久、一共多久
+        let send = |rate: f64, trip: f64| {
+            let (mut pace, mut left, mut worst, mut all) = (Pace(64 << 10), 16usize << 20, 0f64, 0f64);
+            while left > 0 {
+                let piece = pace.0.min(left);
+                let t = trip + piece as f64 * 1.37 / rate;
+                pace.took(piece, Duration::from_secs_f64(t));
+                (left, worst, all) = (left - piece, worst.max(t - trip), all + t);
+            }
+            (pace.0, worst, all)
+        };
+        let (_, worst, all) = send(250e3, 0.2);
+        assert!(worst < 0.75 && all < 1.6 * 16.8e6 * 1.37 / 250e3, "{worst} {all}");
+        let (piece, _, all) = send(100e6, 0.001);
+        assert!(piece == 1 << 20 && all < 0.4, "{piece} {all}");
+    }
 
     #[test]
     fn background_commands_report_as_notes() {
