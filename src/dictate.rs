@@ -1,14 +1,17 @@
 //! 输入框的语音输入：点「语音」（或按 ⌘D）开始说，字边说边写进输入框，再点一下停；按住 ⌘D 说，松开就停（keys.rs）。
 //! 听写在大脑那台做（edith-friday 接本地语音），走助手那条连接；这边只管麦克风和把字写到哪。
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::sync::mpsc::{Receiver, channel};
 
 use base64::prelude::*;
 use serde_json::json;
 
 use crate::aide::Ask;
+use crate::gfx::{Quad, rgba};
+use crate::look;
 use crate::voice::{HEARD, Talk, Told};
 use crate::windows::Post;
 use crate::{Opts, State, UserEvent};
@@ -19,12 +22,47 @@ pub struct Dictation {
     of: Option<String>,
     talk: Option<Talk>,
     told: Option<Receiver<String>>,
+    wave: Arc<Mutex<Wave>>,
     /// 说完了，等最后一句
     finishing: bool,
     /// 到现在听到的、还没写进去
     heard: String,
     fresh: bool,
     spot: Spot,
+}
+
+/// 一根音波代表多久、占多宽（粗 3，隔 2）
+const STEP: Duration = Duration::from_millis(60);
+const PITCH: f32 = 5.0;
+/// 音波图最宽
+pub const WAVE: f32 = 150.0;
+
+/// 最近这几秒多响，新的在后
+struct Wave {
+    bars: VecDeque<f32>,
+    /// 正在攒的那根：这一小段里最响的
+    now: f32,
+    since: Instant,
+}
+
+impl Default for Wave {
+    fn default() -> Wave {
+        Wave { bars: VecDeque::new(), now: 0.0, since: Instant::now() }
+    }
+}
+
+impl Wave {
+    fn hear(&mut self, level: f32, at: Instant) {
+        self.now = self.now.max(level);
+        while at.saturating_duration_since(self.since) >= STEP {
+            self.since += STEP;
+            self.bars.push_back(self.now);
+            self.now = level;
+        }
+        while self.bars.len() > (WAVE / PITCH) as usize + 1 {
+            self.bars.pop_front();
+        }
+    }
 }
 
 /// 听到的字写在输入框的哪里
@@ -105,6 +143,29 @@ impl State {
         }
     }
 
+    /// 音波图占多宽：语音开着才有，窄窗口里短一点；没在听时这里写着在等什么
+    pub fn wave_w(&self, box_w: f32) -> f32 {
+        if self.dictation.is_some() { (box_w * 0.25).min(WAVE) } else { 0.0 }
+    }
+
+    /// 跟着说话滚的音波：新的从右边出来，往左走
+    pub fn draw_wave(&self, [x, y, w, h]: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(d) = &self.dictation else { return };
+        let wave = d.wave.lock().unwrap();
+        let slid = (wave.since.elapsed().as_secs_f32() / STEP.as_secs_f32()).min(1.0);
+        for (i, level) in wave.bars.iter().rev().enumerate() {
+            let left = x + w - 3.0 - (i as f32 + slid) * PITCH;
+            if left < x {
+                break;
+            }
+            // 轻的也看得出：开方
+            let high = 3.0 + (h - 3.0) * level.sqrt();
+            // 快出去的淡下去
+            let faint = ((left - x) / 24.0).min(1.0);
+            quads.push(Quad::new(left, y + (h - high) / 2.0, 3.0, high, rgba(look::RED, 0.85 * faint), 1.5, [x, y, x + w, y + h]));
+        }
+    }
+
     pub fn follow_dictation(&mut self, o: &Opts) {
         let news = self.aide.dictated.take();
         let Some(d) = &mut self.dictation else { return };
@@ -118,7 +179,11 @@ impl State {
         if d.talk.is_none() && !d.finishing {
             if self.aide.connected() {
                 self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD }), Ask::Dictate);
-                let (talk, told) = listen(self.aide.sender(), self.proxy.clone(), None);
+                let (talk, told) = {
+                    let wave = d.wave.clone();
+                    *wave.lock().unwrap() = Wave::default();
+                    listen(self.aide.sender(), self.proxy.clone(), move |level| wave.lock().unwrap().hear(level, Instant::now()))
+                };
                 (d.talk, d.told) = (talk, Some(told));
             } else if self.aide.sender().is_none() && !self.aide.status.is_empty() {
                 let why = if self.aide.missing { "语音输入要用助手那份程序：点左上角「助手」装上".into() } else { self.aide.status.clone() };
@@ -156,15 +221,13 @@ impl State {
     }
 }
 
-/// 开麦克风，听到的交给那头；level 记现在多响
-pub fn listen(sender: Option<crate::proto::Sender>, post: Post, level: Option<Arc<AtomicU32>>) -> (Option<Talk>, Receiver<String>) {
+/// 开麦克风，听到的交给那头；hear 说一声这一小段多响
+pub fn listen(sender: Option<crate::proto::Sender>, post: Post, hear: impl Fn(f32) + Send + 'static) -> (Option<Talk>, Receiver<String>) {
     let (tx, rx) = channel();
     let talk = sender.map(|sender| {
         Talk::start(true, false, move |told| match told {
             Told::Heard(pcm) => {
-                if let Some(level) = &level {
-                    level.store(crate::print::loud(pcm).to_bits(), Relaxed);
-                }
+                hear(crate::print::loud(pcm));
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.dictateFeed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
             }
@@ -181,6 +244,25 @@ pub fn listen(sender: Option<crate::proto::Sender>, post: Post, level: Option<Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wave_scrolls_with_time() {
+        let mut w = Wave::default();
+        let at = |ms: u64| Duration::from_millis(ms);
+        let from = w.since;
+        // 一根是这 60 毫秒里最响的
+        for (ms, level) in [(20, 0.1), (40, 0.6), (60, 0.2)] {
+            w.hear(level, from + at(ms));
+        }
+        assert_eq!(w.bars, [0.6]);
+        w.hear(0.0, from + at(120));
+        assert_eq!(w.bars, [0.6, 0.2]);
+        // 旧的走掉，不会越攒越多
+        for ms in 0..20_000 {
+            w.hear(0.3, from + at(120 + ms));
+        }
+        assert_eq!(w.bars.len(), 31);
+    }
 
     #[test]
     fn writes_what_it_hears_in_place() {

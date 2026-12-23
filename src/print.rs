@@ -85,7 +85,10 @@ impl State {
                 }
                 let mut e = Enroll::default();
                 self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD, "enroll": true }), Ask::Enroll);
-                let (talk, told) = crate::dictate::listen(self.aide.sender(), self.proxy.clone(), Some(e.level.clone()));
+                let (talk, told) = crate::dictate::listen(self.aide.sender(), self.proxy.clone(), {
+                    let level = e.level.clone();
+                    move |loud| level.store(loud.to_bits(), Relaxed)
+                });
                 (e.talk, e.told) = (talk, Some(told));
                 self.aide.enroll = Some(e);
             }
@@ -127,7 +130,7 @@ impl State {
         if e.over.is_none() {
             // 音量条跟着动
             let soon = Instant::now() + Duration::from_millis(66);
-            self.wake_at = Some(self.wake_at.map_or(soon, |at| at.min(soon)));
+            self.wake_by(soon);
         } else if e.over == Some(Ok(())) {
             self.aide.printed = false;
         }

@@ -121,7 +121,7 @@ impl State {
             self.aide.able.asked = true;
             self.aide.ask("capabilities.state", json!({}), Ask::Able);
         } else {
-            self.wake_at = Some(self.wake_at.map_or(due, |at| at.min(due)));
+            self.wake_by(due);
         }
     }
 

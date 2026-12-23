@@ -27,7 +27,7 @@ pub struct Board {
     open: Option<bool>,
     /// 空闲的也列出来
     idle: bool,
-    scroll: f32,
+    pub scroll: f32,
     /// 上回画在哪（没画是空的）
     at: [f32; 4],
     /// 有一段刚跑完：左边列着别的目录的话要重新列一遍
@@ -159,6 +159,8 @@ impl State {
         let b = &mut self.aide.board;
         b.scroll = b.scroll.clamp(0.0, (high - (bottom - top)).max(0.0));
         let mut y = top - b.scroll;
+        let at = b.scroll;
+        self.rail(crate::rail::Of::Board, [top, ay + ah, ax + aw], bottom - top, high, at);
         let here = self.place.as_ref().map(|p| p.dir.clone()).unwrap_or_default();
         let mut footed = !foot;
         for (i, row) in rows.iter().enumerate() {

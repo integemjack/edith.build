@@ -156,7 +156,7 @@ impl State {
                 reader.adapter.update_if_active(|| self.draw_up(words, &mut reader.focus, &mut reader.busy));
                 reader.last = Instant::now();
             } else {
-                self.wake_at = Some(self.wake_at.map_or(due, |at| at.min(due)));
+                self.wake_by(due);
             }
         }
         self.reader = Some(reader);

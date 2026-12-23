@@ -147,7 +147,7 @@ impl State {
                 if self.dictation.is_some() {
                     self.talking = Combo::pressed(self.mods, &event.key_without_modifiers()).map(|combo| Talking { since: Instant::now(), combo });
                     let soon = Instant::now() + HOLD;
-                    self.wake_at = Some(self.wake_at.map_or(soon, |at| at.min(soon)));
+                    self.wake_by(soon);
                 }
             }
             Act::Terminal => self.toggle_terminal(),

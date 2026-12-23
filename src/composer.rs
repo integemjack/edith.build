@@ -321,7 +321,7 @@ impl Composer {
         self.scroll = self.scroll.clamp(0.0, (self.lines_h - h).max(0.0));
         let y = y - self.scroll;
         if self.text.is_empty() && self.preedit.is_none() {
-            let (k, _, _) = text.label(placeholder, self.size, false, None);
+            let (k, _, _) = text.label(placeholder, self.size, false, Some((clip[2] - x).max(20.0)));
             text.push(Src::Label(k), x, y + (LINE - self.size * 1.35) / 2.0, clip, look::FAINT);
         } else {
             text.push(src, x, y, clip, look::INK);

@@ -458,7 +458,9 @@ impl State {
             self.words(why, 13.0, false, area[0] + 24.0, area[1] + 20.0, area[2] - 48.0, NO_CLIP, look::DIM);
             return;
         }
+        let rails = self.rail_count();
         self.draw_page(area, quads);
+        self.draw_rails(rails, quads);
     }
 
     /// 几行一块的底：圆角，行和行之间一道线

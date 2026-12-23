@@ -141,7 +141,7 @@ impl State {
         self.tipping = Some((label.clone(), r, since));
         let due = since + WAIT;
         if Instant::now() < due {
-            self.wake_at = Some(self.wake_at.map_or(due, |at| at.min(due)));
+            self.wake_by(due);
             return;
         }
         let (k, lw, lh) = self.text.label(&label, 12.0, false, None);

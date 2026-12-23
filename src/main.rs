@@ -53,6 +53,7 @@ mod plugins;
 mod places;
 mod proto;
 mod quiz;
+mod rail;
 mod reader;
 mod ring;
 mod scene3d;
@@ -113,6 +114,8 @@ const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
 /// 输入框里发送、停下多大（圆角正方形）
 const KEY: f32 = 30.0;
+/// 输入框里的字从哪开始：左边是附件按钮
+const TEXT_X: f32 = 9.0 + KEY + 7.0;
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
 const MANAGE: &str = "+";
@@ -585,6 +588,8 @@ enum Hold {
     Terminal,
     TerminalEdge,
     TerminalMouse(u8),
+    /// 拖滚动条：哪根、抓在滑块的哪
+    Rail(rail::Of, f32),
 }
 
 /// 打开一段会话的计时（--bench open）
@@ -648,6 +653,8 @@ struct State {
     closing: bool,
     /// 关了，藏在菜单栏的图标里
     hidden: bool,
+    /// 被别的窗口整个盖住了
+    covered: bool,
     /// 刚换了配色、深浅
     dressed: bool,
     panel: Panel,
@@ -673,6 +680,9 @@ struct State {
     /// 对话画在哪一块
     list_rect: [f32; 4],
     side_scroll: f32,
+    /// 这一帧的滚动条；鼠标在哪根上
+    rails: Vec<rail::Rail>,
+    on_rail: Option<rail::Of>,
     brain: Brain,
     retries: u32,
     picked: bool,
@@ -1370,35 +1380,61 @@ impl State {
         self.window.request_redraw();
     }
 
-    /// 输入框下面那排：附件、怎么干、用哪个模型
+    /// 输入框里面：左边附件，右边语音，挨着停下和发送
+    fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, quads: &mut Vec<Quad>) {
+        if !self.brain.connected() {
+            return;
+        }
+        let y = cr[1] + cr[3] - 24.0 - KEY / 2.0;
+        let mic = cr[0] + cr[2] - 9.0 - KEY - (KEY + 6.0) * if stop { 2.0 } else { 1.0 };
+        let wave = self.wave_w(cr[2]);
+        if wave > 0.0 {
+            let r = [mic - 8.0 - wave, y + 3.0, wave, KEY - 6.0];
+            if self.dictation.as_ref().is_some_and(|d| d.listening()) {
+                self.draw_wave(r, quads);
+                // 一秒三十帧就够顺；一直画的话读屏软件问什么都排不上。盖着的不画
+                if !self.covered {
+                    self.wake_by(Instant::now() + Duration::from_millis(33));
+                }
+            } else {
+                // 正在打开、正在认最后一句
+                let (k, w, h) = self.text.label(self.dictating(), 12.5, false, Some(wave));
+                self.text.push(Src::Label(k), mic - 8.0 - w, y + (KEY - h) / 2.0, NO_CLIP, look::DIM);
+            }
+        }
+        let on = self.dictation.is_some();
+        for (x, icon, label, hit, on) in [(cr[0] + 9.0, icon::Icon::Clip, "附件", Hit::Attach, false), (mic, icon::Icon::Mic, self.dictating(), Hit::Dictate, on)] {
+            let r = [x, y, KEY, KEY];
+            let over = self.menu.is_none() && inside(r, self.mouse.0, self.mouse.1);
+            if over || on {
+                quads.push(Quad::new(x, y, KEY, KEY, rgba(if over { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
+            }
+            let color = if on { look::RED } else if over { look::INK } else { look::SOFT };
+            self.text.push(Src::Icon(icon, 18), x + (KEY - 18.0) / 2.0, y + (KEY - 18.0) / 2.0, NO_CLIP, color);
+            self.explain(label, r, NO_CLIP);
+            self.hits.push((r, hit));
+        }
+    }
+
+    /// 输入框下面那排：怎么干、用哪个模型
     fn draw_options(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
         if !self.brain.connected() {
             return;
         }
         let y = cr[1] + cr[3] + 5.0;
         let mut item = |st: &mut State, x: f32, label: &str, hit: Hit, from_right: bool, max: f32| {
-            let icon = signs::sign(label, hit, 0).map(|s| s.0);
             let (k, lw, lh) = st.text.label(label, 12.5, false, Some(max));
-            let wide = if icon.is_some() { 28.0 } else { lw + 16.0 };
+            let wide = lw + 16.0;
             let r = [if from_right { x - wide } else { x }, y, wide, 26.0];
             let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p);
             if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
             }
-            let color = if matches!(hit, Hit::Dictate) && st.dictation.is_some() { look::RED } else { look::DIM };
-            match icon {
-                Some(icon) => {
-                    st.text.push(Src::Icon(icon, 17), r[0] + 5.5, y + 4.5, NO_CLIP, color);
-                    st.explain(label, r, NO_CLIP);
-                }
-                None => st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, color),
-            }
+            st.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
             st.hits.push((r, hit));
             r[2] + 2.0
         };
         let mut x = cr[0] + 6.0;
-        x += item(self, x, "附件", Hit::Attach, false, 80.0);
-        x += item(self, x, self.dictating(), Hit::Dictate, false, 140.0);
         if !self.brain.modern() {
             return;
         }
@@ -1668,7 +1704,7 @@ impl State {
         let field = self.focus_id();
         let (r, c, pad) = match field.and_then(|i| self.field_at(i).map(|c| (i, c))) {
             Some((i, c)) => (self.hits.iter().rev().find(|h| h.1 == Hit::Field(i)).map_or([0.0; 4], |h| h.0), c, (10.0, 6.0)),
-            None => (self.composer_rect(), &self.composer, (16.0, 12.0)),
+            None => (self.composer_rect(), &self.composer, (TEXT_X, 12.0)),
         };
         // 单行的长了往左挪过（draw_field）
         let off = if field.is_some() && c.wide.is_none() { (c.caret.0 - (r[2] - 24.0)).max(0.0) } else { 0.0 };
@@ -1718,8 +1754,14 @@ impl State {
         self.relayout_composer();
     }
 
+    /// 会话的输入框右边留多宽：语音、停下、发送，在听时还有音波图
+    fn keys_w(&self) -> f32 {
+        let wave = self.wave_w((self.chat_rect[2] - 48.0).min(760.0));
+        keys_w(self.brain.generating()) + KEY + 6.0 + if wave > 0.0 { wave + 14.0 } else { 0.0 }
+    }
+
     fn relayout_composer(&mut self) {
-        let w = self.composer_rect()[2] - 16.0 - keys_w(self.brain.generating());
+        let w = self.composer_rect()[2] - TEXT_X - self.keys_w();
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
@@ -1869,7 +1911,7 @@ impl State {
         pn.tree.s = s;
         if self.brain.moving() {
             // 还在动：一秒画十五次就够看，不用跟着屏幕刷
-            self.wake_at = Some(Instant::now() + Duration::from_millis(66));
+            self.wake_by(Instant::now() + Duration::from_millis(66));
         }
     }
 
@@ -2021,6 +2063,7 @@ impl State {
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
         self.zones.clear();
+        self.rails.clear();
         self.names.clear();
         self.lanes_at = None;
         // 设置开着：先把它盖着的照常画上（鼠标不算在上面），最后画它
@@ -2033,6 +2076,7 @@ impl State {
         // ---- 左：会话列表 ----
         if self.side() > 0.0 {
             self.draw_sidebar(full, &mut under);
+            self.draw_rails(0, &mut under);
         }
 
         // ---- 中：对话 ----
@@ -2139,20 +2183,27 @@ impl State {
         if std::env::var("EDITH_DEBUGCHAT").is_ok() && self.frame_no.is_multiple_of(30) {
             eprintln!("f{} at_bottom={} gen={} {}", self.frame_no, self.chat.at_bottom, self.brain.generating(), self.chat.debug_tail(&placed));
         }
+        let rails = self.rails.len();
+        if !picking || self.aide.shown {
+            // 正文只到输入框上面，滚动条一直到窗口底
+            let (at, total) = self.chat.progress();
+            self.rail(rail::Of::Chat, [list[1], h, list[0] + list[2]], list[3], total, at);
+        }
         if picking {
             if self.aide.shown {
-                self.chat.emit(&placed, list, h, &mut self.text, &mut under, t_layout);
+                self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
                 self.chat_zone(self.hits.len());
             }
             self.draw_page(area, &mut under);
         } else {
-            self.chat.emit(&placed, list, h, &mut self.text, &mut under, t_layout);
+            self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
             self.draw_message_actions(list);
             self.chat_zone(from);
             self.draw_pictures(list, &mut under);
         }
+        self.draw_rails(rails, &mut under);
         // 快翻到头了、Agent 树要从头画：把前面的取来
         if self.brain.has_older() {
             let all = self.panel.shown || self.find.wants_all();
@@ -2196,7 +2247,7 @@ impl State {
         }
         if !picking {
             under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
-            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(self.brain.generating()), cr[1] + cr[3] - 6.0];
+            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - self.keys_w(), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
@@ -2206,12 +2257,13 @@ impl State {
                 false if self.brain.completes => "给 EDITH 发消息…  / 用命令，@ 引用文件，Shift+Enter 换行",
                 false => "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行",
             };
-            self.composer.draw(Src::Composer, cr[0] + 16.0, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
+            self.composer.draw(Src::Composer, cr[0] + TEXT_X, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
             self.hits.push((cr, Hit::Composer));
             let c = &self.composer;
             let can = self.brain.connected() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
             let stop = self.brain.generating().then(|| (Hit::Stop, self.brain.stopping()));
             self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
+            self.draw_box_keys(cr, stop.is_some(), &mut under);
             self.draw_options(cr, &mut under);
             self.text.top = true;
             self.draw_menu(&mut over);
@@ -2344,7 +2396,7 @@ impl State {
                     self.text.push(Src::Label(k), tx, ty, NO_CLIP, look::INK);
                     ty += h;
                 }
-                self.wake_at = Some(self.wake_at.map_or(until, |t| t.min(until)));
+                self.wake_by(until);
             } else {
                 self.toast = None;
             }
@@ -2614,7 +2666,7 @@ impl State {
             }
             _ => {
                 let r = self.composer_rect();
-                self.composer.index_at(x - r[0] - 16.0, y - r[1] - 12.0 + self.composer.scroll)
+                self.composer.index_at(x - r[0] - TEXT_X, y - r[1] - 12.0 + self.composer.scroll)
             }
         }
     }
@@ -2653,6 +2705,7 @@ impl State {
                 _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
                 Some(Hit::Sheet) => CursorIcon::Default,
                 _ if !self.in_sheet() && self.on_terminal_edge(x, y) => CursorIcon::RowResize,
+                _ if self.rail_at(x, y).is_some() => CursorIcon::Default,
                 Some(Hit::Composer | Hit::Field(_) | Hit::Code) => CursorIcon::Text,
                 Some(_) => CursorIcon::Pointer,
                 None if inside(self.terms.rect, x, y) => CursorIcon::Text,
@@ -2665,8 +2718,10 @@ impl State {
             self.cursor = icon;
             self.window.set_cursor(icon);
         }
+        let on_rail = self.rail_at(x, y).map(|r| r.of);
+        let slid = on_rail != std::mem::replace(&mut self.on_rail, on_rail);
         match self.hold.clone() {
-            Hold::None => y < HEADER_H || self.tipping.is_some() || x > self.chat_rect[0] + self.chat_rect[2] || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            Hold::None => slid || y < HEADER_H || self.tipping.is_some() || x > self.chat_rect[0] + self.chat_rect[2] || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
             Hold::Chat(_) => {
                 let (at, clicks) = (self.clicks.1, self.clicks.2);
                 if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
@@ -2683,6 +2738,10 @@ impl State {
                 let icon = if self.dragging_row().is_some() { CursorIcon::Grabbing } else { self.cursor };
                 self.cursor = icon;
                 self.window.set_cursor(icon);
+                true
+            }
+            Hold::Rail(..) => {
+                self.drag_rail(y);
                 true
             }
             Hold::Terminal | Hold::TerminalEdge | Hold::TerminalMouse(_) => {
@@ -2757,6 +2816,11 @@ impl State {
                 self.copy(code);
             }
         }
+    }
+
+    /// 最晚到这时候重画一次
+    pub fn wake_by(&mut self, at: Instant) {
+        self.wake_at = Some(self.wake_at.map_or(at, |t| t.min(at)));
     }
 
     fn needs_frames(&self, o: &Opts) -> bool {
@@ -2880,6 +2944,8 @@ impl App {
             chat_rect: [0.0; 4],
             list_rect: [0.0; 4],
             side_scroll: 0.0,
+            rails: Vec::new(),
+            on_rail: None,
             brain: Brain::new(),
             retries: 0,
             picked: false,
@@ -2936,6 +3002,7 @@ impl App {
             want: None,
             closing: false,
             hidden: false,
+            covered: false,
             dressed: false,
             front: true,
             kept,
@@ -3019,7 +3086,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 frame::seat(&st.window);
             }
             // 被挡住、藏着时画不了：露出来补一帧
-            WindowEvent::Occluded(covered) => redraw = !covered,
+            WindowEvent::Occluded(covered) => {
+                st.covered = covered;
+                redraw = !covered;
+            }
             WindowEvent::RedrawRequested if st.hidden => redraw = false, // 没人看，不画
             WindowEvent::RedrawRequested => {
                 redraw = false;
@@ -3139,7 +3209,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 st.held = (st.mods == alone && !st.in_sheet()).then(Instant::now);
                 if st.held.is_some() {
                     let soon = Instant::now() + HOLD;
-                    st.wake_at = Some(st.wake_at.map_or(soon, |at| at.min(soon)));
+                    st.wake_by(soon);
                 }
                 redraw = was || st.dictation.is_some();
             }
@@ -3245,6 +3315,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             return;
                         }
                         if st.press_frame(hit, button, mx, my) {
+                            st.window.request_redraw();
+                            return;
+                        }
+                        if st.press_rail(button, mx, my) {
                             st.window.request_redraw();
                             return;
                         }

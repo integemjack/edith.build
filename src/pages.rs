@@ -1,6 +1,7 @@
 //! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
 //! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
 
+use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::look;
 use crate::brain::{self, Change};
@@ -701,7 +702,7 @@ impl State {
         }
         if self.brain.signing.is_some() {
             let soon = crate::Instant::now() + crate::Duration::from_millis(250);
-            self.wake_at = Some(self.wake_at.map_or(soon, |at| at.min(soon)));
+            self.wake_by(soon);
         }
         if self.brain.unset && !self.asked_model && self.page.is_none() {
             self.asked_model = true;
@@ -826,11 +827,14 @@ impl State {
         p.scroll = p.scroll.clamp(0.0, most);
         let from = self.hits.len();
         self.zones.push(Zone { hits: from..from, top, bottom, up: p.scroll > 0.5, down: p.scroll < most - 0.5, place: ring::Place::Page });
-        p.scroll
+        let at = p.scroll;
+        self.rail(Of::Page, [top, bottom, 0.0], bottom - top, total, at);
+        at
     }
 
     pub fn draw_page(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         self.draw_kind(area, quads);
+        self.seat_rails(area[0] + area[2]);
         let n = self.hits.len();
         self.zones.iter_mut().filter(|z| z.place == ring::Place::Page).for_each(|z| z.hits.end = n);
     }
@@ -1517,6 +1521,7 @@ impl State {
         self.side_scroll = self.side_scroll.clamp(0.0, most);
         let from = self.hits.len();
         self.zones.push(Zone { hits: from..from, top, bottom, up: self.side_scroll > 0.5, down: self.side_scroll < most - 0.5, place: ring::Place::Side });
+        self.rail(Of::Side, [top, bottom, SIDEBAR_W - 1.0], bottom - top, total, self.side_scroll);
         let numbered = self.numbered();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let mut below = top - self.side_scroll;

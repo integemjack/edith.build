@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
 use crate::look;
 use crate::places::Place;
@@ -742,7 +743,23 @@ impl State {
         if let Some(t) = found {
             t.resize((body[2] / cw) as usize, (body[3] / CELL_H) as usize);
             self.terms.cursor = t.draw(body, cw, focused, &mut self.text, quads);
+            let (past, back) = {
+                let term = t.term.lock();
+                (term.grid().history_size() as f32, term.grid().display_offset() as f32)
+            };
+            let rails = self.rail_count();
+            self.rail(Of::Term, [r[1] + BAR, r[1] + r[3], r[0] + r[2]], body[3], past * CELL_H + body[3], (past - back) * CELL_H);
+            self.draw_rails(rails, quads);
         }
+    }
+
+    /// 拖滚动条：0 是最早的，1 是最新的
+    pub fn scroll_terminal(&mut self, part: f32) {
+        let Some(t) = self.terminal() else { return };
+        let mut term = t.term.lock();
+        let want = (term.grid().history_size() as f32 * (1.0 - part)).round() as i32;
+        let now = term.grid().display_offset() as i32;
+        term.scroll_display(Scroll::Delta(want - now));
     }
 
     pub fn terminal_cursor(&self) -> [f32; 2] {
