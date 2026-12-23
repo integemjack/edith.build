@@ -97,8 +97,10 @@ impl Board {
         busy.into_iter().chain(idle).map(|r| (r.title.clone(), format!("{}　{}", r.short, r.line), r.short.clone())).collect::<Vec<_>>().into_iter()
     }
 
-    pub fn working(&self) -> usize {
-        self.rows.iter().filter(|r| r.status == "running").count()
+    /// 几段在干活（等额度的到点自己接着做，也算）、几段在等用户
+    pub fn working(&self) -> (usize, usize) {
+        let count = |of: [&str; 2]| self.rows.iter().filter(|r| of.contains(&r.status.as_str())).count();
+        (count(["running", "quota"]), count(["approval", "question"]))
     }
 
     /// 「#3f2a 再跑一遍」是直接发给哪段的；对不上、对上两段的都不算
@@ -267,7 +269,7 @@ mod tests {
         let one = |id: &str, status: &str| json!({ "conversationID": id, "shortID": format!("#{}", id[..4].to_lowercase()), "title": "", "workingDirectory": "/a/b", "status": status, "statusText": "在跑", "line": "跑命令 make\n第二行", "dispatched": true });
         let mut b = Board::default();
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "running"), one("3F2B1111-2222", "idle")] }] }));
-        assert_eq!((b.working(), b.rows[0].title.as_str(), b.rows[0].line.as_str()), (1, "新对话", "在跑 · 跑命令 make · 助手派的"));
+        assert_eq!((b.working(), b.rows[0].title.as_str(), b.rows[0].line.as_str()), ((1, 0), "新对话", "在跑 · 跑命令 make · 助手派的"));
         assert_eq!(b.told("#3f2a 再跑一遍").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
         assert_eq!(b.told("#3F2A11112222 好").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
         // 对上两段、没写完、太短、不是开头的
@@ -275,7 +277,7 @@ mod tests {
         assert!(std::mem::take(&mut b.moved) && b.finished.is_empty() && b.of("3F2A1111-2222").is_some_and(Row::busy));
         // 没变的不重新列；换了一段在跑：停了的那段算忙完，又跑起来就不算了
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "approval"), one("3F2B1111-2222", "error")] }] }));
-        assert!(!b.moved);
+        assert!(!b.moved && b.working() == (0, 1));
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "running")] }] }));
         assert!(std::mem::take(&mut b.moved) && b.finished.iter().eq(["3f2a1111-2222"]));
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "question"), one("3F2B1111-2222", "idle")] }] }));

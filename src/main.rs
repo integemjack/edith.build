@@ -1104,10 +1104,12 @@ impl State {
 
     /// 粘贴：复制的文件、图片当附件，别的当字
     fn paste(&mut self) {
-        let Ok(mut board) = board() else { return };
         let field = self.page.is_some() || self.focus_id().is_some();
         let single = field && self.field().wide.is_none();
-        if !field || !single && self.takes_files() {
+        let files = held().is_none().then(board).and_then(Result::ok);
+        if let Some(mut board) = files
+            && (!field || !single && self.takes_files())
+        {
             if let Ok(files) = board.get().file_list()
                 && !files.is_empty()
             {
@@ -1121,15 +1123,15 @@ impl State {
                 return self.take_file(|brain| bytes.and_then(|bytes| brain.attach_bytes("粘贴的图片.png", bytes)));
             }
         }
-        let Ok(t) = board.get_text() else { return };
+        let Some(t) = copied() else { return };
         let t = t.replace("\r\n", "\n");
         self.field().insert(if single { t.lines().next().unwrap_or("") } else { &t });
     }
 
     fn copy(&mut self, text: String) {
-        // 测试时不动用户的剪贴板
-        if std::env::var("EDITH_NO_CLIPBOARD").is_ok() {
+        if let Some(mut held) = held() {
             println!("复制：{text:?}");
+            *held = text;
             return self.say("已复制".into());
         }
         let done = board().and_then(|mut c| c.set_text(text));
@@ -1142,7 +1144,7 @@ impl State {
     /// 放大看的那张原样放进剪贴板
     pub fn copy_picture(&mut self) {
         let Some((w, h, pixels)) = self.pictures.raw() else { return self.say("还没读到".into()) };
-        if std::env::var("EDITH_NO_CLIPBOARD").is_ok() {
+        if held().is_some() {
             println!("复制图片：{w}×{h}");
             return self.say("已复制".into());
         }
@@ -3801,8 +3803,22 @@ fn on_x11(_: &ActiveEventLoop) -> bool {
     false
 }
 
+/// 剪贴板里的字
+pub fn copied() -> Option<String> {
+    match held() {
+        Some(text) => Some(text.clone()).filter(|t| !t.is_empty()),
+        None => board().and_then(|mut b| b.get_text()).ok(),
+    }
+}
+
+/// 测试用（EDITH_NO_CLIPBOARD）：不动用户的剪贴板，复制的留在这里、粘贴也从这里
+fn held() -> Option<std::sync::MutexGuard<'static, String>> {
+    static HELD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    std::env::var_os("EDITH_NO_CLIPBOARD").map(|_| HELD.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// 系统的剪贴板。Linux 上复制的东西是程序自己留着、谁粘谁来要的，全放手就没了：留一个不放
-pub fn board() -> Result<arboard::Clipboard, arboard::Error> {
+fn board() -> Result<arboard::Clipboard, arboard::Error> {
     #[cfg(target_os = "linux")]
     KEPT.with_borrow_mut(|kept| {
         if kept.is_none() {

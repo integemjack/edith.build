@@ -1573,7 +1573,8 @@ impl State {
             let busy = asks || self.brain.busy(&s.id);
             let dot = match () {
                 _ if asks => Some(look::AMBER),
-                _ if busy => Some(look::BLUE),
+                // 等额度的和别的目录里一样是橙点
+                _ if busy => Some(self.aide.board.of(&s.id).filter(|r| r.busy()).map_or(look::BLUE, |r| r.color())),
                 _ if self.brain.unseen.contains(&s.id) => Some(look::GREEN),
                 _ => None,
             };

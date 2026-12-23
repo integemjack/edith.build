@@ -881,7 +881,7 @@ impl State {
     }
 
     pub fn paste_terminal(&mut self) {
-        if let (Ok(text), Some(t)) = (crate::board().and_then(|mut b| b.get_text()), self.terminal()) {
+        if let (Some(text), Some(t)) = (crate::copied(), self.terminal()) {
             t.paste(&text);
         }
     }

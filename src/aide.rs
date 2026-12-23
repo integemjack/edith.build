@@ -1031,8 +1031,10 @@ impl State {
             (false, ..) if off => "现在关着，不盯会话、也不回话".into(),
             (false, ..) => String::new(),
             (_, true, _) => "在想…".into(),
-            (_, _, 0) => "没有会话在干活".into(),
-            (_, _, n) => format!("{n} 段会话在干活"),
+            (.., (0, 0)) => "没有会话在干活".into(),
+            (.., (n, 0)) => format!("{n} 段会话在干活"),
+            (.., (0, n)) => format!("{n} 段会话在等你"),
+            (.., (n, waits)) => format!("{n} 段会话在干活，{waits} 段在等你"),
         };
         self.words(&note, 12.0, false, x + w + 12.0, y + 6.5, left - x - w - 24.0, NO_CLIP, look::DIM);
 
@@ -1242,7 +1244,7 @@ for line in sys.stdin:
         let args = ["-u", "-c", FAKE, &log.to_string_lossy()].map(str::to_string);
         a.attach(Conn::spawn("python3", &args, &[], "测试".into(), || {}));
         until(&mut a, "连上", Aide::connected);
-        assert!(a.enabled() && a.board.working() == 1 && !a.older);
+        assert!(a.enabled() && a.board.working() == (1, 0) && !a.older);
         // 不用说的那条不画；回执收成一行
         let shown: Vec<Msg> = a.entries.iter().filter_map(Entry::msg).collect();
         assert_eq!(shown.iter().map(|m| (m.id.as_str(), m.user)).collect::<Vec<_>>(), [("1", true), ("2", false), ("4", false)]);
