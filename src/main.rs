@@ -331,6 +331,8 @@ enum Hit {
     /// 用户的话下面的：改历史第几条、原样重发、复制画着的第几条、切到前 / 后一支
     Edit(usize),
     Retry(usize),
+    /// 出错停下的接着做
+    GoOn,
     CopyMsg(usize),
     /// 到这条回答为止另开一段
     Part(usize),
@@ -1808,6 +1810,16 @@ impl State {
             let (k, lw, lh) = self.text.label(text, 12.5, false, Some(cr[2] - 120.0));
             self.text.push(Src::Label(k), cr[0] + 16.0, y + (28.0 - lh) / 2.0, NO_CLIP, look::AMBER);
             self.button(cr[0] + 16.0 + lw + 10.0, y, label, look::FILL2, look::SOFT, hit, quads);
+        }
+        // 上一轮出错停下了：该改的去改，改好再试
+        if let Some((at, begun, model)) = self.brain.failed().filter(|_| self.editing.is_none()) {
+            y -= 34.0;
+            let mut x = cr[0] + 16.0;
+            if let Some(i) = model {
+                x += self.button(x, y, "改模型", look::TINT, look::INK, Hit::EditModel(i), quads)[2] + 8.0;
+            }
+            let (word, hit) = if begun { ("接着做", Hit::GoOn) } else { ("再试一次", Hit::Retry(at)) };
+            self.button(x, y, word, if model.is_some() { look::FILL2 } else { look::TINT }, look::INK, hit, quads);
         }
         // 发出去那边没应的
         match self.brain.stuck().map(|says| says.join(" ")) {
@@ -3604,6 +3616,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::CloseTerminal) => st.close_terminal(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
                             Some(Hit::Edit(at)) => st.edit(at),
+                            Some(Hit::GoOn) => {
+                                st.chat.at_bottom = true;
+                                st.brain.send("接着做".into(), false);
+                            }
                             Some(Hit::Retry(at)) => {
                                 st.chat.at_bottom = true;
                                 st.brain.retry(at);

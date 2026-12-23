@@ -525,7 +525,13 @@ impl State {
             Hit::Keep | Hit::Unconfirm => {}
             Hit::Models => self.open_models(),
             Hit::NewModel => self.edit_model(None),
-            Hit::EditModel(i) => self.edit_model(model(self, i)),
+            Hit::EditModel(i) => {
+                // 对话里出错那行点进来的：下面垫上模型那页
+                if self.page.is_none() {
+                    self.open_models();
+                }
+                self.edit_model(model(self, i));
+            }
             Hit::BackToModels => self.list_models(),
             Hit::Preset(i) => {
                 let (_, url, key, _) = SERVICES[i];

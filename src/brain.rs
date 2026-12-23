@@ -516,6 +516,9 @@ impl Conv {
     }
 }
 
+/// 一轮出错停下时写在最后的那行的开头
+const FAILED: &str = "出错：";
+
 /// 要发的一句：话、附件（大脑那台上的路径）
 #[derive(Clone)]
 struct Say {
@@ -1247,6 +1250,19 @@ impl Brain {
         let conv = self.conv.as_ref().filter(|c| c.loaded && !self.generating() && !c.forks.is_empty())?;
         let last = conv.history.iter().filter_map(|m| m.index).max();
         conv.forks.iter().map(|f| f.at).find(|at| last.is_none_or(|last| *at > last))
+    }
+
+    /// 最后一轮出错停下了：是哪句话（第几条）、已经做了一些没有、该去改的模型（第几个）
+    pub fn failed(&self) -> Option<(usize, bool, Option<usize>)> {
+        let conv = self.conv.as_ref().filter(|c| c.loaded && self.connected() && !self.generating())?;
+        let last = conv.history.last().filter(|m| !m.user)?;
+        let Some(Block::Note(why)) = last.blocks.last().filter(|b| matches!(b, Block::Note(t) if t.starts_with(FAILED) || t.contains("没收完"))) else { return None };
+        let at = conv.history.iter().rev().find(|m| m.user)?.index?;
+        let begun = last.blocks.iter().any(|b| matches!(b, Block::Text(_) | Block::Tool(_)));
+        // 密钥、名字、地址不对的，再试也一样：先去改
+        let set = ["密钥", "没有这个模型", "接口地址"].iter().any(|w| why.contains(w));
+        let model = self.model_of(&conv.prefs.engine).filter(|_| set && self.manage).and_then(|m| self.models.iter().position(|o| o.id == m.id));
+        Some((at, begun, model))
     }
 
     fn reload(&mut self, id: &str) {
@@ -2521,7 +2537,7 @@ impl Brain {
                 let conv = self.conv.as_mut().unwrap();
                 if let Some(mut live) = live.filter(|l| l.turn == turn && conv.loaded) {
                     let end = match data["error"].as_str() {
-                        Some(e) => Some(format!("出错：{e}")),
+                        Some(e) => Some(format!("{FAILED}{e}")),
                         None if data["stopped"] == true => Some("已停下".into()),
                         None => None,
                     };
@@ -2645,7 +2661,14 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
             }
         }
         // 动作进度、子智能体的说明不单列
-        "notice" if d["call"].is_null() && d["agent"].is_null() => m.blocks.push(Block::Note(s("text"))),
+        "notice" if d["call"].is_null() && d["agent"].is_null() => {
+            // 一次次重试只留最近的一条
+            let again = |t: &str| t.contains("秒后重试（第");
+            if again(&s("text")) && matches!(m.blocks.last(), Some(Block::Note(t)) if again(t)) {
+                m.blocks.pop();
+            }
+            m.blocks.push(Block::Note(s("text")));
+        }
         _ => {}
     }
 }
@@ -2834,7 +2857,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     }
                 }
                 Some("end") => reply(&mut out, base + i).blocks.push(Block::Note(match step["error"].as_str() {
-                    Some(error) => format!("出错：{error}"),
+                    Some(error) => format!("{FAILED}{error}"),
                     None => "已停下".into(),
                 })),
                 _ => {}
