@@ -309,8 +309,10 @@ impl State {
         let (about_files, can) = files(&found);
         let later = if can || found["left"] == "" { count(&found, "newer") } else { 0 };
         let kept = done.as_ref().map_or(0, |d| d["kept"].as_u64().unwrap_or(0) + if with && !newer { later } else { 0 });
+        // 那边的旧文件换掉了几个、留在哪（以前的 edith 不说）
+        let replaced = done.as_ref().map_or(0, |d| d["replaced"].as_u64().unwrap_or(0));
         let rows = match &done {
-            Some(_) => 2.0 + kept.min(1) as f32,
+            Some(_) => 2.0 + (kept.min(1) + replaced.min(1)) as f32,
             None => 3.0 + later.min(1) as f32,
         };
         self.card([x, y, w, ROW * rows], ROW, NO_CLIP, quads);
@@ -324,6 +326,11 @@ impl State {
             y += ROW;
             if kept > 0 {
                 self.draw_row(x, y, w, &format!("那边改得更晚的 {kept} 个文件没动"), ("", look::DIM), ("要换成这边的，再带一次、打开那个开关", look::FAINT), false, true, &[], NO_CLIP, quads);
+                y += ROW;
+            }
+            if replaced > 0 {
+                let aside = done["aside"].as_str().unwrap_or("").to_string();
+                self.draw_row(x, y, w, &format!("换掉的 {replaced} 个旧文件留了一份"), ("", look::DIM), (&format!("在那边的 {aside}"), look::FAINT), false, true, &[], NO_CLIP, quads);
                 y += ROW;
             }
             let r = self.button(x, y + 20.0, "去那边接着聊", look::TINT, look::INK, Hit::Give(Do::Follow), quads);
