@@ -2588,6 +2588,7 @@ impl Brain {
             "changed" => {
                 let (what, id) = (data["what"].as_str().unwrap_or(""), session.to_string());
                 match what {
+                    "models" => return self.look_models(),
                     "gone" => {
                         self.gone(&id);
                         return self.removed.push(id);
@@ -3586,6 +3587,8 @@ mod tests {
         until(&mut [&mut a, &mut b], "看得到另一支", |b| b[1].conv.as_ref().unwrap().forks.len() == 1);
         until(&mut [&mut a, &mut b], "闲着", |b| idle(b[0]) && idle(b[1]));
         assert_eq!(stored(&a), stored(&b));
+        a.save_model(None, "http://127.0.0.1:9/v1", "", "多的一个", "", "", json!({}));
+        until(&mut [&mut a, &mut b], "多了个模型", |b| b[1].models.iter().any(|m| m.title == "多的一个"));
         a.remove(&id);
         until(&mut [&mut a, &mut b], "删掉", |b| b[1].conv.is_none() && b[1].summaries.is_empty());
         assert_eq!(b.removed, [id]);
