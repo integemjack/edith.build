@@ -89,6 +89,25 @@ impl Entry {
     }
 }
 
+/// 卡片上写什么、点一下就能答的选项（只有一题、单选的才有；几题、多选的列在字里，在下面写一句，或者去会话里答）
+fn asked(card: &Value) -> (String, Vec<String>) {
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+    let all = card["questions"].as_array().map_or(&[][..], Vec::as_slice);
+    let labels = |q: &Value| q["options"].as_array().into_iter().flatten().map(|o| s(o, "label")).collect::<Vec<_>>();
+    let simple = all.len() == 1 && all[0]["multiple"] != true;
+    let mut lines = vec![s(card, "session")];
+    for q in all {
+        lines.push(s(q, "question"));
+        if simple {
+            let about = q["options"].as_array().into_iter().flatten().filter(|o| !s(o, "detail").is_empty());
+            lines.extend(about.map(|o| format!("{}：{}", s(o, "label"), s(o, "detail"))));
+        } else {
+            lines.push(format!("{}：{}", if q["multiple"] == true { "可以多选" } else { "选一个" }, labels(q).join(" / ")));
+        }
+    }
+    (lines.join("\n").trim().to_string(), if simple { labels(&all[0]) } else { Vec::new() })
+}
+
 /// 问出去的是什么
 pub enum Ask {
     /// 定时任务（回的都是整份）；「/loop …」记进了哪段会话
@@ -256,6 +275,10 @@ pub struct Aide {
     /// 说一声（没成的、推来的）
     pub note: Option<String>,
     pub alert: bool,
+    /// 说了先不答的卡片
+    later: std::collections::HashSet<String>,
+    /// 正写着的是哪个问题的回答：开始写的时候挂着的那个（写到一半才冒出来的不算，那句是跟助手说的）
+    answers: Option<String>,
     seen: Option<String>,
 }
 
@@ -282,7 +305,12 @@ impl Aide {
 
     /// 等着你点头的：最近的先
     fn waiting(&self) -> Option<&Entry> {
-        self.entries.iter().rev().take(200).find(|e| e.waiting())
+        self.entries.iter().rev().take(200).find(|e| e.waiting() && !self.later.contains(&e.id))
+    }
+
+    /// 挂着的问题（要批准的不算）
+    fn asked(&self) -> Option<&Value> {
+        self.waiting().map(|e| &e.data["question"]).filter(|q| q.is_object())
     }
 
     pub fn sender(&self) -> Option<crate::proto::Sender> {
@@ -848,10 +876,11 @@ impl State {
         self.aide.changed = self.aide.changed.max(Changed::All);
     }
 
-    /// 现在这句发得了吗：命令、直接发给一段会话的，助手关着也行
+    /// 现在这句发得了吗：命令、直接发给一段会话的、回答会话问你的，助手关着也行
     fn aide_takes(&self) -> bool {
         let text = self.page.as_ref().and_then(|p| p.fields.first()).map_or("", |f| f.text.trim());
-        self.aide.enabled() || self.told_directly().is_some() || text.starts_with('/')
+        let asked = || self.aide.asked().is_some_and(|q| q["call"].is_string() && q["id"].as_str() == self.aide.answers.as_deref());
+        self.aide.enabled() || self.told_directly().is_some() || text.starts_with('/') || !text.is_empty() && asked()
     }
 
     /// 回车：发给它；正问着你的，就是回答
@@ -868,7 +897,7 @@ impl State {
         }
         // 写明直接发给哪段的、带着附件的，不是回答
         let direct = self.told_directly().is_some() || !self.brain.aside.is_empty();
-        let asked = self.aide.waiting().filter(|_| !direct).and_then(|e| e.data["question"]["id"].as_str()).map(str::to_string);
+        let asked = self.aide.asked().filter(|_| !direct).and_then(|q| q["id"].as_str()).filter(|id| self.aide.answers.as_deref() == Some(id)).map(str::to_string);
         match asked {
             Some(id) => self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": [], "reply": text } })),
             None => {
@@ -938,6 +967,10 @@ impl State {
                     self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": q["id"], "answer": { "answers": answers } }));
                 }
             }
+            Hit::AideLater => {
+                let id = self.aide.waiting().map(|e| e.id.clone());
+                self.aide.later.extend(id);
+            }
             Hit::AideTalk => self.call_aide(),
             Hit::AideSpeech => {
                 self.aide.tell("装语音", "powers.install", json!({ "id": "voice" }));
@@ -986,16 +1019,24 @@ impl State {
             text.push(format!("直接发给「{title}」，不经过助手"));
             all.push(("还是跟助手说".into(), look::FILL3, Hit::BoardTell(None)));
         } else if let Some(e) = a.waiting() {
-            let q = &e.data["question"]["questions"][0];
+            let card = &e.data["question"];
             if e.data["approval"]["state"] == "resolving" {
                 text.push("正在转达…".into());
             } else if e.data["approvalEventID"].is_string() {
                 text.push(e.text.clone());
                 all.splice(0..0, [("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))]);
-            } else if q.is_object() {
-                text.push(format!("{}\n{}", e.data["question"]["session"].as_str().unwrap_or(""), q["question"].as_str().unwrap_or("")).trim().to_string());
-                let options = q["options"].as_array().into_iter().flatten().enumerate();
-                all.splice(0..0, options.map(|(i, o)| (o["label"].as_str().unwrap_or("").to_string(), if i == 0 { look::TINT } else { look::FILL3 }, Hit::AideChoose(i))));
+            } else if card.is_object() {
+                let (asked, options) = asked(card);
+                text.push(asked);
+                let best = card["questions"][0]["recommended"].as_u64().unwrap_or(0) as usize;
+                all.splice(0..0, options.into_iter().enumerate().map(|(i, o)| (o, if i == best { look::TINT } else { look::FILL3 }, Hit::AideChoose(i))));
+                // 会话停在那儿问的：也能去那边答
+                if card["call"].is_string() && let Some(i) = a.board.at_row(card["conversationID"].as_str().unwrap_or("")) {
+                    all.push(("去会话里答".into(), look::FILL3, Hit::BoardOpen(i)));
+                }
+                if card["call"].is_string() {
+                    all.push(("先不答".into(), look::FILL3, Hit::AideLater));
+                }
             }
         }
         (!text.is_empty()).then(|| (text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0)).collect(), all))
@@ -1097,13 +1138,17 @@ impl State {
         let keys = keys_w(r[2], stop, self.aide.on_call());
         let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
+        if self.page.as_ref().is_some_and(|p| p.fields[0].text.is_empty()) {
+            self.aide.answers = self.aide.asked().and_then(|q| q["id"].as_str()).map(str::to_string);
+        }
         let takes = self.aide_takes();
         let State { page, text, aide, brain, .. } = self;
         let field = &mut page.as_mut().unwrap().fields[0];
         field.wide = Some(r[2] - TEXT_X - keys);
         let can = takes && field.preedit.is_none() && (!field.text.trim().is_empty() || !brain.aside.is_empty());
         aide.draft.clone_from(&field.text);
-        field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  / 用命令，@ 直接发给一段会话", on);
+        let hint = if aide.asked().is_some() { "在这里写你的回答" } else { "跟助手说…  / 用命令，@ 直接发给一段会话" };
+        field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, hint, on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
         if self.chat.near_top(area[3]) {
@@ -1232,6 +1277,17 @@ for line in sys.stdin:
             a.poll();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn cards_offer_one_question_as_buttons() {
+        let q = |text: &str, multiple: bool| json!({ "question": text, "multiple": multiple, "options": [{ "label": "甲", "detail": "省事" }, { "label": "乙", "detail": "" }] });
+        let card = |all: Value| json!({ "session": "#3f2a 登录页", "call": "c", "questions": all });
+        assert_eq!(asked(&card(json!([q("哪种", false)]))), ("#3f2a 登录页\n哪种\n甲：省事".into(), vec!["甲".into(), "乙".into()]));
+        // 几题、多选的没有按钮，选项写在字里
+        let (text, options) = asked(&card(json!([q("哪种", false), q("平台", true)])));
+        assert!(options.is_empty() && text == "#3f2a 登录页\n哪种\n选一个：甲 / 乙\n平台\n可以多选：甲 / 乙", "{text}");
+        assert!(asked(&card(json!([q("平台", true)]))).1.is_empty() && asked(&Value::Null).0.is_empty());
     }
 
     #[test]

@@ -2507,7 +2507,7 @@ impl Brain {
                     }
                 }
             }
-            "usage" | "approval" => {}
+            "usage" | "approval" | "question" => {}
             "agent.event" => {
                 if here && let Some(agent) = self.agents.iter_mut().find(|a| data["agent"] == a.id.as_str()) {
                     let steps = agent.track.len();

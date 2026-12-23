@@ -85,6 +85,11 @@ impl Board {
         self.rows.iter().filter(|r| r.busy()).map(|r| r.id.clone()).collect()
     }
 
+    /// 是列着的第几段（Hit::BoardOpen 用）
+    pub fn at_row(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|r| r.id.eq_ignore_ascii_case(id))
+    }
+
     pub fn of(&self, id: &str) -> Option<&Row> {
         self.rows.iter().find(|r| r.id.eq_ignore_ascii_case(id))
     }
