@@ -5,13 +5,16 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use base64::prelude::*;
 use serde_json::{json, Value};
 
-use crate::brain::{self, Block, Changed, Msg, Tool};
+use crate::brain::{self, Attachment, Block, Changed, Msg, Tool};
 use crate::chat::{self, Chat};
 use crate::composer::Composer;
+use crate::dictate::Wave;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pages::{Kind, Page};
 use crate::proto::{Answer, Conn, Incoming};
@@ -19,7 +22,7 @@ use crate::settings::Tab;
 use crate::text::Src;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
-use crate::{look, wrap, Hit, Opts, State, UserEvent};
+use crate::{keys_w, look, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 
 /// 一次要多少条
 const BATCH: usize = 60;
@@ -54,11 +57,13 @@ impl Entry {
         if self.data["silent"] == true {
             return None;
         }
-        let files: Vec<&str> = self.data["attachments"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str()).collect();
+        // 你说的带的是一串路径，它发来的还写着名字
+        let files: Vec<&str> = self.data["attachments"].as_array().into_iter().flatten().filter_map(|f| f.as_str().or(f["path"].as_str())).collect();
         let mut blocks = match self.kind.as_str() {
             "user" => {
-                let files: String = files.iter().map(|f| format!("\n附件：{f}")).collect();
-                return Some(Msg::new(self.id.clone(), true, vec![Block::Text(format!("{}{files}", self.text))]));
+                let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(self.text.clone())]);
+                m.files = files.iter().map(|f| f.to_string()).collect();
+                return Some(m);
             }
             "assistant" if self.text.is_empty() && self.streaming => vec![Block::Note("在想…".into())],
             "assistant" => vec![Block::Text(self.text.clone())],
@@ -125,7 +130,7 @@ pub enum Ask {
     Hello,
     Subscribe,
     History,
-    Say(String),
+    Say(String, Vec<Attachment>),
     Voice,
     Powers,
     Code(String),
@@ -162,7 +167,7 @@ pub struct Aide {
     /// 看过有没有新版了
     checked: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
-    returned: String,
+    returned: Option<(String, Vec<Attachment>)>,
     draft: String,
     /// 助手的状态、设置，聊天工具，本地能力
     pub state: Value,
@@ -196,6 +201,7 @@ pub struct Aide {
     installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     talk: Option<Talk>,
+    pub wave: Arc<Mutex<Wave>>,
     voice: Value,
     told: Option<Receiver<String>>,
     /// 语音输入那头最近报的（dictate.rs 来取）
@@ -431,7 +437,7 @@ impl Aide {
                     self.powers = v;
                 }
             }
-            (Ask::Say(_), Ok(_)) => {}
+            (Ask::Say(..), Ok(_)) => {}
             (Ask::Usage(url, secret), Ok(v)) => self.usage.told((url, secret), &v),
             // 旧的网关不会：菜单里不写就是了
             (Ask::Usage(..), Err(_)) => {}
@@ -449,8 +455,8 @@ impl Aide {
             }
             (Ask::Loop(_), Err((_, e))) => self.note = Some(format!("没建成：{e}")),
             (Ask::Hello | Ask::Subscribe, Err((_, e))) => self.status = format!("连不上助手：{e}"),
-            (Ask::Say(text), Err((_, e))) => {
-                self.returned = text;
+            (Ask::Say(text, files), Err((_, e))) => {
+                self.returned = Some((text, files));
                 self.note = Some(format!("没发出去：{e}"));
             }
             (Ask::Voice, Err((_, e))) => {
@@ -579,9 +585,12 @@ impl Aide {
         self.told = Some(rx);
         self.ask("voice.start", json!({ "inputSampleRate": voice::HEARD, "outputSampleRate": voice::SAID }), Ask::Voice);
         self.trying = None;
+        *self.wave.lock().unwrap() = Wave::default();
+        let wave = self.wave.clone();
         // 先要设备：没有麦克风、不给用的话马上就知道
         self.talk = Some(Talk::start(true, true, move |told| match told {
             Told::Heard(pcm) => {
+                wave.lock().unwrap().hear(crate::print::loud(pcm), Instant::now());
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.feed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
             }
@@ -727,8 +736,10 @@ impl State {
             self.brain.alert = true;
         }
         // 没发成的还给输入框
-        if self.at_aide() && !self.in_sheet() && !self.aide.returned.is_empty() {
-            let text = std::mem::take(&mut self.aide.returned);
+        if self.at_aide() && !self.in_sheet() && let Some((text, files)) = self.aide.returned.take() {
+            if self.brain.aside.is_empty() {
+                self.brain.aside = files;
+            }
             if let Some(f) = self.page.as_mut().map(|p| &mut p.fields[0]).filter(|f| f.text.is_empty()) {
                 f.set(&text);
             }
@@ -831,25 +842,46 @@ impl State {
 
     /// 回车：发给它；正问着你的，就是回答
     pub fn say_to_aide(&mut self) {
-        let Some(text) = self.page.as_ref().map(|p| p.fields[0].text.trim().to_string()).filter(|t| !t.is_empty()) else { return };
+        let Some(text) = self.page.as_ref().map(|p| p.fields[0].text.trim().to_string()).filter(|t| !t.is_empty() || !self.brain.aside.is_empty()) else { return };
         if !self.aide.connected() {
             return self.say("还没连上助手".into());
         }
         if !self.aide.enabled() {
             return self.say("助手关着：先打开它".into());
         }
-        // 写明直接发给哪段的，不是回答
-        let direct = self.told_directly().is_some();
+        if self.brain.aside.iter().any(|f| f.path.is_none()) {
+            return self.say("附件还没传完".into());
+        }
+        // 写明直接发给哪段的、带着附件的，不是回答
+        let direct = self.told_directly().is_some() || !self.brain.aside.is_empty();
         let asked = self.aide.waiting().filter(|_| !direct).and_then(|e| e.data["question"]["id"].as_str()).map(str::to_string);
         match asked {
             Some(id) => self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": [], "reply": text } })),
-            None => self.aide.ask("assistant.say", json!({ "text": text }), Ask::Say(text.clone())),
+            None => {
+                let files = std::mem::take(&mut self.brain.aside);
+                let paths: Vec<&str> = files.iter().filter_map(|f| f.path.as_deref()).collect();
+                self.aide.ask("assistant.say", json!({ "text": text, "attachments": paths }), Ask::Say(text.clone(), files));
+            }
         }
         if let Some(p) = self.page.as_mut() {
             p.fields[0].take();
             self.aide.draft.clear();
         }
         self.chat.at_bottom = true;
+    }
+
+    /// 直接跟它说话，或者挂断
+    pub fn call_aide(&mut self) {
+        if self.aide.on_call() {
+            return self.aide.hang_up();
+        }
+        if !self.aide.enabled() {
+            return self.say("助手关着：先打开它".into());
+        }
+        let proxy = self.proxy.clone();
+        self.aide.call(move || {
+            let _ = proxy.send_event(UserEvent::Wake);
+        });
     }
 
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
@@ -892,13 +924,7 @@ impl State {
                     self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": q["id"], "answer": { "answers": answers } }));
                 }
             }
-            Hit::AideTalk if self.aide.talk.is_some() => self.aide.hang_up(),
-            Hit::AideTalk => {
-                let proxy = self.proxy.clone();
-                self.aide.call(move || {
-                    let _ = proxy.send_event(UserEvent::Wake);
-                });
-            }
+            Hit::AideTalk => self.call_aide(),
             Hit::AideSpeech => {
                 self.aide.tell("装语音", "powers.install", json!({ "id": "voice" }));
             }
@@ -909,7 +935,7 @@ impl State {
 
     // ---------------- 画 ----------------
 
-    fn aide_field(&self, area: [f32; 4]) -> [f32; 4] {
+    pub fn aide_field(&self, area: [f32; 4]) -> [f32; 4] {
         let w = (area[2] - 48.0).min(760.0);
         let lines = self.page.as_ref().and_then(|p| p.fields.first()).map_or(chat::LINE, |f| f.lines_h);
         let h = (lines.min(chat::LINE * 8.0) + 24.0).max(48.0);
@@ -917,9 +943,10 @@ impl State {
     }
 
     /// 对话画在哪：上面留一行标题，下面留输入框和要你点头的
-    pub fn aide_list(&self, area: [f32; 4]) -> [f32; 4] {
+    pub fn aide_list(&mut self, area: [f32; 4]) -> [f32; 4] {
         let area = self.split_aide(area).0;
-        let r = self.aide_field(area);
+        let mut r = self.aide_field(area);
+        r[1] -= self.files_h(r[2], true);
         let top = area[1] + 44.0;
         [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
     }
@@ -936,13 +963,9 @@ impl State {
                 _ if !a.talking() => "正在接通…".into(),
                 _ if !heard.is_empty() => format!("在听：{heard}"),
                 "thinking" => "在想…".into(),
-                "speaking" => "在说…（它说的时候听不到你，要打断点「停」）".into(),
+                "speaking" => "在说…（它说的时候听不到你，要打断点停下）".into(),
                 _ => "在听，直接说就行".into(),
             });
-            if matches!(state, "thinking" | "speaking") {
-                all.push(("停".to_string(), look::FILL3, Hit::AideStop));
-            }
-            all.push(("挂断".into(), look::RED_BG, Hit::AideTalk));
         }
         // 正写着直接发给哪段的话：要你点头的先让一让
         if a.talk.is_none() && let Some(title) = self.told_directly() {
@@ -965,7 +988,7 @@ impl State {
     }
 
     fn aide_card_h(&self, w: f32) -> f32 {
-        self.aide_card(w).map_or(0.0, |(lines, buttons)| lines.len().min(8) as f32 * 21.0 + if buttons.is_empty() { 34.0 } else { 74.0 })
+        self.aide_card(w).map_or(0.0, |(lines, buttons)| lines.len().min(8) as f32 * 21.0 + if buttons.is_empty() { 22.0 } else { 74.0 })
     }
 
     pub fn draw_aide(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -979,9 +1002,6 @@ impl State {
         let reacting = connected && self.aide.reacting();
         if self.has_board() {
             all.insert(0, ("会话", if board.is_some() { look::FILL3 } else { look::FILL2 }, Hit::Board));
-        }
-        if connected && self.aide.enabled() && self.aide.talk.is_none() {
-            all.insert(0, ("说话", look::FILL2, Hit::AideTalk));
         }
         // 有以前说过的话时，关着这件事写在标题旁边，不压在话上
         let off = connected && !self.aide.enabled() && !self.aide.entries.is_empty();
@@ -1035,6 +1055,7 @@ impl State {
             return;
         }
 
+        let top = self.draw_chosen(r, true, quads);
         if let Some((mut lines, buttons)) = self.aide_card(r[2]) {
             let more = lines.len() > 8;
             lines.truncate(8);
@@ -1042,7 +1063,7 @@ impl State {
                 lines[7] = "……".into();
             }
             let h = self.aide_card_h(r[2]);
-            let y = r[1] - h - 6.0;
+            let y = top - h - 6.0;
             quads.push(Quad::new(x, y, r[2], h, rgba(if self.aide.talk.is_some() || self.told_directly().is_some() { look::FILL2 } else { look::AMBER_BG }, 1.0), 16.0, NO_CLIP));
             for (i, line) in lines.iter().enumerate() {
                 self.words(line, 13.5, false, x + 16.0, y + 12.0 + i as f32 * 21.0, r[2] - 32.0, NO_CLIP, look::INK);
@@ -1054,18 +1075,20 @@ impl State {
         }
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
-        self.hits.push(([r[0] + 6.0, r[1] + 4.0, r[2] - 12.0, r[3] - 8.0], Hit::Field(0)));
+        self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));
         let on = self.focus_id() == Some(0) && !self.in_terminal();
-        let stop = reacting && self.aide.talk.is_none();
-        let clip = [r[0], r[1] + 6.0, r[0] + r[2] - crate::keys_w(stop), r[1] + r[3] - 6.0];
+        let stop = if self.aide.on_call() { matches!(self.aide.voice["state"].as_str(), Some("thinking" | "speaking")) } else { reacting };
+        let keys = keys_w(r[2], stop, self.aide.on_call());
+        let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
-        let State { page, text, aide, .. } = self;
+        let State { page, text, aide, brain, .. } = self;
         let field = &mut page.as_mut().unwrap().fields[0];
-        field.wide = Some(r[2] - 16.0 - crate::keys_w(stop));
-        let can = aide.enabled() && field.preedit.is_none() && !field.text.trim().is_empty();
+        field.wide = Some(r[2] - TEXT_X - keys);
+        let can = aide.enabled() && field.preedit.is_none() && (!field.text.trim().is_empty() || !brain.aside.is_empty());
         aide.draft.clone_from(&field.text);
-        field.draw(Src::Field(source), r[0] + 16.0, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  Enter 发送，Shift+Enter 换行", on);
+        field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  Enter 发送，Shift+Enter 换行", on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
+        self.draw_box_keys(r, stop, true, quads);
         if self.chat.near_top(area[3]) {
             self.aide.load_older();
         }
@@ -1220,8 +1243,8 @@ for line in sys.stdin:
         until(&mut a, "前面的", |a| a.entries.len() == 5);
         assert!(a.entries[0].id == "0" && !a.older && a.changed >= Changed::Older);
         // 没发成的话还回来
-        a.ask("assistant.say", json!({ "text": "坏的" }), Ask::Say("坏的".into()));
-        until(&mut a, "没发成", |a| a.returned == "坏的" && a.note.as_deref() == Some("没发出去：没有模型"));
+        a.ask("assistant.say", json!({ "text": "坏的" }), Ask::Say("坏的".into(), Vec::new()));
+        until(&mut a, "没发成", |a| a.returned.as_ref().is_some_and(|r| r.0 == "坏的") && a.note.as_deref() == Some("没发出去：没有模型"));
 
         // 定时任务：列、暂停、建一个（记进了哪段会话）、删
         let paused = |a: &Aide| a.loops.as_ref().and_then(|l| l.first()).map(|t| t["paused"] == true);

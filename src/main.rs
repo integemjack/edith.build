@@ -173,6 +173,8 @@ struct Opts {
     at: Option<f32>,
     /// 一开始就附上的文件（测试用）
     attach: Vec<PathBuf>,
+    /// 到第几秒拖进来哪个文件：秒,路径（测试用）
+    drop: Vec<(f32, PathBuf)>,
     /// 到第几秒打什么字：秒,字（测试用，当输入法交来的）
     typing: Vec<(f32, String)>,
     panel3d: bool,
@@ -205,6 +207,7 @@ fn opts() -> Opts {
                 }
             }
             // 弹窗、占着对话那块的页往下滚几点：几点,第几秒
+            "--drop" => o.drop.extend(v.split_once(',').and_then(|(t, f)| Some((t.parse().ok()?, f.into())))),
             "--roll" => o.roll.extend(v.split_once(',').and_then(|(d, t)| Some((d.parse().ok()?, t.parse().ok()?)))),
             "--drag" => {
                 let p: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
@@ -880,9 +883,23 @@ fn open_with_system(what: &str) {
     }
 }
 
-/// 输入框右边给按钮留多宽
-fn keys_w(stop: bool) -> f32 {
-    if stop { KEY * 2.0 + 25.0 } else { KEY + 19.0 }
+/// 输入框上面的一个附件
+struct Chip {
+    name: String,
+    done: f32,
+    /// 图：路径、画多大
+    pic: Option<(String, f32, f32)>,
+    r: [f32; 4],
+}
+
+/// 输入框（多宽）右边给按钮留多宽：语音、停下、发送，语音开着时还有音波
+fn keys_w(box_w: f32, stop: bool, on: bool) -> f32 {
+    KEY * 2.0 + 25.0 + if stop { KEY + 6.0 } else { 0.0 } + if on { wave_w(box_w) + 14.0 } else { 0.0 }
+}
+
+/// 音波图占多宽：窄窗口里短一点
+fn wave_w(box_w: f32) -> f32 {
+    (box_w * 0.25).min(dictate::WAVE)
 }
 
 fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
@@ -1051,10 +1068,29 @@ impl State {
     fn attach(&mut self, files: Vec<PathBuf>) {
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         for path in files {
-            if let Err(e) = self.brain.attach_file(path, here) {
-                self.say(e);
-            }
+            self.take_file(|brain| brain.attach_file(path, here));
         }
+    }
+
+    /// 加一个附件：开着助手那页就算跟它说的那句的
+    fn take_file(&mut self, add: impl FnOnce(&mut Brain) -> Result<(), String>) {
+        let b = &mut self.brain;
+        let aide = self.page.as_ref().is_some_and(|p| matches!(p.kind, pages::Kind::Aide));
+        if aide {
+            std::mem::swap(&mut b.files, &mut b.aside);
+        }
+        let done = add(b);
+        if aide {
+            std::mem::swap(&mut b.files, &mut b.aside);
+        }
+        if let Err(e) = done {
+            self.say(e);
+        }
+    }
+
+    /// 现在的输入框收不收附件：会话的、助手的收
+    fn takes_files(&self) -> bool {
+        self.page.as_ref().is_none_or(|p| matches!(p.kind, pages::Kind::Aide))
     }
 
     /// 粘贴：复制的文件、图片当附件，别的当字
@@ -1062,7 +1098,7 @@ impl State {
         let Ok(mut board) = board() else { return };
         let field = self.page.is_some() || self.focus_id().is_some();
         let single = field && self.field().wide.is_none();
-        if !field {
+        if !field || !single && self.takes_files() {
             if let Ok(files) = board.get().file_list()
                 && !files.is_empty()
             {
@@ -1072,8 +1108,8 @@ impl State {
             if board.get_text().is_err()
                 && let Ok(image) = board.get_image()
             {
-                let done = gfx::png(&image.bytes, image.width as u32, image.height as u32).and_then(|bytes| self.brain.attach_bytes("粘贴的图片.png", bytes));
-                return if let Err(e) = done { self.say(e) };
+                let bytes = gfx::png(&image.bytes, image.width as u32, image.height as u32);
+                return self.take_file(|brain| bytes.and_then(|bytes| brain.attach_bytes("粘贴的图片.png", bytes)));
             }
         }
         let Ok(t) = board.get_text() else { return };
@@ -1380,30 +1416,23 @@ impl State {
         self.window.request_redraw();
     }
 
-    /// 输入框里面：左边附件，右边语音，挨着停下和发送
-    fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, quads: &mut Vec<Quad>) {
-        if !self.brain.connected() {
-            return;
-        }
+    /// 输入框里面：左边附件，右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
+    pub fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, aide: bool, quads: &mut Vec<Quad>) {
+        let (word, talk, on) = match aide {
+            true => (if self.aide.on_call() { "挂断" } else { "说话" }, Hit::AideTalk, self.aide.on_call()),
+            false => (self.dictating(), Hit::Dictate, self.dictation.is_some()),
+        };
         let y = cr[1] + cr[3] - 24.0 - KEY / 2.0;
         let mic = cr[0] + cr[2] - 9.0 - KEY - (KEY + 6.0) * if stop { 2.0 } else { 1.0 };
-        let wave = self.wave_w(cr[2]);
-        if wave > 0.0 {
-            let r = [mic - 8.0 - wave, y + 3.0, wave, KEY - 6.0];
-            if self.dictation.as_ref().is_some_and(|d| d.listening()) {
-                self.draw_wave(r, quads);
-                // 一秒三十帧就够顺；一直画的话读屏软件问什么都排不上。盖着的不画
-                if !self.covered {
-                    self.wake_by(Instant::now() + Duration::from_millis(33));
-                }
-            } else {
-                // 正在打开、正在认最后一句
-                let (k, w, h) = self.text.label(self.dictating(), 12.5, false, Some(wave));
-                self.text.push(Src::Label(k), mic - 8.0 - w, y + (KEY - h) / 2.0, NO_CLIP, look::DIM);
-            }
+        let w = wave_w(cr[2]);
+        if let Some(wave) = self.wave(aide) {
+            self.draw_wave(&wave, [mic - 8.0 - w, y + 3.0, w, KEY - 6.0], quads);
+        } else if on {
+            // 正在打开、正在认最后一句
+            let (k, w, h) = self.text.label(word, 12.5, false, Some(w));
+            self.text.push(Src::Label(k), mic - 8.0 - w, y + (KEY - h) / 2.0, NO_CLIP, look::DIM);
         }
-        let on = self.dictation.is_some();
-        for (x, icon, label, hit, on) in [(cr[0] + 9.0, icon::Icon::Clip, "附件", Hit::Attach, false), (mic, icon::Icon::Mic, self.dictating(), Hit::Dictate, on)] {
+        for (x, icon, label, hit, on) in [(cr[0] + 9.0, icon::Icon::Clip, "附件", Hit::Attach, false), (mic, icon::Icon::Mic, word, talk, on)] {
             let r = [x, y, KEY, KEY];
             let over = self.menu.is_none() && inside(r, self.mouse.0, self.mouse.1);
             if over || on {
@@ -1606,57 +1635,64 @@ impl State {
         }
     }
 
+    /// 附件排成几行、多高：从上往下，放不下的换行。aide：跟助手说的那句带的
+    fn seat_files(&mut self, width: f32, aide: bool) -> (Vec<Chip>, f32) {
+        let (mut files, mut x, mut y) = (Vec::new(), 0.0, 0.0);
+        for f in if aide { &self.brain.aside } else { &self.brain.files } {
+            // 传完了的图带一张小的
+            let pic = f.path.as_ref().filter(|p| brain::is_image(p)).and_then(|path| match self.pictures.look(path, false) {
+                pictures::Look::Ready(w, h) => {
+                    let s = (56.0 / w).min(44.0 / h);
+                    Some((path.clone(), w * s, h * s))
+                }
+                _ => None,
+            });
+            let w = self.text.label(&f.name, 12.5, false, Some(200.0)).1 + 44.0 + pic.as_ref().map_or(0.0, |p| p.1 + 2.0);
+            files.push(Chip { name: f.name.clone(), done: f.progress(), pic, r: [0.0, 0.0, w, 0.0] });
+        }
+        let high = if files.iter().any(|f| f.pic.is_some()) { 52.0 } else { 28.0 };
+        for f in &mut files {
+            if x + f.r[2] > width && x > 0.0 {
+                (x, y) = (0.0, y + high + 6.0);
+            }
+            f.r = [x, y, f.r[2], high];
+            x += f.r[2] + 6.0;
+        }
+        let all = if files.is_empty() { 0.0 } else { y + high + 6.0 };
+        (files, all)
+    }
+
+    pub fn files_h(&mut self, width: f32, aide: bool) -> f32 {
+        self.seat_files(width, aide).1
+    }
+
+    /// 输入框上面那排附件；回来的是它的上沿
+    pub fn draw_chosen(&mut self, cr: [f32; 4], aide: bool, quads: &mut Vec<Quad>) -> f32 {
+        let (files, all) = self.seat_files(cr[2], aide);
+        let y = cr[1] - all;
+        for (i, f) in files.into_iter().enumerate() {
+            let [w, high] = [f.r[2], f.r[3]];
+            let r = [cr[0] + f.r[0], y + f.r[1], w, high];
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 10.0, NO_CLIP));
+            if f.done < 1.0 {
+                quads.push(Quad::new(r[0] + 10.0, r[1] + high - 4.0, (w - 20.0) * f.done, 2.0, rgba(look::ACCENT, 1.0), 1.0, NO_CLIP));
+            }
+            let mut left = r[0] + 12.0;
+            if let Some((path, pw, ph)) = f.pic {
+                self.pictures.push(&path, false, [r[0] + 4.0, r[1] + (high - ph) / 2.0, pw, ph], NO_CLIP, 6.0);
+                left += pw + 2.0;
+            }
+            let (k, _, lh) = self.text.label(&f.name, 12.5, false, Some(200.0));
+            self.text.push(Src::Label(k), left, r[1] + (high - lh) / 2.0, NO_CLIP, if f.done < 1.0 { look::DIM } else { look::SOFT });
+            self.text.push(Src::Icon(icon::Icon::Close, 14), r[0] + w - 22.0, r[1] + (high - 14.0) / 2.0, NO_CLIP, look::DIM);
+            self.hits.push(([r[0] + w - 28.0, r[1], 28.0, high], Hit::DropFile(i)));
+        }
+        y
+    }
+
     /// 输入框上面：附件、正在改哪句
     fn draw_attached(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
-        let mut y = cr[1];
-        if !self.brain.files.is_empty() {
-            struct Chip {
-                name: String,
-                done: f32,
-                /// 图：路径、画多大
-                pic: Option<(String, f32, f32)>,
-            }
-            // 传完了的图带一张小的
-            let mut files = Vec::new();
-            for f in &self.brain.files {
-                let pic = f.path.as_ref().filter(|p| brain::is_image(p)).and_then(|path| match self.pictures.look(path, false) {
-                    pictures::Look::Ready(w, h) => {
-                        let s = (56.0 / w).min(44.0 / h);
-                        Some((path.clone(), w * s, h * s))
-                    }
-                    _ => None,
-                });
-                files.push(Chip { name: f.name.clone(), done: f.progress(), pic });
-            }
-            let high = if files.iter().any(|f| f.pic.is_some()) { 52.0 } else { 28.0 };
-            // 从下往上排，放不下的换行
-            let (mut x, mut rows, mut at) = (cr[0], 0.0, Vec::new());
-            for f in &files {
-                let w = self.text.label(&f.name, 12.5, false, Some(200.0)).1 + 44.0 + f.pic.as_ref().map_or(0.0, |p| p.1 + 2.0);
-                if x + w > cr[0] + cr[2] && x > cr[0] {
-                    (x, rows) = (cr[0], rows + 1.0);
-                }
-                at.push((x, rows, w));
-                x += w + 6.0;
-            }
-            y -= (rows + 1.0) * (high + 6.0);
-            for (i, (f, (x, row, w))) in files.into_iter().zip(at).enumerate() {
-                let r = [x, y + row * (high + 6.0), w, high];
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 10.0, NO_CLIP));
-                if f.done < 1.0 {
-                    quads.push(Quad::new(r[0] + 10.0, r[1] + high - 4.0, (w - 20.0) * f.done, 2.0, rgba(look::ACCENT, 1.0), 1.0, NO_CLIP));
-                }
-                let mut left = r[0] + 12.0;
-                if let Some((path, pw, ph)) = f.pic {
-                    self.pictures.push(&path, false, [r[0] + 4.0, r[1] + (high - ph) / 2.0, pw, ph], NO_CLIP, 6.0);
-                    left += pw + 2.0;
-                }
-                let (k, _, lh) = self.text.label(&f.name, 12.5, false, Some(200.0));
-                self.text.push(Src::Label(k), left, r[1] + (high - lh) / 2.0, NO_CLIP, if f.done < 1.0 { look::DIM } else { look::SOFT });
-                self.text.push(Src::Icon(icon::Icon::Close, 14), r[0] + w - 22.0, r[1] + (high - 14.0) / 2.0, NO_CLIP, look::DIM);
-                self.hits.push(([r[0] + w - 28.0, r[1], 28.0, high], Hit::DropFile(i)));
-            }
-        }
+        let mut y = self.draw_chosen(cr, false, quads);
         let bar = if self.editing.is_some() {
             Some(("正在改前面的一句：发出去就从那里重新开始，原来的留着", "取消", Hit::CancelEdit))
         } else {
@@ -1754,14 +1790,9 @@ impl State {
         self.relayout_composer();
     }
 
-    /// 会话的输入框右边留多宽：语音、停下、发送，在听时还有音波图
-    fn keys_w(&self) -> f32 {
-        let wave = self.wave_w((self.chat_rect[2] - 48.0).min(760.0));
-        keys_w(self.brain.generating()) + KEY + 6.0 + if wave > 0.0 { wave + 14.0 } else { 0.0 }
-    }
-
     fn relayout_composer(&mut self) {
-        let w = self.composer_rect()[2] - TEXT_X - self.keys_w();
+        let w = self.composer_rect()[2];
+        let w = w - TEXT_X - keys_w(w, self.brain.generating(), self.dictation.is_some());
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
@@ -2193,6 +2224,7 @@ impl State {
             if self.aide.shown {
                 self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
                 self.chat_zone(self.hits.len());
+                self.draw_pictures(list, &mut under);
             }
             self.draw_page(area, &mut under);
         } else {
@@ -2247,7 +2279,7 @@ impl State {
         }
         if !picking {
             under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
-            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - self.keys_w(), cr[1] + cr[3] - 6.0];
+            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.generating(), self.dictation.is_some()), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
@@ -2263,7 +2295,9 @@ impl State {
             let can = self.brain.connected() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
             let stop = self.brain.generating().then(|| (Hit::Stop, self.brain.stopping()));
             self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
-            self.draw_box_keys(cr, stop.is_some(), &mut under);
+            if self.brain.connected() {
+                self.draw_box_keys(cr, stop.is_some(), false, &mut under);
+            }
             self.draw_options(cr, &mut under);
             self.text.top = true;
             self.draw_menu(&mut over);
@@ -2271,12 +2305,14 @@ impl State {
             if self.page.is_none() {
                 self.draw_find([cx + cw - 366.0, HEADER_H + 8.0, 350.0, 42.0], &mut over);
             }
-            if self.dropping {
-                let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
-                let r = [cr[0], cr[1], cr[2], cr[3]];
-                over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::TINT, 1.0), 16.0, NO_CLIP));
-                self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::INK);
-            }
+            self.text.top = false;
+        }
+        if self.dropping {
+            let r = if picking { self.aide_field(self.split_aide(area).0) } else { cr };
+            self.text.top = true;
+            let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
+            over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::TINT, 1.0), 16.0, NO_CLIP));
+            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::INK);
             self.text.top = false;
         }
         // 单独一段的窗口、列表收着时没有左下角那行：断了、连不上写在上面，点了就再连
@@ -3115,6 +3151,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() });
                     return;
                 }
+                if let Some(i) = self.o.drop.iter().position(|d| t >= d.0) {
+                    let (_, file) = self.o.drop.remove(i);
+                    st.attach(vec![file]);
+                }
                 if let Some(i) = self.o.roll.iter().position(|r| t >= r.1) {
                     let (dy, _) = self.o.roll.remove(i);
                     if st.aide.shown {
@@ -3181,7 +3221,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.window.request_redraw();
                 }
             }
-            WindowEvent::HoveredFile(_) => st.dropping = st.page.is_none(),
+            WindowEvent::HoveredFile(_) => st.dropping = st.takes_files(),
             WindowEvent::Focused(on) => {
                 st.focused = on;
                 if on && st.kept.borrow().every_dir() {
@@ -3195,7 +3235,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             }
             WindowEvent::HoveredFileCancelled => st.dropping = false,
             WindowEvent::DroppedFile(path) => {
-                if std::mem::take(&mut st.dropping) || st.page.is_none() {
+                if std::mem::take(&mut st.dropping) || st.takes_files() {
                     st.attach(vec![path]);
                 } else {
                     st.new_timbre(path);
@@ -3349,8 +3389,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.menu_go(0);
                             }
                             Some(Hit::DropFile(i)) => {
-                                if i < st.brain.files.len() {
-                                    st.brain.files.remove(i);
+                                let list = if st.page.is_some() { &mut st.brain.aside } else { &mut st.brain.files };
+                                if i < list.len() {
+                                    list.remove(i);
                                 }
                             }
                             Some(Hit::Terminal) => {

@@ -132,6 +132,7 @@ impl Opts {
             drag: Vec::new(),
             typing: Vec::new(),
             attach: Vec::new(),
+            drop: Vec::new(),
             open: None,
             send: None,
             at: None,

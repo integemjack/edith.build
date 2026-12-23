@@ -142,6 +142,7 @@ impl State {
             // 没打开对话时就是搜会话
             Act::Find if self.findable() => self.open_find(None),
             Act::Find | Act::Search if whole => self.search(),
+            Act::Dictate if self.at_aide() && !self.in_sheet() => self.call_aide(),
             Act::Dictate if self.page.is_none() => {
                 self.dictate();
                 if self.dictation.is_some() {

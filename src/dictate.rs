@@ -38,21 +38,27 @@ const PITCH: f32 = 5.0;
 pub const WAVE: f32 = 150.0;
 
 /// 最近这几秒多响，新的在后
-struct Wave {
+pub struct Wave {
     bars: VecDeque<f32>,
     /// 正在攒的那根：这一小段里最响的
     now: f32,
     since: Instant,
+    heard: Instant,
 }
 
 impl Default for Wave {
     fn default() -> Wave {
-        Wave { bars: VecDeque::new(), now: 0.0, since: Instant::now() }
+        Wave { bars: VecDeque::new(), now: 0.0, since: Instant::now(), heard: Instant::now() }
     }
 }
 
 impl Wave {
-    fn hear(&mut self, level: f32, at: Instant) {
+    pub fn hear(&mut self, level: f32, at: Instant) {
+        self.heard = at;
+        self.go(level, at);
+    }
+
+    fn go(&mut self, level: f32, at: Instant) {
         self.now = self.now.max(level);
         while at.saturating_duration_since(self.since) >= STEP {
             self.since += STEP;
@@ -132,7 +138,7 @@ impl State {
         }
     }
 
-    /// 输入框下面那个按钮写什么
+    /// 语音按钮的说明
     pub fn dictating(&self) -> &'static str {
         match &self.dictation {
             None => "语音",
@@ -143,15 +149,22 @@ impl State {
         }
     }
 
-    /// 音波图占多宽：语音开着才有，窄窗口里短一点；没在听时这里写着在等什么
-    pub fn wave_w(&self, box_w: f32) -> f32 {
-        if self.dictation.is_some() { (box_w * 0.25).min(WAVE) } else { 0.0 }
+    /// 正在听的那条音波（aide：跟助手说着话的）
+    pub fn wave(&self, aide: bool) -> Option<Arc<Mutex<Wave>>> {
+        if aide { self.aide.on_call().then(|| self.aide.wave.clone()) } else { self.dictation.as_ref().filter(|d| d.listening()).map(|d| d.wave.clone()) }
     }
 
     /// 跟着说话滚的音波：新的从右边出来，往左走
-    pub fn draw_wave(&self, [x, y, w, h]: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(d) = &self.dictation else { return };
-        let wave = d.wave.lock().unwrap();
+    pub fn draw_wave(&mut self, wave: &Mutex<Wave>, [x, y, w, h]: [f32; 4], quads: &mut Vec<Quad>) {
+        // 一秒三十帧就够顺；一直画的话读屏软件问什么都排不上。盖着的不画
+        if !self.covered {
+            self.wake_by(Instant::now() + Duration::from_millis(33));
+        }
+        let mut wave = wave.lock().unwrap();
+        // 助手在说的时候不听：接着滚，是平的
+        if wave.heard.elapsed() > STEP * 3 {
+            wave.go(0.0, Instant::now());
+        }
         let slid = (wave.since.elapsed().as_secs_f32() / STEP.as_secs_f32()).min(1.0);
         for (i, level) in wave.bars.iter().rev().enumerate() {
             let left = x + w - 3.0 - (i as f32 + slid) * PITCH;

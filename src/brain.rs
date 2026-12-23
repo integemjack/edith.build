@@ -330,7 +330,7 @@ fn split_files(text: &str) -> (&str, Vec<String>) {
     }
 }
 
-fn with_files(text: &str, files: &[String]) -> String {
+pub fn with_files(text: &str, files: &[String]) -> String {
     if files.is_empty() { text.to_string() } else { format!("{text}{FILES}{}）", files.join("、")) }
 }
 
@@ -727,8 +727,9 @@ pub struct Brain {
     pub read: Vec<(String, Result<Vec<u8>, String>)>,
     /// 照名字找的那个文件：找谁、在哪
     pub sought: Option<(String, Option<String>)>,
-    /// 随下一句发的
+    /// 随下一句发的；跟助手说的那句带的
     pub files: Vec<Attachment>,
+    pub aside: Vec<Attachment>,
     pub changed: Changed,
     /// 一次取存档的几条（压测时一次取完）
     pub page: usize,
@@ -816,6 +817,7 @@ impl Brain {
             read: Vec::new(),
             sought: None,
             files: Vec::new(),
+            aside: Vec::new(),
             changed: Changed::No,
             page: PAGE,
             reply_ms: 0.0,
@@ -1117,12 +1119,14 @@ impl Brain {
 
     /// 传下一块；回话到了再传再下一块
     fn put(&mut self, id: &str) -> Result<(), String> {
-        let Some(i) = self.files.iter().position(|f| f.id == id) else { return Ok(()) };
-        let f = &mut self.files[i];
+        // 传着的时候可能翻去助手那页了，也可能翻回来了
+        let list = if self.files.iter().any(|f| f.id == id) { &mut self.files } else { &mut self.aside };
+        let Some(i) = list.iter().position(|f| f.id == id) else { return Ok(()) };
+        let f = &mut list[i];
         let chunk = match f.chunk() {
             Ok(chunk) => chunk,
             Err(e) => {
-                let name = self.files.remove(i).name;
+                let name = list.remove(i).name;
                 return Err(format!("读不了 {name}：{e}"));
             }
         };
@@ -1769,6 +1773,7 @@ impl Brain {
                         self.give_back(say);
                     }
                     self.files.retain(|f| f.path.is_some());
+                    self.aside.retain(|f| f.path.is_some());
                     self.waiting = false;
                     self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
                     self.fetch_got(Err("断开了，没取完".into()));
@@ -1915,7 +1920,10 @@ impl Brain {
                 match req {
                     Req::List => self.listing = false,
                     Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
-                    Req::Put { file, .. } => self.files.retain(|f| f.id != file),
+                    Req::Put { file, .. } => {
+                        self.files.retain(|f| f.id != file);
+                        self.aside.retain(|f| f.id != file);
+                    }
                     // 取不来的不再自己一直取；重新打开、重连时再说
                     Req::Older { .. } => {}
                     _ => {}
@@ -2058,7 +2066,7 @@ impl Brain {
                 self.reload(&id);
             }
             Req::Put { file, len } => {
-                let Some(f) = self.files.iter_mut().find(|f| f.id == file) else { return };
+                let Some(f) = self.files.iter_mut().chain(&mut self.aside).find(|f| f.id == file) else { return };
                 f.sent += len;
                 if f.sent < f.size && len > 0 {
                     if let Err(e) = self.put(&file) {
