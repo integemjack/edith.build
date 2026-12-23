@@ -49,7 +49,9 @@ type Doing = (Shape, String, f32);
 impl State {
     fn doing(&mut self) -> Option<Doing> {
         if !self.brain.generating() {
-            return None;
+            // 它自己说完了，派出去的还没回来
+            let began = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min()?;
+            return Some((Shape::Team, self.team_says(), (self.brain.now() - began).max(0) as f32 / 1000.0));
         }
         let stopping = self.brain.stopping();
         let (msgs, from) = self.brain.messages();
@@ -60,7 +62,7 @@ impl State {
         let going: Vec<_> = live.iter().flat_map(|m| &m.blocks).filter_map(|b| if let Block::Tool(t) = b { Some(t) } else { None }).filter(|t| t.status == "在跑").collect();
         let used = live.iter().flat_map(|m| &m.blocks).rev().find_map(|b| if let Block::Tool(t) = b { Some(t) } else { None });
         let told = used.and_then(|t| Some((t, self.strip.told(&t.id, self.brain.current())?)));
-        let busy = self.brain.agents.iter().filter(|a| a.running()).count();
+        let busy = self.brain.agents.iter().any(|a| a.running());
         let mut until = None;
         let (shape, words) = if stopping {
             (Shape::Wait, "正在停下…".into())
@@ -72,7 +74,7 @@ impl State {
             let shape = of_tool(&t.name);
             let brief = if t.brief.is_empty() { String::new() } else { format!(" {}", t.brief) };
             match shape {
-                Shape::Team if busy > 0 => (shape, format!("{busy} 个子智能体在干")),
+                Shape::Team if busy => (shape, self.team_says()),
                 _ if going.len() > 1 => (shape, format!("{}{brief}（一起的还有 {} 件）", brain::tool_title(&t.name), going.len() - 1)),
                 _ => (shape, format!("{}{brief}", brain::tool_title(&t.name))),
             }
@@ -88,6 +90,10 @@ impl State {
             self.wake_by(at);
         }
         Some((shape, words, secs))
+    }
+
+    fn team_says(&self) -> String {
+        format!("{} 个子智能体在干", self.brain.agents.iter().filter(|a| a.running()).count())
     }
 
     /// 助手在干什么：说着话的时候在卡片里（aide_card），这里不重复

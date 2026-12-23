@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 
 use crate::agents::{Agent, Session, Step, StepKind};
 use crate::brain;
+use crate::shapes::{Shape, of_tool};
 
 /// 没人干活的空当最多画这么长（毫秒）：隔了一夜再说一句，不至于整张图都是空的
 const IDLE: i64 = 4000;
 
+#[derive(Clone)]
 struct Entry {
     kind: &'static str,
     call: String,
@@ -16,11 +18,13 @@ struct Entry {
     /// 还没完的没有
     ms: Option<i64>,
     label: String,
+    /// 哪个工具
+    name: String,
     ok: bool,
 }
 
 /// 一个智能体做过的每一步
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Track {
     turns: Vec<(i64, String)>,
     steps: Vec<Entry>,
@@ -53,14 +57,14 @@ impl Track {
                             last.label = short(&format!("{}{}", last.label, text("text")));
                         }
                     }
-                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(text("text")), ok: true }),
+                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(text("text")), name: String::new(), ok: true }),
                 }
             }
-            "tool" => self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(text("name")), brain::brief(&d["arguments"])), true),
+            "tool" => self.tool(text("id"), at, text("name"), &d["arguments"]),
             "result" => self.settle(text("id"), at, d["ok"] == true),
             "external" => {
                 if !self.steps.iter().any(|s| s.kind == "tool" && s.call == text("id")) {
-                    self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(text("name")), brain::brief(&d["input"])), true);
+                    self.tool(text("id"), at, text("name"), &d["input"]);
                 }
                 if text("status") != "running" {
                     self.settle(text("id"), at, text("status") == "success");
@@ -71,8 +75,18 @@ impl Track {
         }
     }
 
-    fn tool(&mut self, call: &str, at: i64, ms: Option<i64>, label: String, ok: bool) {
-        self.steps.push(Entry { kind: "tool", call: call.to_string(), at, ms, label: short(&label), ok });
+    fn tool(&mut self, call: &str, at: i64, name: &str, input: &Value) {
+        let label = short(&format!("{} {}", brain::tool_title(name), brain::brief(input)));
+        self.steps.push(Entry { kind: "tool", call: call.to_string(), at, ms: None, label, name: name.to_string(), ok: true });
+    }
+
+    /// 这会儿在干什么
+    pub fn shape(&self) -> Shape {
+        match self.steps.last() {
+            Some(s) if s.kind == "text" => Shape::Text,
+            Some(s) if s.kind == "tool" && s.ms.is_none() => of_tool(&s.name),
+            _ => Shape::Think,
+        }
     }
 
     fn settle(&mut self, call: &str, at: i64, ok: bool) {
@@ -83,7 +97,7 @@ impl Track {
     }
 
     /// 存档里的一步；没记时间的（老的存档）不要
-    pub fn push(&mut self, kind: &str, call: &str, at: i64, ms: Option<i64>, label: &str, ok: bool) {
+    pub fn push(&mut self, kind: &str, (call, name): (&str, &str), at: i64, ms: Option<i64>, label: &str, ok: bool) {
         let kind = match kind {
             "text" => "text",
             "thinking" => "thinking",
@@ -91,7 +105,7 @@ impl Track {
             _ => return,
         };
         if at > 0 {
-            self.steps.push(Entry { kind, call: call.to_string(), at, ms, label: short(label), ok });
+            self.steps.push(Entry { kind, call: call.to_string(), at, ms, label: short(label), name: name.to_string(), ok });
         }
     }
 
@@ -104,12 +118,12 @@ impl Track {
 
     pub fn append(&mut self, other: &Track) {
         self.turns.extend(other.turns.iter().cloned());
-        self.steps.extend(other.steps.iter().map(|s| Entry { kind: s.kind, call: s.call.clone(), at: s.at, ms: s.ms, label: s.label.clone(), ok: s.ok }));
+        self.steps.extend(other.steps.iter().map(|s| Entry { kind: s.kind, call: s.call.clone(), at: s.at, ms: s.ms, label: s.label.clone(), name: s.name.clone(), ok: s.ok }));
     }
 
     /// 换成存档里那样的一步步（这一轮做完，跟着回答收进历史）
     pub fn stored(&self) -> Vec<Value> {
-        self.steps.iter().map(|s| json!({ "type": s.kind, "call": s.call, "at": s.at, "ms": s.ms, "ok": s.ok, "label": s.label })).collect()
+        self.steps.iter().map(|s| json!({ "type": s.kind, "call": s.call, "at": s.at, "ms": s.ms, "ok": s.ok, "label": s.label, "name": s.name })).collect()
     }
 }
 
@@ -137,7 +151,7 @@ impl Rec {
                 "tool" => format!("{} {}", brain::tool_title(p["name"].as_str().unwrap_or("")), brain::brief(&brain::parsed(&p["arguments"]))),
                 _ => p["text"].as_str().unwrap_or("").to_string(),
             };
-            rec.track.push(kind, p["call"].as_str().unwrap_or(""), p["at"].as_i64().unwrap_or(0), p["ms"].as_i64(), &label, p["status"] != "failed");
+            rec.track.push(kind, (p["call"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("")), p["at"].as_i64().unwrap_or(0), p["ms"].as_i64(), &label, p["status"] != "failed");
         }
         rec.update(v, now);
         rec
@@ -183,7 +197,12 @@ impl Rec {
             lines: None,
             arguments: serde_json::json!({ "task": self.task }),
             result: self.reply.clone(),
-            shape: Some(crate::shapes::Shape::Team),
+            // 在干的：它这会儿在干什么
+            shape: Some(match self.state.as_str() {
+                "waiting" => Shape::Clock,
+                "running" => self.track.shape(),
+                _ => Shape::Team,
+            }),
         }
     }
 
@@ -254,13 +273,13 @@ pub fn assemble(main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
             .iter()
             .map(|s| {
                 let t = scale.at(s.at);
-                let kind = match s.kind {
-                    "thinking" => StepKind::Think,
-                    "text" => StepKind::Text,
-                    _ if spawns(s.label.split(' ').next().unwrap_or("")) => StepKind::Spawn,
-                    _ => StepKind::Tool,
+                let (kind, shape) = match s.kind {
+                    "thinking" => (StepKind::Think, Shape::Think),
+                    "text" => (StepKind::Text, Shape::Text),
+                    _ if spawns(&s.name) => (StepKind::Spawn, Shape::Team),
+                    _ => (StepKind::Tool, of_tool(&s.name)),
                 };
-                Step { t, d: (scale.at(end_of(s)) - t).max(0.05), kind, label: s.label.clone(), fail: !s.ok }
+                Step { t, d: (scale.at(end_of(s)) - t).max(0.05), kind, shape, label: s.label.clone(), fail: !s.ok }
             })
             .collect();
         steps.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -327,25 +346,28 @@ mod tests {
         let mut again = Track::default();
         again.turn(t0, "干活");
         for s in live.stored() {
-            again.push(s["type"].as_str().unwrap(), s["call"].as_str().unwrap(), s["at"].as_i64().unwrap(), s["ms"].as_i64(), s["label"].as_str().unwrap(), s["ok"] == true);
+            again.push(s["type"].as_str().unwrap(), (s["call"].as_str().unwrap(), s["name"].as_str().unwrap()), s["at"].as_i64().unwrap(), s["ms"].as_i64(), s["label"].as_str().unwrap(), s["ok"] == true);
         }
         let agent = json!({ "id": "a1", "name": "小助手", "state": "done", "started": "2025-12-22T08:00:04Z", "finished": "2025-12-22T08:00:09Z", "transcript": [
             { "type": "tool", "call": "x", "name": "run_shell", "arguments": "{\"command\":\"ls\"}", "status": "failed", "at": t0 + 4500, "ms": 700 } ] });
         let draw = |main: Track| {
             let s = assemble(main, &[Rec::new(&agent, 0)], false, t0 + 99_000);
-            let steps = |i: usize| s.agents[i].steps.iter().map(|p| format!("{:.1}+{:.1} {}{}", p.t, p.d, p.label, if p.fail { " ✗" } else { "" })).collect::<Vec<_>>();
+            let steps = |i: usize| s.agents[i].steps.iter().map(|p| format!("{:.1}+{:.1} {:?} {}{}", p.t, p.d, p.shape, p.label, if p.fail { " ✗" } else { "" })).collect::<Vec<_>>();
             (steps(0), steps(1), s.agents[1].start, s.agents[1].end, s.end, s.turns)
         };
+        // 派活的那一步认得出来：时间线上是它自己的颜色
+        let s = assemble(again.clone(), &[], false, t0 + 99_000);
+        assert!(s.agents[0].steps.last().is_some_and(|p| p.kind == StepKind::Spawn));
         let got = draw(live);
-        assert_eq!(got.0, ["1.0+1.0 先想想", "2.5+1.5 读文件 a.md ✗", "4.0+1.0 派子智能体 小助手"]);
-        assert_eq!(got.1, ["4.5+0.7 跑命令 ls ✗"]);
+        assert_eq!(got.0, ["1.0+1.0 Think 先想想", "2.5+1.5 Read 读文件 a.md ✗", "4.0+1.0 Team 派子智能体 小助手"]);
+        assert_eq!(got.1, ["4.5+0.7 Run 跑命令 ls ✗"]);
         assert_eq!((got.2, got.3, got.4), (4.0, 9.0, 9.0));
         assert_eq!(got, draw(again));
 
         // 最后一步一下子就完了：到头时主智能体不算还在跑
         let mut short = Track::default();
         short.turn(t0, "干活");
-        short.push("text", "", t0 + 1000, Some(0), "好了", true);
+        short.push("text", ("", ""), t0 + 1000, Some(0), "好了", true);
         let s = assemble(short, &[], false, t0 + 99_000);
         assert!(matches!(s.agents[0].state(s.end), crate::agents::St::Idle));
     }

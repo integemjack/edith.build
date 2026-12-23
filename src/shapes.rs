@@ -3,7 +3,7 @@
 //! 只有它们在动时不重摆界面：上一帧摆好的留着，换个时间再画一遍（main.rs 的 spin）。
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -72,6 +72,8 @@ pub fn of_tool(name: &str) -> Shape {
 /// 变过去要多久、动起来和停下来各要多久（秒）。和着色器里的一样
 const TURN: f32 = 0.55;
 const EASE: f32 = 0.4;
+/// 列表里停着的：换过一次，这么久以后才再换（秒）
+const REST: f32 = 1.4;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Debug)]
@@ -112,6 +114,8 @@ pub struct Shapes {
     running: bool,
     /// 有一个变完了还要接着变
     next: bool,
+    /// 停着的什么时候该再换
+    again: Option<f32>,
     drawn: [f32; 3],
     /// 不动：直接换（calm.rs）
     calm: bool,
@@ -179,6 +183,7 @@ impl Shapes {
             busy_until: 0.0,
             running: false,
             next: false,
+            again: None,
             drawn: [1.0, 1.0, 1.0],
             calm: false,
             soft: false,
@@ -203,18 +208,28 @@ impl Shapes {
         self.frame += 1;
         self.now = self.t0.elapsed().as_secs_f32();
         self.all.clear();
-        (self.running, self.busy_until, self.next) = (false, 0.0, false);
+        (self.running, self.busy_until, self.next, self.again) = (false, 0.0, false, None);
     }
 
     /// 放一个。key：哪个地方的（换了形状就从原来那个变过去）；solid：多不透明
     pub fn put(&mut self, key: &str, sign: Sign, r: [f32; 4], clip: [f32; 4], solid: f32) {
+        self.place(key, sign, r, clip, solid, false);
+    }
+
+    /// 放一个停着的：换了形状才动那一下。一列好多个、一直有人在干的地方用
+    pub fn keep(&mut self, key: &str, shape: Shape, r: [f32; 4], clip: [f32; 4]) {
+        self.place(key, Sign { shape, run: false, bad: false }, r, clip, 1.0, true);
+    }
+
+    fn place(&mut self, key: &str, sign: Sign, r: [f32; 4], clip: [f32; 4], solid: f32, keep: bool) {
         if r[1] > clip[3] || r[1] + r[3] < clip[1] || solid <= 0.0 {
             return;
         }
         let now = self.now;
         // 头一次看见的：就是这样，不用变；停着的不用记
-        if !self.poses.contains_key(key) && sign.run && !self.calm {
-            self.poses.insert(key.into(), Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: !self.soft, flipped: if self.soft { -9.0 } else { now }, ran: now, seen: 0 });
+        if !self.poses.contains_key(key) && (sign.run || keep) && !self.calm {
+            let quiet = self.soft || keep;
+            self.poses.insert(key.into(), Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: !quiet, flipped: if quiet { -9.0 } else { now }, ran: now, seen: 0 });
         }
         let still = Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: false, flipped: -9.0, ran: 0.0, seen: 0 };
         let pose = match self.poses.get_mut(key) {
@@ -222,10 +237,15 @@ impl Shapes {
                 p.seen = self.frame;
                 let run = sign.run && !self.soft;
                 // 变到一半不改主意：变完了再去下一个，不会跳
-                if p.to != sign.shape && now >= p.turned + TURN {
+                let ready = p.turned + if keep { REST } else { TURN };
+                if p.to != sign.shape && now >= ready {
                     (p.from, p.to, p.turned) = (p.to, sign.shape, now);
                 }
-                self.next = self.next || p.to != sign.shape;
+                if p.to != sign.shape && keep {
+                    self.again = Some(self.again.map_or(ready, |at| at.min(ready)));
+                } else {
+                    self.next = self.next || p.to != sign.shape;
+                }
                 if p.run != run {
                     (p.run, p.flipped, p.ran) = (run, now, if run { now } else { now - p.ran });
                 }
@@ -277,6 +297,11 @@ impl Shapes {
     /// 有正在变、正在停下来的
     pub fn changing(&self) -> bool {
         self.now < self.busy_until
+    }
+
+    /// 过多久有停着的要再换：到时候重摆一帧
+    pub fn again(&self) -> Option<Duration> {
+        self.again.map(|at| Duration::from_secs_f32((at - self.now).max(0.0) + 0.01))
     }
 
     /// 该接着变下一个了：得重摆一帧

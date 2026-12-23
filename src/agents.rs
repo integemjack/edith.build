@@ -5,6 +5,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use crate::look;
 use crate::gfx::{rgba, Quad};
 use crate::scene3d::{Inst, Uniform};
+use crate::shapes::Shape;
 use crate::text::{Src, TextSys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub struct Step {
     pub t: f32,
     pub d: f32,
     pub kind: StepKind,
+    pub shape: Shape,
     pub label: String,
     pub fail: bool,
 }
@@ -65,6 +67,16 @@ impl Agent {
     pub fn step_at(&self, t: f32) -> Option<&Step> {
         let s = &self.steps[self.step_index(t)?];
         if t < s.t + s.d { Some(s) } else { None }
+    }
+    /// 那时候在干什么；没轮到、闲着的没有
+    fn shape(&self, t: f32, st: St) -> Option<Shape> {
+        match st {
+            St::Run => Some(self.step_at(t).map_or(Shape::Think, |s| s.shape)),
+            St::Done => Some(Shape::Done),
+            St::Fail => Some(Shape::Fail),
+            St::Idle if self.wait => Some(Shape::Clock),
+            _ => None,
+        }
     }
     pub fn state(&self, t: f32) -> St {
         if t < self.start {
@@ -139,13 +151,15 @@ pub struct Timeline2d {
     pub drag: Option<(f32, f32, bool)>,
     /// 没自己缩放过：跟着会话变长，一直看得到全程
     pub fit: bool,
+    /// 名字前面的图标：哪一行的、哪个、在哪
+    pub signs: Vec<(String, Shape, [f32; 4])>,
 }
 
 const GUTTER: f32 = 118.0;
 
 impl Timeline2d {
     pub fn new() -> Timeline2d {
-        Timeline2d { t0: 0.0, pps: 2.0, lanes: Vec::new(), lane_h: 20.0, rect: [0.0; 4], top: 0.0, drag: None, fit: true }
+        Timeline2d { t0: 0.0, pps: 2.0, lanes: Vec::new(), lane_h: 20.0, rect: [0.0; 4], top: 0.0, drag: None, fit: true, signs: Vec::new() }
     }
 
     pub fn reset(&mut self, w: f32, end: f32) {
@@ -187,6 +201,7 @@ impl Timeline2d {
 
     pub fn draw(&mut self, rect: [f32; 4], r: &Tree, text: &mut TextSys, quads: &mut Vec<Quad>) {
         self.rect = rect;
+        self.signs.clear();
         let s = &r.s;
         let now = r.now;
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
@@ -273,10 +288,19 @@ impl Timeline2d {
             }
             // 名字
             let c = if st == St::Pending { look::FILL3 } else { agent_color(a, st) };
-            quads.push(Quad::new(rect[0] + 9.0, y + lh / 2.0 - 3.5, 7.0, 7.0, rgba(c, 1.0), 3.5, clip));
-            let (k, _, h2) = text.label(&a.name, if lh < 14.0 { 10.5 } else { 11.5 }, id == r.sel, Some(GUTTER - 26.0));
+            // 行够高：前面是它在干什么；太挤的、等着没事的是一个点
+            let shape = if lh < 16.0 { None } else { a.shape(now, st) };
+            let left = if let Some(shape) = shape {
+                let side = (lh - 4.0).min(20.0);
+                self.signs.push((format!("lane:{}", a.key), shape, [rect[0] + 14.0 - side / 2.0, y + (lh - side) / 2.0, side, side]));
+                28.0
+            } else {
+                quads.push(Quad::new(rect[0] + if lh < 16.0 { 9.0 } else { 10.5 }, y + lh / 2.0 - 3.5, 7.0, 7.0, rgba(c, 1.0), 3.5, clip));
+                if lh < 16.0 { 20.0 } else { 28.0 }
+            };
+            let (k, _, h2) = text.label(&a.name, if lh < 14.0 { 10.5 } else { 11.5 }, id == r.sel, Some(GUTTER - left - 6.0));
             let tc = if id == r.sel { look::INK } else if st == St::Run || a.main { look::SOFT } else { look::DIM };
-            text.push(Src::Label(k), rect[0] + 20.0, y + (lh - h2) / 2.0, [rect[0], y, rect[0] + GUTTER - 4.0, y + lh], tc);
+            text.push(Src::Label(k), rect[0] + left, y + (lh - h2) / 2.0, [rect[0], y, rect[0] + GUTTER - 4.0, y + lh], tc);
         }
         self.lanes = lanes;
         let xn = self.x(now);

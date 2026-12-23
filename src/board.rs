@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::composer::Go;
 use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::shapes::{Shape, of_tool};
 use crate::{Hit, Opts, State, inside, look};
 
 const ROW: f32 = 48.0;
@@ -19,6 +20,8 @@ pub struct Row {
     title: String,
     dir: String,
     status: String,
+    /// 在用哪个工具
+    tool: String,
     /// 在干什么：一行
     pub line: String,
 }
@@ -29,14 +32,16 @@ impl Row {
         !matches!(self.status.as_str(), "idle" | "error" | "")
     }
 
-    /// 前面那个点
-    pub fn color(&self) -> u32 {
-        match self.status.as_str() {
-            "running" => look::BLUE,
-            "approval" | "question" | "quota" => look::AMBER,
-            "error" => look::RED,
-            _ => look::FILL3,
-        }
+    /// 前面那个图标；空闲的没有
+    pub fn shape(&self) -> Option<Shape> {
+        Some(match self.status.as_str() {
+            "running" if self.tool.is_empty() => Shape::Think,
+            "running" => of_tool(&self.tool),
+            "approval" | "question" => Shape::Wait,
+            "quota" => Shape::Clock,
+            "error" => Shape::Fail,
+            _ => return None,
+        })
     }
 }
 
@@ -70,7 +75,7 @@ impl Board {
                     line.push("助手派的".into());
                 }
                 let title = Some(text(e, "title")).filter(|t| !t.is_empty()).unwrap_or(UNNAMED.into());
-                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), line: line.join(" · ") }
+                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), tool: text(e, "tool"), line: line.join(" · ") }
             })
             .collect();
         let now = self.busy();
@@ -253,13 +258,16 @@ impl State {
             quads.push(Quad::fill(r, look::FILL1, 10.0, clip));
         }
         self.hit_in(r, clip, Hit::BoardOpen(i));
-        quads.push(Quad::new(x + 8.0, y + 12.0, 7.0, 7.0, rgba(row.color(), 1.0), 3.5, clip));
+        match row.shape() {
+            Some(shape) => self.shapes.keep(&format!("board:{}", row.id), shape, [x + 4.0, y + (ROW - 24.0) / 2.0, 24.0, 24.0], clip),
+            None => quads.push(Quad::new(x + 12.5, y + 12.0, 7.0, 7.0, rgba(look::FILL3, 1.0), 3.5, clip)),
+        }
         let right = if over { self.buttons(x + w - 6.0, y + 10.0, &[("发话", look::FILL3, Hit::BoardTell(Some(i)))], clip, quads) - 6.0 } else { x + w - 8.0 };
-        self.words(&row.title, 13.5, false, x + 24.0, y + 6.0, right - x - 24.0, clip, look::INK);
+        self.words(&row.title, 13.5, false, x + 34.0, y + 6.0, right - x - 34.0, clip, look::INK);
         let dir = crate::places::leaf(&row.dir);
         // 别的目录里的写上目录
         let line = if row.dir == here || dir.is_empty() { row.line.clone() } else { format!("{dir} · {}", row.line) };
-        self.words(&line, 11.5, false, x + 24.0, y + 26.0, right - x - 24.0, clip, look::DIM);
+        self.words(&line, 11.5, false, x + 34.0, y + 26.0, right - x - 34.0, clip, look::DIM);
     }
 }
 
@@ -275,6 +283,8 @@ mod tests {
         let mut b = Board::default();
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "running"), one("3F2B1111-2222", "idle")] }] }));
         assert_eq!((b.working(), b.rows[0].title.as_str(), b.rows[0].line.as_str()), ((1, 0), "新对话", "在跑 · 跑命令 make · 助手派的"));
+        let shape = |status: &str, tool: &str| Row { status: status.into(), tool: tool.into(), ..Row::default() }.shape();
+        assert_eq!([shape("running", ""), shape("running", "run_shell"), shape("approval", "run_shell"), shape("idle", "")], [Some(Shape::Think), Some(Shape::Run), Some(Shape::Wait), None]);
         assert_eq!(b.told("#3f2a 再跑一遍").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
         assert_eq!(b.told("#3F2A11112222 好").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
         // 对上两段、没写完、太短、不是开头的

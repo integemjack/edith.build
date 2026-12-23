@@ -2644,6 +2644,9 @@ impl State {
                     pn.tl.reset(view[2] - 40.0, pn.tree.s.end.max(5.0));
                 }
                 pn.tl.draw(view, &pn.tree, &mut self.text, &mut under);
+                for (key, shape, r) in &pn.tl.signs {
+                    self.shapes.keep(key, *shape, *r, [view[0], view[1], view[0] + view[2], view[1] + view[3]]);
+                }
             }
         }
         if let Some(r) = card {
@@ -2731,6 +2734,9 @@ impl State {
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
         self.pictures.upload(&self.gpu.queue, [w, h], scale);
         self.shapes.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale);
+        if let Some(after) = self.shapes.again() {
+            self.wake_by(Instant::now() + after);
+        }
         if let Some((u, inst, _)) = &scene_u {
             self.panel.scene.update(&self.gpu.device, &self.gpu.queue, u, inst);
         }

@@ -948,6 +948,11 @@ impl Brain {
         self.live.contains_key(id) || self.summaries.iter().any(|s| s.id == id && s.working)
     }
 
+    /// 在跑的这段会话这会儿在干什么
+    pub fn shape(&self, id: &str) -> Option<Shape> {
+        self.live.get(id).map(|live| live.track.shape())
+    }
+
     /// 打开着的会话里等着批准的第一件
     pub fn asking(&self) -> Option<&Approval> {
         let id = self.current()?;
@@ -2754,17 +2759,21 @@ fn tool_mut<'a>(m: &'a mut Msg, want: &str) -> Option<&'a mut Tool> {
 fn stored_steps(track: &mut Track, blocks: &[&Block], steps: &[Value]) {
     for step in steps {
         let (kind, at) = (step["type"].as_str().unwrap_or(""), step["at"].as_i64().unwrap_or(0));
+        let mut name = step["name"].as_str().unwrap_or("");
         let label = match kind {
             "tool" if step["label"].is_null() => blocks
                 .iter()
                 .find_map(|b| match *b {
-                    Block::Tool(t) if step["call"] == t.id.as_str() => Some(format!("{} {}", tool_title(&t.name), t.brief)),
+                    Block::Tool(t) if step["call"] == t.id.as_str() => {
+                        name = &t.name;
+                        Some(format!("{} {}", tool_title(&t.name), t.brief))
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| "工具".into()),
             _ => step["label"].as_str().unwrap_or("").to_string(),
         };
-        track.push(kind, step["call"].as_str().unwrap_or(""), at, step["ms"].as_i64(), &label, step["ok"] != false);
+        track.push(kind, (step["call"].as_str().unwrap_or(""), name), at, step["ms"].as_i64(), &label, step["ok"] != false);
     }
     // 没做完就断了的没有时长
     track.end(steps.iter().find(|s| s["type"] == "end").and_then(|s| s["at"].as_i64()).unwrap_or(0));

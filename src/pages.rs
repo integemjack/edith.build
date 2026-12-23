@@ -14,6 +14,7 @@ use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
 use crate::settings::TELL;
+use crate::shapes::Shape;
 use crate::icon::Icon;
 use crate::text::Src;
 use crate::web::{Keys, Web};
@@ -48,6 +49,11 @@ enum Line {
     /// 别的目录里的：第几个目录、第几段
     There(usize, usize),
     More(Option<usize>, usize),
+}
+
+/// 一段会话右边的图标放哪
+fn side_sign(y: f32) -> [f32; 4] {
+    [SIDEBAR_W - 33.0, y + 8.0, 20.0, 20.0]
 }
 
 impl Line {
@@ -1507,15 +1513,15 @@ impl State {
                     quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, list));
                 }
                 // 忙着的写在干什么；忙完了还没看的，和这个目录的一样是绿点
-                let busy = self.aide.board.of(&s.id).filter(|r| r.busy()).map(|r| (r.color(), r.line.clone()));
+                let busy = self.aide.board.of(&s.id).filter(|r| r.busy()).map(|r| (r.shape(), r.line.clone()));
                 let done = self.aide.board.finished.iter().any(|id| id.eq_ignore_ascii_case(&s.id)) && !self.elsewhere.contains(&s.id);
                 let (dot, line) = match busy {
-                    Some((color, line)) => (Some(color), line),
-                    None => (done.then_some(look::GREEN), brain::ago(s.updated, now)),
+                    Some((shape, line)) => (shape, line),
+                    None => (done.then_some(Shape::Done), brain::ago(s.updated, now)),
                 };
-                self.words(&s.title, 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0 - if dot.is_some() { 14.0 } else { 0.0 }, list, look::SOFT);
-                if let Some(color) = dot {
-                    quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(color, 1.0), 3.5, list));
+                self.words(&s.title, 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0 - if dot.is_some() { 20.0 } else { 0.0 }, list, look::SOFT);
+                if let Some(shape) = dot {
+                    self.shapes.keep(&format!("side:{}", s.id), shape, side_sign(y), list);
                 }
                 self.words(&line, 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, list, look::FAINT);
                 self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::There(d, n));
@@ -1647,14 +1653,19 @@ impl State {
             let asks = self.brain.approvals.iter().any(|a| a.session == s.id) || self.brain.questions.iter().any(|q| q.session == s.id);
             let busy = asks || self.brain.busy(&s.id);
             let dot = match () {
-                _ if asks => Some(look::AMBER),
-                // 等额度的和别的目录里一样是橙点
-                _ if busy => Some(self.aide.board.of(&s.id).filter(|r| r.busy()).map_or(look::BLUE, |r| r.color())),
-                _ if self.brain.unseen.contains(&s.id) => Some(look::GREEN),
+                _ if asks => Some(Shape::Wait),
+                // 等额度的状态板知道；别的自己看得更准（在写还是在想）
+                _ if busy => {
+                    let told = self.aide.board.of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
+                    told.filter(|t| *t == Shape::Clock).or(self.brain.shape(&s.id)).or(told).or(Some(Shape::Think))
+                }
+                // 它自己说完了，派出去的还在干
+                _ if sel && self.brain.moving() => Some(Shape::Team),
+                _ if self.brain.unseen.contains(&s.id) => Some(Shape::Done),
                 _ => None,
             };
             let digit = numbered && n < 9;
-            let tw = SIDEBAR_W - 36.0 - if dot.is_some() || digit { 14.0 } else { 0.0 };
+            let tw = SIDEBAR_W - 36.0 - if dot.is_some() || digit { 20.0 } else { 0.0 };
             if renaming {
                 self.draw_field(RENAME, [12.0, y + 6.0, SIDEBAR_W - 25.0, 28.0], "", list, quads);
                 self.words("回车改好，Esc 不改", 11.5, false, 22.0, y + 35.0, tw, list, look::FAINT);
@@ -1666,8 +1677,8 @@ impl State {
                 quads.push(Quad::new(b[0], b[1], b[2], b[3], wash(look::FILL3), 6.0, list));
                 let (k, lw, lh) = self.text.label(&(n + 1).to_string(), 11.5, true, None);
                 self.text.push(Src::Label(k), b[0] + (b[2] - lw) / 2.0, b[1] + (b[3] - lh) / 2.0, list, look::SOFT);
-            } else if let Some(color) = dot {
-                quads.push(Quad::new(SIDEBAR_W - 26.0, y + 15.0, 7.0, 7.0, rgba(color, 1.0), 3.5, list));
+            } else if let Some(shape) = dot {
+                self.shapes.keep(&format!("side:{}", s.id), shape, side_sign(y), list);
             }
             // 第二行右边：移上去才有的
             let mut links: Vec<(&str, u32, Hit)> = Vec::new();
