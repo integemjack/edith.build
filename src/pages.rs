@@ -663,7 +663,8 @@ impl State {
     pub fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let on = self.focus_id() == Some(i);
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 8.0, clip));
-        quads.push(Quad::new(r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0, rgba(look::FILL1, 1.0), 7.0, clip));
+        let e = crate::gfx::hair(self.scale());
+        quads.push(Quad::new(r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0, rgba(look::FILL1, 1.0), 8.0 - e, clip));
         self.hit_in(r, clip, Hit::Field(i));
         let source = self.source(i);
         let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];

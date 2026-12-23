@@ -828,7 +828,10 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
 
 impl State {
     fn scale(&self) -> f32 {
-        self.window.scale_factor() as f32 * self.zoom
+        // EDITH_SCALE：当成别的倍数的屏幕，看样子用
+        static AS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let own = *AS.get_or_init(|| std::env::var("EDITH_SCALE").ok()?.parse().ok());
+        own.unwrap_or(self.window.scale_factor() as f32) * self.zoom
     }
 
     fn logical(&self) -> (f32, f32) {
@@ -1325,7 +1328,7 @@ impl State {
         let left = self.chat_rect[0];
         let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(left + 8.0);
         let y = from[1] - h - 18.0;
-        quads.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, h + 14.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
+        quads.push(gfx::rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         let clip = [x, y + 6.0, x + w, y + 6.0 + h];
         for (i, (_, label, detail)) in list.iter().enumerate() {

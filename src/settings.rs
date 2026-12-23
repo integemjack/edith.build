@@ -377,7 +377,7 @@ impl State {
         for grow in [14.0, 8.0, 3.0] {
             quads.push(Quad::new(x - grow, y - grow + 4.0, sw + grow * 2.0, sh + grow * 2.0, rgba(0, 0.05), 16.0 + grow, NO_CLIP));
         }
-        quads.push(Quad::new(x - 1.0, y - 1.0, sw + 2.0, sh + 2.0, rgba(look::FILL3, 1.0), 17.0, NO_CLIP));
+        quads.push(crate::gfx::rim([x, y, sw, sh], self.scale(), 16.0, NO_CLIP));
         quads.push(Quad::new(x, y, sw, sh, rgba(look::SIDE, 1.0), 16.0, [x, y, split, y + sh]));
         quads.push(Quad::new(x, y, sw, sh, rgba(look::BG, 1.0), 16.0, [split, y, x + sw, y + sh]));
         quads.push(Quad::new(split, y, 1.0, sh, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));

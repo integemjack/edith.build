@@ -85,7 +85,7 @@ impl State {
         let (a, aw, _) = self.text.label(&title, 13.0, true, Some(220.0));
         let (b, bw, _) = self.text.label(hint, 11.5, false, None);
         let (w, (x, y)) = (aw.max(bw) + 24.0, (self.mouse.0 + 10.0, self.mouse.1 + 8.0));
-        over.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, 50.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
+        over.push(crate::gfx::rim([x, y, w, 48.0], self.scale(), 10.0, NO_CLIP));
         over.push(Quad::new(x, y, w, 48.0, rgba(look::BG, 1.0), 10.0, NO_CLIP));
         self.text.push(Src::Label(a), x + 12.0, y + 6.0, NO_CLIP, look::INK);
         self.text.push(Src::Label(b), x + 12.0, y + 26.0, NO_CLIP, if out { look::ACCENT } else { look::DIM });

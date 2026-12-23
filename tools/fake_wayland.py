@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """假的 Wayland 桌面 + 输入法（text-input-v3），测 Linux 上的窗口和中文输入用，不用装合成器。
 
-fake_wayland.py [--echo] [--no-ime] [--clip] -- 程序 参数…     步骤从标准输入读，一行一个：
+fake_wayland.py [--echo] [--no-ime] [--clip] [--scale 1.25] [--whole] -- 程序 参数…     步骤从标准输入读，一行一个：
   preedit 字   组字（空着 = 清掉）      commit 字   上屏
   keys 29+30   组合键（29 Ctrl、42 Shift、56 Alt）   board 字   别的程序复制了   board?   别的程序来粘
-  key 键码     按一下（evdev 键码，14 退格、28 回车）   click x y   drag x y x2 y2   size 宽 高 [1 放大]   shot 图.png   sleep 秒   blur   focus
---echo：每次 commit 都回一个 done（有的合成器这样）；--no-ime：不给 text-input；--clip：给剪贴板
+  key 键码     按一下（evdev 键码，14 退格、28 回车）   click x y   drag x y x2 y2   size 宽 高 [1 放大]   scale 倍数   how   shot 图.png   sleep 秒   blur   focus
+--echo：每次 commit 都回一个 done（有的合成器这样）；--no-ime：不给 text-input；--clip：给剪贴板；--scale：屏幕放大几倍（--whole：老办法，只有整数倍）
 """
 import array, mmap, os, socket, struct, subprocess, sys, threading, time, zlib
 
@@ -20,6 +20,10 @@ srv = socket.socket(socket.AF_UNIX)
 srv.bind(path)
 srv.listen(4)
 GLOBALS = [("wl_compositor", 5), ("wl_subcompositor", 1), ("wl_shm", 1), ("wl_output", 4), ("xdg_wm_base", 3), ("wl_seat", 5)] + ([("zwp_text_input_manager_v3", 1)] if IME else []) + ([("zwlr_data_control_manager_v1", 1)] if "--clip" in args else [])
+SCALE = float(args[args.index("--scale") + 1]) if "--scale" in args else 1.0
+WHOLE = "--whole" in args
+if not WHOLE:
+    GLOBALS += [("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1)]
 TOP = {5: "拖窗口", 6: "拖边", 9: "放大", 10: "还原", 11: "全屏", 13: "收起"}
 clip = {"text": None, "from": None, "types": []}
 t0 = time.time()
@@ -41,6 +45,7 @@ class Client:
         self.k, self.obj, self.fds, self.lock = sock, {1: "wl_display"}, [], threading.RLock()
         self.pools, self.bufs, self.pend, self.shown, self.frames = {}, {}, {}, {}, {}
         self.serial, self.main, self.keyboard, self.pointer, self.ti, self.ready = 1, None, None, None, None, False
+        self.view_of, self.dest, self.fs, self.bs, self.output = {}, None, None, 1, None
         self.mine, self.held = 0xFF000000, None
         self.commits, self.rect, self.enabled, self.area, self.paints = 0, None, False, None, 0
 
@@ -98,7 +103,8 @@ class Client:
             if name == "wl_seat":
                 self.ev(new, 0, u(3)), self.ev(new, 1, s("seat0"))
             if name == "wl_output":
-                self.ev(new, 0, u(0, 0, 300, 200, 0) + s("x") + s("y") + u(0)), self.ev(new, 1, u(3, 1920, 1200, 60000)), self.ev(new, 3, u(1)), self.ev(new, 2)
+                self.ev(new, 0, u(0, 0, 300, 200, 0) + s("x") + s("y") + u(0)), self.ev(new, 1, u(3, 1920, 1200, 60000)), self.ev(new, 3, u(int(SCALE + 0.999) if WHOLE else 1)), self.ev(new, 2)
+                self.output = new
         elif kind == "wl_compositor":
             self.obj[a(0)] = "wl_surface" if op == 0 else "wl_region"
         elif kind == "wl_subcompositor" and op == 1:
@@ -116,6 +122,18 @@ class Client:
                 self.frames.setdefault(o, []).append(a(0))
             elif op == 6:
                 self.commit(o)
+            elif op == 8 and o == self.main:
+                self.bs = a(0)
+        elif kind == "wp_viewporter" and op == 1:
+            self.obj[a(0)] = "wp_viewport"
+            self.view_of[a(0)] = a(1)
+        elif kind == "wp_viewport" and op == 2 and self.view_of.get(o) == self.main:
+            self.dest = (a(0), a(1))
+        elif kind == "wp_fractional_scale_manager_v1" and op == 1:
+            self.obj[a(0)] = "wp_fractional_scale"
+            self.main = self.main or a(1)
+            self.fs = a(0) if a(1) == self.main else self.fs
+            self.ev(a(0), 0, u(round(SCALE * 120)))
         elif kind == "xdg_wm_base" and op == 2:
             self.obj[a(0)] = "xdg_surface"
             self.main = self.main or a(1)
@@ -195,6 +213,8 @@ class Client:
             old = self.shown.get(o)
             self.shown[o] = b
             self.paints += o == self.main
+            if o == self.main and not old and self.output:
+                self.ev(o, 0, u(self.output))
             if old and old != b:
                 self.ev(old, 0)
         done, self.frames[o] = self.frames.get(o, []), []
@@ -237,6 +257,15 @@ class Client:
                 time.sleep(0.03)
                 self.ev(self.pointer, 2, u(ms + k * 30, x + (x2 - x) * k // 5, y + (y2 - y) * k // 5)), self.ev(self.pointer, 5)
             self.ev(self.pointer, 3, u(self.next(), ms + 200, 272, 0)), self.ev(self.pointer, 5)
+        elif op == "scale":  # 挪到另一块屏幕上
+            if WHOLE:
+                self.ev(self.output, 3, u(int(rest))), self.ev(self.output, 2)
+            else:
+                self.ev(self.fs, 0, u(round(float(rest) * 120)))
+        elif op == "how":  # 画了多大、摆成多大
+            _, _, w, h, _ = self.bufs[self.shown[self.main]]
+            dw, dh = self.dest or (w / self.bs, h / self.bs)
+            print(f"画了 {w}x{h}，摆成 {dw:g}x{dh:g}，{w / dw:.3f} 倍")
         elif op == "size":  # 桌面给窗口定大小
             w, h, *st = [int(v) for v in rest.split()]
             self.ev(self.top, 0, u(w, h, 4 * len(st), *st)), self.ev(self.xs, 0, u(self.next()))

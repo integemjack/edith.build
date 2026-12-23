@@ -3,7 +3,7 @@
 use winit::keyboard::NamedKey;
 
 use crate::composer::Composer;
-use crate::gfx::{rgba, Quad, NO_CLIP};
+use crate::gfx::{rgba, rim, Quad, NO_CLIP};
 use crate::look;
 use crate::text::Src;
 use crate::{inside, Hit, State, HEADER_H};
@@ -173,7 +173,7 @@ impl State {
         let h = full.min(MOST_ROWS * ROW).min(cr[1] - HEADER_H - 24.0).max(ROW);
         let scroll = self.words.scroll.clamp(0.0, full - h);
         let (x, y, w) = (cr[0], cr[1] - h - 18.0, cr[2]);
-        quads.push(Quad::new(x - 1.0, y - 1.0, w + 2.0, h + 14.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
+        quads.push(rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         let clip = [x, y + 6.0, x + w, y + 6.0 + h];
         for (i, (name, about)) in list.iter().enumerate() {
@@ -258,7 +258,7 @@ impl State {
         if !self.find.open {
             return;
         }
-        quads.push(Quad::new(r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0, rgba(look::FILL3, 1.0), 11.0, NO_CLIP));
+        quads.push(rim(r, self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         // 点在空处不穿到下面的对话
         self.hits.push((r, Hit::Keep));

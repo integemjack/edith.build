@@ -83,6 +83,33 @@ impl Quad {
     pub fn new(x: f32, y: f32, w: f32, h: f32, color: [f32; 4], radius: f32, clip: [f32; 4]) -> Quad {
         Quad { rect: [x, y, w, h], color, clip, radius, _pad: [0.0; 3] }
     }
+
+    /// 边对到屏幕的像素上：放大 1.25、1.5 倍时细线不会摊成两行、一根深一根浅。细的（至少一行）、方的（圆点不能扁）按多大取整，别的四边各自取整，挨着的不留缝
+    fn snapped(mut self, s: f32) -> Quad {
+        let even = (self.rect[2] - self.rect[3]).abs() < 0.01;
+        for i in 0..2 {
+            let (from, size) = (self.rect[i] * s, self.rect[i + 2] * s);
+            if size < 0.5 {
+                continue;
+            }
+            let whole = |v: f32| (v + 0.501).floor(); // 正好一半的（1.25 倍时常有）都往一边去，不看算出来的零头
+            let a = whole(from);
+            let b = if size < 3.5 || even { a + whole(size).max(1.0) } else { whole(from + size) };
+            (self.rect[i], self.rect[i + 2]) = (a / s, (b - a) / s);
+        }
+        self
+    }
+}
+
+/// 一根细线多粗：在这块屏幕上是整数行
+pub fn hair(s: f32) -> f32 {
+    (s + 0.501).floor().max(1.0) / s
+}
+
+/// 垫在下面当边框的，比 r 大一圈
+pub fn rim(r: [f32; 4], s: f32, radius: f32, clip: [f32; 4]) -> Quad {
+    let e = hair(s);
+    Quad::new(r[0] - e, r[1] - e, r[2] + e * 2.0, r[3] + e * 2.0, rgba(crate::look::FILL3, 1.0), radius + e, clip)
 }
 
 #[repr(C)]
@@ -132,6 +159,7 @@ pub struct QuadRenderer {
     bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
     capacity: usize,
+    snapped: Vec<Quad>,
     pub count: usize,
 }
 
@@ -191,7 +219,7 @@ impl QuadRenderer {
         });
         let capacity = 4096;
         let instances = Self::make_buffer(device, capacity);
-        QuadRenderer { pipeline, uniform, bind, instances, capacity, count: 0 }
+        QuadRenderer { pipeline, uniform, bind, instances, capacity, snapped: Vec::new(), count: 0 }
     }
 
     fn make_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -210,7 +238,9 @@ impl QuadRenderer {
             self.instances = Self::make_buffer(device, self.capacity);
         }
         if !quads.is_empty() {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(quads));
+            self.snapped.clear();
+            self.snapped.extend(quads.iter().map(|q| q.snapped(scale)));
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.snapped));
         }
         self.count = quads.len();
     }
@@ -276,4 +306,32 @@ pub fn png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().and_then(|mut wr| wr.write_image_data(rgba)).map_err(|e| format!("图片存不了：{e}"))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_land_on_pixels() {
+        for s in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            for y in 0..400 {
+                let y = y as f32 * 0.37;
+                let q = |y: f32, h: f32| Quad::new(3.0, y, 50.0, h, [0.0; 4], 0.0, NO_CLIP).snapped(s).rect;
+                let whole = |v: f32| (v * s - (v * s).round()).abs() < 0.01;
+                // 哪儿的线都一样粗
+                let line = q(y, 1.0);
+                assert!(whole(line[1]) && ((line[3] - hair(s)) * s).abs() < 0.01, "{s} {y}");
+                // 框里外两层，上下的边一样粗
+                let (out, inn) = (q(y, 30.0), q(y + hair(s), 30.0 - hair(s) * 2.0));
+                assert!((inn[1] - out[1] - hair(s)).abs() < 0.01 && (out[1] + out[3] - inn[1] - inn[3] - hair(s)).abs() < 0.01, "{s} {y}");
+                // 圆点不扁
+                let dot = Quad::new(y * 1.7, y, 7.0, 7.0, [0.0; 4], 3.5, NO_CLIP).snapped(s).rect;
+                assert!((dot[2] - dot[3]).abs() < 0.01, "{s} {y}");
+                // 挨着的两块不留缝、不重叠
+                let (a, b) = (q(y, 20.0), q(y + 20.0, 20.0));
+                assert!((a[1] + a[3] - b[1]).abs() < 0.01, "{s} {y}");
+            }
+        }
+    }
 }
