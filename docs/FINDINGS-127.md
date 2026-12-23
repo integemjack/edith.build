@@ -20,13 +20,13 @@
   网关加了 `take_back`：大脑断了、有人打开会话时，旁边有这两种文件就请（新的）大脑读一下。没有就什么都不做。
 - **转圈（网关）**：断了以后只清了主的那几轮，子智能体的登记还写着「在干」。现在一起标成停了。
 - **转圈（Friday Qt）**：整段会话换进来时，要是**多了一条消息**，前面内容变了的那几条就不刷新；后面单独再推那一条，内容已经一样，也不刷新。
-  改成变了的都通知（`ConversationStore::applyRemoteConversation`）。看先后，十几次里碰到两次；连 Friday 自己的服务端也会碰到。Swift 版整段比对，没有这个问题。
+  改成变了的都通知（`ConversationStore::applyRemoteConversation`）。看两样到的先后，十八次里碰到三次；照代码看，连 Friday 自己的服务端也可能碰到。Swift 版整段比对，没有这个问题。
 
 ## 量
 
 - 换十二个时机杀大脑：改 Friday 之前每六次有一次卡在转圈，改完六次全对。
 - 网关测试 67 + 41（多一个 `a_dead_brain_leaves_nothing_behind_in_friday`）；Qt 37 类全过。
-  Qt 的 `scriptChannelEcho` 在临时目录带空格时过不了，是测试脚本没给路径加引号，和这次无关。
+  Qt 的 `scriptChannelEcho` 在临时目录带空格时过不了、换普通目录就过，和这次无关，没改。
 
 ## 没试
 
