@@ -85,12 +85,12 @@ fn place(program: &Path, tag: &str) -> Result<(), String> {
 
 /// 从那台机器的输出里找我们打的那几行：（系统, 架构, 装着的版本——没有是空的、跑不起来是 broken）、装好的版本、没成的原因
 #[derive(Default, Debug, PartialEq)]
-struct Said {
+pub struct Said {
     system: String,
     machine: String,
     have: String,
-    installed: String,
-    failed: String,
+    pub installed: String,
+    pub failed: String,
 }
 
 fn heard(output: &str) -> Said {
@@ -129,24 +129,63 @@ t="$d/.versions"; { grep -v "^edith " "$t" 2>/dev/null; echo "edith @TAG@"; } > 
 echo "EDITH-SETUP installed @TAG@"
 exit 0"#;
 
-/// 连远程用的 ssh（测试时换成假的）和它的参数；script 是交给那台登录 shell 的一整句
+/// 连远程用的 ssh（测试时换成假的）和它的参数；没连过的机器记下它的主机密钥，和记着的不一样就不连。script 是交给那台登录 shell 的一整句
 pub fn ssh(host: &str, script: &str) -> (String, Vec<String>) {
     // -- 之后才是主机：名字以 - 开头的不会被当成 ssh 的选项
-    let args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, script];
+    let args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, script];
     (std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into()), args.map(str::to_string).to_vec())
 }
 
-fn there(host: &str, script: &str, input: Option<&Path>) -> Result<Said, String> {
-    let (program, args) = ssh(host, &format!("sh -c '{script}'"));
+/// 不认这台电脑的密钥
+pub fn denied(why: &str) -> bool {
+    why.contains("Permission denied (")
+}
+
+/// 不认密钥，但能用密码登录
+pub fn wants_password(why: &str) -> bool {
+    denied(why) && (why.contains("password") || why.contains("keyboard-interactive"))
+}
+
+/// ssh 自己说的那句换成看得懂的；不是 ssh 的话回 None
+pub fn explain(host: &str, why: &str) -> Option<String> {
+    let has = |all: &[&str]| all.iter().any(|w| why.contains(w));
+    Some(match () {
+        _ if has(&["Could not resolve hostname", "Name or service not known"]) => format!("找不到 {host} 这台机器：名字写错了，或者现在没有网"),
+        _ if has(&["Connection refused"]) => format!("{host} 没开 SSH，或者端口不对（在 ~/.ssh/config 里写端口）"),
+        _ if has(&["timed out", "No route to host", "Network is unreachable", "Host is down"]) => format!("{host} 没回应：看看它开着没有，是不是在同一个网里"),
+        _ if has(&["Connection closed by", "Connection reset", "kex_exchange_identification"]) => format!("{host} 一连上就断了：端口后面不是 SSH，或者被防火墙、代理挡了（{why}）"),
+        _ if has(&["Host key verification failed"]) => format!("{host} 的主机密钥和上次记下的不一样，没有连。那台重装过系统的话，从 ~/.ssh/known_hosts 里删掉它那一行再连；没重装过，可能不是原来那台"),
+        _ if denied(why) => {
+            // 没写用户名时 ssh 用的是哪个，从它说的「谁@哪: Permission denied」里看
+            let who = why.split('@').next().filter(|_| !host.contains('@')).map(|user| format!("（登录名用的 {user}，不对就写成 名字@{host}）"));
+            format!("{host} 不认这台电脑的密钥{}", who.unwrap_or_default())
+        }
+        _ => return None,
+    })
+}
+
+/// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥
+pub fn there(host: &str, script: &str, input: Option<&Path>, password: Option<&str>) -> Result<Said, String> {
+    let (program, mut args) = ssh(host, &format!("sh -c '{script}'"));
+    if password.is_some() {
+        // 写在前面的算数
+        let only = ["BatchMode=no", "NumberOfPasswordPrompts=1", "PubkeyAuthentication=no", "PreferredAuthentications=password,keyboard-interactive"];
+        args.splice(0..0, only.iter().flat_map(|o| ["-o".to_string(), o.to_string()]));
+    }
     let stdin = match input {
         Some(file) => Stdio::from(std::fs::File::open(file).map_err(|e| e.to_string())?),
         None => Stdio::null(),
     };
-    let out = net::command(program).args(args).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
+    let envs = password.map(crate::login::envs).unwrap_or_default();
+    let out = net::command(program).args(args).envs(envs).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
     let said = heard(&String::from_utf8_lossy(&out.stdout));
     if said == Said::default() {
         let why = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("在 {host} 上跑不了安装脚本：{}", why.trim().lines().last().unwrap_or("什么都没说（Windows 机器还不支持）")));
+        let why = why.trim().lines().last().unwrap_or("什么都没说（Windows 机器还不支持）");
+        if password.is_some() && denied(why) {
+            return Err("密码不对，或者那台不让用密码登录".into());
+        }
+        return Err(explain(host, why).unwrap_or_else(|| format!("在 {host} 上跑不了脚本：{why}")));
     }
     Ok(said)
 }
@@ -172,7 +211,7 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
     let (platform, have) = match host {
         None => (net::here(), if local().is_some() { local_version() } else { String::new() }),
         Some(host) => {
-            let said = there(host, INSPECT, None)?;
+            let said = there(host, INSPECT, None, None)?;
             (net::platform(&said.system, &said.machine), said.have)
         }
     };
@@ -213,7 +252,7 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
             done?;
         }
         Some(host) => {
-            let said = there(host, &DEPLOY.replace("@TAG@", &package.tag), Some(&file))?;
+            let said = there(host, &DEPLOY.replace("@TAG@", &package.tag), Some(&file), None)?;
             if said.installed != package.tag {
                 return Err(format!("在 {host} 上装 edith 没成功：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
             }
@@ -233,6 +272,20 @@ mod tests {
         assert_eq!(heard("EDITH-SETUP fail 解不开包（要有 tar 和 gzip）").failed, "解不开包（要有 tar 和 gzip）");
         assert_eq!(heard("bash: uname: 没有"), Said::default());
         assert!(!INSPECT.contains('\'') && !DEPLOY.contains('\''));
+    }
+
+    #[test]
+    fn says_why_ssh_failed() {
+        let says = |why: &str| explain("me@box", why).unwrap_or_default();
+        assert!(says("ssh: Could not resolve hostname box: nodename nor servname provided, or not known").starts_with("找不到"));
+        assert!(says("ssh: connect to host box port 22: Connection refused").contains("没开 SSH"));
+        assert!(says("ssh: connect to host box port 22: Operation timed out").contains("没回应"));
+        assert!(says("Host key verification failed.").contains("known_hosts"));
+        let no = "me@box: Permission denied (publickey,password).";
+        assert!(says(no) == "me@box 不认这台电脑的密钥" && wants_password(no) && !wants_password("me@box: Permission denied (publickey)."));
+        assert!(explain("box-94", no).unwrap().contains("登录名用的 me，不对就写成 名字@box-94"));
+        // 那台上的命令说的不是 ssh 说的
+        assert_eq!(explain("box", "sh: /root/.edith/bin/edith: Permission denied"), None);
     }
 
     #[test]

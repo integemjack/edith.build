@@ -28,6 +28,9 @@ pub struct Folders {
     pub at: String,
     pub dirs: Vec<String>,
     note: String,
+    /// 断了；断是因为要密码
+    closed: bool,
+    pub locked: bool,
     waiting: bool,
     child: Child,
     to: ChildStdin,
@@ -72,7 +75,7 @@ impl Folders {
             }
         });
         let to = child.stdin.take().unwrap();
-        let mut folders = Folders { host: host.into(), at: String::new(), dirs: Vec::new(), note: String::new(), waiting: false, child, to, rx };
+        let mut folders = Folders { host: host.into(), at: String::new(), dirs: Vec::new(), note: String::new(), closed: false, locked: false, waiting: false, child, to, rx };
         folders.go(dir);
         Ok(folders)
     }
@@ -97,7 +100,11 @@ impl Folders {
             match said {
                 Said::At(at, dirs) => (self.at, self.dirs, moved) = (at, dirs, true),
                 Said::No => self.note = "进不去：没有这个目录，或者没有权限".into(),
-                Said::Gone(why) => self.note = format!("连不上：{why}"),
+                Said::Gone(why) => {
+                    self.closed = true;
+                    self.locked = install::wants_password(&why);
+                    self.note = install::explain(&self.host, &why).unwrap_or_else(|| format!("连不上：{why}"));
+                }
             }
         }
         moved
@@ -112,7 +119,7 @@ impl Drop for Folders {
 }
 
 impl State {
-    fn folders(&mut self) -> Option<&mut Folders> {
+    pub fn folders(&mut self) -> Option<&mut Folders> {
         match self.page.as_mut().map(|p| &mut p.kind) {
             Some(Kind::Place { folders, .. }) => folders.as_mut(),
             _ => None,
@@ -126,7 +133,7 @@ impl State {
         if host.is_empty() {
             return self.say("先填主机，或者点下面的一台".into());
         }
-        if let Some(f) = self.folders().filter(|f| f.host == host && !f.note.starts_with("连不上")) {
+        if let Some(f) = self.folders().filter(|f| f.host == host && !f.closed) {
             return f.go(&dir);
         }
         match Folders::open(&host, &dir, wake) {
@@ -155,7 +162,7 @@ impl State {
         let go = if self.give_note().is_some() { "看看" } else { "连接" };
         let Some(f) = self.folders() else { return };
         let moved = f.listen();
-        let (at, dirs, waiting) = (f.at.clone(), f.dirs.clone(), f.waiting);
+        let (at, dirs, waiting, locked) = (f.at.clone(), f.dirs.clone(), f.waiting, f.locked);
         let note = if !f.note.is_empty() {
             (f.note.clone(), look::RED)
         } else if waiting {
@@ -170,8 +177,15 @@ impl State {
             p.fields[1].set(&at);
         }
         let left = if at.is_empty() || at == "/" { x + w } else { self.buttons(x + w, y - 4.0, &[("上一层", look::FILL2, Hit::Folder(usize::MAX))], NO_CLIP, quads) };
-        self.words(&note.0, 12.5, false, x, y + 1.0, left - x - 10.0, NO_CLIP, note.1);
-        let top = y + 32.0;
+        let mut top = y;
+        for line in crate::wrap(&note.0, 12.5, left - x - 10.0).iter().take(4) {
+            self.words(line, 12.5, false, x, top + 1.0, left - x - 10.0, NO_CLIP, note.1);
+            top += 19.0;
+        }
+        top += 13.0;
+        if locked {
+            self.button(x, top, "用密码登录一次", look::TINT, look::INK, Hit::OpenLogin, quads);
+        }
         let clip = [x - 10.0, top, x + w + 10.0, bottom - 16.0];
         let shown = dirs.len().min(MOST);
         let mut ry = top - self.scrolled(top, clip[3], shown as f32 * ROW);

@@ -41,6 +41,7 @@ mod sweep;
 mod kept;
 mod keys;
 mod local;
+mod login;
 mod marks;
 mod loops;
 mod install;
@@ -138,6 +139,8 @@ enum UserEvent {
     /// 装 edith 到哪一步了、装完了：给哪台装的（空的是本机）、装好的版本
     Setup(String),
     Installed(Option<String>, install::Want, Result<Option<String>, String>),
+    /// 用密码登录、放公钥：哪台、成了没有
+    LoggedIn(String, Result<(), String>),
     /// 客户端的新版本准备好了
     Update(update::Ready),
     /// 点了菜单栏图标里的哪条
@@ -299,6 +302,10 @@ enum Hit {
     Unqueue(usize),
     Answer(&'static str),
     Connect,
+    /// 用密码登录一次：打开那页、登录、不登了
+    OpenLogin,
+    Login,
+    LeaveLogin,
     /// 选目录那页：打开它、关掉它、系统的选文件夹窗口、连远程、最近的第几个、忘掉第几个、第几台机器、第几个输入框
     Picker,
     ClosePicker,
@@ -2375,8 +2382,21 @@ impl State {
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
         if !picking && self.brain.conv.is_none() && !self.brain.has_conn() {
-            let text = self.setup.clone().unwrap_or_else(|| format!("{}\n\n点{}那行重新连", self.brain.status, if self.side() > 0.0 { "左下角" } else { "上面" }));
-            for (i, line) in wrap(&text, 14.0, (cw - 80.0).min(620.0)).iter().enumerate() {
+            let text = self.setup.clone().unwrap_or_else(|| self.brain.status.clone());
+            let lines = wrap(&text, 14.0, (cw - 80.0).min(620.0));
+            if self.setup.is_none() {
+                // 接下来点什么：能用密码登录的先给这个
+                let mut all = vec![("再连一次", look::FILL2, Hit::Connect)];
+                if self.brain.locked {
+                    all.insert(0, ("用密码登录一次", look::TINT, Hit::OpenLogin));
+                }
+                let wide = |s: &mut Self, t| if t == "再连一次" { 28.0 } else { s.text.label(t, 13.0, false, None).1 + 22.0 };
+                let mut x = cx + (cw - all.iter().map(|b| wide(self, b.0) + 8.0).sum::<f32>() + 8.0) / 2.0;
+                for (label, fill, hit) in all {
+                    x += self.button(x, h * 0.4 + lines.len() as f32 * 23.0 + 14.0, label, fill, look::INK, hit, &mut under)[2] + 8.0;
+                }
+            }
+            for (i, line) in lines.iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
             }
@@ -3215,6 +3235,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
                 }
                 Some(UserEvent::Setup(text)) if st.setup.is_some() => st.setup = Some(text),
+                Some(UserEvent::LoggedIn(host, done)) => {
+                    if st.logged_in(&host, done) {
+                        st.connect(&o, &post);
+                    }
+                }
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
                 Some(UserEvent::Picked(dir)) if st.picked_store(&dir) => {}
                 Some(UserEvent::Picked(dir)) => st.choose_place(local(&dir), &o, &post),
@@ -3939,6 +3964,9 @@ thread_local! {
 }
 
 fn main() {
+    if login::answer_ssh() {
+        return;
+    }
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         println!("{}", update::TAG.unwrap_or("dev"));
         return;

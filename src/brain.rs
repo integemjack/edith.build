@@ -647,6 +647,8 @@ pub struct Brain {
     pub workspace: String,
     /// 连不上是因为那头没有 edith、跑不起来、太旧：装一个就好
     pub missing: bool,
+    /// 连不上是因为那台不认密钥，但能用密码登录
+    pub locked: bool,
     /// 连接的状况、出的错（空的 = 没事）
     pub status: String,
     pub summaries: Vec<Summary>,
@@ -777,6 +779,7 @@ impl Brain {
             ready: false,
             workspace: String::new(),
             missing: false,
+            locked: false,
             status: String::new(),
             summaries: Vec::new(),
             listed: false,
@@ -1819,7 +1822,9 @@ impl Brain {
                     self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
                     self.fetch_got(Err("断开了，没取完".into()));
                     let was = std::mem::take(&mut self.ready);
-                    let code = self.conn.take().and_then(|mut c| c.exit_code());
+                    let mut conn = self.conn.take();
+                    let code = conn.as_mut().and_then(|c| c.exit_code());
+                    let host = conn.map(|c| c.label.clone()).filter(|l| l != "本机");
                     self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
                     self.server.clear();
                     self.approvals.clear();
@@ -1828,11 +1833,12 @@ impl Brain {
                     self.space = None;
                     self.stale = true;
                     let why = why.trim_start_matches("edith：");
+                    self.locked = !was && host.is_some() && crate::install::wants_password(why);
                     self.status = match (was, why.is_empty()) {
                         (true, _) => "断开了，正在重连…".into(),
                         (false, true) => "连不上：那头什么都没说就退了".into(),
                         (false, false) if why.contains("--stdio") => format!("那边的 edith 太旧，要升级（{why}）"),
-                        (false, false) => format!("连不上：{why}"),
+                        (false, false) => host.and_then(|h| crate::install::explain(&h, why)).unwrap_or_else(|| format!("连不上：{why}")),
                     };
                 }
             }

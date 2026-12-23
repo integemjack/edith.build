@@ -69,6 +69,8 @@ pub enum Kind {
     /// 在写自己的那段系统提示
     Own,
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字；fine：展开着的细项（能不能看图、思考怎么开）
+    /// 用密码登录一次（login.rs）：哪台、从哪页来的、正在登录
+    Login { host: String, from: Option<Box<Page>>, busy: bool },
     Models { editing: bool, id: Option<String>, secret: &'static str, fine: Option<(&'static str, &'static str)> },
     /// 找一个本地模型来下（local.rs）
     Fetch(crate::local::Hunt),
@@ -136,7 +138,7 @@ impl Page {
     pub fn in_sheet(&self) -> bool {
         match &self.kind {
             Kind::File(v) => v.from.as_ref().is_some_and(|p| p.in_sheet()),
-            kind => !matches!(kind, Kind::Place { .. } | Kind::Aide | Kind::Changes { .. }),
+            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. }),
         }
     }
 
@@ -319,6 +321,9 @@ impl State {
     /// 关掉开着的那页。还没选目录时，选目录那页关不掉
     pub fn close_page(&mut self) {
         self.drop_plugin();
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Login { .. })) {
+            return self.leave_login();
+        }
         if let Some(Page { kind: Kind::File(v), .. }) = self.page.as_mut() {
             self.page = v.from.take().map(|p| *p);
             self.close_find();
@@ -381,6 +386,7 @@ impl State {
         }
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { .. }) => return self.typed_place(),
+            Some(Kind::Login { .. }) => self.login(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
             Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
@@ -409,6 +415,7 @@ impl State {
             match &mut p.kind {
                 _ if p.confirm.is_some() => p.confirm = None,
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
+                Kind::Login { .. } => self.leave_login(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
@@ -531,6 +538,9 @@ impl State {
                     *focus = 1;
                 }
             }
+            Hit::OpenLogin => self.open_login(),
+            Hit::Login => self.login(),
+            Hit::LeaveLogin => self.leave_login(),
             Hit::KeyPage(i) => crate::open_url(SERVICES[i].3),
             Hit::Offered => self.ask_offered(),
             Hit::Offer(i) => {
@@ -837,6 +847,7 @@ impl State {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::General) => self.draw_general(area, quads),
             Some(Kind::Place { .. }) => self.draw_places(area, quads),
+            Some(Kind::Login { .. }) => self.draw_login(area, quads),
             Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
             Some(Kind::Models { .. }) => self.draw_models(area, quads),
             Some(Kind::Changes { .. }) => self.draw_changes(area, quads),
