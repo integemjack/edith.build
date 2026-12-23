@@ -186,7 +186,10 @@ pub struct Aide {
     conn: Option<Conn>,
     asked: HashMap<u64, Ask>,
     /// 那台机器上开着的终端；它们说的、接上了的，等着交给 term.rs
+    /// 断线时留着，接上了换成新的
     pub terminals: Vec<Value>,
+    /// 接上过几次：终端那边看它变了就把后台命令重新接一遍
+    pub hellos: u32,
     /// 智能体开的网页（web.rs）：有哪些、来的一张画面、正看着哪个（它、多宽、多高）、复制来的
     pub browser: Value,
     pub frame: Option<Value>,
@@ -449,7 +452,6 @@ impl Aide {
                     self.trying = None;
                     self.read = Some((self.tries, Err((0, "和助手断开了，再试一次".into()))));
                     self.hunted = Some((self.hunts, Err((0, "和助手断开了，再试一次".into()))));
-                    self.terminals.clear();
                     self.stop_talk();
                     self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
                     self.enrolled.push(json!({ "active": false, "error": "和助手断开了" }));
@@ -481,6 +483,7 @@ impl Aide {
     fn answered(&mut self, what: Ask, result: Answer) {
         match (what, result) {
             (Ask::Hello, Ok(v)) => {
+                self.hellos += 1;
                 self.terminals = v["state"]["terminals"]["terminals"].as_array().cloned().unwrap_or_default();
                 self.browser = v["state"]["browser"].clone();
                 self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe);
@@ -942,7 +945,6 @@ impl State {
             }
         }
         if self.aide.conn.is_none() {
-            self.terms.lost();
             if self.aide.status.is_empty() && self.brain.commanded() {
                 self.reach_aide(o);
             }

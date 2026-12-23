@@ -522,6 +522,8 @@ pub struct Terminals {
     pub focused: bool,
     /// 从别的窗口搬过来时看着的后台命令：连上助手之前先等着
     awaited: Option<Instant>,
+    /// 后台命令是助手第几次接上时接的
+    hellos: u32,
     /// 这一帧画在哪
     pub rect: [f32; 4],
     body: [f32; 4],
@@ -544,11 +546,6 @@ pub struct Job {
 }
 
 impl Terminals {
-    /// 助手那条连接断了：接着看的都不算数了
-    pub fn lost(&mut self) {
-        self.far.clear();
-    }
-
     pub fn output(&mut self, id: &str, data: &str) {
         if let (Some((_, t)), Ok(bytes)) = (self.far.iter_mut().find(|f| f.0 == id), BASE64_STANDARD.decode(data)) {
             t.feed(&bytes);
@@ -644,6 +641,10 @@ impl State {
         let jobs = self.jobs();
         for (_, t) in &mut self.terms.far {
             t.poll();
+        }
+        // 断过线：那头不再往这儿送了，重新接
+        if std::mem::replace(&mut self.terms.hellos, self.aide.hellos) != self.aide.hellos {
+            self.terms.far.clear();
         }
         self.terms.far.retain(|(id, _)| self.aide.terminals.iter().any(|t| t["id"] == id.as_str()));
         let Some(id) = self.terms.tab.clone() else { return };
@@ -806,7 +807,7 @@ impl State {
         }
         let running = at.is_some_and(|i| jobs[i].running);
         let mut x = right;
-        for (icon, label, hit, on) in [(Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Power, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Power, "关掉", Hit::StopJob, at.is_some() && !running)] {
+        for (icon, label, hit, on) in [(Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Power, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Power, if running { "停掉" } else { "关掉" }, Hit::StopJob, at.is_some())] {
             if on {
                 x -= 28.0;
                 let b = [x, r[1] + 5.0, 28.0, 28.0];
