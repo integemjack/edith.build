@@ -180,6 +180,11 @@ impl Timeline2d {
         self.lanes.get(i as usize).copied()
     }
 
+    /// 一行一个子智能体：在哪、是谁
+    pub fn rows(&self) -> impl Iterator<Item = ([f32; 4], usize)> {
+        self.lanes.iter().enumerate().map(|(i, id)| ([self.rect[0], self.top + i as f32 * self.lane_h, self.rect[2], self.lane_h], *id))
+    }
+
     pub fn draw(&mut self, rect: [f32; 4], r: &Tree, text: &mut TextSys, quads: &mut Vec<Quad>) {
         self.rect = rect;
         let s = &r.s;
@@ -512,6 +517,11 @@ impl Overview3d {
                 quads.push(Quad::new(it.x - 6.0, it.y - 2.0, l.w + 12.0, l.h + 3.0, rgba(look::BG, 0.8), 6.0, clip));
             }
         }
+    }
+
+    /// 一个球一个子智能体
+    pub fn balls(&self) -> impl Iterator<Item = ([f32; 4], usize)> {
+        self.heads.iter().map(|&(id, x, y)| ([x - 12.0, y - 12.0, 24.0, 24.0], id))
     }
 
     pub fn pick(&self, x: f32, y: f32) -> Option<usize> {

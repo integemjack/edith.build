@@ -3,10 +3,14 @@
 
 use std::ops::Range;
 
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
+use winit::window::WindowId;
 
 use crate::gfx::{rgba, Quad, NO_CLIP};
-use crate::{inside, look, Hit, State};
+use crate::{inside, look, App, Hit, State};
 
 pub struct Ring {
     hit: Hit,
@@ -19,22 +23,34 @@ pub struct Ring {
 }
 
 /// 能滚的一块：里面是哪几个，上下还有没有
+#[derive(Clone)]
 pub struct Zone {
     pub hits: Range<usize>,
     pub top: f32,
     pub bottom: f32,
     pub up: bool,
     pub down: bool,
-    /// 会话列表；不是就是开着的那页
-    pub side: bool,
+    pub place: Place,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    /// 会话列表
+    Side,
+    /// 开着的那页
+    Page,
+    /// 对话正文
+    Chat,
 }
 
 /// 到了这块的头，滚一段再接着走
 pub struct Next {
     back: bool,
-    side: bool,
+    place: Place,
     /// 刚走进来的：从头一个开始
     fresh: bool,
+    /// 才按第一下：等每句话下面的按钮摆出来再走
+    first: bool,
 }
 
 const ROLL: f32 = 120.0;
@@ -77,7 +93,50 @@ fn nearest(hits: &[([f32; 4], Hit)], stops: &[usize], (x, y): (f32, f32), hit: O
     })
 }
 
+impl App {
+    /// 在键盘走到的地方点一下
+    pub fn press_there(&mut self, el: &ActiveEventLoop, id: WindowId) {
+        for st in &mut self.windows {
+            st.clicks.2 = 0; // 连按两下回车不是双击
+        }
+        for state in [ElementState::Pressed, ElementState::Released] {
+            self.window_event(el, id, WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button: MouseButton::Left });
+        }
+    }
+}
+
 impl State {
+    /// 对话正文画完了：从第几个起是它的
+    pub fn chat_zone(&mut self, from: usize) {
+        let [_, y, _, h] = self.list_rect;
+        let up = !self.chat.near_top(1.0) || self.brain.has_older();
+        self.zones.push(Zone { hits: from..self.hits.len(), top: y, bottom: y + h, up, down: !self.chat.at_bottom, place: Place::Chat });
+    }
+
+    /// 能走到的：鼠标那张表，加上正文里的、面板图里的（鼠标点它们另有算法，不在表里）
+    fn reach(&self) -> (Vec<([f32; 4], Hit)>, Vec<Zone>) {
+        let (mut hits, mut zones) = (self.hits.clone(), self.zones.clone());
+        if let Some(at) = self.lanes_at {
+            let pn = &self.panel;
+            let lanes: Vec<_> = if pn.panel3d { pn.ov.balls().collect() } else { pn.tl.rows().collect() };
+            let seen = lanes.into_iter().filter(|l| inside(pn.view_rect, l.0[0] + 1.0, l.0[1] + l.0[3] / 2.0));
+            hits.splice(at..at, seen.map(|(r, id)| (r, Hit::Lane(id))));
+        }
+        if let Some(c) = zones.iter().position(|z| z.place == Place::Chat) {
+            let at = zones[c].hits.end;
+            let said: Vec<_> = self.chat.areas().into_iter().map(|(r, t)| (r, Hit::Said(self.chat.mark(&t)))).collect();
+            let n = said.len();
+            hits.splice(at..at, said);
+            for z in zones.iter_mut().filter(|z| z.hits.start >= at && z.place != Place::Chat) {
+                z.hits = z.hits.start + n..z.hits.end + n;
+            }
+            zones[c].hits.end += n;
+            // 一句里的和它下面的按钮按从上往下走
+            hits[zones[c].hits.clone()].sort_by(|a, b| (a.0[1], a.0[0]).partial_cmp(&(b.0[1], b.0[0])).unwrap());
+        }
+        (hits, zones)
+    }
+
     /// 归它管的键；别的键一按就还给鼠标
     pub fn ring_key(&mut self, key: &Key, repeat: bool) -> bool {
         if self.mods.super_key() || self.mods.control_key() || self.mods.alt_key() {
@@ -121,22 +180,42 @@ impl State {
     }
 
     fn step(&mut self, back: bool) {
-        let stops = stops(&self.hits, &self.zones);
+        self.set_off();
+        if self.ring.is_none() && self.zones.iter().any(|z| z.place == Place::Chat) {
+            self.ring = Some(Ring { hit: Hit::Sheet, at: self.mouse, from: self.mouse, live: false });
+            self.stepping = Some(Next { back, place: Place::Chat, fresh: false, first: true });
+            return self.window.request_redraw();
+        }
+        self.go(back);
+    }
+
+    /// 等着的第一下
+    fn set_off(&mut self) -> bool {
+        let Some(n) = self.stepping.take_if(|n| n.first) else { return false };
+        self.drop_ring();
+        self.go(n.back);
+        self.window.request_redraw();
+        true
+    }
+
+    fn go(&mut self, back: bool) {
+        let (hits, zones) = self.reach();
+        let stops = stops(&hits, &zones);
         if stops.is_empty() {
             return;
         }
         let field = self.focus_id().map(Hit::Field).or(self.page.is_none().then_some(Hit::Composer));
-        let find = |hit| nearest(&self.hits, &stops, self.mouse, Some(hit));
+        let find = |hit| nearest(&hits, &stops, self.mouse, Some(hit));
         let at = match &self.ring {
             Some(r) if r.live => find(r.hit),
             // 点完那个按钮没了：要不要删换成了确认，就停在确认上；换了一页就从填字的地方开始
             Some(r) => match field.and_then(find).filter(|_| !self.asked()) {
                 Some(k) => Some(k),
-                None => return self.land(stops[nearest(&self.hits, &stops, r.at, None).unwrap()]),
+                None => return self.land(&hits, &zones, stops[nearest(&hits, &stops, r.at, None).unwrap()]),
             },
             None => field.and_then(find),
         };
-        let zone = |k: usize| self.zones.iter().position(|z| z.hits.contains(&stops[k]));
+        let zone = |k: usize| zones.iter().position(|z| z.hits.contains(&stops[k]));
         let next = match at {
             Some(k) if back => k.checked_sub(1),
             Some(k) => Some(k + 1).filter(|k| *k < stops.len()),
@@ -145,52 +224,65 @@ impl State {
         // 这块里还有没露出来的
         if let Some(z) = at.and_then(zone)
             && next.and_then(zone) != Some(z)
-            && (if back { self.zones[z].up } else { self.zones[z].down })
+            && (if back { zones[z].up } else { zones[z].down })
         {
-            let side = self.zones[z].side;
-            self.stepping = Some(Next { back, side, fresh: false });
-            return self.roll(side, back, ROLL);
+            let place = zones[z].place;
+            self.stepping = Some(Next { back, place, fresh: false, first: false });
+            return self.roll(place, back, ROLL);
+        }
+        // 正文里露着的一大段没有能点的：滚着找，不整个跳过去
+        if let (Some(k), Some(z)) = (at, zones.iter().find(|z| z.place == Place::Chat))
+            && !stops.iter().any(|i| z.hits.contains(i))
+            && (if back { z.up } else { z.down })
+            && (if back { stops[k] >= z.hits.end && next.is_none_or(|n| stops[n] < z.hits.start) } else { stops[k] < z.hits.start && next.is_none_or(|n| stops[n] >= z.hits.end) })
+        {
+            self.stepping = Some(Next { back, place: Place::Chat, fresh: false, first: false });
+            return self.roll(Place::Chat, back, ROLL);
         }
         // 刚开的一页（不是设置）：从页里开始，不从会话列表开始
-        let page = || (0..stops.len()).find(|k| !back && at.is_none() && !self.in_sheet() && zone(*k).is_some_and(|z| !self.zones[z].side));
+        let page = || (0..stops.len()).find(|k| !back && at.is_none() && !self.in_sheet() && zone(*k).is_some_and(|z| zones[z].place == Place::Page));
         let next = next.or_else(page).unwrap_or(if back { stops.len() - 1 } else { 0 });
         // 从外面走进一块：从头上（往回走是从底下）开始，不从正好露着的那里
         if let Some(z) = zone(next)
             && at.and_then(zone) != Some(z)
-            && (if back { self.zones[z].down } else { self.zones[z].up })
+            && zones[z].place != Place::Chat // 正文翻到哪就从哪开始
+            && (if back { zones[z].down } else { zones[z].up })
         {
-            let side = self.zones[z].side;
-            let (at, hit) = (self.mouse, self.hits[stops[at.unwrap_or(next)]].1);
+            let place = zones[z].place;
+            let (at, hit) = (self.mouse, hits[stops[at.unwrap_or(next)]].1);
             self.ring.get_or_insert(Ring { hit, at, from: at, live: false });
-            self.stepping = Some(Next { back, side, fresh: true });
-            return self.roll(side, !back, 1e6);
+            self.stepping = Some(Next { back, place, fresh: true, first: false });
+            return self.roll(place, !back, 1e6);
         }
-        self.land(stops[next]);
+        self.land(&hits, &zones, stops[next]);
     }
 
-    fn roll(&mut self, side: bool, back: bool, by: f32) {
+    fn roll(&mut self, place: Place, back: bool, by: f32) {
         let by = if back { -by } else { by };
-        if side {
-            self.side_scroll += by;
-        } else if let Some(p) = &mut self.page {
-            p.scroll += by;
+        match place {
+            Place::Side => self.side_scroll += by,
+            Place::Chat => self.chat.scroll_by(by),
+            Place::Page => self.page.iter_mut().for_each(|p| p.scroll += by),
+        }
+        if let Some(r) = &mut self.ring {
+            r.at.1 -= by;
         }
         self.window.request_redraw();
     }
 
-    fn land(&mut self, i: usize) {
-        let (r, hit) = self.hits[i];
-        let at = spot(&self.hits, i).unwrap();
+    fn land(&mut self, hits: &[([f32; 4], Hit)], zones: &[Zone], i: usize) {
+        let (r, hit) = hits[i];
+        let at = spot(hits, i).unwrap();
         let from = self.ring.as_ref().map_or(self.mouse, |r| r.from);
         self.ring = Some(Ring { hit, at, from, live: true });
         self.mouse = at;
         // 填字的停上去就能打字
         self.poke = is_field(hit);
         // 贴着边的露出来一点
-        if let Some(z) = self.zones.iter().find(|z| z.hits.contains(&i)) {
+        if let Some(z) = zones.iter().find(|z| z.hits.contains(&i)) {
             let (up, down) = (z.up && r[1] < z.top + 8.0, z.down && r[1] + r[3] > z.bottom - 8.0);
             if up || down {
-                self.roll(z.side, up, 60.0);
+                self.roll(z.place, up, 60.0);
             }
         }
     }
@@ -200,38 +292,49 @@ impl State {
         if self.ring.is_none() || self.menu.is_some() {
             return;
         }
-        if let Some(Next { back, side, fresh }) = self.stepping.take() {
-            let all = stops(&self.hits, &self.zones);
+        if self.set_off() {
+            return;
+        }
+        let (hits, zones) = self.reach();
+        if let Some(Next { back, place, fresh, .. }) = self.stepping.take() {
+            let all = stops(&hits, &zones);
             let ring = self.ring.as_ref().unwrap();
-            let zone = self.zones.iter().find(|z| z.side == side);
-            let seen: Vec<usize> = all.into_iter().filter(|i| zone.is_some_and(|z| z.hits.contains(i))).collect();
+            let zone = zones.iter().find(|z| z.place == place);
+            let seen: Vec<usize> = all.iter().copied().filter(|i| zone.is_some_and(|z| z.hits.contains(i))).collect();
             let more = zone.is_some_and(|z| if back { z.up } else { z.down });
-            let next = match seen.iter().position(|i| !fresh && self.hits[*i].1 == ring.hit) {
+            let next = match seen.iter().position(|i| !fresh && hits[*i].1 == ring.hit && (spot(&hits, *i).unwrap().1 - ring.at.1).abs() < ROLL / 2.0) {
                 Some(k) if back => k.checked_sub(1).map(|k| seen[k]),
                 Some(k) => seen.get(k + 1).copied(),
                 None if back => seen.last().copied(),
                 None => seen.first().copied(),
             };
             match next {
-                Some(i) => self.land(i),
+                Some(i) => self.land(&hits, &zones, i),
                 None if more => {
-                    self.stepping = Some(Next { back, side, fresh });
-                    return self.roll(side, back, ROLL);
+                    self.stepping = Some(Next { back, place, fresh, first: false });
+                    return self.roll(place, back, ROLL);
                 }
-                None => self.step(back),
+                // 这块到头了：接着是它外面的下一个
+                None => {
+                    let r = zone.map_or(0..0, |z| z.hits.clone());
+                    let out = if back { all.iter().rfind(|i| **i < r.start).or(all.last()) } else { all.iter().find(|i| **i >= r.end).or(all.first()) };
+                    if let Some(i) = out {
+                        self.land(&hits, &zones, *i);
+                    }
+                }
             }
         }
-        let all = stops(&self.hits, &self.zones);
+        let all = stops(&hits, &zones);
         let ring = self.ring.as_mut().unwrap();
-        let Some(k) = nearest(&self.hits, &all, ring.at, Some(ring.hit)) else {
+        let Some(k) = nearest(&hits, &all, ring.at, Some(ring.hit)) else {
             if std::mem::take(&mut ring.live) {
                 self.mouse = ring.from;
                 self.window.request_redraw();
             }
             return;
         };
-        let (r, hit) = self.hits[all[k]];
-        let at = spot(&self.hits, all[k]).unwrap();
+        let (r, hit) = hits[all[k]];
+        let at = spot(&hits, all[k]).unwrap();
         if at != self.mouse {
             (ring.at, ring.live, self.mouse) = (at, true, at);
             self.window.request_redraw();
@@ -265,7 +368,7 @@ mod tests {
         assert_eq!(nearest(&hits, &[1, 2, 4, 5], (110.0, 20.0), None), Some(1));
         assert_eq!(nearest(&hits, &[1, 2, 4, 5], (110.0, 20.0), Some(Hit::Fold)), Some(2));
         // 滚的边上只露一条的等滚出来再停
-        let zone = |down| Zone { hits: 1..3, top: 0.0, bottom: 58.0, up: false, down, side: true };
+        let zone = |down| Zone { hits: 1..3, top: 0.0, bottom: 58.0, up: false, down, place: Place::Side };
         let hits = [hits[0], hits[1], ([10.0, 50.0, 200.0, 8.0], Hit::Row(1))];
         assert_eq!(stops(&hits, &[zone(true)]), [1]);
         assert_eq!(stops(&hits, &[zone(false)]), [1, 2]);

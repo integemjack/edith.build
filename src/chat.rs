@@ -8,12 +8,13 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::time::Instant;
 
 use cosmic_text::{Cursor, FontSystem};
 
-use crate::look;
+use crate::{inside, look};
 use crate::doc::{self, Builder, Ctx, Kind, Line, Piece, META_CODE, META_LINK, META_STRIKE};
 use crate::gfx::{rgba, Quad};
 use crate::shaper::{Done, Job, Shaper};
@@ -92,7 +93,7 @@ pub struct Spot {
 }
 
 /// 点中了对话里的什么
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Hash, Debug)]
 pub enum Target {
     /// 展开 / 收起
     Toggle(String),
@@ -769,49 +770,58 @@ impl Chat {
         Some(Pos { seg: i, piece, cur })
     }
 
-    /// 能点的：展开的行、链接、代码右上角的复制
+    /// 鼠标点中了什么
     pub fn target(&self, x: f32, y: f32) -> Option<Target> {
-        if y < self.clip[1] || y > self.clip[3] {
-            return None;
-        }
+        self.areas().into_iter().find(|(r, _)| inside(*r, x, y)).map(|a| a.1)
+    }
+
+    /// 露着的里面能点的
+    pub fn areas(&self) -> Vec<([f32; 4], Target)> {
+        let mut out = Vec::new();
         for &(i, tx, ty) in &self.shown {
             let seg = &self.segs[i];
             let w = self.text_w(seg);
             for (k, p) in seg.pieces.iter().enumerate() {
-                let (px, py) = (x - tx, y - ty);
+                let mut add = |x: f32, y: f32, w: f32, h: f32, t: Target| {
+                    let (top, bottom) = ((ty + y).max(self.clip[1]), (ty + y + h).min(self.clip[3]));
+                    if bottom > top {
+                        out.push(([tx + x, top, w, bottom - top], t));
+                    }
+                };
                 if let Kind::Code { first: true, .. } = &p.kind {
                     let (cx, cw) = p.panel(w);
-                    if (cx + cw - 60.0..cx + cw).contains(&px) && (p.y - doc::CODE_HEAD..p.y).contains(&py) {
-                        return Some(Target::CopyCode(i, k));
-                    }
+                    add(cx + cw - 38.0, p.y - doc::CODE_HEAD, 38.0, doc::CODE_HEAD, Target::CopyCode(i, k));
                 }
-                if let Kind::Picture(path) = &p.kind
-                    && (p.x..p.x + doc::PIC_W).contains(&px)
-                    && (p.y - doc::PIC_H - 6.0..p.y - 6.0).contains(&py)
-                {
-                    return Some(Target::Picture(path.clone()));
+                if let Kind::Picture(path) = &p.kind {
+                    add(p.x, p.y - doc::PIC_H - 6.0, doc::PIC_W, doc::PIC_H, Target::Picture(path.clone()));
                 }
-                if py < p.y || py > p.y + p.h {
+                if let Some(key) = &p.action {
+                    add(p.x, p.y, p.line_w + 12.0, p.h, Target::Toggle(key.clone()));
+                }
+                if p.links.is_empty() {
                     continue;
                 }
-                if let Some(key) = &p.action
-                    && px >= p.x
-                    && px <= p.x + p.line_w + 12.0
-                {
-                    return Some(Target::Toggle(key.clone()));
-                }
-                if !p.links.is_empty() {
-                    for r in p.buffer.layout_runs().filter(|r| (r.line_top..r.line_top + r.line_height).contains(&(py - p.y))) {
-                        if let Some(g) = r.glyphs.iter().find(|g| (g.x..g.x + g.w).contains(&(px - p.x)))
-                            && let Some(url) = (g.metadata & META_LINK).checked_sub(1).and_then(|n| p.links.get(n))
-                        {
-                            return Some(Target::Link(url.clone()));
+                for r in p.buffer.layout_runs() {
+                    for g in r.glyphs.chunk_by(|a, b| a.metadata & META_LINK == b.metadata & META_LINK) {
+                        if let Some(url) = (g[0].metadata & META_LINK).checked_sub(1).and_then(|n| p.links.get(n)) {
+                            let end = &g[g.len() - 1];
+                            add(p.x + g[0].x, p.y + r.line_top, end.x + end.w - g[0].x, r.line_height, Target::Link(url.clone()));
                         }
                     }
                 }
             }
         }
-        None
+        out
+    }
+
+    /// 给它一个记号：重排、展开以后还认得出是同一个
+    pub fn mark(&self, t: &Target) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        match t {
+            Target::CopyCode(i, k) => self.segs[*i].pieces[*k].text().hash(&mut h),
+            t => t.hash(&mut h),
+        }
+        h.finish()
     }
 
     /// 整块代码（切成几段的也接起来）
@@ -1065,6 +1075,33 @@ mod tests {
         assert_eq!(chat.at_found(), Some(0));
         chat.find("没有的");
         assert_eq!(chat.at_found(), None);
+    }
+
+    #[test]
+    fn what_can_be_pressed() {
+        let mut fs = FontSystem::new();
+        let mut chat = Chat::new();
+        (chat.width, chat.clip) = (800.0, [0.0, 0.0, 800.0, 600.0]);
+        let head = |open| Line::Head { key: "t1".into(), text: "run_shell".into(), open, think: false };
+        let body = || ["见 [说明](https://a.example/x)", "", "```rust", "fn main() {}", "```"].map(|l| Line::Body(l.into()));
+        chat.push_message(MsgView { id: "h1".into(), user: false, lines: [vec![head(false)], body().into()].concat() }, false);
+        chat.layout_sync(0, &mut fs, 700.0);
+        chat.shown = vec![(0, 10.0, 20.0)];
+        let areas = chat.areas();
+        let link = Target::Link("https://a.example/x".into());
+        assert!(matches!(&areas[..], [(_, Target::Toggle(k)), (_, l), (_, Target::CopyCode(0, _))] if k == "t1" && *l == link), "{areas:?}");
+        for (r, t) in &areas {
+            assert_eq!(chat.target(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0).as_ref(), Some(t));
+        }
+        // 展开以后还认得出是同一个
+        let marks: Vec<_> = areas.iter().map(|a| chat.mark(&a.1)).collect();
+        chat.update_message(0, MsgView { id: "h1".into(), user: false, lines: [vec![head(true), Line::Note("展开的".into())], body().into()].concat() }, false);
+        chat.layout_sync(0, &mut fs, 700.0);
+        chat.shown = vec![(0, 10.0, 20.0)];
+        assert_eq!(chat.areas().iter().map(|a| chat.mark(&a.1)).collect::<Vec<_>>(), marks);
+        // 滚出去的不算
+        chat.shown = vec![(0, 10.0, -900.0)];
+        assert!(chat.areas().is_empty());
     }
 
     #[test]

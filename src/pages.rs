@@ -1,7 +1,7 @@
 //! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
 //! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
 
-use crate::ring::Zone;
+use crate::ring::{self, Zone};
 use crate::look;
 use crate::brain::{self, Change};
 use crate::chat;
@@ -813,14 +813,14 @@ impl State {
         let most = (total - (bottom - top)).max(0.0);
         p.scroll = p.scroll.clamp(0.0, most);
         let from = self.hits.len();
-        self.zones.push(Zone { hits: from..from, top, bottom, up: p.scroll > 0.5, down: p.scroll < most - 0.5, side: false });
+        self.zones.push(Zone { hits: from..from, top, bottom, up: p.scroll > 0.5, down: p.scroll < most - 0.5, place: ring::Place::Page });
         p.scroll
     }
 
     pub fn draw_page(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         self.draw_kind(area, quads);
         let n = self.hits.len();
-        self.zones.iter_mut().filter(|z| !z.side).for_each(|z| z.hits.end = n);
+        self.zones.iter_mut().filter(|z| z.place == ring::Place::Page).for_each(|z| z.hits.end = n);
     }
 
     fn draw_kind(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -1503,7 +1503,7 @@ impl State {
         let most = (total - (bottom - top)).max(0.0);
         self.side_scroll = self.side_scroll.clamp(0.0, most);
         let from = self.hits.len();
-        self.zones.push(Zone { hits: from..from, top, bottom, up: self.side_scroll > 0.5, down: self.side_scroll < most - 0.5, side: true });
+        self.zones.push(Zone { hits: from..from, top, bottom, up: self.side_scroll > 0.5, down: self.side_scroll < most - 0.5, place: ring::Place::Side });
         let numbered = self.numbered();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let mut below = top - self.side_scroll;

@@ -515,6 +515,9 @@ enum Hit {
     /// 会话列表：别的目录的也列不列；换到那个目录、打开那里的第几段、把一个目录的全列出来
     EveryDir(bool),
     Fold,
+    /// 只有键盘用（ring.rs）：正文里能点的、面板图里第几个子智能体
+    Said(u64),
+    Lane(usize),
     GoDir(usize),
     There(usize, usize),
     MoreIn(Option<usize>),
@@ -653,6 +656,8 @@ struct State {
     poke: bool,
     stepping: Option<ring::Next>,
     zones: Vec<ring::Zone>,
+    /// 智能体面板的图里的，算在第几个后面
+    lanes_at: Option<usize>,
     stats: Stats,
     frame_no: usize,
     last: Instant,
@@ -1476,6 +1481,8 @@ impl State {
         let mut wanted: Vec<(bool, [f32; 4], Vec<(String, Option<Hit>)>)> = Vec::new();
         {
             let (msgs, live) = self.brain.messages();
+            // 键盘在走：露着的几句下面的按钮都摆出来
+            let walking = self.ring.is_some();
             let forks = self.brain.conv.as_ref().map_or(&[][..], |c| &c.forks);
             for &(mi, r) in &self.chat.bubbles {
                 let Some(m) = msgs.get(mi) else { continue };
@@ -1484,7 +1491,7 @@ impl State {
                 if !m.user {
                     // 正在写的写完了再说
                     let reading = self.reading_label(&m.id);
-                    if mi >= live || !(self.over_msg == Some(mi) || reading.is_some()) || aloud::answer(m).is_empty() {
+                    if mi >= live || !(self.over_msg == Some(mi) || walking || reading.is_some()) || aloud::answer(m).is_empty() {
                         continue;
                     }
                     items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
@@ -1496,7 +1503,7 @@ impl State {
                     wanted.push((true, r, items));
                     continue;
                 }
-                if self.over_msg == Some(mi) {
+                if self.over_msg == Some(mi) || walking {
                     items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
                     if can {
                         items.push(("重发".into(), m.index.map(Hit::Retry)));
@@ -1934,7 +1941,7 @@ impl State {
         let bottom = h - if self.update.is_some() { 84.0 } else { 36.0 };
         self.draw_conversations(bottom, quads);
         let n = self.hits.len();
-        self.zones.iter_mut().filter(|z| z.side).for_each(|z| z.hits.end = n);
+        self.zones.iter_mut().filter(|z| z.place == ring::Place::Side).for_each(|z| z.hits.end = n);
         // 底部：新版本、连接状态
         if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
             let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
@@ -1995,6 +2002,7 @@ impl State {
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
         self.zones.clear();
+        self.lanes_at = None;
         // 设置开着：先把它盖着的照常画上（鼠标不算在上面），最后画它
         let (sheet, mouse) = (self.in_sheet(), self.mouse);
         if sheet {
@@ -2114,12 +2122,15 @@ impl State {
         if picking {
             if self.aide.shown {
                 self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+                self.chat_zone(self.hits.len());
             }
             self.draw_page(area, &mut under);
         } else {
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
+            let from = self.hits.len();
             self.draw_message_actions(list);
+            self.chat_zone(from);
             self.draw_pictures(list, &mut under);
         }
         // 快翻到头了、Agent 树要从头画：把前面的取来
@@ -2256,6 +2267,7 @@ impl State {
             let view = [p[0] + 1.0, HEADER_H + 2.0, p[2] - 1.0, p[3] - HEADER_H - 2.0 - card_h];
             card = Some([p[0] + 12.0, p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
             pn.view_rect = view;
+            self.lanes_at = Some(self.hits.len());
             under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
             let s = &pn.tree.s;
             if s.turns.is_empty() && s.agents.len() == 1 {
@@ -2832,6 +2844,7 @@ impl App {
             poke: false,
             stepping: None,
             zones: Vec::new(),
+            lanes_at: None,
             stats: Stats::default(),
             frame_no: 0,
             last: Instant::now(),
@@ -2974,6 +2987,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if !st.render(&o, &post) && first {
                     el.exit();
                     return;
+                }
+                if st.poke {
+                    st.window.request_redraw();
+                    return self.press_there(el, id);
                 }
                 if !first {
                     if st.needs_frames(&o) {
@@ -3432,10 +3449,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.relayout_composer();
                     st.window.request_redraw();
                     if st.poke {
-                        let device_id = winit::event::DeviceId::dummy();
-                        for state in [ElementState::Pressed, ElementState::Released] {
-                            self.window_event(el, id, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
-                        }
+                        self.press_there(el, id);
                     }
                     return;
                 }
