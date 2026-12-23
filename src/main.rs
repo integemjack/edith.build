@@ -62,7 +62,7 @@ mod voice;
 mod when;
 mod windows;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -621,6 +621,10 @@ struct State {
     /// 设置盖着的那页（没有就是对话）；正在画被盖着的
     back: Option<Page>,
     behind: bool,
+    /// 上回报给输入法的光标位置；在 X11 上；上回在哪个框里打字
+    ime_area: Cell<Option<[f32; 4]>>,
+    x11: bool,
+    typing_at: (bool, Option<usize>),
     /// 设置上次停在哪页
     tab: settings::Tab,
     side: Side,
@@ -959,7 +963,7 @@ impl State {
 
     /// 粘贴：复制的文件、图片当附件，别的当字
     fn paste(&mut self) {
-        let Ok(mut board) = arboard::Clipboard::new() else { return };
+        let Ok(mut board) = board() else { return };
         let field = self.page.is_some() || self.focus_id().is_some();
         let single = field && self.field().wide.is_none();
         if !field {
@@ -987,7 +991,7 @@ impl State {
             println!("复制：{text:?}");
             return self.say("已复制".into());
         }
-        let done = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
+        let done = board().and_then(|mut c| c.set_text(text));
         self.say(match done {
             Ok(()) => "已复制".into(),
             Err(e) => format!("复制不了：{e}"),
@@ -1536,8 +1540,44 @@ impl State {
 
     /// 候选框跟着光标；窗口的坐标不算放大
     fn ime_at(&self, x: f32, y: f32, h: f32) {
+        // Wayland 上每报一次对方可能都回一句，回了又重排、又报，停不下来：没变就不报
+        #[cfg(target_os = "linux")]
+        if self.ime_area.replace(Some([x, y, h, self.zoom])) == Some([x, y, h, self.zoom]) {
+            return;
+        }
+        // X11 只收一个点，候选框从那儿往下摆：给字的底下，不然盖住正在打的
+        let y = if self.x11 { y + h } else { y };
         let z = self.zoom as f64;
         self.window.set_ime_cursor_area(LogicalPosition::new(x as f64 * z, y as f64 * z), LogicalSize::new(2.0, h as f64 * z));
+    }
+
+    /// 字组到一半点了别的框：正在组的跟着过去，原来那个框里不留
+    fn move_preedit(&mut self) {
+        let at = (self.in_terminal(), self.focus_id());
+        if std::mem::replace(&mut self.typing_at, at) == at {
+            return;
+        }
+        let mut taken = None;
+        let pages = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
+        let rest = [&mut self.composer, &mut self.sink, &mut self.side.search, &mut self.side.key, &mut self.find.field, &mut self.tell];
+        for f in pages.chain(rest).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
+            if let Some(p) = f.preedit.take() {
+                f.set_preedit(String::new(), None);
+                taken = Some(p);
+            }
+        }
+        for t in self.terms.every() {
+            let s = std::mem::take(&mut t.preedit);
+            if !s.is_empty() {
+                taken = Some((s, None));
+            }
+        }
+        let Some((s, range)) = taken else { return };
+        match at.0.then(|| self.terminal()).flatten() {
+            Some(t) => t.preedit = s,
+            None => self.field().set_preedit(s, range),
+        }
+        self.relayout_composer();
     }
 
     fn relayout_composer(&mut self) {
@@ -1814,6 +1854,7 @@ impl State {
         let full = h;
         let h = h - self.terminal_height(h);
         self.chat_rect = [cx, 0.0, cw, h];
+        self.move_preedit();
         self.text.begin();
         self.pictures.begin(&self.gpu.device, &self.gpu.queue);
         let mut under: Vec<Quad> = Vec::new();
@@ -2676,6 +2717,9 @@ impl App {
             page: None,
             back: None,
             behind: false,
+            ime_area: Cell::new(None),
+            x11: on_x11(el),
+            typing_at: (false, None),
             tab: settings::Tab::General,
             side,
             words: Default::default(),
@@ -3164,6 +3208,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("ime {ime:?}");
                 }
+                st.move_preedit();
                 let term = if st.in_terminal() { st.terminal() } else { None };
                 match ime {
                     Ime::Preedit(s, _) if term.is_some() => term.unwrap().preedit = s,
@@ -3178,7 +3223,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         st.field().insert(&s);
                     }
                     Ime::Disabled => st.field().set_preedit(String::new(), None),
-                    Ime::Enabled => {}
+                    Ime::Enabled => st.ime_area.set(None),
                 }
                 st.relayout_composer();
             }
@@ -3363,6 +3408,32 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn on_x11(el: &ActiveEventLoop) -> bool {
+    winit::platform::x11::ActiveEventLoopExtX11::is_x11(el)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_x11(_: &ActiveEventLoop) -> bool {
+    false
+}
+
+/// 系统的剪贴板。Linux 上复制的东西是程序自己留着、谁粘谁来要的，全放手就没了：留一个不放
+pub fn board() -> Result<arboard::Clipboard, arboard::Error> {
+    #[cfg(target_os = "linux")]
+    KEPT.with_borrow_mut(|kept| {
+        if kept.is_none() {
+            *kept = arboard::Clipboard::new().ok();
+        }
+    });
+    arboard::Clipboard::new()
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static KEPT: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+}
+
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         println!("{}", update::TAG.unwrap_or("dev"));
@@ -3387,4 +3458,7 @@ fn main() {
     }
     let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), one: alone.then_some(dir) };
     el.run_app(&mut app).expect("run");
+    // 退出前放手：有剪贴板管理的桌面会接过去，关了窗口也还能粘
+    #[cfg(target_os = "linux")]
+    KEPT.take();
 }

@@ -507,6 +507,12 @@ pub struct Terminals {
     since: Option<Instant>,
 }
 
+impl Terminals {
+    pub fn every(&mut self) -> impl Iterator<Item = &mut Terminal> {
+        self.all.iter_mut().map(|t| &mut t.1).chain(self.far.iter_mut().map(|t| &mut t.1))
+    }
+}
+
 /// 智能体开在后台的一个命令
 pub struct Job {
     pub id: String,
@@ -875,7 +881,7 @@ impl State {
                         true
                     }
                     "v" => {
-                        if let (Ok(text), Some(t)) = (arboard::Clipboard::new().and_then(|mut b| b.get_text()), self.terminal()) {
+                        if let (Ok(text), Some(t)) = (crate::board().and_then(|mut b| b.get_text()), self.terminal()) {
                             t.paste(&text);
                         }
                         true
