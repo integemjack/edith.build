@@ -1,4 +1,4 @@
-//! 边打边找的两样：输入框里打「/」（命令、技能）和「@」（工作目录里的文件）时弹的单子；在打开着的对话里查找的那一条。
+//! 边打边找的两样：输入框里打「/」（命令、技能）和「@」（工作目录里的文件；助手那页是会话）时弹的单子；在打开着的对话里查找的那一条。
 
 use winit::keyboard::NamedKey;
 
@@ -13,13 +13,19 @@ pub const FIND: usize = 102;
 const ROW: f32 = 32.0;
 const MOST_ROWS: f32 = 8.0;
 
+/// 单子里的一行：名字、说明、选了填什么（空的就填名字）
+struct Word {
+    name: String,
+    about: String,
+    put: String,
+}
+
 /// 弹着的单子
 #[derive(Default)]
 pub struct Words {
     /// 正在打的：开头的「/」或「@」、它在第几个字节、后面打了什么
     token: Option<(char, usize, String)>,
-    /// 能选的：名字、说明
-    list: Vec<(String, String)>,
+    list: Vec<Word>,
     sel: usize,
     scroll: f32,
     rect: [f32; 4],
@@ -90,9 +96,10 @@ impl State {
 
     /// 字、光标、找到的变了：单子跟着变
     pub fn update_words(&mut self) {
-        let c = &self.composer;
-        let typing = self.page.is_none() && self.focus_id().is_none() && self.brain.completes && c.selection().is_none();
-        let now = if typing { token(&c.text[..c.cursor]) } else { None };
+        let aide = self.at_aide() && !self.in_sheet() && self.focus_id() == Some(0);
+        let typing = if aide { self.aide.connected() } else { self.page.is_none() && self.focus_id().is_none() && self.brain.completes };
+        let c = self.field();
+        let now = if typing && c.selection().is_none() { token(&c.text[..c.cursor]) } else { None };
         let w = &mut self.words;
         if now.as_ref().map(|t| t.1) != w.shut {
             w.shut = None;
@@ -101,7 +108,11 @@ impl State {
             (w.sel, w.scroll) = (0, 0.0);
             // 刚开始打「/」：命令可能刚加、刚改过
             if now.as_ref().is_some_and(|t| t.0 == '/') && w.token.as_ref().is_none_or(|t| t.0 != '/') {
-                self.brain.look_commands();
+                if aide {
+                    self.aide.ask("assistant.commands", serde_json::json!({}), crate::aide::Ask::Commands);
+                } else {
+                    self.brain.look_commands();
+                }
             }
             w.token = now;
         }
@@ -113,13 +124,16 @@ impl State {
                     let have = c.name.to_lowercase();
                     have.starts_with(&name) == first && have.contains(&name)
                 };
-                let all = &self.brain.commands;
+                let all = if aide { &self.aide.commands } else { &self.brain.commands };
                 let sorted = all.iter().filter(|c| hit(c, true)).chain(all.iter().filter(|c| hit(c, false)));
-                sorted.map(|c| (format!("/{}", c.name), if c.hint.is_empty() { c.about.clone() } else { format!("{}　{}", c.hint, c.about) })).collect()
+                let about = |c: &crate::brain::Command| if c.hint.is_empty() { c.about.clone() } else { format!("{}　{}", c.hint, c.about) };
+                sorted.map(|c| Word { name: format!("/{}", c.name), about: about(c), put: String::new() }).collect()
             }
+            // 选一段会话：填它的短号，写在最前面就是直接发给它
+            Some((_, _, name)) if aide => self.aide.board.named(name).map(|(name, about, put)| Word { name, about, put }).collect(),
             Some((_, _, name)) => {
                 self.brain.find_files(name);
-                self.brain.named.iter().map(|path| (path.clone(), String::new())).collect()
+                self.brain.named.iter().map(|path| Word { name: path.clone(), about: String::new(), put: String::new() }).collect()
             }
             None => Vec::new(),
         };
@@ -139,7 +153,7 @@ impl State {
             NamedKey::Enter => {
                 let w = &self.words;
                 // 名字已经打全了：这一下就是发
-                if w.token.as_ref().is_some_and(|(kind, _, name)| *kind == '/' && w.list[w.sel].0[1..].eq_ignore_ascii_case(name)) {
+                if w.token.as_ref().is_some_and(|(kind, _, name)| *kind == '/' && w.list[w.sel].name[1..].eq_ignore_ascii_case(name)) {
                     return false;
                 }
                 self.take_word(w.sel, false);
@@ -151,15 +165,16 @@ impl State {
 
     /// 选了第 i 个，填进输入框。deeper：是文件夹就接着往里找
     pub fn take_word(&mut self, i: usize, deeper: bool) {
-        let (Some((_, start, _)), Some((name, _))) = (self.words.token.clone(), self.words.list.get(i)) else { return };
-        let text = match name {
+        let (Some((_, start, _)), Some(word)) = (self.words.token.clone(), self.words.list.get(i)) else { return };
+        let text = match if word.put.is_empty() { &word.name } else { &word.put } {
             dir if deeper && dir.ends_with('/') => format!("@{dir}"),
             path if path.contains(char::is_whitespace) => format!("\"{path}\" "),
             name => format!("{name} "),
         };
-        let end = self.composer.cursor;
-        self.composer.select(start, end);
-        self.composer.insert(&text);
+        let field = self.field();
+        let end = field.cursor;
+        field.select(start, end);
+        field.insert(&text);
         self.relayout_composer();
     }
 
@@ -176,7 +191,7 @@ impl State {
         quads.push(rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         let clip = [x, y + 6.0, x + w, y + 6.0 + h];
-        for (i, (name, about)) in list.iter().enumerate() {
+        for (i, Word { name, about, .. }) in list.iter().enumerate() {
             let ry = y + 6.0 + i as f32 * ROW - scroll;
             if ry + ROW <= clip[1] || ry >= clip[3] {
                 continue;

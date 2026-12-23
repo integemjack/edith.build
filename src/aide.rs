@@ -11,7 +11,7 @@ use std::time::Instant;
 use base64::prelude::*;
 use serde_json::{json, Value};
 
-use crate::brain::{self, Attachment, Block, Changed, Msg, Tool};
+use crate::brain::{self, Attachment, Block, Changed, Command, Msg, Tool};
 use crate::chat::{self, Chat};
 use crate::composer::Composer;
 use crate::dictate::Wave;
@@ -144,6 +144,8 @@ pub enum Ask {
     /// 数据放在哪（store.rs，回的都是整份）；开始搬
     Storage,
     Restart,
+    /// 输入框里能打的「/」命令
+    Commands,
     /// 只看成没成
     Do(&'static str),
 }
@@ -193,6 +195,8 @@ pub struct Aide {
     /// 找模型问到第几次了、回来的那次
     pub hunts: u64,
     pub hunted: Option<(u64, Answer)>,
+    /// 输入框里能打的「/」命令（find.rs）
+    pub commands: Vec<Command>,
     /// 各段会话在干什么（board.rs）
     pub board: crate::board::Board,
     /// 没连上时说什么（空的是连上了）；没装
@@ -438,6 +442,9 @@ impl Aide {
                 }
             }
             (Ask::Say(..), Ok(_)) => {}
+            (Ask::Commands, Ok(v)) => self.commands = v["commands"].as_array().into_iter().flatten().map(Command::of).collect(),
+            // 旧的网关没有：不弹单子
+            (Ask::Commands, Err(_)) => {}
             (Ask::Usage(url, secret), Ok(v)) => self.usage.told((url, secret), &v),
             // 旧的网关不会：菜单里不写就是了
             (Ask::Usage(..), Err(_)) => {}
@@ -840,13 +847,19 @@ impl State {
         self.aide.changed = self.aide.changed.max(Changed::All);
     }
 
+    /// 现在这句发得了吗：命令、直接发给一段会话的，助手关着也行
+    fn aide_takes(&self) -> bool {
+        let text = self.page.as_ref().and_then(|p| p.fields.first()).map_or("", |f| f.text.trim());
+        self.aide.enabled() || self.told_directly().is_some() || text.starts_with('/')
+    }
+
     /// 回车：发给它；正问着你的，就是回答
     pub fn say_to_aide(&mut self) {
         let Some(text) = self.page.as_ref().map(|p| p.fields[0].text.trim().to_string()).filter(|t| !t.is_empty() || !self.brain.aside.is_empty()) else { return };
         if !self.aide.connected() {
             return self.say("还没连上助手".into());
         }
-        if !self.aide.enabled() {
+        if !self.aide_takes() {
             return self.say("助手关着：先打开它".into());
         }
         if self.brain.aside.iter().any(|f| f.path.is_none()) {
@@ -1081,12 +1094,13 @@ impl State {
         let keys = keys_w(r[2], stop, self.aide.on_call());
         let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
+        let takes = self.aide_takes();
         let State { page, text, aide, brain, .. } = self;
         let field = &mut page.as_mut().unwrap().fields[0];
         field.wide = Some(r[2] - TEXT_X - keys);
-        let can = aide.enabled() && field.preedit.is_none() && (!field.text.trim().is_empty() || !brain.aside.is_empty());
+        let can = takes && field.preedit.is_none() && (!field.text.trim().is_empty() || !brain.aside.is_empty());
         aide.draft.clone_from(&field.text);
-        field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  Enter 发送，Shift+Enter 换行", on);
+        field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, "跟助手说…  / 用命令，@ 直接发给一段会话", on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
         if self.chat.near_top(area[3]) {

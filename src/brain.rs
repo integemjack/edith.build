@@ -103,6 +103,13 @@ pub struct Command {
     pub hint: String,
 }
 
+impl Command {
+    pub fn of(v: &Value) -> Command {
+        let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
+        Command { name: s("name"), about: s("description"), hint: s("hint") }
+    }
+}
+
 /// 一个 .md 一个、能在设置里写的
 #[derive(Clone, Copy, PartialEq, Hash)]
 pub enum Made {
@@ -2098,9 +2105,8 @@ impl Brain {
                 }
             }
             Req::Commands => {
-                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                 self.completes = true;
-                self.commands = r.as_array().into_iter().flatten().map(|c| Command { name: text(&c["name"]), about: text(&c["description"]), hint: text(&c["hint"]) }).collect();
+                self.commands = r.as_array().into_iter().flatten().map(Command::of).collect();
                 if self.manage && !self.commands.iter().any(|c| c.name == "loop") {
                     self.commands.push(Command { name: "loop".into(), about: "定时做：到点了自己在这段会话里做".into(), hint: "[多久 / 几点] 要做的事".into() });
                 }

@@ -53,6 +53,14 @@ impl Board {
         self.done |= was.iter().any(|id| !self.rows.iter().any(|r| r.id == *id && r.status == "running"));
     }
 
+    /// 名字、短号里有这几个字的：叫什么、在干什么、短号；在忙的先
+    pub fn named(&self, part: &str) -> impl Iterator<Item = (String, String, String)> {
+        let part = part.to_lowercase();
+        let hit = move |r: &&Row| r.title.to_lowercase().contains(&part) || r.short.contains(&part);
+        let (busy, idle): (Vec<&Row>, Vec<&Row>) = self.rows.iter().filter(hit).partition(|r| r.status != "idle");
+        busy.into_iter().chain(idle).map(|r| (r.title.clone(), format!("{}　{}", r.short, r.line), r.short.clone())).collect::<Vec<_>>().into_iter()
+    }
+
     pub fn working(&self) -> usize {
         self.rows.iter().filter(|r| r.status == "running").count()
     }
@@ -226,5 +234,18 @@ mod tests {
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "running")] }] }));
         assert!(std::mem::take(&mut b.done));
         assert_eq!([rest("#3f2a 再跑一遍"), rest("再跑一遍"), rest("#标题 好")], ["再跑一遍", "再跑一遍", "#标题 好"]);
+    }
+
+    #[test]
+    fn finds_a_session_to_tell() {
+        let mut b = Board::default();
+        let row = |id: &str, title: &str, status: &str| serde_json::json!({ "conversationID": id, "shortID": format!("#{id}"), "title": title, "status": status, "statusText": status });
+        b.set(&serde_json::json!({ "machines": [{ "entries": [row("2db6", "画的图", "idle"), row("58e3", "改图标", "running"), row("e333", "查日志", "idle")] }] }));
+        let named = |part: &str| b.named(part).map(|w| w.2).collect::<Vec<_>>();
+        // 在忙的先；名字、短号都能找
+        assert_eq!(named(""), ["#58e3", "#2db6", "#e333"]);
+        assert_eq!(named("图"), ["#58e3", "#2db6"]);
+        assert_eq!(named("E33"), ["#e333"]);
+        assert!(named("没有的").is_empty());
     }
 }

@@ -2307,6 +2307,12 @@ impl State {
             }
             self.text.top = false;
         }
+        if self.at_aide() && !self.in_sheet() {
+            let r = self.aide_field(self.split_aide(area).0);
+            self.text.top = true;
+            self.draw_words(r, &mut over);
+            self.text.top = false;
+        }
         if self.dropping {
             let r = if picking { self.aide_field(self.split_aide(area).0) } else { cr };
             self.text.top = true;
