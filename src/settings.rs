@@ -930,7 +930,7 @@ impl State {
 
     pub fn draw_memos(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, y) = self.draw_head(area, 640.0, "", "你让它记住的事，存在大脑那台机器上，和 Friday 是同一份。常驻的每次都带着，别的用到时才查", quads);
-        let add_w = self.text.label("记一条", 13.0, false, None).1 + 22.0;
+        let add_w = 28.0;
         self.draw_field(0, [x, y, w - add_w - 8.0, 36.0], "搜记忆", NO_CLIP, quads);
         self.button(x + w - add_w, y + 4.0, "记一条", look::TINT, look::INK, Hit::NewMemo, quads);
         let typed = self.page.as_ref().map_or(String::new(), |p| p.fields[0].text.trim().to_string());

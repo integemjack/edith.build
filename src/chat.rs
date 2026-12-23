@@ -953,8 +953,7 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
                 if *first {
                     let (key, _, lh) = text.label(if lang.is_empty() { "代码" } else { lang }, 11.5, false, Some(pw - 90.0));
                     text.push(Src::Label(key), tx + px + 14.0, y - top + (top - lh) / 2.0 + 1.0, clip, look::FAINT);
-                    let (key, lw, lh) = text.label("复制", 11.5, false, None);
-                    text.push(Src::Label(key), tx + px + pw - 14.0 - lw, y - top + (top - lh) / 2.0 + 1.0, clip, look::DIM);
+                    text.push(Src::Icon(crate::icon::Icon::Copy, 15), tx + px + pw - 29.0, y - top + (top - 15.0) / 2.0 + 1.0, clip, look::DIM);
                 }
             }
             Kind::Cell { col: 0, header, .. } => {

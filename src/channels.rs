@@ -367,7 +367,7 @@ impl State {
         self.words("换 token", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
         if y > top - 36.0 && y < bottom {
-            self.draw_field(0, [x, y, w - 74.0, 36.0], if on("hasToken") { "存着一个，不换就空着" } else { "还没有" }, clip, quads);
+            self.draw_field(0, [x, y, w - 36.0, 36.0], if on("hasToken") { "存着一个，不换就空着" } else { "还没有" }, clip, quads);
         }
         self.buttons(x + w, y + 4.0, &[("换上", look::TINT, Hit::SavePage)], clip, quads);
         y += 50.0;

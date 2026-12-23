@@ -548,7 +548,7 @@ impl State {
 
     pub fn draw_fetch(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, y) = self.draw_head(area, 640.0, "下载模型", "GGUF 格式的，下在大脑那台机器上。点开一个看有哪几档：越小越省内存，越大越准", quads);
-        self.draw_field(0, [x, y, w - 60.0, 36.0], "搜名字，如 qwen3 8b；也能贴 组织/仓库 或网页地址", NO_CLIP, quads);
+        self.draw_field(0, [x, y, w - 36.0, 36.0], "搜名字，如 qwen3 8b；也能贴 组织/仓库 或网页地址", NO_CLIP, quads);
         self.buttons(x + w, y + 4.0, &[("找", look::TINT, Hit::SavePage)], NO_CLIP, quads);
         // 借出来画，画完放回去
         let Some(h) = self.hunting().map(std::mem::take) else { return };

@@ -11,8 +11,10 @@ use serde_json::{Value, json};
 use crate::aide::{Aide, Ask};
 use crate::composer::Composer;
 use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::settings::Tab;
+use crate::text::Src;
 use crate::voice::{self, Talk, Told};
 use crate::{Hit, State, UserEvent, inside, look, proto};
 
@@ -325,11 +327,14 @@ impl State {
             }
             self.hit_in(ear, clip, hear(i));
             let sign = match self.aide.trying.as_ref().filter(|t| t.name == *key) {
-                None => "▶",
-                Some(t) if t.sound.is_none() => "…",
-                _ => "■",
+                None => Some(Icon::Play),
+                Some(t) if t.sound.is_none() => None,
+                _ => Some(Icon::Stop),
             };
-            self.words(sign, 10.0, false, r[0] + 11.0, r[1] + 8.0, TRY, clip, look::SOFT);
+            match sign {
+                Some(icon) => self.text.push(Src::Icon(icon, 13), r[0] + 8.0, r[1] + 7.5, clip, look::SOFT),
+                None => _ = self.words("…", 10.0, false, r[0] + 11.0, r[1] + 8.0, TRY, clip, look::SOFT),
+            }
             self.words(name, 13.0, false, r[0] + 11.0 + TRY, r[1] + 5.0, r[2], clip, look::INK);
         }
         y + spots.last().map_or(0.0, |p| p.1 + 34.0)

@@ -284,7 +284,7 @@ impl State {
         self.draw_row(x, y, w, "源码目录", ("", look::DIM), (about, color), false, true, &[(if filling { "不改了" } else if repo.is_empty() { "填" } else { "改" }, look::FILL3, Hit::Improve(Do::Repo))], clip, quads);
         y += ROW;
         if filling {
-            self.draw_field(0, [x + 14.0, y + 6.0, w - 88.0, 36.0], "那台机器上的目录，留空就是不提改代码的", clip, quads);
+            self.draw_field(0, [x + 14.0, y + 6.0, w - 64.0, 36.0], "那台机器上的目录，留空就是不提改代码的", clip, quads);
             self.buttons(x + w - 14.0, y + 10.0, &[("存", look::TINT, Hit::SavePage)], clip, quads);
             y += 52.0;
         }

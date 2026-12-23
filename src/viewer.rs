@@ -390,7 +390,7 @@ impl State {
         // 查找那条占着按钮的位置
         let finding = self.find.open && !sheet;
         if finding {
-            self.draw_find([x + w - 412.0, top - 78.0, 350.0, 42.0], quads);
+            self.draw_find([x + w - 390.0, top - 78.0, 350.0, 42.0], quads);
         } else if n > 0 {
             all.push(("复制全文", look::FILL2, Hit::CopyFile));
         }
@@ -398,7 +398,7 @@ impl State {
         if !missing && !finding {
             all.push((if !here { "复制路径" } else if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" }, look::FILL2, Hit::RevealFile));
         }
-        let (right, by) = if sheet { (x + w, area[1] + 12.0) } else { (x + w - 54.0, top - 72.0) };
+        let (right, by) = if sheet { (x + w, area[1] + 12.0) } else { (x + w - 34.0, top - 72.0) };
         if sheet {
             all.push(("返回", look::FILL2, Hit::ClosePicker));
         }

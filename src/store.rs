@@ -179,7 +179,7 @@ impl State {
             self.draw_row(x, y, w, &format!("要搬到{to}"), ("", look::DIM), ("那台的对话和助手会断开一会儿，开着的终端会关掉", look::AMBER), false, true, &go, clip, quads);
         } else {
             self.card([x, y, w, 100.0], 100.0, clip, quads);
-            let room = if here { 86.0 } else { 0.0 };
+            let room = if here { 36.0 } else { 0.0 };
             self.draw_field(0, [x + 14.0, y + 12.0, w - 28.0 - room, 36.0], "文件夹的完整路径，没有的会建一个", clip, quads);
             if here {
                 self.buttons(x + w - 14.0, y + 16.0, &[("选一个…", look::FILL3, Hit::Store(Do::Browse))], clip, quads);

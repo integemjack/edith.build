@@ -12,6 +12,7 @@ use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
 use crate::settings::TELL;
+use crate::icon::Icon;
 use crate::text::Src;
 use crate::when;
 use crate::{inside, local, reveal, wrap, Hit, Hold, Opts, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
@@ -775,7 +776,7 @@ impl State {
     pub fn buttons(&mut self, right: f32, y: f32, all: &[(&str, u32, Hit)], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let mut x = right;
         for (label, bg, hit) in all.iter().rev() {
-            x -= self.text.label(label, 13.0, false, None).1 + 22.0;
+            x -= self.button_w(label, *hit, *bg);
             self.button_in(x, y, label, *bg, look::INK, *hit, clip, quads);
             x -= 6.0;
         }
@@ -805,7 +806,7 @@ impl State {
         let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
         self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, look::INK);
         if self.place.is_some() {
-            self.button(x + w - 48.0, y, "关闭", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
+            self.button(x + w - 28.0, y, "关闭", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
         }
         self.words(note, 12.5, false, x, y + 34.0, w, NO_CLIP, look::DIM);
         (x, w, y + 72.0)
@@ -897,7 +898,7 @@ impl State {
         y += 52.0;
         self.words("别的机器（经 SSH）", 13.0, true, x, y, w, clip, look::SOFT);
         y += 26.0;
-        let (go_w, look_w) = (58.0, 58.0);
+        let (go_w, look_w) = (48.0, 28.0);
         let first = w * 0.32;
         self.draw_field(0, [x, y, first, 36.0], "主机，如 user@1.2.3.4", clip, quads);
         self.draw_field(1, [x + first + 8.0, y, w - first - look_w - go_w - 20.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
@@ -941,8 +942,7 @@ impl State {
             self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, look::FAINT);
             self.hits.push((r, Hit::Recent(i)));
             if over {
-                let (k, lw, lh) = self.text.label("×", 16.0, false, None);
-                self.text.push(Src::Label(k), x + w - 6.0 - lw, y + (44.0 - lh) / 2.0, clip, look::DIM);
+                self.text.push(Src::Icon(Icon::Close, 16), x + w - 18.0, y + 14.0, clip, look::DIM);
                 self.hits.push(([x + w - 26.0, y + 6.0, 32.0, 32.0], Hit::Forget(i)));
             }
             y += 46.0;
@@ -1084,7 +1084,7 @@ impl State {
         }
         let key = if old.as_ref().is_some_and(|m| m.key) { "存着一把，不换就空着" } else { "那台机器上存过的、本机的服务可以空着" };
         let label_w = 76.0;
-        let ask_w = self.text.label("有哪些", 13.0, false, None).1 + 22.0;
+        let ask_w = 28.0;
         let hints = ["https://…/v1", key, "服务商那边的名字，如 deepseek-chat", "显示用的，可以空着"];
         for (i, (label, hint)) in ["接口地址", "密钥", "模型", "名字"].into_iter().zip(hints).enumerate() {
             self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
@@ -1562,6 +1562,13 @@ impl State {
             }
             let mut right = SIDEBAR_W - 16.0;
             for (label, color, hit) in links.into_iter().rev() {
+                if let Some((icon, _)) = crate::signs::sign(label, hit, 0).filter(|_| !asked) {
+                    let b = [right - 24.0, y + 26.0, 24.0, 22.0];
+                    self.small_sign(icon, label, b, list, color);
+                    self.hit_in(b, list, hit);
+                    right = b[0];
+                    continue;
+                }
                 let (k, lw, _) = self.text.label(label, 11.5, false, None);
                 let b = [right - lw - 10.0, y + 26.0, lw + 10.0, 22.0];
                 let hot = inside(b, self.mouse.0, self.mouse.1);

@@ -27,6 +27,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use crate::gfx::{Quad, rgba};
 use crate::look;
 use crate::places::Place;
+use crate::icon::Icon;
 use crate::text::{Src, TextSys};
 use crate::{HEADER_H, Hit, Hold, NO_CLIP, State, inside};
 
@@ -718,12 +719,12 @@ impl State {
         }
         let running = at.is_some_and(|i| jobs[i].running);
         let mut x = r[0] + r[2] - 10.0;
-        for (label, hit, on) in [("收起", Hit::Terminal, true), ("重开", Hit::Reopen, ended && at.is_none()), ("停掉", Hit::StopJob, running), ("关掉", Hit::StopJob, at.is_some() && !running)] {
+        for (icon, label, hit, on) in [(Icon::Expand, "收起", Hit::Terminal, true), (Icon::Refresh, "重开", Hit::Reopen, ended && at.is_none()), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Close, "关掉", Hit::StopJob, at.is_some() && !running)] {
             if on {
-                let (k, lw, lh) = self.text.label(label, 12.0, false, None);
-                x -= lw + 16.0;
-                self.text.push(Src::Label(k), x + 8.0, r[1] + (BAR - lh) / 2.0, NO_CLIP, look::SOFT);
-                self.hits.push(([x, r[1] + 3.0, lw + 16.0, BAR - 5.0], hit));
+                x -= 28.0;
+                let b = [x, r[1] + 3.0, 28.0, BAR - 5.0];
+                self.small_sign(icon, label, b, NO_CLIP, look::SOFT);
+                self.hits.push((b, hit));
             }
         }
         if self.terms.cw == 0.0 {

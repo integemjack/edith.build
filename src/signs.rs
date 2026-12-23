@@ -1,0 +1,156 @@
+//! 按钮上的字能换成图标的换成图标，原来的字鼠标停上去才写出来。
+//! 认的是字：各页照旧写「删掉…」「改」，画的时候在这里换。两步确认的、填表的（保存 / 取消）、允许 / 拒绝不换——按错了代价大。
+
+use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::icon::Icon;
+use crate::text::Src;
+use crate::{Duration, Hit, Instant, State, inside, look};
+
+/// 停多久才写出来
+const WAIT: Duration = Duration::from_millis(400);
+/// 图标画多大
+const SIZE: u8 = 17;
+
+fn icon(word: &str, hit: Hit) -> Option<Icon> {
+    // 填完一张表、空页中间的那一个：是这页的主要按钮，写字
+    if matches!(hit, Hit::Go | Hit::AideInstall | Hit::AideRetry | Hit::Improve(crate::improve::Do::Model(_)) | Hit::AbilityPick(..)) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
+        return None;
+    }
+    Some(match word.trim_end_matches('…') {
+        "打开" if matches!(hit, Hit::OpenFile) => Icon::Out,
+        "打开" | "关掉" => Icon::Power,
+        "关闭" | "×" => Icon::Close,
+        "返回" => Icon::Back,
+        "设置" | "选项" | "看图、画图、语音用哪个" | "看图、思考、额外参数" => Icon::Gear,
+        "说话" | "语音" => Icon::Mic,
+        "会话" | "有哪些" | "都列出来" => Icon::List,
+        "发话" | "写进话里" => Icon::Chat,
+        "终端" => Icon::Terminal,
+        "文件" | "浏览" | "选一个" | "换个地方" | "在访达里看" | "看它在哪" => Icon::Folder,
+        "智能体" => Icon::Robot,
+        "附件" => Icon::Clip,
+        "加一个" | "写一个" | "记一条" | "+" | "大一点" => Icon::Plus,
+        "−" | "小一点" => Icon::Minimize,
+        "改" | "写" | "填" | "填密钥" | "编辑" | "改名" | "改全局的" => Icon::Pencil,
+        "删掉" | "删除" | "删掉选着的" | "清掉" | "清空" | "丢掉" => Icon::Trash,
+        "看文件" | "看全文" | "看改动" => Icon::File,
+        "看看" | "看看有什么" | "看看缺什么" | "藏着的也列" => Icon::Eye,
+        "不列藏着的" => Icon::EyeOff,
+        "展开" | "↓" | "选档" | "换" => Icon::Expand,
+        "收起" | "↑" => Icon::Fold,
+        "‹" => Icon::Left,
+        "›" => Icon::Right,
+        "更新" | "再试" | "再连一次" | "连一下" | "重发" | "重开" | "换掉" | "换密钥" | "换一个" | "重新登记" | "现在看一次" => Icon::Refresh,
+        "下载" | "下载模型" | "装上" | "从 GitHub 装" => Icon::Download,
+        "停" | "停下" | "停掉" => Icon::Stop,
+        "暂停" => Icon::Pause,
+        "恢复" if matches!(hit, Hit::LoopPause(_)) => Icon::Play,
+        "播放" | "马上跑" => Icon::Play,
+        "复制" | "复制图片" | "复制全文" => Icon::Copy,
+        "复制路径" => Icon::Link,
+        "念" => Icon::Speaker,
+        "另开一段" => Icon::Branch,
+        "撤回" | "全部撤回" | "还原" | "原样" | "恢复" | "退回这版" | "恢复成登记时的" | "恢复成自带的" => Icon::Undo,
+        "置顶" | "设为常驻" => Icon::Pin,
+        "不置顶" | "不常驻" => Icon::Unpin,
+        "设为默认" => Icon::Star,
+        "带走" => Icon::Leave,
+        "归档" => Icon::Archive,
+        "找" | "查旧对话" => Icon::Search,
+        "存" | "改好" | "换上" | "用它" | "存下" => Icon::Check,
+        "上一层" => Icon::Up,
+        _ => return None,
+    })
+}
+
+/// 一个按钮画成什么：图标、它后面还写的（「智能体 2/3」的 2/3）。不换的是 None。
+/// 要确认的那一下（红底）照旧写字
+pub fn sign(label: &str, hit: Hit, bg: u32) -> Option<(Icon, &str)> {
+    if bg == look::RED_BG {
+        return None;
+    }
+    if let Some(icon) = icon(label, hit) {
+        return Some((icon, ""));
+    }
+    let (word, rest) = label.split_once(' ').map_or((label, ""), |(word, rest)| (word, rest.rsplit(' ').next().unwrap_or("")));
+    icon(word, hit).map(|i| (i, rest))
+}
+
+impl State {
+    /// 按钮多宽（高都是 28）：只有图标的是正方形
+    pub fn button_w(&mut self, label: &str, hit: Hit, bg: u32) -> f32 {
+        match sign(label, hit, bg) {
+            Some((_, "")) => 28.0,
+            Some((_, rest)) => self.text.label(rest, 13.0, false, None).1 + 38.0,
+            None => self.text.label(label, 13.0, false, None).1 + 22.0,
+        }
+    }
+
+    /// 按钮的面：图标，或者字
+    pub fn button_face(&mut self, label: &str, hit: Hit, bg: u32, fg: u32, r: [f32; 4], clip: [f32; 4]) {
+        let (word, x) = match sign(label, hit, bg) {
+            Some((icon, rest)) => {
+                self.text.push(Src::Icon(icon, SIZE), r[0] + 5.5, r[1] + 5.5, clip, fg);
+                self.explain(label, r, clip);
+                (rest, r[0] + 27.0)
+            }
+            None => (label, r[0] + 11.0),
+        };
+        if !word.is_empty() {
+            let (k, _, lh) = self.text.label(word, 13.0, false, None);
+            self.text.push(Src::Label(k), x, r[1] + (r[3] - lh) / 2.0, clip, fg);
+        }
+    }
+
+    /// 小一号的、没有底的图标（会话列表、消息下面）：返回鼠标在不在上面
+    pub fn small_sign(&mut self, icon: Icon, label: &str, r: [f32; 4], clip: [f32; 4], color: u32) {
+        let over = inside(r, self.mouse.0, self.mouse.1);
+        self.text.push(Src::Icon(icon, 14), r[0] + (r[2] - 14.0) / 2.0, r[1] + (r[3] - 14.0) / 2.0, clip, if over { look::INK } else { color });
+        self.explain(label, r, clip);
+    }
+
+    /// 鼠标在 r 上：记下要写的话
+    pub fn explain(&mut self, label: &str, r: [f32; 4], clip: [f32; 4]) {
+        let (x, y) = self.mouse;
+        if inside(r, x, y) && y >= clip[1] && y < clip[3] {
+            self.tip = Some((label.trim_end_matches('…').to_string(), r));
+        }
+    }
+
+    /// 停够了就写在按钮下面（下面放不下写上面）
+    pub fn draw_tip(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        let Some((label, r)) = self.tip.take().filter(|_| self.menu.is_none()) else { return self.tipping = None };
+        let since = self.tipping.as_ref().filter(|t| t.0 == label && t.1 == r).map_or_else(Instant::now, |t| t.2);
+        self.tipping = Some((label.clone(), r, since));
+        let due = since + WAIT;
+        if Instant::now() < due {
+            self.wake_at = Some(self.wake_at.map_or(due, |at| at.min(due)));
+            return;
+        }
+        let (k, lw, lh) = self.text.label(&label, 12.0, false, None);
+        let (tw, th) = (lw + 16.0, lh + 8.0);
+        let x = (r[0] + (r[2] - tw) / 2.0).clamp(6.0, (w - tw - 6.0).max(6.0));
+        let y = if r[1] + r[3] + 5.0 + th < h { r[1] + r[3] + 5.0 } else { r[1] - 5.0 - th };
+        quads.push(Quad::new(x, y, tw, th, rgba(look::INK, 1.0), 6.0, NO_CLIP));
+        self.text.push(Src::Label(k), x + 8.0, y + 4.0, NO_CLIP, look::BG);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_that_have_a_sign() {
+        let s = |label, hit, bg| sign(label, hit, bg);
+        assert_eq!(s("删掉…", Hit::Keep, look::FILL3), Some((Icon::Trash, "")));
+        assert_eq!(s("智能体 2/3", Hit::Tree, look::FILL2), Some((Icon::Robot, "2/3")));
+        assert_eq!(s("文件 · 改了 12", Hit::Changes, look::FILL2), Some((Icon::Folder, "12")));
+        assert_eq!(s("停下 · 取了 10%", Hit::OpenFile, look::TINT), Some((Icon::Stop, "10%")));
+        assert_eq!(s("从 GitHub 装", Hit::Keep, look::FILL3), Some((Icon::Download, "")));
+        // 真要删的那一下、填表的、批准、选目录的主要按钮照旧写字
+        assert_eq!(s("删掉", Hit::Keep, look::RED_BG), None);
+        assert!(["留着", "保存", "取消", "允许", "拒绝", "加 SChat"].iter().all(|l| s(l, Hit::Keep, look::FILL3).is_none()));
+        assert_eq!((s("打开", Hit::Go, look::TINT), s("打开", Hit::OpenFile, look::TINT)), (None, Some((Icon::Out, ""))));
+    }
+}

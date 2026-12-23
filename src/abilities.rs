@@ -210,7 +210,7 @@ impl State {
         let list: Vec<(&str, &str)> = all.iter().map(|a| (a.0.as_str(), a.1.as_str())).collect();
         let mut y = self.draw_chips(&list, at, [x, y + 36.0, w], Hit::AbilityVoice, Hit::AbilityHear, clip, quads);
         if fill {
-            self.draw_field(0, [x, y + 4.0, w - 60.0, 36.0], "那家控制台里写的音色代号", clip, quads);
+            self.draw_field(0, [x, y + 4.0, w - 36.0, 36.0], "那家控制台里写的音色代号", clip, quads);
             self.buttons(x + w, y + 8.0, &[("用它", look::TINT, Hit::SavePage)], clip, quads);
             y += 46.0;
         }
@@ -292,7 +292,7 @@ impl State {
             y += ROW;
         }
         if key {
-            self.draw_field(0, [x, y + 10.0, w - 60.0, 36.0], "豆包语音的 API Key，存在那台机器上", clip, quads);
+            self.draw_field(0, [x, y + 10.0, w - 36.0, 36.0], "豆包语音的 API Key，存在那台机器上", clip, quads);
             self.buttons(x + w, y + 14.0, &[("存", look::TINT, Hit::SavePage)], clip, quads);
         }
     }

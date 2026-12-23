@@ -106,7 +106,7 @@ impl State {
         self.words("它叫什么", 13.0, true, x, from, w, clip, look::SOFT);
         let mut y = from + 26.0;
         let changed = !typed.is_empty() && config["name"] != json!(typed);
-        self.draw_field(0, [x, y, w - if changed { 74.0 } else { 0.0 }, 36.0], "它怎么称呼自己", clip, quads);
+        self.draw_field(0, [x, y, w - if changed { 36.0 } else { 0.0 }, 36.0], "它怎么称呼自己", clip, quads);
         if changed {
             self.buttons(x + w, y + 4.0, &[("改好", look::TINT, Hit::SavePage)], clip, quads);
         }
