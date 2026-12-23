@@ -1660,7 +1660,7 @@ impl State {
                     told.filter(|t| *t == Shape::Clock).or(self.brain.shape(&s.id)).or(told).or(Some(Shape::Think))
                 }
                 // 它自己说完了，派出去的还在干
-                _ if sel && self.brain.moving() => Some(Shape::Team),
+                _ if s.team || sel && self.brain.moving() => Some(Shape::Team),
                 _ if self.brain.unseen.contains(&s.id) => Some(Shape::Done),
                 _ => None,
             };

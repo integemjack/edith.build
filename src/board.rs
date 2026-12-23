@@ -20,6 +20,8 @@ pub struct Row {
     title: String,
     dir: String,
     status: String,
+    /// 自己停下了，派出去的还在干
+    team: bool,
     /// 在用哪个工具
     tool: String,
     /// 在干什么：一行
@@ -27,9 +29,14 @@ pub struct Row {
 }
 
 impl Row {
-    /// 在忙的：在跑、在等你、等额度
+    /// 在忙的：在跑、在等你、等额度，派出去的还在干
     pub fn busy(&self) -> bool {
-        !matches!(self.status.as_str(), "idle" | "error" | "")
+        self.team || !matches!(self.status.as_str(), "idle" | "error" | "")
+    }
+
+    /// 没人在干、不等人
+    fn idle(&self) -> bool {
+        self.status == "idle" && !self.team
     }
 
     /// 前面那个图标；空闲的没有
@@ -40,6 +47,7 @@ impl Row {
             "approval" | "question" => Shape::Wait,
             "quota" => Shape::Clock,
             "error" => Shape::Fail,
+            _ if self.team => Shape::Team,
             _ => return None,
         })
     }
@@ -75,7 +83,7 @@ impl Board {
                     line.push("助手派的".into());
                 }
                 let title = Some(text(e, "title")).filter(|t| !t.is_empty()).unwrap_or(UNNAMED.into());
-                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), tool: text(e, "tool"), line: line.join(" · ") }
+                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), team: e["team"].as_u64().is_some_and(|n| n > 0), tool: text(e, "tool"), line: line.join(" · ") }
             })
             .collect();
         let now = self.busy();
@@ -103,14 +111,14 @@ impl Board {
     pub fn named(&self, part: &str) -> Vec<(String, String, String)> {
         let part = part.to_lowercase();
         let hit = move |r: &&Row| r.title.to_lowercase().contains(&part) || r.short.contains(&part);
-        let (busy, idle): (Vec<&Row>, Vec<&Row>) = self.rows.iter().filter(hit).partition(|r| r.status != "idle");
+        let (busy, idle): (Vec<&Row>, Vec<&Row>) = self.rows.iter().filter(hit).partition(|r| !r.idle());
         busy.into_iter().chain(idle).map(|r| (r.title.clone(), format!("{}　{}", r.short, r.line), r.short.clone())).collect()
     }
 
     /// 几段在干活（等额度的到点自己接着做，也算）、几段在等用户
     pub fn working(&self) -> (usize, usize) {
-        let count = |of: [&str; 2]| self.rows.iter().filter(|r| of.contains(&r.status.as_str())).count();
-        (count(["running", "quota"]), count(["approval", "question"]))
+        let waits = |r: &&Row| matches!(r.status.as_str(), "approval" | "question");
+        (self.rows.iter().filter(|r| r.busy() && !waits(r)).count(), self.rows.iter().filter(waits).count())
     }
 
     /// 「#3f2a 再跑一遍」是直接发给哪段的；对不上、对上两段的都不算
@@ -220,8 +228,8 @@ impl State {
         let clip = [ax, top, ax + aw, bottom];
 
         let rows = self.aide.board.rows.clone();
-        let idle = rows.iter().filter(|r| r.status == "idle").count();
-        let shown = |r: &Row, open: bool| r.status != "idle" || open;
+        let idle = rows.iter().filter(|r| r.idle()).count();
+        let shown = |r: &Row, open: bool| !r.idle() || open;
         let open = self.aide.board.idle;
         let foot = idle > 0;
         let high = rows.iter().filter(|r| shown(r, open)).count() as f32 * ROW + if foot { 34.0 } else { 0.0 };
@@ -234,7 +242,7 @@ impl State {
         let mut footed = !foot;
         for (i, row) in rows.iter().enumerate() {
             // 要紧的在前、空闲的在后：头一段空闲的上面放那行开关
-            if row.status == "idle" && !footed {
+            if row.idle() && !footed {
                 footed = true;
                 let r = [x, y + 2.0, w, 28.0];
                 self.words(&format!("空闲 {idle} 段 {}", if open { "▴" } else { "▾" }), 12.5, false, x + 8.0, y + 8.0, w, clip, look::DIM);
@@ -305,6 +313,13 @@ mod tests {
         asks["line"] = json!("换了一句");
         b.set(&json!({ "machines": [{ "entries": [asks, one("3F2B1111-2222", "idle")] }] }));
         assert!(b.moved);
+        // 自己停下了、派出去的还在干：算在忙，交回了才算忙完
+        let mut team = one("3F2A1111-2222", "idle");
+        team["team"] = json!(2);
+        b.set(&json!({ "machines": [{ "entries": [team, one("3F2B1111-2222", "idle")] }] }));
+        assert!(b.working() == (1, 0) && b.rows[0].shape() == Some(Shape::Team) && !b.finished.contains("3f2a1111-2222"));
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "idle")] }] }));
+        assert!(b.working() == (0, 0) && b.rows[0].shape().is_none() && b.finished.contains("3f2a1111-2222"));
         assert_eq!([rest("#3f2a 再跑一遍"), rest("再跑一遍"), rest("#标题 好")], ["再跑一遍", "再跑一遍", "#标题 好"]);
     }
 

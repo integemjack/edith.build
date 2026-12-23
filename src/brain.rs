@@ -41,6 +41,8 @@ pub struct Summary {
     pub cwd: String,
     pub dir: String,
     pub working: bool,
+    /// 派出去的还没交回
+    pub team: bool,
     pub pinned: bool,
     /// 排在这一轮后面的：（轮，话）
     pub queue: Vec<(String, String)>,
@@ -679,6 +681,8 @@ pub struct Brain {
     /// 刚连上：头一份列表是全部
     relisting: bool,
     live: HashMap<String, Live>,
+    /// 每段会话派出去、还在干的子智能体
+    out: HashMap<String, HashSet<String>>,
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
@@ -813,6 +817,7 @@ impl Brain {
             relist: false,
             relisting: true,
             live: HashMap::new(),
+            out: HashMap::new(),
             conv: None,
             approvals: Vec::new(),
             questions: Vec::new(),
@@ -899,6 +904,7 @@ impl Brain {
         self.questions.clear();
         self.looked = (String::new(), true);
         self.live.clear();
+        self.out.clear();
         self.waiting = false;
         self.missing = false;
         match conn {
@@ -1747,8 +1753,9 @@ impl Brain {
         self.request("files.get", json!({ "path": self.full(path), "offset": offset, "limit": self.pace.0 }), Req::File { path: path.to_string(), t: Instant::now() });
     }
 
+    /// 停下打开着的这段：它自己说完了、只剩派出去的在干的也停
     pub fn stop(&mut self) {
-        if self.generating() {
+        if self.moving() {
             let id = self.current().unwrap().to_string();
             self.stopping = Some(id.clone());
             self.request("sessions.stop", json!({ "id": id }), Req::Other);
@@ -1757,7 +1764,7 @@ impl Brain {
 
     /// 打开着的这段点了停、还没停下来
     pub fn stopping(&mut self) -> bool {
-        if self.stopping.is_some() && self.stopping.as_deref() == self.current() && !self.generating() {
+        if self.stopping.is_some() && self.stopping.as_deref() == self.current() && !self.moving() {
             self.stopping = None;
         }
         self.stopping.is_some() && self.stopping.as_deref() == self.current()
@@ -2638,7 +2645,17 @@ impl Brain {
                     }
                 }
             }
-            "agent" => {}
+            // 派出去的都回来了（被停掉的不再开一轮，列表不会重取）
+            "agent" => {
+                let id = data["id"].as_str().unwrap_or("").to_string();
+                let out = self.out.entry(session.to_string()).or_default();
+                if matches!(data["state"].as_str(), Some("running" | "waiting")) { out.insert(id) } else { out.remove(&id) };
+                let team = !out.is_empty();
+                if let Some(s) = self.summaries.iter_mut().find(|s| s.id == session && s.team != team) {
+                    s.team = team;
+                    self.mark(Changed::Live);
+                }
+            }
             // 后台的子智能体在这一轮之后还会报：没有正在干的这一轮就不管
             "notice" if self.live.get(session).is_none_or(|l| l.turn != turn) => {}
             _ => {
@@ -2953,8 +2970,13 @@ fn aside(text: &str, id: &str) -> Option<Block> {
     if ["（Friday 检查", "（Friday 交付检查", "（Friday 验收"].iter().any(|p| text.starts_with(p)) {
         return note("交付检查追了一条提醒".into());
     }
-    if let Some((name, _)) = text.strip_prefix("子 Agent「").and_then(|rest| rest.split_once('」')) {
-        return note(format!("子智能体「{name}」交回了"));
+    if let Some((name, rest)) = text.strip_prefix("子 Agent「").and_then(|rest| rest.split_once('」')) {
+        let how = match rest.lines().next().unwrap_or("") {
+            line if line.contains("）：被停掉了") || line.contains("）：还没开始就被停掉了") => "停掉了",
+            line if line.starts_with("没做成") => "没做成",
+            _ => "交回了",
+        };
+        return note(format!("子智能体「{name}」{how}"));
     }
     if ["[并联派出的", "[打回的", "[工作流（"].iter().any(|p| text.starts_with(p)) {
         return note("子智能体交回了".into());
@@ -3027,6 +3049,7 @@ fn summary(s: &Value) -> Summary {
         dir: leaf(&cwd).to_string(),
         cwd,
         working: s["working"] == true,
+        team: s["team"].as_u64().is_some_and(|n| n > 0),
         pinned: s["pinned"] == true,
         queue: s["queue"].as_array().into_iter().flatten().map(|q| (text(&q["turn"]), text(&q["text"]))).collect(),
     }
@@ -3737,6 +3760,29 @@ mod tests {
         until(&mut [&mut a, &mut b], "停下", |c| idle(c[0]) && c[0].approvals.is_empty() && c[1].approvals.is_empty());
         assert!(!file("3.txt").exists());
         assert!(shows(&a).last().unwrap().contains("已停下"), "{:?}", shows(&a));
+    }
+
+    #[test]
+    fn the_row_follows_who_is_still_out() {
+        let mut b = Brain::new();
+        b.summaries.push(summary(&json!({ "id": "s", "title": "派两个", "team": 2 })));
+        assert!(b.summaries[0].team);
+        let mut agent = |id: &str, state: &str| {
+            b.on_event(&json!({ "session": "s", "turn": "t", "type": "agent", "data": { "id": id, "name": "甲", "state": state } }));
+            b.summaries[0].team
+        };
+        assert_eq!([agent("a", "running"), agent("b", "waiting"), agent("a", "stopped"), agent("b", "stopped")], [true, true, true, false]);
+    }
+
+    #[test]
+    fn says_how_an_agent_came_back() {
+        let said = |text: &str| match aside(text, "x") {
+            Some(Block::Note(text)) => text,
+            _ => String::new(),
+        };
+        assert_eq!(said("子 Agent「甲」交回结果（运行记录 id：1a2b）：\n没做成的都列在下面"), "子智能体「甲」交回了");
+        assert_eq!(said("子 Agent「甲」没做成（运行记录 id：1a2b）：模型连不上\n可以用……"), "子智能体「甲」没做成");
+        assert_eq!(said("子 Agent「甲」没做成（运行记录 id：1a2b）：被停掉了。停下前写到：\n先"), "子智能体「甲」停掉了");
     }
 
     #[test]
