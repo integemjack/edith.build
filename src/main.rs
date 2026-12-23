@@ -3566,6 +3566,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.retries = st.retries.min(7);
                     st.connect(&o, &post);
                 }
+                // 别的目录的窗口改了模型，这边的大脑不会来说：人回来时重看一眼
+                if on && st.brain.connected() {
+                    st.brain.look_models();
+                }
                 if on && st.kept.borrow().every_dir() {
                     st.retry_aide();
                     st.brain.list_others();

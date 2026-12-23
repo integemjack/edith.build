@@ -1941,7 +1941,7 @@ impl Brain {
                 self.workspace = b["workspace"].as_str().unwrap_or("").to_string();
                 let dir = leaf(&self.workspace);
                 let version = format!("EDITH {}", b["version"].as_str().unwrap_or(""));
-                self.server = [dir, b["model"].as_str().unwrap_or(""), &version].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
+                self.server = [dir, &version].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                 // 不报 senses、没有动作：只看事件的界面不进系统提示，连上断开都不影响别的会话的前缀缓存
                 Ok(json!({
                     "protocolVersion": "1", "name": "desktop",
