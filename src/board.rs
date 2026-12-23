@@ -1,0 +1,224 @@
+//! 助手页右边的「会话」：这台机器上各段会话在干什么（助手自己看的也是这一份）。点一行打开那段，「发话」直接发给它，不经过助手。
+
+use serde_json::Value;
+
+use crate::composer::Go;
+use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::places::Place;
+use crate::{Hit, Opts, State, inside, look};
+
+const ROW: f32 = 48.0;
+
+#[derive(Clone, Default)]
+struct Row {
+    id: String,
+    /// 「#3f2a」
+    short: String,
+    title: String,
+    dir: String,
+    status: String,
+    /// 在干什么：一行
+    line: String,
+}
+
+#[derive(Default)]
+pub struct Board {
+    rows: Vec<Row>,
+    /// 点过开关没有；没点过的窗口够宽就开着
+    open: Option<bool>,
+    /// 空闲的也列出来
+    idle: bool,
+    scroll: f32,
+    /// 上回画在哪（没画是空的）
+    at: [f32; 4],
+}
+
+impl Board {
+    pub fn set(&mut self, board: &Value) {
+        let text = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
+        let all = board["machines"].as_array().into_iter().flatten().flat_map(|m| m["entries"].as_array().into_iter().flatten());
+        self.rows = all
+            .map(|e| {
+                let mut line = vec![text(e, "statusText")];
+                line.extend([text(e, "line").lines().next().unwrap_or("").trim().to_string()].into_iter().filter(|l| !l.is_empty()));
+                if e["dispatched"] == true {
+                    line.push("助手派的".into());
+                }
+                let title = Some(text(e, "title")).filter(|t| !t.is_empty()).unwrap_or("新对话".into());
+                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), line: line.join(" · ") }
+            })
+            .collect();
+    }
+
+    pub fn working(&self) -> usize {
+        self.rows.iter().filter(|r| r.status == "running").count()
+    }
+
+    /// 「#3f2a 再跑一遍」是直接发给哪段的；对不上、对上两段的都不算
+    fn told(&self, text: &str) -> Option<&Row> {
+        let (id, _) = text.trim_start().strip_prefix('#')?.split_once(char::is_whitespace)?;
+        let id = id.to_lowercase();
+        let mut all = self.rows.iter().filter(|r| id.len() > 2 && r.id.replace('-', "").starts_with(&id));
+        all.next().filter(|_| all.next().is_none())
+    }
+
+    /// 滚轮在它上面
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        let over = inside(self.at, x, y);
+        if over {
+            self.scroll -= dy;
+        }
+        over
+    }
+}
+
+/// 去掉开头的「#3f2a 」
+fn rest(text: &str) -> &str {
+    match text.trim_start().strip_prefix('#').and_then(|t| t.split_once(char::is_whitespace)) {
+        Some((id, rest)) if id.chars().all(|c| c.is_ascii_hexdigit()) => rest.trim_start(),
+        _ => text,
+    }
+}
+
+impl State {
+    /// 助手页分成两半：说话的、列会话的（没开是 None）
+    pub fn split_aide(&self, area: [f32; 4]) -> ([f32; 4], Option<[f32; 4]>) {
+        let b = &self.aide.board;
+        if !self.aide.connected() || b.rows.is_empty() || !b.open.unwrap_or(area[2] >= 900.0) {
+            return (area, None);
+        }
+        let w = (area[2] * 0.5).min(300.0);
+        ([area[0], area[1], area[2] - w, area[3]], Some([area[0] + area[2] - w, area[1], w, area[3]]))
+    }
+
+    /// 输入框里写的是直接发给哪段的：叫什么
+    pub fn told_directly(&self) -> Option<String> {
+        self.aide.board.told(&self.page.as_ref()?.fields.first()?.text).map(|r| r.title.clone())
+    }
+
+    pub fn press_board(&mut self, hit: Hit, o: &Opts) -> bool {
+        match hit {
+            Hit::Board => self.aide.board.open = Some(self.aide.board.at[2] == 0.0),
+            Hit::BoardIdle => self.aide.board.idle ^= true,
+            Hit::BoardOpen(i) => {
+                let Some(row) = self.aide.board.rows.get(i).cloned() else { return true };
+                if self.brain.summaries.iter().any(|s| s.id == row.id) {
+                    (self.page, self.back) = (None, None);
+                    if self.elsewhere.contains(&row.id) {
+                        self.want = Some(crate::windows::Want::Front(row.id));
+                    } else if self.brain.current() != Some(row.id.as_str()) {
+                        self.open(&row.id);
+                    }
+                } else if row.dir.is_empty() {
+                    self.say("不知道它在哪个目录".into());
+                } else {
+                    // 别的目录里的：换过去再打开
+                    let host = self.place.as_ref().and_then(|p| p.host.clone());
+                    let proxy = self.proxy.clone();
+                    self.go_to(Place { host, dir: row.dir }, o, &proxy);
+                    self.wanted = Some(row.id);
+                }
+            }
+            Hit::BoardTell(to) => {
+                let short = to.and_then(|i| self.aide.board.rows.get(i)).map(|r| format!("{} ", r.short)).unwrap_or_default();
+                if let Some(p) = self.page.as_mut() {
+                    let text = format!("{short}{}", rest(&p.fields[0].text));
+                    p.focus = 0;
+                    p.fields[0].set(&text);
+                    p.fields[0].go(Go::End, false);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// 标题那行放不放开关
+    pub fn has_board(&self) -> bool {
+        self.aide.connected() && !self.aide.board.rows.is_empty()
+    }
+
+    pub fn draw_board(&mut self, at: Option<[f32; 4]>, quads: &mut Vec<Quad>) {
+        let Some([ax, ay, aw, ah]) = at else {
+            self.aide.board.at = [0.0; 4];
+            return;
+        };
+        self.aide.board.at = [ax, ay, aw, ah];
+        quads.push(Quad::new(ax, ay, 1.0, ah, rgba(look::FILL1, 1.0), 0.0, NO_CLIP));
+        let (x, w) = (ax + 12.0, aw - 24.0);
+        self.words("会话", 13.0, true, x + 8.0, ay + 14.0, w, NO_CLIP, look::SOFT);
+        let (top, bottom) = (ay + 40.0, ay + ah - 8.0);
+        let clip = [ax, top, ax + aw, bottom];
+
+        let rows = self.aide.board.rows.clone();
+        let idle = rows.iter().filter(|r| r.status == "idle").count();
+        let shown = |r: &Row, open: bool| r.status != "idle" || open;
+        let open = self.aide.board.idle;
+        let foot = idle > 0;
+        let high = rows.iter().filter(|r| shown(r, open)).count() as f32 * ROW + if foot { 34.0 } else { 0.0 };
+        let b = &mut self.aide.board;
+        b.scroll = b.scroll.clamp(0.0, (high - (bottom - top)).max(0.0));
+        let mut y = top - b.scroll;
+        let here = self.place.as_ref().map(|p| p.dir.clone()).unwrap_or_default();
+        let mut footed = !foot;
+        for (i, row) in rows.iter().enumerate() {
+            // 要紧的在前、空闲的在后：头一段空闲的上面放那行开关
+            if row.status == "idle" && !footed {
+                footed = true;
+                let r = [x, y + 2.0, w, 28.0];
+                self.words(&format!("空闲 {idle} 段 {}", if open { "▴" } else { "▾" }), 12.5, false, x + 8.0, y + 8.0, w, clip, look::DIM);
+                self.hit_in(r, clip, Hit::BoardIdle);
+                y += 34.0;
+            }
+            if !shown(row, open) {
+                continue;
+            }
+            if y + ROW > top && y < bottom {
+                self.board_row(i, row, &here, [x, y, w], clip, quads);
+            }
+            y += ROW;
+        }
+    }
+
+    fn board_row(&mut self, i: usize, row: &Row, here: &str, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let r = [x, y + 1.0, w, ROW - 2.0];
+        let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
+        if over {
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+        }
+        self.hit_in(r, clip, Hit::BoardOpen(i));
+        let color = match row.status.as_str() {
+            "running" => look::BLUE,
+            "approval" | "question" | "quota" => look::AMBER,
+            "error" => look::RED,
+            _ => look::FILL3,
+        };
+        quads.push(Quad::new(x + 8.0, y + 12.0, 7.0, 7.0, rgba(color, 1.0), 3.5, clip));
+        let right = if over { self.buttons(x + w - 6.0, y + 10.0, &[("发话", look::FILL3, Hit::BoardTell(Some(i)))], clip, quads) - 6.0 } else { x + w - 8.0 };
+        self.words(&row.title, 13.5, false, x + 24.0, y + 6.0, right - x - 24.0, clip, look::INK);
+        let dir = row.dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+        // 别的目录里的写上目录
+        let line = if row.dir == here || dir.is_empty() { row.line.clone() } else { format!("{dir} · {}", row.line) };
+        self.words(&line, 11.5, false, x + 24.0, y + 26.0, right - x - 24.0, clip, look::DIM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn reads_the_board() {
+        let one = |id: &str, status: &str| json!({ "conversationID": id, "shortID": format!("#{}", id[..4].to_lowercase()), "title": "", "workingDirectory": "/a/b", "status": status, "statusText": "在跑", "line": "跑命令 make\n第二行", "dispatched": true });
+        let mut b = Board::default();
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "running"), one("3F2B1111-2222", "idle")] }] }));
+        assert_eq!((b.working(), b.rows[0].title.as_str(), b.rows[0].line.as_str()), (1, "新对话", "在跑 · 跑命令 make · 助手派的"));
+        assert_eq!(b.told("#3f2a 再跑一遍").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
+        assert_eq!(b.told("#3F2A11112222 好").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
+        // 对上两段、没写完、太短、不是开头的
+        assert!(["#3f2 好", "#3f2a", "#3f 好", "看看 #3f2a 的", "#beef 好"].iter().all(|t| b.told(t).is_none()));
+        assert_eq!([rest("#3f2a 再跑一遍"), rest("再跑一遍"), rest("#标题 好")], ["再跑一遍", "再跑一遍", "#标题 好"]);
+    }
+}

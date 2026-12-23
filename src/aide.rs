@@ -188,7 +188,8 @@ pub struct Aide {
     /// 找模型问到第几次了、回来的那次
     pub hunts: u64,
     pub hunted: Option<(u64, Result<Value, (i64, String)>)>,
-    working: usize,
+    /// 各段会话在干什么（board.rs）
+    pub board: crate::board::Board,
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
     pub missing: bool,
@@ -379,7 +380,7 @@ impl Aide {
                 self.older = self.entries.len() >= BATCH;
                 self.channels = v["channels"].as_array().cloned().unwrap_or_default();
                 self.state = v["state"].clone();
-                self.board(&v["board"]);
+                self.board.set(&v["board"]);
                 self.changed = Changed::Reset;
             }
             (Ask::History, Ok(v)) => {
@@ -498,11 +499,6 @@ impl Aide {
         }
     }
 
-    fn board(&mut self, board: &Value) {
-        let all = board["machines"].as_array().into_iter().flatten().flat_map(|m| m["entries"].as_array().into_iter().flatten());
-        self.working = all.filter(|e| e["status"] == "running").count();
-    }
-
     fn event(&mut self, method: &str, params: Value) {
         match method {
             "assistant.entry" => {
@@ -517,7 +513,7 @@ impl Aide {
                 }
             }
             "assistant.state" => self.state = params,
-            "assistant.board" => self.board(&params["board"]),
+            "assistant.board" => self.board.set(&params["board"]),
             "assistant.channels" => self.take_channels(&params),
             // 别的客户端在扫的不管
             "assistant.channels.scan" if !self.scan.is_null() => self.scan = params,
@@ -842,7 +838,9 @@ impl State {
         if !self.aide.enabled() {
             return self.say("助手关着：先打开它".into());
         }
-        let asked = self.aide.waiting().and_then(|e| e.data["question"]["id"].as_str()).map(str::to_string);
+        // 写明直接发给哪段的，不是回答
+        let direct = self.told_directly().is_some();
+        let asked = self.aide.waiting().filter(|_| !direct).and_then(|e| e.data["question"]["id"].as_str()).map(str::to_string);
         match asked {
             Some(id) => self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": [], "reply": text } })),
             None => self.aide.ask("assistant.say", json!({ "text": text }), Ask::Say(text.clone())),
@@ -857,7 +855,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {
@@ -920,6 +918,7 @@ impl State {
 
     /// 对话画在哪：上面留一行标题，下面留输入框和要你点头的
     pub fn aide_list(&self, area: [f32; 4]) -> [f32; 4] {
+        let area = self.split_aide(area).0;
         let r = self.aide_field(area);
         let top = area[1] + 44.0;
         [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
@@ -945,7 +944,11 @@ impl State {
             }
             all.push(("挂断".into(), look::RED_BG, Hit::AideTalk));
         }
-        if let Some(e) = a.waiting() {
+        // 正写着直接发给哪段的话：要你点头的先让一让
+        if a.talk.is_none() && let Some(title) = self.told_directly() {
+            text.push(format!("直接发给「{title}」，不经过助手"));
+            all.push(("还是跟助手说".into(), look::FILL3, Hit::BoardTell(None)));
+        } else if let Some(e) = a.waiting() {
             let q = &e.data["question"]["questions"][0];
             if e.data["approval"]["state"] == "resolving" {
                 text.push("正在转达…".into());
@@ -966,12 +969,17 @@ impl State {
     }
 
     pub fn draw_aide(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (area, board) = self.split_aide(area);
+        self.draw_board(board, quads);
         let r = self.aide_field(area);
         let (x, right) = (r[0], r[0] + r[2]);
         let y = area[1] + 10.0;
         let connected = self.aide.connected();
         let mut all: Vec<(&str, u32, Hit)> = vec![("设置", look::FILL2, Hit::Settings(Tab::Aide)), ("关闭", look::FILL2, Hit::ClosePicker)];
         let reacting = connected && self.aide.reacting();
+        if self.has_board() {
+            all.insert(0, ("会话", if board.is_some() { look::FILL3 } else { look::FILL2 }, Hit::Board));
+        }
         if connected && self.aide.enabled() && self.aide.talk.is_none() {
             all.insert(0, ("说话", look::FILL2, Hit::AideTalk));
         }
@@ -985,7 +993,7 @@ impl State {
         }
         let left = self.buttons(right, y, &all, NO_CLIP, quads);
         let w = self.words("助手", 15.0, true, x, y + 4.0, 80.0, NO_CLIP, look::INK);
-        let note = match (connected && self.aide.enabled(), reacting, self.aide.working) {
+        let note = match (connected && self.aide.enabled(), reacting, self.aide.board.working()) {
             (false, ..) if off => "现在关着，不盯会话、也不回话".into(),
             (false, ..) => String::new(),
             (_, true, _) => "在想…".into(),
@@ -1035,7 +1043,7 @@ impl State {
             }
             let h = self.aide_card_h(r[2]);
             let y = r[1] - h - 6.0;
-            quads.push(Quad::new(x, y, r[2], h, rgba(if self.aide.talk.is_some() { look::FILL2 } else { look::AMBER_BG }, 1.0), 16.0, NO_CLIP));
+            quads.push(Quad::new(x, y, r[2], h, rgba(if self.aide.talk.is_some() || self.told_directly().is_some() { look::FILL2 } else { look::AMBER_BG }, 1.0), 16.0, NO_CLIP));
             for (i, line) in lines.iter().enumerate() {
                 self.words(line, 13.5, false, x + 16.0, y + 12.0 + i as f32 * 21.0, r[2] - 32.0, NO_CLIP, look::INK);
             }
@@ -1196,7 +1204,7 @@ for line in sys.stdin:
         let args = ["-u", "-c", FAKE, &log.to_string_lossy()].map(str::to_string);
         a.attach(Conn::spawn("python3", &args, &[], "测试".into(), || {}));
         until(&mut a, "连上", Aide::connected);
-        assert!(a.enabled() && a.working == 1 && !a.older);
+        assert!(a.enabled() && a.board.working() == 1 && !a.older);
         // 不用说的那条不画；回执收成一行
         let shown: Vec<Msg> = a.entries.iter().filter_map(Entry::msg).collect();
         assert_eq!(shown.iter().map(|m| (m.id.as_str(), m.user)).collect::<Vec<_>>(), [("1", true), ("2", false), ("4", false)]);

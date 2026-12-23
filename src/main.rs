@@ -13,6 +13,7 @@ mod agents;
 mod aide;
 mod aidemore;
 mod aloud;
+mod board;
 mod brain;
 mod bring;
 mod channels;
@@ -106,8 +107,8 @@ const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
 /// 标题行里的按钮从哪开始（高 28，居中）
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
-/// 输入框里发送、停下多宽多高
-const KEY: [f32; 2] = [36.0, 28.0];
+/// 输入框里发送、停下多大（圆角正方形）
+const KEY: f32 = 30.0;
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
 const MANAGE: &str = "+";
@@ -517,6 +518,11 @@ enum Hit {
     PrintStart,
     PrintDo(&'static str),
     AideClear,
+    /// 助手页右边列着的会话（board.rs）：开关、空闲的、打开第几段、直接发给第几段（None 是不直接发了）
+    Board,
+    BoardIdle,
+    BoardOpen(usize),
+    BoardTell(Option<usize>),
     AideDecide(bool),
     AideChoose(usize),
     AideTalk,
@@ -847,7 +853,7 @@ fn open_url(url: &str) {
 
 /// 输入框右边给按钮留多宽
 fn keys_w(stop: bool) -> f32 {
-    if stop { KEY[0] * 2.0 + 26.0 } else { KEY[0] + 20.0 }
+    if stop { KEY * 2.0 + 25.0 } else { KEY + 19.0 }
 }
 
 fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
@@ -1770,19 +1776,18 @@ impl State {
 
     /// 输入框右下角：发送（没什么可发是淡的）；在干活时左边多一个停下（点了还没停是淡的）
     pub fn draw_sends(&mut self, r: [f32; 4], (send, can): (Hit, bool), stop: Option<(Hit, bool)>, quads: &mut Vec<Quad>) {
-        let [w, h] = KEY;
-        let (x, y) = (r[0] + r[2] - 10.0 - w, r[1] + r[3] - 24.0 - h / 2.0);
-        let over = |st: &State, x: f32| inside([x, y, w, h], st.mouse.0, st.mouse.1);
+        let (x, y) = (r[0] + r[2] - 9.0 - KEY, r[1] + r[3] - 24.0 - KEY / 2.0);
+        let over = |st: &State, x: f32| inside([x, y, KEY, KEY], st.mouse.0, st.mouse.1);
         let bg = if can { look::ACCENT } else { look::FILL2 };
-        quads.push(Quad::new(x, y, w, h, rgba(bg, if can && over(self, x) { 0.85 } else { 1.0 }), 6.0, NO_CLIP));
-        self.text.push(Src::Icon(icon::Icon::Up, 18), x + (w - 18.0) / 2.0, y + (h - 18.0) / 2.0, NO_CLIP, if can { look::BG } else { look::FAINT });
-        self.hits.push(([x, y, w, h], send));
+        quads.push(Quad::new(x, y, KEY, KEY, rgba(bg, if can && over(self, x) { 0.85 } else { 1.0 }), 6.0, NO_CLIP));
+        self.text.push(Src::Icon(icon::Icon::Up, 18), x + (KEY - 18.0) / 2.0, y + (KEY - 18.0) / 2.0, NO_CLIP, if can { look::BG } else { look::FAINT });
+        self.hits.push(([x, y, KEY, KEY], send));
         if let Some((hit, going)) = stop {
-            let x = x - w - 6.0;
-            quads.push(Quad::new(x, y, w, h, rgba(if over(self, x) { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
+            let x = x - KEY - 6.0;
+            quads.push(Quad::new(x, y, KEY, KEY, rgba(if over(self, x) { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
             let s = 10.0;
-            quads.push(Quad::new(x + (w - s) / 2.0, y + (h - s) / 2.0, s, s, rgba(if going { look::FAINT } else { look::INK }, 1.0), 2.0, NO_CLIP));
-            self.hits.push(([x, y, w, h], hit));
+            quads.push(Quad::new(x + (KEY - s) / 2.0, y + (KEY - s) / 2.0, s, s, rgba(if going { look::FAINT } else { look::INK }, 1.0), 2.0, NO_CLIP));
+            self.hits.push(([x, y, KEY, KEY], hit));
         }
     }
 
@@ -2950,6 +2955,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 if let Some(i) = self.o.roll.iter().position(|r| t >= r.1) {
                     let (dy, _) = self.o.roll.remove(i);
+                    if st.aide.shown {
+                        // 助手页照鼠标在哪滚
+                        let delta = MouseScrollDelta::PixelDelta((0.0, -dy as f64 * scale).into());
+                        self.window_event(el, id, WindowEvent::MouseWheel { device_id: winit::event::DeviceId::dummy(), delta, phase: winit::event::TouchPhase::Moved });
+                        return;
+                    }
                     st.page.iter_mut().for_each(|p| p.scroll += dy);
                 }
                 if let Some(i) = self.o.click.iter().position(|c| t >= c.2) {
@@ -3087,6 +3098,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
                 } else if st.wheel_terminal(mx, my, dy) {
+                } else if st.aide.shown && st.aide.board.wheel(mx, my, dy) {
                 } else if mx < st.chat_rect[0] + st.chat_rect[2] {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
