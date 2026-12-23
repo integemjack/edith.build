@@ -432,8 +432,7 @@ fn spent(turn: &Value) -> Option<String> {
         parts.push(format!("首字 {:.1} 秒", turn["promptTime"].as_f64().unwrap_or(0.0) / count("waits") as f64));
     }
     parts.push(format!("输出 {}", tokens(out)));
-    if input > 0 {
-        let cached = count("cachedTokens") * 100 / input;
+    if let Some(cached) = (count("cachedTokens") * 100).checked_div(input) {
         parts.push(format!("输入 {}{}", tokens(input), if cached > 0 { format!("（缓存 {cached}%）") } else { String::new() }));
     }
     if count("requests") > 1 {
@@ -3399,9 +3398,22 @@ mod tests {
         port: String,
     }
 
+    /// 以前跑的留下的同名目录（一小时以前的）收掉：每跑一遍都留一批，攒几个星期就是十几 GB
+    fn sweep(prefix: &str) {
+        for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ours = name.strip_prefix(prefix).is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
+            let age = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok());
+            if ours && age.is_some_and(|age| age.as_secs() > 3600) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     impl World {
         fn new(name: &str) -> World {
             use std::io::BufRead;
+            sweep(&format!("edith-desktop-{name}-"));
             let root = std::env::temp_dir().join(format!("edith-desktop-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("work/.edith")).unwrap();
