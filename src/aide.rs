@@ -97,6 +97,10 @@ pub enum Ask {
     PluginInstall,
     Hooks,
     HooksSave,
+    /// 脚本工具（scripts.rs）：列、存哪个、它以前的几版
+    Scripts,
+    ScriptSave(String),
+    ScriptBefore(String),
     /// 本地模型（local.rs）；找模型、看有哪几档：第几次问的
     Stock,
     Hunt(u64),
@@ -190,6 +194,9 @@ pub struct Aide {
     pub dictated: Option<Value>,
     /// 插件（没问过的是 None）、钩子；问过了；有一件在等着；那头回来的
     pub plugins: Option<Vec<Value>>,
+    /// 脚本工具（没有是那头太旧）；存好了、以前的几版回来了
+    pub scripts: Option<Vec<Value>>,
+    pub ran: Option<(String, crate::scripts::News)>,
     pub hooks: Value,
     pub plugged: bool,
     pub busy: bool,
@@ -437,6 +444,12 @@ impl Aide {
                 self.note = Some(e);
                 self.plugins.get_or_insert_default();
             }
+            (Ask::Scripts, r) => self.scripts = r.ok().and_then(|v| v["scriptTools"].as_array().cloned()),
+            (Ask::ScriptSave(name), r) => self.ran = Some((name, crate::scripts::News::Saved(r.map_err(|e| e.1)))),
+            (Ask::ScriptBefore(name), r) => {
+                let all = r.ok().and_then(|v| v["versions"].as_array().cloned()).unwrap_or_default();
+                self.ran = Some((name.clone(), crate::scripts::News::Before(name, all)));
+            }
             (Ask::PluginLook, r) => self.news = Some(News::Found(r.map_err(|e| e.1))),
             (Ask::PluginInstall, r) => {
                 if let Ok(v) = &r {
@@ -667,6 +680,7 @@ impl State {
         self.follow_loops(o);
         self.follow_store(o);
         self.follow_plugins(o);
+        self.follow_script();
         self.follow_local(o);
         self.follow_abilities();
         self.follow_timbre();
@@ -809,7 +823,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) {
             return true;
         }
         match hit {

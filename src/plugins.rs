@@ -93,12 +93,13 @@ impl State {
 
     /// 连上了问一遍；那头变了再问
     pub fn follow_plugins(&mut self, o: &Opts) {
-        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Tools { adding: false }));
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Tools { form: None }));
         if looking && self.aide.sender().is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);
         }
         if looking && self.aide.connected() && !std::mem::replace(&mut self.aide.plugged, true) {
             self.aide.ask("plugins.list", json!({}), Ask::Plugins);
+            self.aide.ask("tools.scripts", json!({}), Ask::Scripts);
             let params = self.hooks_at(json!({}));
             self.aide.ask("hooks.state", params, Ask::Hooks);
             // 插件带的技能、MCP 服务归大脑列

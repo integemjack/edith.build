@@ -49,6 +49,7 @@ mod places;
 mod proto;
 mod quiz;
 mod scene3d;
+mod scripts;
 mod settings;
 mod signin;
 mod term;
@@ -413,6 +414,17 @@ enum Hit {
     BringOne(usize, usize),
     BringTake,
     /// 插件、钩子（plugins.rs）
+    /// 脚本工具（scripts.rs）：写一个、改、看文件、开关、删；用什么写、许它做什么、换回以前哪一版
+    NewScript,
+    EditScript(usize),
+    ScriptFile(usize),
+    SwitchScript(usize),
+    RemoveScript(usize),
+    ScriptIn(&'static str),
+    ScriptMay(&'static str),
+    ScriptBefore(usize),
+    /// 改第几个 MCP 服务
+    EditServer(usize),
     AddPlugin,
     UpdatePlugin(usize),
     SwitchPlugin(usize),

@@ -138,6 +138,8 @@ pub struct Server {
     pub off: bool,
     /// 连过的才知道有几个工具
     pub tools: Option<usize>,
+    /// 写着的那段 JSON（旧的 edith 改不了，是空的）
+    pub config: String,
 }
 
 #[derive(Clone)]
@@ -1337,8 +1339,13 @@ impl Brain {
         self.ask_models("defs.remove", json!({ "kind": kind(made), "name": name }), Req::SaveDef { gone: true });
     }
 
-    pub fn add_server(&mut self, name: &str, what: &str) {
-        self.ask_models("mcp.add", json!({ "name": name, "what": what }), Req::AddServer);
+    /// 加一个，或者改 old
+    pub fn add_server(&mut self, old: &str, name: &str, what: &str) {
+        if old.is_empty() {
+            return self.ask_models("mcp.add", json!({ "name": name, "what": what }), Req::AddServer);
+        }
+        self.checked.remove(old);
+        self.ask_models("mcp.edit", json!({ "old": old, "name": name, "what": what }), Req::AddServer);
     }
 
     pub fn check_server(&mut self, name: &str) {
@@ -1973,7 +1980,11 @@ impl Brain {
                     let group = format!("mcp:{name}");
                     let count = all.iter().filter(|t| t["group"] == group.as_str()).count();
                     let off = c["disabled"] == true;
-                    Server { name: name.clone(), what, project: c["scope"] != "全局", off, tools: (!off && !has(unknown, name)).then_some(count) }
+                    // 大脑加的、开关管的不算
+                    let mut written = c.clone();
+                    written.as_object_mut().into_iter().for_each(|c| c.retain(|key, _| key != "scope" && key != "disabled"));
+                    let config = if r["mcp"]["edits"] == true { serde_json::to_string_pretty(&written).unwrap_or_default() } else { String::new() };
+                    Server { name: name.clone(), what, project: c["scope"] != "全局", off, tools: (!off && !has(unknown, name)).then_some(count), config }
                 }).collect();
             }
             Req::Secrets => {
@@ -3768,7 +3779,7 @@ mod tests {
         assert!(b.tools.iter().any(|t| t.name == "write_file" && t.off));
 
         // 加上就连一下：几个工具自己数出来；连不上的说为什么；加过的不能再加
-        b.add_server("fake", &format!("python3 \"{EDITH}/tests/fake/limb.py\""));
+        b.add_server("", "fake", &format!("python3 \"{EDITH}/tests/fake/limb.py\""));
         done(&mut b, "加服务");
         assert!(std::mem::take(&mut b.saved));
         let s = b.servers[0].clone();
@@ -3777,13 +3788,23 @@ mod tests {
         b.switch_server("fake", false);
         done(&mut b, "关服务");
         assert!(b.servers[0].off && b.servers[0].tools.is_none());
-        b.add_server("gone", "http://127.0.0.1:1/");
+        // 改名：列表里的那段 JSON 原样送回去
+        let config = b.servers[0].config.clone();
+        assert!(config.contains("limb.py") && !config.contains("scope"), "{config}");
+        b.add_server("fake", "fake2", &config);
+        until(&mut [&mut b], "改名", |b| b[0].saved && b[0].servers.iter().any(|s| s.name == "fake2"));
+        assert_eq!(b.servers.len(), 1);
+        b.saved = false;
+        b.add_server("fake2", "fake", &config);
+        until(&mut [&mut b], "改回来", |b| b[0].saved && b[0].pending.is_empty() && b[0].servers.iter().any(|s| s.name == "fake" && s.off));
+        b.saved = false;
+        b.add_server("", "gone", "http://127.0.0.1:1/");
         done(&mut b, "加连不上的");
         assert!(matches!(&b.checked["gone"], Some(Err(e)) if !e.is_empty()));
         b.remove_server("gone");
         done(&mut b, "删服务");
         assert_eq!(b.servers.len(), 1);
-        b.add_server("fake", "x");
+        b.add_server("", "fake", "x");
         until(&mut [&mut b], "加重名的", |b| b[0].pending.is_empty());
         assert!(b.page_error.contains("已经有"), "{}", b.page_error);
         // 旧的大脑没有这些方法
@@ -3795,7 +3816,7 @@ mod tests {
         let mut server = Command::new("python3").args(["-u", &format!("{EDITH}/tests/fake/signin.py")]).stdout(Stdio::piped()).spawn().unwrap();
         let mut port = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut port).unwrap();
-        b.add_server("s", &format!("http://127.0.0.1:{}/mcp", port.trim()));
+        b.add_server("", "s", &format!("http://127.0.0.1:{}/mcp", port.trim()));
         done(&mut b, "加要登录的");
         assert!(matches!(&b.checked["s"], Some(Err(e)) if e == "要登录"), "{:?}", b.checked["s"]);
         b.sign_in("s");

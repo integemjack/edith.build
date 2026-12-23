@@ -53,8 +53,10 @@ pub enum Kind {
     Store,
     /// 提示词的历史（prompts.rs）
     Prompts(crate::prompts::Shown),
-    /// adding：在填加服务的那张表（settings.rs）
-    Tools { adding: bool },
+    /// form：在填 MCP 服务那张表，改的是哪个（空的是新加；settings.rs）
+    Tools { form: Option<String> },
+    /// 写、改一个脚本工具（scripts.rs）
+    Script(Box<crate::scripts::Script>),
     /// 填一个密钥：换哪个的（空的是新加）
     Secret(String),
     /// 要装的插件里有什么（还没看的是 None）；改全局的钩子（plugins.rs）
@@ -216,7 +218,7 @@ fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
 
 /// 再点一下就真做的那些
 fn removes(hit: Hit) -> bool {
-    matches!(hit, Hit::Clear(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::RemoveSkill(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
+    matches!(hit, Hit::Clear(_) | Hit::RemoveServer(_) | Hit::RemovePlugin(_) | Hit::RemoveScript(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::RemoveSkill(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
 }
 
 impl State {
@@ -342,7 +344,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -371,7 +373,7 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { adding: true } | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -577,6 +579,9 @@ impl State {
             Some(Kind::Models { .. }) if i >= crate::local::POWERS => self.local_list("powers").get(i - crate::local::POWERS).map(id),
             Some(Kind::Models { .. }) if i >= crate::local::LOCAL => self.aide.stock["local"].get(i - crate::local::LOCAL).map(id),
             Some(Kind::Models { .. }) => b.models.get(i).map(|m| m.id.clone()),
+            Some(Kind::Tools { .. }) if i >= crate::scripts::SCRIPTS => {
+                self.aide.scripts.as_ref().and_then(|l| l.get(i - crate::scripts::SCRIPTS)).map(|t| t["name"].to_string())
+            }
             Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
                 self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
             }
@@ -784,7 +789,8 @@ impl State {
             Some(Kind::Timbre(_)) => self.draw_timbre(area, quads),
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Sweep(_)) => self.draw_sweep(area, quads),
-            Some(Kind::Tools { adding: true }) => self.draw_server_form(area, quads),
+            Some(Kind::Tools { form: Some(_) }) => self.draw_server_form(area, quads),
+            Some(Kind::Script(_)) => self.draw_script_form(area, quads),
             Some(Kind::Secret(_)) => self.draw_secret_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),
             Some(Kind::Memory { editing: Some(_), .. }) => self.draw_memo_form(area, quads),

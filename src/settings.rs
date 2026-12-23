@@ -77,7 +77,7 @@ impl State {
                 self.brain.look_tools();
                 self.retry_aide();
                 self.aide.plugged = false;
-                self.sheet(Page::new(Kind::Tools { adding: false }));
+                self.sheet(Page::new(Kind::Tools { form: None }));
             }
             Tab::Memory => self.list_memos(String::new()),
             Tab::Aide => self.list_aide(),
@@ -128,7 +128,7 @@ impl State {
     pub fn follow_def(&mut self) {
         let Some(def) = self.brain.def.take() else { return };
         let made = match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { adding: false }) => Made::Skill,
+            Some(Kind::Tools { form: None }) => Made::Skill,
             // 列表里点的是哪种，看它的文件在哪一段
             Some(Kind::Agents) if self.brain.defs.iter().any(|d| !d.agent && def["file"] == d.file.as_str()) => Made::Command,
             Some(Kind::Agents) => Made::Agent,
@@ -142,6 +142,9 @@ impl State {
         self.page.as_ref().is_some_and(|p| match p.kind {
             Kind::Def { .. } => p.focus == p.fields.len() - 1 && self.focus_id() == Some(p.focus),
             Kind::Hooks => self.focus_id() == Some(0),
+            // 改的是排好版的一段；新加的多半一行，回车就加
+            Kind::Tools { form: Some(ref old) } => !old.is_empty() && self.focus_id() == Some(0),
+            Kind::Script(_) => self.focus_id() == Some(p.focus) && self.in_script(p.focus),
             _ => false,
         })
     }
@@ -150,7 +153,7 @@ impl State {
     pub fn back_to_list(&mut self) {
         self.drop_plugin();
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. } | Kind::Def { made: Made::Skill, .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { adding: false })),
+            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Def { made: Made::Skill, .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Plugin { .. } | Kind::Hooks) => self.sheet(Page::new(Kind::Tools { form: None })),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -165,11 +168,17 @@ impl State {
         self.brain.page_error.clear();
     }
 
-    fn add_server(&mut self) {
+    /// 加一个、改一个 MCP 服务
+    fn edit_server(&mut self, old: Option<(String, String)>) {
         self.brain.page_error.clear();
-        let mut p = Page::new(Kind::Tools { adding: true });
+        let mut p = Page::new(Kind::Tools { form: Some(old.as_ref().map_or(String::new(), |o| o.0.clone())) });
         p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[0].wide = Some(560.0);
+        if let Some((name, config)) = old {
+            p.fields[0].set(&config);
+            p.fields[0].go(crate::composer::Go::Start, false);
+            p.fields[1].set(&name);
+        }
         self.sheet(p);
     }
 
@@ -209,6 +218,9 @@ impl State {
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Plugin { .. } | Kind::Hooks)) {
             return self.save_plugin();
         }
+        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Script(_))) {
+            return self.save_script();
+        }
         if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Fetch(_))) {
             return self.hunt();
         }
@@ -228,7 +240,7 @@ impl State {
         let Some(p) = self.page.as_ref().filter(|_| !self.brain.waiting) else { return };
         let at = |i: usize| p.fields.get(i).map_or("", |f| f.text.trim());
         match &p.kind {
-            Kind::Tools { adding: true } if !at(0).is_empty() => self.brain.add_server(at(1), at(0)),
+            Kind::Tools { form: Some(old) } if !at(0).is_empty() => self.brain.add_server(old, at(1), at(0)),
             Kind::Secret(old) if old.is_empty() => {
                 let name = at(0).to_uppercase();
                 match self.brain.secrets.as_ref().is_some_and(|all| all.iter().any(|s| s.name == name)) {
@@ -264,7 +276,11 @@ impl State {
                 self.dress();
             }
             Hit::Usual(i) => self.brain.set_usual(MODES[i].0),
-            Hit::AddServer => self.add_server(),
+            Hit::AddServer => self.edit_server(None),
+            Hit::EditServer(i) => {
+                let old = self.brain.servers.get(i).map(|s| (s.name.clone(), s.config.clone()));
+                self.edit_server(old);
+            }
             Hit::SavePage => self.save_page(),
             Hit::BackToList => self.back_to_list(),
             Hit::CheckServer(i) => {
@@ -601,11 +617,12 @@ impl State {
         let top = self.draw_page_error(x, y, w);
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
-        let (servers, skills, tools) = (self.brain.servers.clone(), self.brain.skills.clone(), self.brain.tools.clone());
+        let (servers, skills) = (self.brain.servers.clone(), self.brain.skills.clone());
+        let tools: Vec<(usize, _)> = self.brain.tools.iter().cloned().enumerate().filter(|(_, t)| !self.is_script(&t.name)).collect();
         let part = 46.0;
         let none = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
         let secrets = self.brain.secrets.clone();
-        let total = secrets.as_ref().map_or(0.0, |all| part + none(all.len())) + part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + self.plugins_height() + 20.0;
+        let total = secrets.as_ref().map_or(0.0, |all| part + none(all.len())) + part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + self.scripts_height() + self.plugins_height() + 20.0;
         let mut ry = top - self.scrolled(top, bottom, total);
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let shown = |y: f32| y + ROW > top && y < bottom;
@@ -640,6 +657,9 @@ impl State {
                     all.push(("登录", look::TINT, Hit::SignIn(i)));
                 } else if !s.off {
                     all.push(("连一下", look::FILL3, Hit::CheckServer(i)));
+                }
+                if !s.config.is_empty() {
+                    all.push(("改", look::FILL3, Hit::EditServer(i)));
                 }
                 all.extend([(turn, look::FILL3, Hit::SwitchServer(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]);
             }
@@ -700,15 +720,18 @@ impl State {
         }
         ry += none(skills.len());
 
+        self.draw_scripts(x, ry, w, confirm, clip, quads);
+        ry += self.scripts_height();
+
         self.draw_plugins(x, ry, w, confirm, clip, quads);
         ry += self.plugins_height();
 
         self.words("别的工具", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += part;
         self.card([x, ry, w, tools.len() as f32 * ROW], ROW, clip, quads);
-        for (i, t) in tools.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
+        for (n, (i, t)) in tools.iter().enumerate().filter(|(n, _)| shown(ry + *n as f32 * ROW)) {
             let (turn, tag) = if t.off { ("打开", "关着") } else { ("关掉", "") };
-            self.draw_row(x, ry + i as f32 * ROW, w, &t.name, (tag, look::DIM), (&t.about, look::FAINT), t.off, false, &[(turn, look::FILL3, Hit::SwitchTool(i))], clip, quads);
+            self.draw_row(x, ry + n as f32 * ROW, w, &t.name, (tag, look::DIM), (&t.about, look::FAINT), t.off, false, &[(turn, look::FILL3, Hit::SwitchTool(*i))], clip, quads);
         }
     }
 
@@ -812,11 +835,18 @@ impl State {
     }
 
     pub fn draw_server_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "加一个 MCP 服务", "记在大脑那台机器上，哪个目录都能用；存好就连一下看看", quads);
-        self.draw_wide(0, x, y, w, 132.0, "启动它的命令、网址，或者把说明里的 JSON 整段贴进来\n例：npx -y @modelcontextprotocol/server-filesystem ~/文稿", quads);
-        self.words("名字", 13.0, false, x, y + 153.0, 60.0, NO_CLIP, look::SOFT);
-        self.draw_field(1, [x + 50.0, y + 144.0, 240.0, 36.0], "可以空着，字母、数字", NO_CLIP, quads);
-        self.draw_save(x, y + 194.0, w, quads);
+        let Some(Kind::Tools { form: Some(old) }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let project = self.brain.servers.iter().any(|s| s.name == *old && s.project);
+        let (title, note, h) = match (old.is_empty(), project) {
+            (true, _) => ("加一个 MCP 服务", "记在大脑那台机器上，哪个目录都能用；存好就连一下看看", 132.0),
+            (_, true) => ("改这个 MCP 服务", "改的是这个项目目录里的那份，用这个项目的人都会跟着变；存好就连一下看看", 260.0),
+            _ => ("改这个 MCP 服务", "密钥写成 ${secret:名字} 就不用明着放在这里；存好就连一下看看", 260.0),
+        };
+        let (x, w, y) = self.draw_head(area, 640.0, title, note, quads);
+        self.draw_wide(0, x, y, w, h, "启动它的命令、网址，或者把说明里的 JSON 整段贴进来\n例：npx -y @modelcontextprotocol/server-filesystem ~/文稿", quads);
+        self.words("名字", 13.0, false, x, y + h + 21.0, 60.0, NO_CLIP, look::SOFT);
+        self.draw_field(1, [x + 50.0, y + h + 12.0, 240.0, 36.0], "可以空着，字母、数字", NO_CLIP, quads);
+        self.draw_save(x, y + h + 62.0, w, quads);
     }
 
     pub fn draw_secret_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
