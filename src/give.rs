@@ -90,8 +90,18 @@ fn about(found: &Value) -> &'static str {
         "more" => "那边有前面的，接上后面的",
         "same" => "那边已经一样了",
         "less" => "那边聊得比这边多，那边的不动",
+        "moved" => "这边改过重发，那边换成现在这支，原来的也留着",
         _ => "两边各自接着聊过，另存成一段，那边原来的也在",
     }
+}
+
+/// 会话那行，加上跟着去的
+fn conversation(found: &Value) -> String {
+    let (branches, attached) = (found["branches"].as_u64().unwrap_or(0), count(found, "attached"));
+    // 换支的那句已经说了
+    let branches = if branches > 0 && found["state"] != "moved" { format!("；改之前的 {branches} 支") } else { String::new() };
+    let attached = if attached > 0 { format!("；提到的附件 {attached} 个") } else { String::new() };
+    format!("{}{branches}{attached}", about(found))
 }
 
 /// 项目文件那行；能不能带
@@ -143,6 +153,7 @@ fn picked(found: &Value, files: bool, newer: bool) -> Vec<&str> {
 /// 带完了说一句
 fn said(done: &Value) -> String {
     let talk = match done["state"].as_str().unwrap_or("") {
+        "same" | "less" if done["branches"].as_u64().unwrap_or(0) > 0 => "改之前的几支",
         "same" | "less" => "",
         "apart" => "会话（另存成一段）",
         _ => "会话",
@@ -338,8 +349,7 @@ impl State {
             self.draw_page_error(x, y + 64.0, w);
             return;
         }
-        let n = count(&found, "attached");
-        let talk = if n > 0 { format!("{}；提到的附件 {n} 个", about(&found)) } else { about(&found).to_string() };
+        let talk = conversation(&found);
         self.draw_row(x, y, w, "会话", ("", look::DIM), (&talk, look::FAINT), false, true, &[], NO_CLIP, quads);
         y += ROW;
         self.draw_row(x, y, w, "项目文件", ("", look::DIM), (&about_files, look::FAINT), false, true, &[], NO_CLIP, quads);
@@ -349,14 +359,14 @@ impl State {
         y += ROW;
         if later > 0 {
             let size = bytes(found["count"]["newer_bytes"].as_u64().unwrap_or(0));
-            let (note, color) = if newer { (format!("{size}；会换成这边的，那边改的就没了"), look::AMBER) } else { (format!("{size}；留着那边的"), look::FAINT) };
+            let (note, color) = if newer { (format!("{size}；会换成这边的，那边原来的留一份"), look::AMBER) } else { (format!("{size}；留着那边的"), look::FAINT) };
             self.draw_row(x, y, w, &format!("那边改得更晚的 {later} 个也换掉"), ("", look::DIM), (&note, color), false, true, &[], NO_CLIP, quads);
             let hit = if working { Hit::Keep } else { Hit::Give(Do::Newer) };
             self.switch(x + w - 14.0, y + (ROW - 22.0) / 2.0, newer, hit, NO_CLIP, quads);
             y += ROW;
         }
         y += 20.0;
-        let none = ["same", "less"].contains(&found["state"].as_str().unwrap_or("")) && picked(&found, with, newer).iter().all(|id| id.starts_with("changes:"));
+        let none = ["same", "less"].contains(&found["state"].as_str().unwrap_or("")) && found["branches"].as_u64().unwrap_or(0) == 0 && picked(&found, with, newer).iter().all(|id| id.starts_with("changes:"));
         if none {
             let r = self.button(x, y, "去那边接着聊", look::TINT, look::INK, Hit::Give(Do::Follow), quads);
             self.button(x + r[2] + 8.0, y, "好", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
@@ -411,6 +421,9 @@ mod tests {
         assert_eq!(missed(&json!({ "missed": {} })), None);
         assert_eq!(missed(&json!({ "missed": { "mode": "full", "engine": "GLM" } })).unwrap(), "「完全」权限没带，那边照它默认的来；那边没有 GLM，用它默认的模型");
         assert_eq!(said(&json!({ "state": "less", "written": 0 })), "那边都有了");
+        assert_eq!(said(&json!({ "state": "same", "written": 0, "branches": 1 })), "带过去了：改之前的几支");
+        assert_eq!(conversation(&json!({ "state": "new", "branches": 2, "count": { "attached": 1 } })), "那边还没有，放一份过去；改之前的 2 支；提到的附件 1 个");
+        assert!(!conversation(&json!({ "state": "moved", "branches": 1 })).contains('；'));
         assert_eq!(said(&json!({ "state": "apart", "written": 0 })), "带过去了：会话（另存成一段）");
     }
 
