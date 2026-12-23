@@ -32,6 +32,7 @@ mod give;
 mod icon;
 mod improve;
 mod prompts;
+mod qr;
 mod store;
 mod sweep;
 mod kept;
@@ -523,6 +524,9 @@ enum Hit {
     Unbind(usize),
     ChannelRemove(usize),
     ChannelAdd(&'static str),
+    /// 扫码接入 SChat：开始（再来一次）、不扫了
+    ChannelScan,
+    ChannelUnscan,
     /// 自己画的窗口按钮
     Minimize,
     Maximize,

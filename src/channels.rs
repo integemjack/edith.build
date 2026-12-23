@@ -5,7 +5,7 @@ use crate::aide::{Aide, Ask};
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pages::{Kind, Page};
-use crate::{inside, look, Hit, State};
+use crate::{inside, look, wrap, Hit, State};
 use serde_json::{json, Value};
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -104,6 +104,14 @@ impl State {
                 p.fields.last_mut().unwrap().secret = true;
                 self.sheet(p);
             }
+            Hit::ChannelScan => {
+                let server = self.page.as_ref().map_or(String::new(), |p| p.fields[0].text.trim().to_string());
+                if !server.is_empty() {
+                    self.aide.scan = json!({ "stage": "connecting", "text": format!("在连 {server}…") });
+                    self.aide.ask("assistant.channels.scan", json!({ "server": server }), Ask::Scan);
+                }
+            }
+            Hit::ChannelUnscan => self.stop_scan(),
             Hit::ChannelOpen(i) => {
                 if let Some(id) = id(self, i) {
                     self.aide.code = None;
@@ -137,11 +145,40 @@ impl State {
         true
     }
 
+    fn stop_scan(&mut self) {
+        // 没成的、接好了的那头已经停了
+        if !["failed", "done", ""].contains(&text(&self.aide.scan, "stage")) {
+            self.aide.tell("不扫了", "assistant.channels.scan.cancel", json!({}));
+        }
+        self.aide.scan = Value::Null;
+    }
+
+    /// 接好了：回到助手那页；没扫完就走开的不扫了
+    pub fn follow_scan(&mut self) {
+        if self.aide.scan.is_null() {
+            return;
+        }
+        if !matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Channel("schat"))) {
+            // 已经在建机器人的让它建完
+            if text(&self.aide.scan, "stage") != "creating" {
+                self.stop_scan();
+            }
+        } else if text(&self.aide.scan, "stage") == "done" {
+            self.say(text(&self.aide.scan, "text").to_string());
+            self.aide.scan = Value::Null;
+            self.open_tab(crate::settings::Tab::Aide);
+        }
+    }
+
     /// 加聊天工具那张表填好了；点开的那个换了 token
     pub fn save_channel(&mut self) {
         let Some(Page { kind, fields, .. }) = &self.page else { return };
         let token = fields.last().map_or(String::new(), |f| f.text.trim().to_string());
         if token.is_empty() {
+            // 只填了服务器就回车：扫码
+            if matches!(kind, Kind::Channel("schat")) {
+                self.press_channel(Hit::ChannelScan);
+            }
             return;
         }
         match kind {
@@ -350,12 +387,53 @@ impl State {
     pub fn draw_channel_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let Some(Kind::Channel(kind)) = self.page.as_ref().map(|p| &p.kind) else { return };
         let schat = *kind == "schat";
-        let (title, note) = if schat { ("加 SChat", "机器人的 token 存在那台机器的密钥库里") } else { ("加 Telegram", "找 @BotFather 建一个机器人，把它给的 token 填进来") };
+        let (title, note) = if schat { ("加 SChat", "扫一下就好：它自己建机器人、加你为好友，只听你的") } else { ("加 Telegram", "找 @BotFather 建一个机器人，把它给的 token 填进来") };
         let (x, w, mut y) = self.draw_head(area, 640.0, title, note, quads);
+        let scan = self.aide.scan.clone();
+        let (stage, said) = (text(&scan, "stage"), text(&scan, "text"));
+        if let Some(code) = Some(text(&scan, "qr")).filter(|c| !c.is_empty()).and_then(|c| crate::qr::encode(c.as_bytes(), None)) {
+            // 白底黑格，不跟配色变：手机要认得出；四周留四格白
+            let (cell, n) = (6.0, code.len() as f32);
+            let side = (n + 8.0) * cell;
+            let left = x + ((w - side) / 2.0).round();
+            quads.push(Quad::new(left, y, side, side, rgba(0xFFFFFF, 1.0), 10.0, NO_CLIP));
+            for (row, line) in code.iter().enumerate() {
+                let mut at = 0;
+                for run in line.chunk_by(|a, b| a == b) {
+                    if run[0] {
+                        quads.push(Quad::new(left + (at as f32 + 4.0) * cell, y + (row as f32 + 4.0) * cell, run.len() as f32 * cell, cell, rgba(0x000000, 1.0), 0.0, NO_CLIP));
+                    }
+                    at += run.len();
+                }
+            }
+            y += side + 14.0;
+            let tw = self.text.label(said, 14.0, false, None).1;
+            self.words(said, 14.0, false, x + ((w - tw) / 2.0).max(0.0), y, w, NO_CLIP, look::INK);
+            let bw = self.text.label("不扫了", 13.0, false, None).1 + 22.0;
+            self.button(x + (w - bw) / 2.0, y + 32.0, "不扫了", look::FILL2, look::SOFT, Hit::ChannelUnscan, quads);
+            return;
+        }
         if schat {
             self.words("服务器", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
             self.draw_field(0, [x + 60.0, y, w - 60.0, 36.0], "https://…", NO_CLIP, quads);
             y += 46.0;
+            // 正在连、正在建的写在按钮那儿，没成的能再来
+            let (failed, busy) = (stage == "failed", !stage.is_empty() && stage != "failed");
+            let mut right = x + 60.0;
+            if !busy {
+                right += self.button(right, y, if failed { "再扫一次" } else { "扫码接入" }, look::TINT, look::INK, Hit::ChannelScan, quads)[2] + 12.0;
+            }
+            let (said, color) = if stage.is_empty() { ("用手机上的 SChat App 扫", look::FAINT) } else { (said, if failed { look::RED } else { look::DIM }) };
+            for line in wrap(said, 13.0, x + w - right) {
+                self.words(&line, 13.0, false, right, y + 5.0, x + w - right, NO_CLIP, color);
+                y += 20.0;
+            }
+            y += 30.0;
+            if busy {
+                return;
+            }
+            self.words("或者自己建好机器人，把它的 token 填进来", 12.0, false, x, y, w, NO_CLIP, look::DIM);
+            y += 26.0;
         }
         self.words("token", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
         self.draw_field(if schat { 1 } else { 0 }, [x + 60.0, y, w - 60.0, 36.0], "", NO_CLIP, quads);

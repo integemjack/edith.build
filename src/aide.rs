@@ -101,6 +101,8 @@ pub enum Ask {
     Scripts,
     /// 成绩（marks.rs）
     Marks,
+    /// 扫码接入（channels.rs）开始了没有
+    Scan,
     ScriptSave(String),
     ScriptBefore(String),
     /// 本地模型（local.rs）；找模型、看有哪几档：第几次问的
@@ -201,6 +203,8 @@ pub struct Aide {
     /// 成绩；这次打开问过了
     pub marks: Value,
     pub marked: bool,
+    /// 扫码接入走到哪了 {stage, text, qr}；没在扫是 null
+    pub scan: Value,
     pub ran: Option<(String, crate::scripts::News)>,
     pub hooks: Value,
     pub plugged: bool,
@@ -450,6 +454,11 @@ impl Aide {
                 self.plugins.get_or_insert_default();
             }
             (Ask::Scripts, r) => self.scripts = r.ok().and_then(|v| v["scriptTools"].as_array().cloned()),
+            (Ask::Scan, Err((code, e))) => {
+                let text = if code == -32601 { "那台的助手程序太旧，还不会扫码接入，等它自己升级".into() } else { e };
+                self.scan = json!({ "stage": "failed", "text": text });
+            }
+            (Ask::Scan, Ok(_)) => {}
             (Ask::Marks, r) => self.marks = r.unwrap_or_default(),
             (Ask::ScriptSave(name), r) => self.ran = Some((name, crate::scripts::News::Saved(r.map_err(|e| e.1)))),
             (Ask::ScriptBefore(name), r) => {
@@ -497,6 +506,8 @@ impl Aide {
             "assistant.state" => self.state = params,
             "assistant.board" => self.board(&params["board"]),
             "assistant.channels" => self.take_channels(&params),
+            // 别的客户端在扫的不管
+            "assistant.channels.scan" if !self.scan.is_null() => self.scan = params,
             // 回到聊天工具里的不在这里再叫一遍
             "assistant.push" => self.alert |= params["targets"].as_array().is_none_or(Vec::is_empty),
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
@@ -687,6 +698,7 @@ impl State {
         self.follow_store(o);
         self.follow_plugins(o);
         self.follow_marks(o);
+        self.follow_scan();
         self.follow_script();
         self.follow_local(o);
         self.follow_abilities();
