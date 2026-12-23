@@ -798,6 +798,8 @@ struct State {
     installed: HashSet<Option<String>>,
     /// 上次替哪台看有没有新的 edith、什么时候
     upgraded: HashMap<Option<String>, Instant>,
+    /// 哪台的助手什么时候看过新版
+    refreshed: HashMap<Option<String>, Instant>,
     /// 客户端的新版本：点了就换上重开，没点就退出时换
     update: Option<update::Ready>,
     relaunch: bool,
@@ -3214,6 +3216,7 @@ impl App {
             setup: None,
             installed: HashSet::new(),
             upgraded: HashMap::new(),
+            refreshed: HashMap::new(),
             update: from.and_then(|i| self.windows[i].update.clone()),
             relaunch: false,
             zoom,

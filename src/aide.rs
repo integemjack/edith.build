@@ -26,6 +26,8 @@ use crate::{keys_w, look, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 
 /// 一次要多少条
 const BATCH: usize = 60;
+/// 连着多久算稳：这之后断了自己再接
+const STEADY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 日志里的一条：你说的、它说的、会话的回执、用的工具、说明
 struct Entry {
@@ -193,8 +195,6 @@ pub struct Aide {
     changed: Changed,
     /// 问过能装哪些了（本地语音装没装）
     powered: bool,
-    /// 看过有没有新版了
-    checked: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
     returned: Option<(String, Vec<Attachment>)>,
     pub draft: String,
@@ -231,6 +231,8 @@ pub struct Aide {
     pub missing: bool,
     /// 大脑这回连上后招呼过它了
     hailed: bool,
+    /// 什么时候连稳的
+    since: Option<Instant>,
     installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     talk: Option<Talk>,
@@ -735,9 +737,18 @@ impl State {
     /// 大脑一连上就把它也叫起来（断了重连的再叫一次）：浏览器、画图这些工具和定时任务都是它带来的，
     /// 等人打开它那页才连，前面聊的就都没有。那台没装的当没这回事
     fn hail_aide(&mut self, o: &Opts) {
+        if self.aide.connected() {
+            self.aide.since.get_or_insert_with(Instant::now);
+        } else if self.aide.conn.is_none() && self.aide.since.take().is_some_and(|t| t.elapsed() > STEADY) {
+            self.aide.hailed = false; // 好好的忽然断了：再接一次。一连上就断的不追着连
+        }
         if !self.brain.connected() {
             self.aide.hailed = false;
-        } else if !self.aide.moving && !std::mem::replace(&mut self.aide.hailed, true) {
+        } else if self.aide.moving || self.aide.hailed {
+        } else if self.aide.conn.is_some() {
+            self.aide.hailed = self.aide.connected(); // 正连着：没连成还得再来
+        } else {
+            self.aide.hailed = true;
             self.retry_aide();
             self.reach_aide(o);
         }
@@ -756,9 +767,13 @@ impl State {
         }));
     }
 
-    /// 头一回连上这台的助手：悄悄看一眼有没有新版（没有就什么也不做；装上的下回生效）
-    fn update_aide(&self, o: &Opts) {
+    /// 连着助手时每台一天悄悄看一次有没有新版（没有就什么也不做；装上的下回生效）
+    fn update_aide(&mut self, o: &Opts) {
         let Some(place) = &self.place else { return };
+        if self.refreshed.get(&place.host).is_some_and(|t| t.elapsed() < crate::UPGRADE_EVERY) {
+            return;
+        }
+        self.refreshed.insert(place.host.clone(), Instant::now());
         let (program, args, envs) = crate::edith_command(o, place, &["tools", "update", "edith-friday"]);
         std::thread::spawn(move || {
             let _ = crate::net::command(program).args(args).envs(envs).stdin(std::process::Stdio::null()).output();
@@ -865,9 +880,7 @@ impl State {
         }
         // 正看着哪段：它就不用再来说一遍
         if self.aide.connected() {
-            if !std::mem::replace(&mut self.aide.checked, true) {
-                self.update_aide(o);
-            }
+            self.update_aide(o);
             let now = self.brain.current().filter(|_| self.focused && self.page.is_none()).map(str::to_string);
             if now != self.aide.seen {
                 self.aide.tell("报在看哪段", "assistant.presence", json!({ "conversationID": now }));
@@ -1392,7 +1405,7 @@ for line in sys.stdin:
 "#;
 
     fn until(a: &mut Aide, what: &str, done: impl Fn(&Aide) -> bool) {
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         while !done(a) {
             assert!(t.elapsed().as_secs() < 15, "等不到：{what}（{}）", a.status);
             a.poll();
