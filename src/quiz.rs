@@ -107,8 +107,8 @@ impl State {
         for (i, (label, detail)) in ask.options.iter().enumerate() {
             let r = [cr[0] + 10.0, oy + 2.0, cr[2] - 20.0, ROW - 4.0];
             let on = self.quiz.picked.contains(&i);
-            let bg = if inside(r, self.mouse.0, self.mouse.1) { look::TINT } else { look::TINT2 };
-            under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
+            let bg = if self.over(r) { look::TINT } else { look::TINT2 };
+            under.push(Quad::fill(r, bg, 6.0, NO_CLIP));
             self.hits.push((r, Hit::Choose(i)));
             if ask.multiple {
                 self.name("", r, Some(on));

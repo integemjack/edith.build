@@ -56,11 +56,11 @@ impl Track {
                     _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(text("text")), ok: true }),
                 }
             }
-            "tool" => self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(&text("name")), brain::brief(&d["arguments"])), true),
+            "tool" => self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(text("name")), brain::brief(&d["arguments"])), true),
             "result" => self.settle(text("id"), at, d["ok"] == true),
             "external" => {
                 if !self.steps.iter().any(|s| s.kind == "tool" && s.call == text("id")) {
-                    self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(&text("name")), brain::brief(&d["input"])), true);
+                    self.tool(text("id"), at, None, format!("{} {}", brain::tool_title(text("name")), brain::brief(&d["input"])), true);
                 }
                 if text("status") != "running" {
                     self.settle(text("id"), at, text("status") == "success");

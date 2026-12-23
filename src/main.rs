@@ -94,7 +94,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use agents::{Overview3d, Tree, Timeline2d};
+use agents::{fmt_t, Overview3d, Tree, Timeline2d};
 use cards::Card;
 use chat::{Chat, Pos, Target};
 use composer::{Composer, Go};
@@ -298,11 +298,6 @@ fn pct(v: &[f64], p: f64) -> f64 {
     let mut s = v.to_vec();
     s.sort_by(f64::total_cmp);
     s[((s.len() - 1) as f64 * p).round() as usize]
-}
-
-fn fmt_t(t: f32) -> String {
-    let t = t.max(0.0) as u32;
-    format!("{}:{:02}", t / 60, t % 60)
 }
 
 #[derive(Clone, Copy, PartialEq, Hash)]
@@ -1003,6 +998,11 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
 }
 
 impl State {
+    /// 鼠标在不在这一块上
+    fn over(&self, r: [f32; 4]) -> bool {
+        inside(r, self.mouse.0, self.mouse.1)
+    }
+
     fn scale(&self) -> f32 {
         // EDITH_SCALE：当成别的倍数的屏幕，看样子用
         static AS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -1546,7 +1546,7 @@ impl State {
             // 加号的菜单开着：加号亮着
             let over = match &self.menu {
                 Some(m) => m.pref == Pref::Plus && hit == Hit::Menu(Pref::Plus),
-                None => inside(r, self.mouse.0, self.mouse.1),
+                None => self.over(r),
             };
             if over || on {
                 quads.push(Quad::new(x, y, KEY, KEY, rgba(if over { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
@@ -1567,7 +1567,7 @@ impl State {
         let under = |st: &State, r: [f32; 4], hit: Hit, quads: &mut Vec<Quad>| {
             let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p && p != Pref::Plus);
             if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
+                quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
             }
         };
         let item = |st: &mut State, quads: &mut Vec<Quad>, x: f32, label: &str, color: u32, hit: Hit, from_right: bool, max: f32| {
@@ -1655,7 +1655,7 @@ impl State {
             // 没有说明的写在中间
             let tall = if detail.is_empty() { row } else { 30.0 };
             if i == sel && pref != Pref::Context {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, clip));
+                quads.push(Quad::fill(r, look::FILL3, 6.0, clip));
             }
             if pref == Pref::Plus && i == 0 {
                 self.text.push(Src::Icon(icon::Icon::Clip, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, look::SOFT);
@@ -1771,7 +1771,7 @@ impl State {
                 let (k, lw, lh) = self.text.label(&label, 11.5, false, Some(room.max(40.0)));
                 let w = lw + 10.0;
                 let b = [if left { x } else { x - w }, y, w, 21.0];
-                let hot = hit.is_some() && inside(b, self.mouse.0, self.mouse.1);
+                let hot = hit.is_some() && self.over(b);
                 let color = if label.starts_with('●') { look::ACCENT } else if hot { look::INK } else if hit.is_some() { look::DIM } else { look::FAINT };
                 self.text.push(Src::Label(k), b[0] + 5.0, y + (21.0 - lh) / 2.0, clip, if label.contains('/') { look::DIM } else { color });
                 if let Some(hit) = hit.filter(|_| b[1] + b[3] < clip[3]) {
@@ -1820,7 +1820,7 @@ impl State {
         for (i, f) in files.into_iter().enumerate() {
             let [w, high] = [f.r[2], f.r[3]];
             let r = [cr[0] + f.r[0], y + f.r[1], w, high];
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 10.0, NO_CLIP));
+            quads.push(Quad::fill(r, look::FILL2, 10.0, NO_CLIP));
             if f.done < 1.0 {
                 quads.push(Quad::new(r[0] + 10.0, r[1] + high - 4.0, (w - 20.0) * f.done, 2.0, rgba(look::ACCENT, 1.0), 1.0, NO_CLIP));
             }
@@ -2046,7 +2046,7 @@ impl State {
         for (label, decision, bg) in [("允许", "allow", look::GREEN_BG), ("这个会话里都行", "always", look::FILL3), ("拒绝", "deny", look::FILL3)] {
             let (k, lw, lh) = self.text.label(label, 13.0, false, None);
             let r = [x, y + h - 40.0, lw + 24.0, 28.0];
-            under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, NO_CLIP));
+            under.push(Quad::fill(r, bg, 6.0, NO_CLIP));
             self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, look::INK);
             self.hits.push((r, Hit::Answer(decision)));
             x += r[2] + 8.0;
@@ -2062,7 +2062,7 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn button_in(&mut self, x: f32, y: f32, label: &str, bg: u32, fg: u32, hit: Hit, clip: [f32; 4], quads: &mut Vec<Quad>) -> [f32; 4] {
         let r = [x, y, self.button_w(label, hit, bg), 28.0];
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(bg, 1.0), 6.0, clip));
+        quads.push(Quad::fill(r, bg, 6.0, clip));
         self.button_face(label, hit, bg, fg, r, clip);
         self.hit_in(r, clip, hit);
         r
@@ -2133,7 +2133,7 @@ impl State {
         let last = if !a.reply.is_empty() { a.reply.clone() } else { a.steps.last().map(|s| s.label.clone()).unwrap_or_default() };
         let (name, task, can_stop) = (format!("{} · {state} · {} 步", a.name, a.steps.len()), a.task.clone(), a.live && !a.main);
         let color = agents::agent_color(a, st);
-        quads.push(Quad::new(p[0], p[1], p[2], p[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        quads.push(Quad::fill(p, look::FILL1, 10.0, NO_CLIP));
         quads.push(Quad::new(p[0] + 14.0, p[1] + 17.0, 7.0, 7.0, rgba(color, 1.0), 3.5, NO_CLIP));
         let clip = [p[0], p[1], p[0] + p[2], p[1] + p[3]];
         let (k, _, _) = self.text.label(&name, 13.0, true, Some(p[2] - 110.0));
@@ -2197,14 +2197,14 @@ impl State {
         let left = frame::left() / self.zoom;
         let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - left - 62.0));
         let r = [left, HEAD_Y, lw + 18.0, 28.0];
-        if self.picking_place() || inside(r, self.mouse.0, self.mouse.1) {
+        if self.picking_place() || self.over(r) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Label(k), left + 9.0, (HEADER_H - lh) / 2.0, clip, look::INK);
         self.hits.push((r, Hit::Picker));
         // 新对话
         let r = [SIDEBAR_W - 41.0, HEAD_Y, 32.0, 28.0];
-        if inside(r, self.mouse.0, self.mouse.1) {
+        if self.over(r) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Icon(icon::Icon::Compose, 18), r[0] + 7.0, r[1] + 5.0, clip, look::SOFT);
@@ -2218,7 +2218,7 @@ impl State {
         if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
             let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
             let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::TINT, 1.0), 10.0, clip));
+            quads.push(Quad::fill(r, look::TINT, 10.0, clip));
             self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
             self.hits.push((r, Hit::Update));
         }
@@ -2230,7 +2230,7 @@ impl State {
             self.hits.push(([0.0, h - 36.0, SIDEBAR_W - 48.0, 36.0], Hit::Connect));
         }
         let r = [SIDEBAR_W - 38.0, h - 32.0, 28.0, 28.0];
-        if inside(r, self.mouse.0, self.mouse.1) {
+        if self.over(r) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Icon(icon::Icon::Gear, 17), r[0] + 5.5, r[1] + 5.5, clip, look::SOFT);
@@ -2348,8 +2348,8 @@ impl State {
             }
             for (icon, what, hit) in keys {
                 let r = [tx, HEAD_Y, 32.0, 28.0];
-                if inside(r, self.mouse.0, self.mouse.1) {
-                    under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
+                if self.over(r) {
+                    under.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
                 }
                 self.text.push(Src::Icon(icon, 18), r[0] + 7.0, r[1] + 5.0, NO_CLIP, look::SOFT);
                 if let Some(color) = self.nudge().filter(|_| self.folded && hit == Hit::Fold) {
@@ -2487,7 +2487,7 @@ impl State {
             self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, look::FAINT);
         }
         if !picking {
-            under.push(Quad::new(cr[0], cr[1], cr[2], cr[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
+            under.push(Quad::fill(cr, look::FILL1, 16.0, NO_CLIP));
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.generating(), self.dictation.is_some()), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal() && !self.in_web();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
@@ -2526,7 +2526,7 @@ impl State {
             let r = if picking { self.aide_field(self.split_aide(area).0) } else { cr };
             self.text.top = true;
             let (k, lw, lh) = self.text.label("松开就附上", 15.0, true, None);
-            over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::TINT, 1.0), 16.0, NO_CLIP));
+            over.push(Quad::fill(r, look::TINT, 16.0, NO_CLIP));
             self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::INK);
             self.text.top = false;
         }
@@ -2535,7 +2535,7 @@ impl State {
         if self.side() == 0.0 && !fine && self.place.is_some() && (self.folded || self.brain.conv.is_some()) {
             let (k, lw, lh) = self.text.label(&status, 12.0, false, Some(cw - 60.0));
             let r = [cx + (cw - lw) / 2.0 - 12.0, HEADER_H + 8.0, lw + 24.0, lh + 10.0];
-            over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::AMBER_BG, 1.0), 6.0, NO_CLIP));
+            over.push(Quad::fill(r, look::AMBER_BG, 6.0, NO_CLIP));
             self.text.top = true;
             self.text.push(Src::Label(k), r[0] + 12.0, r[1] + 5.0, NO_CLIP, look::INK);
             self.text.top = false;
@@ -2547,9 +2547,9 @@ impl State {
         // 翻上去了：一下回到最下面
         if !self.chat.at_bottom && !cover && self.viewing.is_none() && self.chat.msg_count() > 0 && (self.page.is_none() || self.at_aide() && !self.in_sheet()) {
             let r = [list[0] + list[2] / 2.0 - 17.0, list[1] + list[3] - 44.0, 34.0, 34.0];
-            let over_it = inside(r, self.mouse.0, self.mouse.1);
+            let over_it = self.over(r);
             over.push(Quad::new(r[0] - 1.0, r[1] - 1.0, 36.0, 36.0, rgba(look::FILL3, 1.0), 18.0, NO_CLIP));
-            over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over_it { look::FILL2 } else { look::BG }, 1.0), 17.0, NO_CLIP));
+            over.push(Quad::fill(r, if over_it { look::FILL2 } else { look::BG }, 17.0, NO_CLIP));
             self.text.top = true;
             self.text.push(Src::Icon(icon::Icon::Down, 16), r[0] + 9.0, r[1] + 9.0, NO_CLIP, look::SOFT);
             self.text.top = false;
@@ -2577,7 +2577,7 @@ impl State {
             for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !solid), ("3D 总览", Hit::Panel3d, solid)] {
                 let (k, lw, lh) = self.text.label(label, 13.0, on, None);
                 let r = [x, hy, lw + 20.0, 28.0];
-                under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::FILL2 } else { look::BG }, 1.0), 6.0, NO_CLIP));
+                under.push(Quad::fill(r, if on { look::FILL2 } else { look::BG }, 6.0, NO_CLIP));
                 self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, if on { look::INK } else { look::DIM });
                 self.hits.push((r, hit));
                 self.picked(r, on);
@@ -2611,7 +2611,7 @@ impl State {
                 self.text.top = true; // 名字压在自己的底板上
                 // 光是往上加的，浅色底上看不见：这一块一直是黑的
                 look::at_night(|| {
-                    under.push(Quad::new(view[0], view[1], view[2], view[3], rgba(look::BG, 1.0), 0.0, NO_CLIP));
+                    under.push(Quad::fill(view, look::BG, 0.0, NO_CLIP));
                     let (u, inst) = pn.ov.frame(&pn.tree, view, scale, time, &mut self.text);
                     scene_u = Some((u, inst, view));
                     pn.ov.label_plates(&self.text, &mut over);

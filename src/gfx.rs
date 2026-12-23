@@ -100,6 +100,11 @@ impl Quad {
         Quad { rect: [x, y, w, h], color, clip, radius, line: 0.0, _pad: [0.0; 2] }
     }
 
+    /// 一块实心的
+    pub fn fill(r: [f32; 4], color: u32, radius: f32, clip: [f32; 4]) -> Quad {
+        Quad::new(r[0], r[1], r[2], r[3], rgba(color, 1.0), radius, clip)
+    }
+
     /// 边对到屏幕的像素上：放大 1.25、1.5 倍时细线不会摊成两行、一根深一根浅。细的（至少一行）、方的（圆点不能扁）按多大取整，别的四边各自取整，挨着的不留缝
     fn snapped(mut self, s: f32) -> Quad {
         let even = (self.rect[2] - self.rect[3]).abs() < 0.01;

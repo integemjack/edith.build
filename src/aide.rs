@@ -1289,7 +1289,7 @@ impl State {
                 self.button(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, quads);
             }
         }
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 16.0, NO_CLIP));
+        quads.push(Quad::fill(r, look::FILL1, 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));
         let on = self.focus_id() == Some(0) && !self.in_terminal();

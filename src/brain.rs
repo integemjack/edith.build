@@ -2064,7 +2064,7 @@ impl Brain {
                 let old: HashSet<&str> = rows.iter().map(|s| &s["id"]).chain(r["gone"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
                 self.summaries.retain(|s| !old.contains(s.id.as_str()));
                 self.summaries.extend(rows.iter().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary));
-                self.summaries.sort_by(|a, b| b.updated.cmp(&a.updated)); // 新的在前
+                self.summaries.sort_by_key(|s| std::cmp::Reverse(s.updated)); // 新的在前
                 // 连上时已经在干的几轮：交来的那句在这里
                 for s in rows {
                     if let (Some(id), Some(turn)) = (s["id"].as_str(), s["turn"]["id"].as_str())

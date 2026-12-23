@@ -201,7 +201,7 @@ impl State {
             }
             let r = [x + 6.0, ry, w - 12.0, ROW];
             if i == self.words.sel {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, clip));
+                quads.push(Quad::fill(r, look::FILL3, 6.0, clip));
             }
             let room = w - 40.0;
             let lw = self.words(name, 13.5, false, x + 18.0, ry + 7.0, if about.is_empty() { room } else { room * 0.45 }, clip, look::INK);
@@ -277,7 +277,7 @@ impl State {
             return;
         }
         quads.push(rim(r, self.scale(), 10.0, NO_CLIP));
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        quads.push(Quad::fill(r, look::FILL1, 10.0, NO_CLIP));
         // 点在空处不穿到下面的对话
         self.hits.push((r, Hit::Keep));
         self.draw_field(FIND, [r[0] + 7.0, r[1] + 6.0, 160.0, 30.0], if self.viewing_file().is_some() { "在这个文件里找" } else { "在这段对话里找" }, NO_CLIP, quads);

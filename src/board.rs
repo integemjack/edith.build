@@ -248,9 +248,9 @@ impl State {
 
     fn board_row(&mut self, i: usize, row: &Row, here: &str, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) {
         let r = [x, y + 1.0, w, ROW - 2.0];
-        let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
+        let over = self.over(r) && self.mouse.1 > clip[1];
         if over {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+            quads.push(Quad::fill(r, look::FILL1, 10.0, clip));
         }
         self.hit_in(r, clip, Hit::BoardOpen(i));
         quads.push(Quad::new(x + 8.0, y + 12.0, 7.0, 7.0, rgba(row.color(), 1.0), 3.5, clip));

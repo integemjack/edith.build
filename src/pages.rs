@@ -18,7 +18,7 @@ use crate::icon::Icon;
 use crate::text::Src;
 use crate::web::{Keys, Web};
 use crate::when;
-use crate::{inside, local, reveal, wrap, Hit, Hold, Opts, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
+use crate::{local, reveal, wrap, Hit, Hold, Opts, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
 
 /// 侧边栏的两个输入框（页上的从 0 数）
 const SEARCH: usize = 100;
@@ -779,7 +779,7 @@ impl State {
     /// 单行的输入框：长了往左挪，光标总看得见
     pub fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let on = self.focus_id() == Some(i);
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 8.0, clip));
+        quads.push(Quad::fill(r, if on { look::ACCENT } else { look::FILL3 }, 8.0, clip));
         let e = crate::gfx::hair(self.scale());
         quads.push(Quad::new(r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0, rgba(look::FILL1, 1.0), 8.0 - e, clip));
         self.hit_in(r, clip, Hit::Field(i));
@@ -991,9 +991,9 @@ impl State {
                 break;
             }
             let r = [x - 10.0, y, w + 20.0, 44.0];
-            let over = inside(r, self.mouse.0, self.mouse.1);
+            let over = self.over(r);
             if over || self.place.as_ref() == Some(p) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if over { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, NO_CLIP));
+                quads.push(Quad::fill(r, if over { look::FILL2 } else { look::FILL1 }, 10.0, NO_CLIP));
             }
             self.words(&p.name(), 14.0, false, x, y + 4.0, w, clip, look::INK);
             self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, look::FAINT);
@@ -1112,9 +1112,9 @@ impl State {
                 continue;
             }
             let r = [x - 10.0, ry + 3.0, w + 20.0, row - 6.0];
-            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
+            let over = self.over(r) && self.mouse.1 > top;
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
             }
             if !m.fixed {
                 self.hit_in(r, clip, Hit::EditModel(i));
@@ -1241,8 +1241,8 @@ impl State {
                 continue;
             }
             let r = [bx, ry, w - label_w, 28.0];
-            if name.to_lowercase() == typed || (inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            if name.to_lowercase() == typed || (self.over(r) && self.mouse.1 > top) {
+                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
             }
             self.words(name, 13.0, false, bx + 10.0, ry + 5.0, r[2] - 20.0, clip, look::SOFT);
             self.hit_in(r, clip, Hit::Offer(*i));
@@ -1294,9 +1294,9 @@ impl State {
         for (i, c) in changes.iter().enumerate() {
             if ry + FILE_H > top && ry < bottom {
                 let r = [x - 10.0, ry, w + 20.0, FILE_H - 2.0];
-                let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top;
+                let over = self.over(r) && self.mouse.1 > top;
                 if over || open == Some(i) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, clip));
+                    quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::File(i));
                 let left = if confirm == Some(i) {
@@ -1484,7 +1484,7 @@ impl State {
     fn side_line(&mut self, line: Line, y: f32, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
         let wash = self.wash();
         let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, line.high() - 4.0];
-        let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > list[1] && self.mouse.1 < list[3];
+        let over = self.over(r) && self.mouse.1 > list[1] && self.mouse.1 < list[3];
         let dir_of = |st: &State, d: Option<usize>| match d {
             Some(d) => st.brain.others.as_ref().and_then(|o| o.get(d)).map(|o| o.0.clone()).unwrap_or_default(),
             None => st.place.as_ref().map(|p| p.dir.clone()).unwrap_or_default(),
@@ -1578,7 +1578,7 @@ impl State {
         let mut y = HEADER_H;
         if self.brain.manage {
             let r = [8.0, y, SIDEBAR_W - 17.0, 32.0];
-            if self.at_aide() || inside(r, self.mouse.0, self.mouse.1) {
+            if self.at_aide() || self.over(r) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if self.at_aide() { look::FILL2 } else { look::FILL1 }), 10.0, NO_CLIP));
             }
             let lw = self.words(if self.aide.on_call() { "助手 · 在说话" } else { "助手" }, 13.5, true, 18.0, y + 6.0, 100.0, NO_CLIP, look::INK);
@@ -1597,7 +1597,7 @@ impl State {
             for (label, on) in [("这个目录", false), ("全部", true)] {
                 let (k, lw, lh) = self.text.label(label, 12.0, false, None);
                 let r = [x, y, lw + 20.0, 24.0];
-                if on == every || inside(r, self.mouse.0, self.mouse.1) {
+                if on == every || self.over(r) {
                     quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if on == every { look::FILL2 } else { look::FILL1 }), 6.0, NO_CLIP));
                 }
                 self.text.push(Src::Label(k), x + 10.0, y + (24.0 - lh) / 2.0, NO_CLIP, if on == every { look::INK } else { look::DIM });
@@ -1638,7 +1638,7 @@ impl State {
             let s = self.brain.summaries[i].clone();
             let sel = self.brain.current() == Some(s.id.as_str());
             let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
-            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top && self.mouse.1 < bottom;
+            let over = self.over(r) && self.mouse.1 > top && self.mouse.1 < bottom;
             let (asked, renaming) = (self.side.confirm.as_ref() == Some(&s.id), self.side.rename.as_ref().is_some_and(|x| x.0 == s.id));
             if sel || over || asked {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if sel { look::FILL2 } else { look::FILL1 }), 10.0, list));
@@ -1696,7 +1696,7 @@ impl State {
                 }
                 let (k, lw, _) = self.text.label(label, 11.5, false, None);
                 let b = [right - lw - 10.0, y + 26.0, lw + 10.0, 22.0];
-                let hot = inside(b, self.mouse.0, self.mouse.1);
+                let hot = self.over(b);
                 self.text.push(Src::Label(k), b[0] + 5.0, y + 30.0, list, if hot { look::INK } else { color });
                 self.hit_in(b, list, hit);
                 right = b[0];
@@ -1725,7 +1725,7 @@ impl State {
                     self.pictures.push(&path, false, [r[0], r[1] + r[3] - h, w, h], clip, 6.0);
                 }
                 look => {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, clip));
+                    quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
                     let text = if matches!(look, Look::Failed) { "图看不了" } else { "正在读图…" };
                     self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, look::FAINT);
                 }

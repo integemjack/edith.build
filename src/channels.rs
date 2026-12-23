@@ -6,7 +6,7 @@ use crate::proto::text;
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pages::{Kind, Page};
-use crate::{inside, look, wrap, Hit, State};
+use crate::{look, wrap, Hit, State};
 use serde_json::{json, Value};
 
 /// 绑着的人和群排成一串：是不是群、是谁、叫什么
@@ -248,9 +248,9 @@ impl State {
         for (i, c) in channels.iter().enumerate() {
             let off = c["enabled"] == false;
             let r = [x + 4.0, y + 3.0, w - 8.0, 44.0];
-            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
+            let over = self.over(r) && self.mouse.1 > clip[1];
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
             }
             self.hit_in(r, clip, Hit::ChannelOpen(i));
             let asked = confirm == Some(i);

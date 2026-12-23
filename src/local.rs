@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 
 use crate::aide::Ask;
 use crate::composer::Composer;
-use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::gfx::{NO_CLIP, Quad};
 use crate::pages::{Kind, Page};
-use crate::{Hit, Opts, State, inside, look, wrap};
+use crate::{Hit, Opts, State, look, wrap};
 
 /// 「删掉…」问着的时候 confirm 里从这里数：本地模型、本地能力（前面的是在线模型）
 pub const LOCAL: usize = 1 << 20;
@@ -608,8 +608,8 @@ impl State {
                 if ry + TIER > top && ry < bottom {
                     let id = whole(m, t);
                     let r = [x + 24.0, ry + 1.0, w - 24.0, TIER - 2.0];
-                    if inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top {
-                        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                    if self.over(r) && self.mouse.1 > top {
+                        quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
                     }
                     let state = if has(&local, &id) { "已经下了" } else if has(&going, &id) { "正在下" } else { "" };
                     let (line, big) = tier(t, room);

@@ -17,7 +17,7 @@ use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::places::leaf;
-use crate::{Hit, Opts, State, UserEvent, inside, install, look, net};
+use crate::{Hit, Opts, State, UserEvent, install, look, net};
 
 const GROUP: f32 = 44.0;
 const ONE: f32 = 42.0;
@@ -354,7 +354,7 @@ impl State {
             let (on, open) = (b.on(g), b.open.contains(&i));
             if ly + GROUP > y && ly < bottom {
                 let r = [x, ly, w, GROUP];
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if inside(r, self.mouse.0, self.mouse.1) { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, clip));
+                quads.push(Quad::fill(r, if self.over(r) { look::FILL2 } else { look::FILL1 }, 10.0, clip));
                 self.hit_in(r, clip, Hit::BringGroup(i));
                 self.tick(x + 14.0, ly + 13.0, on == g.items.len(), on > 0, clip, quads);
                 let left = self.buttons(x + w - 10.0, ly + 8.0, &[(if open { "收起" } else { "展开" }, look::FILL3, Hit::BringOpen(i))], clip, quads);
@@ -367,8 +367,8 @@ impl State {
                 for (k, (id, name, note)) in g.items.iter().enumerate() {
                     if ly + ONE > y && ly < bottom {
                         let r = [x + 4.0, ly + 1.0, w - 8.0, ONE - 2.0];
-                        if inside(r, self.mouse.0, self.mouse.1) {
-                            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                        if self.over(r) {
+                            quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
                         }
                         self.hit_in(r, clip, Hit::BringOne(i, k));
                         let on = !b.off.contains(id);

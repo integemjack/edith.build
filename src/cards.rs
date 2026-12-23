@@ -185,7 +185,7 @@ impl State {
     /// 卡片的底；右上角几个按钮，返回它们左边到哪
     pub fn draw_card(&mut self, c: Card, quads: &mut Vec<Quad>) -> f32 {
         let Some(r) = self.card_rect(c) else { return 0.0 };
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 16.0, NO_CLIP));
+        quads.push(Quad::fill(r, look::FILL3, 16.0, NO_CLIP));
         let e = crate::gfx::hair(self.scale());
         quads.push(Quad::new(r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0, rgba(look::BG, 1.0), 16.0 - e, NO_CLIP));
         let mut x = r[0] + r[2] - 8.0;

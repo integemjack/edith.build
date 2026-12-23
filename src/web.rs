@@ -10,6 +10,7 @@ use winit::keyboard::{Key, ModifiersState, PhysicalKey};
 use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::cards::Card;
+use crate::proto::text;
 use crate::icon::Icon;
 use crate::pages::{REPLY, URL};
 use crate::pictures::LIVE;
@@ -67,10 +68,6 @@ pub struct Web {
     address: (String, String),
     /// 网页正问着的那句话（框里填好了它给的默认的）
     asked: Option<String>,
-}
-
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or("")
 }
 
 /// 按住的键，网关认 Qt 的写法
@@ -417,7 +414,7 @@ impl State {
     }
 
     fn hand_bar(&mut self, r: [f32; 4], reason: &str, away: bool, quads: &mut Vec<Quad>) {
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        quads.push(Quad::fill(r, look::FILL1, 10.0, NO_CLIP));
         let mut right = r[0] + r[2] - 6.0;
         let mut all = vec![("好了", if away { look::FILL2 } else { look::TINT }, Do::Done)];
         if away {
@@ -440,9 +437,9 @@ impl State {
         let each = ((right - x - 34.0) / tabs.len() as f32).min(200.0);
         for (i, (title, on)) in tabs.iter().enumerate() {
             let t = [x, r[1] + 6.0, each - 4.0, 26.0];
-            let over = inside(t, self.mouse.0, self.mouse.1);
+            let over = self.over(t);
             if *on || over {
-                quads.push(Quad::new(t[0], t[1], t[2], t[3], rgba(if *on { look::FILL2 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
+                quads.push(Quad::fill(t, if *on { look::FILL2 } else { look::FILL1 }, 6.0, NO_CLIP));
             }
             let title = if title.is_empty() { "新网页" } else { title };
             let shut = if *on && t[2] > 60.0 { 24.0 } else { 0.0 };
@@ -528,7 +525,7 @@ impl State {
         let body = [x + ((room_w - view.0 * k) / 2.0).round(), y, view.0 * k, view.1 * k];
         (self.web.body, self.web.view) = (body, view);
         quads.push(Quad::new(body[0] - 1.0, body[1] - 1.0, body[2] + 2.0, body[3] + 2.0, rgba(look::FILL3, 1.0), 10.0, NO_CLIP));
-        quads.push(Quad::new(body[0], body[1], body[2], body[3], rgba(look::BG, 1.0), 9.0, NO_CLIP));
+        quads.push(Quad::fill(body, look::BG, 9.0, NO_CLIP));
         if self.pictures.live_size().is_some() {
             self.pictures.push(LIVE, false, body, NO_CLIP, 9.0);
         } else {

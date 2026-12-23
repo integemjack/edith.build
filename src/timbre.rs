@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 
 use crate::aide::{Aide, Ask};
 use crate::composer::Composer;
-use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::gfx::{NO_CLIP, Quad};
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::settings::Tab;
 use crate::text::Src;
 use crate::voice::{self, Talk, Told};
-use crate::{Hit, State, UserEvent, inside, look, proto};
+use crate::{Hit, State, UserEvent, look, proto};
 
 /// 「删掉…」问着的时候 confirm 里从这里数（前面的是聊天工具）
 pub const VOICES: usize = 1 << 20;
@@ -319,12 +319,12 @@ impl State {
             if r[1] + r[3] < clip[1] || r[1] > clip[3] {
                 continue;
             }
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if chosen == Some(i) { look::TINT } else { look::FILL2 }, 1.0), 6.0, clip));
+            quads.push(Quad::fill(r, if chosen == Some(i) { look::TINT } else { look::FILL2 }, 6.0, clip));
             self.hit_in(r, clip, pick(i));
             self.picked(r, chosen == Some(i));
             let ear = [r[0], r[1], TRY + 8.0, 28.0];
-            if inside(ear, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(ear[0], ear[1], ear[2], ear[3], rgba(look::FILL3, 1.0), 6.0, clip));
+            if self.over(ear) {
+                quads.push(Quad::fill(ear, look::FILL3, 6.0, clip));
             }
             self.hit_in(ear, clip, hear(i));
             self.name("试听", ear, None);

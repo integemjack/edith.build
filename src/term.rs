@@ -330,7 +330,7 @@ impl Terminal {
         flush(&mut run);
         if !block && self.preedit.is_empty() && offset == 0 && !self.ended {
             for r in [[spot[0], spot[1], cw, 1.0], [spot[0], spot[1] + CELL_H - 1.0, cw, 1.0], [spot[0], spot[1], 1.0, CELL_H], [spot[0] + cw - 1.0, spot[1], 1.0, CELL_H]] {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::DIM, 1.0), 0.0, clip));
+                quads.push(Quad::fill(r, look::DIM, 0.0, clip));
             }
         }
         if !self.preedit.is_empty() {
@@ -801,8 +801,8 @@ impl State {
             let (k, lw, lh) = self.text.label(label, 12.0, false, Some((each - left - 18.0).max(20.0)));
             let tab = [tx - 8.0, r[1] + 6.0, left + lw + 16.0, BAR - 12.0];
             if !single {
-                if on || inside(tab, self.mouse.0, self.mouse.1) {
-                    quads.push(Quad::new(tab[0], tab[1], tab[2], tab[3], rgba(if on { look::FILL2 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
+                if on || self.over(tab) {
+                    quads.push(Quad::fill(tab, if on { look::FILL2 } else { look::FILL1 }, 6.0, NO_CLIP));
                 }
                 self.hits.push((tab, Hit::TerminalTab(i)));
             }

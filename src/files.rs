@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::gfx::{Quad, rgba};
 use crate::pages::{Kind, Page};
-use crate::{Hit, State, brain, inside, look};
+use crate::{Hit, State, brain, look};
 
 pub const PART: f32 = 40.0;
 const ROW: f32 = 28.0;
@@ -181,9 +181,9 @@ impl State {
                 continue;
             }
             let r = [x - 10.0, ry, w + 20.0, ROW - 1.0];
-            let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
+            let over = self.over(r) && self.mouse.1 > clip[1];
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 6.0, clip));
+                quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
             }
             self.hit_in(r, clip, Hit::Leaf(i));
             let mut right = x + w;

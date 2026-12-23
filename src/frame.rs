@@ -4,10 +4,10 @@
 use winit::event::MouseButton;
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 
-use crate::gfx::{Quad, rgba};
+use crate::gfx::Quad;
 use crate::icon::Icon;
 use crate::text::Src;
-use crate::{HEADER_H, Hit, NO_CLIP, State, inside, look};
+use crate::{HEADER_H, Hit, NO_CLIP, State, look};
 
 /// 一个按钮多宽（同 Windows 11）
 const WIDE: f32 = 46.0;
@@ -171,9 +171,9 @@ impl State {
         let middle = if self.window.is_maximized() { Icon::Restore } else { Icon::Maximize };
         for (i, (icon, hit)) in [(Icon::Minimize, Hit::Minimize), (middle, Hit::Maximize), (Icon::Close, Hit::CloseWindow)].into_iter().enumerate() {
             let r = [w - WIDE * (3 - i) as f32, 0.0, WIDE, HEADER_H - 1.0];
-            let over = inside(r, self.mouse.0, self.mouse.1);
+            let over = self.over(r);
             if over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if hit == Hit::CloseWindow { look::RED_BG } else { look::FILL3 }, 1.0), 0.0, NO_CLIP));
+                quads.push(Quad::fill(r, if hit == Hit::CloseWindow { look::RED_BG } else { look::FILL3 }, 0.0, NO_CLIP));
             }
             self.text.push(Src::Icon(icon, 16), r[0] + (WIDE - 16.0) / 2.0, r[1] + (r[3] - 16.0) / 2.0, NO_CLIP, if over { look::INK } else { look::SOFT });
             self.hits.push((r, hit));

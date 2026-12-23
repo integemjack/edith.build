@@ -285,7 +285,7 @@ impl State {
     pub fn popup_key(&mut self, key: &Key) -> bool {
         let Some(p) = &self.popup else { return false };
         let n = p.rows.len();
-        let now = p.rows.iter().position(|r| inside(*r, self.mouse.0, self.mouse.1));
+        let now = p.rows.iter().position(|r| self.over(*r));
         let to = match key {
             Key::Named(NamedKey::ArrowDown) => now.map_or(0, |i| (i + 1) % n.max(1)),
             Key::Named(NamedKey::ArrowUp) => now.map_or(n.saturating_sub(1), |i| (i + n - 1) % n.max(1)),
@@ -315,8 +315,8 @@ impl State {
         p.rows.clear();
         for (i, (k, _, lh)) in labels.into_iter().enumerate() {
             let r = [x + 5.0, y + 5.0 + i as f32 * ROW, pw - 10.0, ROW];
-            if inside(r, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 6.0, NO_CLIP));
+            if self.over(r) {
+                quads.push(Quad::fill(r, look::FILL3, 6.0, NO_CLIP));
             }
             self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (ROW - lh) / 2.0, NO_CLIP, look::INK);
             self.hits.push((r, p.items[i].1));

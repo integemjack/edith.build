@@ -107,7 +107,7 @@ impl State {
 
     /// 小一号的、没有底的图标（会话列表、消息下面）：返回鼠标在不在上面
     pub fn small_sign(&mut self, icon: Icon, label: &str, r: [f32; 4], clip: [f32; 4], color: u32) {
-        let over = inside(r, self.mouse.0, self.mouse.1);
+        let over = self.over(r);
         self.text.push(Src::Icon(icon, 14), r[0] + (r[2] - 14.0) / 2.0, r[1] + (r[3] - 14.0) / 2.0, clip, if over { look::INK } else { color });
         self.explain(label, r, clip);
     }

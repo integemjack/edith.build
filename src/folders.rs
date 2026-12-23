@@ -193,8 +193,8 @@ impl State {
         for (i, name) in dirs.iter().enumerate().take(shown) {
             if ry + ROW > top && ry < clip[3] {
                 let r = [x + 4.0, ry + 2.0, w - 8.0, ROW - 4.0];
-                if crate::inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top && self.mouse.1 < clip[3] {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], crate::gfx::rgba(look::FILL2, 1.0), 6.0, clip));
+                if self.over(r) && self.mouse.1 > top && self.mouse.1 < clip[3] {
+                    quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
                 }
                 self.words(name, 13.5, false, x + 14.0, ry + 7.0, w - 50.0, clip, if waiting { look::DIM } else { look::INK });
                 self.words("›", 15.0, false, x + w - 22.0, ry + 5.0, 14.0, clip, look::FAINT);

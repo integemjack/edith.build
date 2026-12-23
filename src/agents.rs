@@ -113,7 +113,7 @@ pub fn agent_color(a: &Agent, st: St) -> u32 {
     }
 }
 
-fn fmt_t(t: f32) -> String {
+pub fn fmt_t(t: f32) -> String {
     let t = t.max(0.0) as u32;
     format!("{}:{:02}", t / 60, t % 60)
 }

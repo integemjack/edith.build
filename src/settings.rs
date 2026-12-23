@@ -13,7 +13,7 @@ use crate::when;
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::text::Src;
-use crate::{chat, inside, wrap, Hit, MODES, State};
+use crate::{chat, wrap, Hit, MODES, State};
 
 /// 补一句的输入框（和 find.rs 的接着编号）
 pub const TELL: usize = 103;
@@ -444,8 +444,8 @@ impl State {
         for (tab, name, icon) in TABS {
             let r = [x + 10.0, ry, LEFT - 20.0, 32.0];
             let on = tab == self.tab;
-            if on || inside(r, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::FILL3 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
+            if on || self.over(r) {
+                quads.push(Quad::fill(r, if on { look::FILL3 } else { look::FILL1 }, 6.0, NO_CLIP));
             }
             self.text.push(Src::Icon(icon, 18), r[0] + 9.0, r[1] + 7.0, NO_CLIP, look::ACCENT);
             self.words(name, 13.5, false, r[0] + 36.0, r[1] + 6.5, r[2] - 40.0, NO_CLIP, look::INK);
@@ -456,8 +456,8 @@ impl State {
         let title = TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.1);
         self.words(title, 16.0, true, split + 24.0, y + (HEAD - 22.0) / 2.0, 200.0, NO_CLIP, look::INK);
         let r = [x + sw - 42.0, y + 12.0, 28.0, 28.0];
-        if inside(r, self.mouse.0, self.mouse.1) {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
+        if self.over(r) {
+            quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
         }
         self.text.push(Src::Icon(Icon::Close, 18), r[0] + 5.0, r[1] + 5.0, NO_CLIP, look::SOFT);
         self.hits.push((r, Hit::ClosePicker));
@@ -478,7 +478,7 @@ impl State {
         if r[3] < 1.0 {
             return;
         }
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, clip));
+        quads.push(Quad::fill(r, look::FILL1, 10.0, clip));
         for i in 1..(r[3] / row).round() as usize {
             quads.push(Quad::new(r[0] + 14.0, r[1] + i as f32 * row, r[2] - 28.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
         }
@@ -487,7 +487,7 @@ impl State {
     /// 开关
     pub fn switch(&mut self, right: f32, y: f32, on: bool, hit: Hit, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let r = [right - 36.0, y, 36.0, 20.0];
-        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::ACCENT } else { look::FILL3 }, 1.0), 10.0, clip));
+        quads.push(Quad::fill(r, if on { look::ACCENT } else { look::FILL3 }, 10.0, clip));
         let knob = if on { r[0] + 18.0 } else { r[0] + 2.0 };
         quads.push(Quad::new(knob, y + 2.0, 16.0, 16.0, rgba(0xFFFFFF, 1.0), 8.0, clip));
         let area = [r[0] - 6.0, y - 8.0, 48.0, 36.0];
@@ -552,8 +552,8 @@ impl State {
         for (i, scheme) in look::SCHEMES.iter().enumerate() {
             let ry = y + i as f32 * row;
             let r = [x + 4.0, ry + 3.0, w - 8.0, row - 6.0];
-            if inside(r, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            if self.over(r) {
+                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
             }
             self.hit_in(r, clip, Hit::Scheme(i));
             // 样子：侧边栏、底、强调
@@ -644,9 +644,9 @@ impl State {
     pub fn draw_row(&mut self, x: f32, y: f32, w: f32, name: &str, tag: (&str, u32), detail: (&str, u32), faint: bool, keep: bool, buttons: Buttons, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w) = (x + 14.0, w - 28.0);
         let r = [x - 10.0, y + 3.0, w + 20.0, ROW - 6.0];
-        let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > clip[1];
+        let over = self.over(r) && self.mouse.1 > clip[1];
         if over {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
         }
         // 鼠标放上去才有的：键盘在走就都摆出来，读屏软件那边没画也能按
         let left = if over || keep || self.ring.is_some() {
@@ -1033,8 +1033,8 @@ impl State {
             let h = if on { ROW + tall } else { ROW };
             if ry + h > top && ry < bottom {
                 let r = [x - 10.0, ry + 3.0, w + 20.0, h - 6.0];
-                if on || (inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+                if on || (self.over(r) && self.mouse.1 > top) {
+                    quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::Memo(i));
                 let mut ty = ry + 5.0;

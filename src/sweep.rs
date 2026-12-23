@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::proto::text;
 use crate::pages::{Kind, Page};
-use crate::{Hit, State, inside, look};
+use crate::{Hit, State, look};
 
 const ONE: f32 = 50.0;
 
@@ -148,8 +148,8 @@ impl State {
                 continue;
             }
             let r = [x, y + 1.0, w, ONE - 2.0];
-            if inside(r, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            if self.over(r) {
+                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
             }
             self.hit_in(r, clip, Hit::Sweep(Do::One(i)));
             let on = s.on.contains(&i);
