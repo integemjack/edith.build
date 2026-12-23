@@ -319,6 +319,8 @@ enum Hit {
     Edit(usize),
     Retry(usize),
     CopyMsg(usize),
+    /// 到这条回答为止另开一段
+    Part(usize),
     ReadMsg(usize),
     Fork(usize, isize),
     CancelEdit,
@@ -471,6 +473,7 @@ enum Hit {
     RemoveSkill(usize),
     SwitchTool(usize),
     /// 子智能体、命令、技能：加一个；前两样：改第几个、看它的文件、删
+    EditOwn,
     NewDef(brain::Made),
     EditDef(usize),
     DefFile(usize),
@@ -534,6 +537,7 @@ enum Hit {
     /// 放大看的图：关掉、在访达里看
     CloseView,
     RevealView,
+    CopyView,
 }
 
 /// 弹着的菜单
@@ -1041,6 +1045,21 @@ impl State {
         });
     }
 
+    /// 放大看的那张原样放进剪贴板
+    pub fn copy_picture(&mut self) {
+        let Some((w, h, pixels)) = self.pictures.raw() else { return self.say("还没读到".into()) };
+        if std::env::var("EDITH_NO_CLIPBOARD").is_ok() {
+            println!("复制图片：{w}×{h}");
+            return self.say("已复制".into());
+        }
+        let image = arboard::ImageData { width: w as usize, height: h as usize, bytes: pixels.into() };
+        let done = board().and_then(|mut c| c.set_image(image));
+        self.say(match done {
+            Ok(()) => "已复制".into(),
+            Err(e) => format!("复制不了：{e}"),
+        });
+    }
+
     fn say(&mut self, text: String) {
         // 长的多留一会儿，来得及读
         let ms = (text.chars().count() as u64 * 130).clamp(1400, 6000);
@@ -1075,6 +1094,10 @@ impl State {
         self.follow_reading(o);
         self.check_confirm();
         self.follow_brain();
+        if let Some(id) = self.brain.parted.take() {
+            self.open(&id);
+            self.say("另开了一段，原来那段还在".into());
+        }
         // 没发成的放回输入框；已经又写了别的就接在前面
         if let Some(text) = self.brain.returned.take() {
             let now = std::mem::take(&mut self.composer.text);
@@ -1431,6 +1454,9 @@ impl State {
                     }
                     items.push(("复制".to_string(), Some(Hit::CopyMsg(mi))));
                     items.push((reading.unwrap_or("念").into(), Some(Hit::ReadMsg(mi))));
+                    if self.brain.cut(mi).is_some() {
+                        items.push(("另开一段".into(), Some(Hit::Part(mi))));
+                    }
                     wanted.push((true, r, items));
                     continue;
                 }
@@ -3129,6 +3155,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 }
                             }
                             Some(Hit::ReadMsg(i)) => st.read_aloud(i),
+                            Some(Hit::Part(i)) => st.brain.part(i),
                             Some(Hit::CancelEdit) => st.cancel_edit(),
                             Some(Hit::New) if st.place.is_none() => {}
                             Some(Hit::New) => {

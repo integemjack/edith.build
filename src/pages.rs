@@ -39,6 +39,8 @@ pub enum Kind {
     Agents,
     /// 在填的那个子智能体、命令、技能：哪一样、原来叫什么（空的是新加）
     Def { made: brain::Made, old: String },
+    /// 在写自己的那段系统提示
+    Own,
     /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字；fine：展开着的细项（能不能看图、思考怎么开）
     Models { editing: bool, id: Option<String>, secret: &'static str, fine: Option<(&'static str, &'static str)> },
     /// 找一个本地模型来下（local.rs）
@@ -344,7 +346,7 @@ impl State {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Models { editing: true, .. }) => self.save_model(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -373,7 +375,7 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -387,6 +389,10 @@ impl State {
     /// 这几页、会话列表、放大的图上点了一下；归这里管的回 true
     pub fn press_page(&mut self, hit: Option<Hit>) -> bool {
         if self.viewing.is_some() {
+            if hit == Some(Hit::CopyView) {
+                self.copy_picture();
+                return true;
+            }
             if hit == Some(Hit::RevealView) {
                 let path = self.brain.full(self.viewing.as_deref().unwrap());
                 self.show_file(path);
@@ -778,6 +784,7 @@ impl State {
             Some(Kind::File(_)) => self.draw_viewer(area, quads),
             Some(Kind::Agents) => self.draw_agents(area, quads),
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
+            Some(Kind::Own) => self.draw_own_form(area, quads),
             Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch(_)) => self.draw_fetch(area, quads),
@@ -1452,7 +1459,7 @@ impl State {
         } else {
             "看它在哪"
         };
-        self.buttons(w - side.max(crate::frame::right() + 12.0), HEAD_Y, &[(label, look::FILL3, Hit::RevealView), ("关闭", look::FILL3, Hit::CloseView)], NO_CLIP, over);
+        self.buttons(w - side.max(crate::frame::right() + 12.0), HEAD_Y, &[("复制图片", look::FILL3, Hit::CopyView), (label, look::FILL3, Hit::RevealView), ("关闭", look::FILL3, Hit::CloseView)], NO_CLIP, over);
         self.text.top = false;
     }
 }

@@ -99,6 +99,7 @@ impl State {
         self.brain.def = None;
         self.brain.look_defs();
         self.brain.look_usual();
+        self.brain.look_own();
         self.retry_aide();
         self.sheet(Page::new(Kind::Agents));
     }
@@ -124,6 +125,17 @@ impl State {
         self.sheet(p);
     }
 
+    fn edit_own(&mut self) {
+        self.brain.page_error.clear();
+        let mut p = Page::new(Kind::Own);
+        let mut body = Composer::new(&mut self.text.fs, 14.0);
+        body.wide = Some(600.0);
+        body.set(self.brain.own.as_deref().unwrap_or(""));
+        body.go(crate::composer::Go::Start, false);
+        p.fields = vec![body];
+        self.sheet(p);
+    }
+
     /// 要改的那个读回来了：还在这页就打开
     pub fn follow_def(&mut self) {
         let Some(def) = self.brain.def.take() else { return };
@@ -141,7 +153,7 @@ impl State {
     pub fn in_body(&self) -> bool {
         self.page.as_ref().is_some_and(|p| match p.kind {
             Kind::Def { .. } => p.focus == p.fields.len() - 1 && self.focus_id() == Some(p.focus),
-            Kind::Hooks => self.focus_id() == Some(0),
+            Kind::Hooks | Kind::Own => self.focus_id() == Some(0),
             // 改的是排好版的一段；新加的多半一行，回车就加
             Kind::Tools { form: Some(ref old) } => !old.is_empty() && self.focus_id() == Some(0),
             Kind::Script(_) => self.focus_id() == Some(p.focus) && self.in_script(p.focus),
@@ -158,7 +170,7 @@ impl State {
                 let query = query.clone();
                 self.list_memos(query);
             }
-            Some(Kind::Def { .. } | Kind::Improve(_) | Kind::Prompts(_)) => self.list_defs(),
+            Some(Kind::Def { .. } | Kind::Own | Kind::Improve(_) | Kind::Prompts(_)) => self.list_defs(),
             Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_)) => self.list_aide(),
             Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. }) => self.list_models(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
@@ -249,6 +261,8 @@ impl State {
                 }
             }
             Kind::Secret(old) => self.brain.save_secret(old, at(0)),
+            // 空着存就是不要了
+            Kind::Own => self.brain.set_own(at(0)),
             Kind::Def { made, old } => self.brain.save_def(*made, old, [at(0), at(1), at(2), at(p.fields.len() - 1)]),
             // 列表里一条占一段，换行没有用
             Kind::Memory { editing: Some(id), .. } if !at(0).is_empty() => {
@@ -344,6 +358,7 @@ impl State {
                 }
             }
             Hit::NewDef(made) => self.edit_def(made, None),
+            Hit::EditOwn => self.edit_own(),
             Hit::EditDef(i) | Hit::RemoveDef(i) | Hit::DefFile(i) => {
                 if let Some(d) = self.brain.defs.get(i).cloned() {
                     let made = if d.agent { Made::Agent } else { Made::Command };
@@ -756,9 +771,10 @@ impl State {
         let agents = defs.iter().filter(|d| d.agent).count();
         let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
         let usual = MODES.iter().position(|m| m.0 == self.brain.usual);
+        let own = self.brain.own.clone();
         // 定时任务要助手那头的本事（那台的 edith 旧了、管不了设置的就不列）
         let loops = self.loop_count();
-        let mut ry = top - self.scrolled(top, bottom, part * 4.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + ROW * 2.0 + 20.0 + if usual.is_some() { part + ROW } else { 0.0 });
+        let mut ry = top - self.scrolled(top, bottom, part * 4.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + ROW * 2.0 + 20.0 + if usual.is_some() { part + ROW } else { 0.0 } + if own.is_some() { part + ROW } else { 0.0 });
         let confirm = self.page.as_ref().and_then(|p| p.confirm);
         if let Some(now) = usual {
             self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
@@ -767,6 +783,16 @@ impl State {
             self.card([x, ry, w, ROW], ROW, clip, quads);
             let all: Vec<(&str, u32, Hit)> = MODES.iter().enumerate().map(|(i, m)| (m.1, if i == now { look::TINT } else { look::FILL3 }, Hit::Usual(i))).collect();
             self.draw_row(x, ry, w, "默认权限", ("", look::DIM), (MODES[now].2, look::FAINT), false, true, &all, clip, quads);
+            ry += ROW;
+        }
+        if let Some(own) = own {
+            self.words("系统提示", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.text_right("每段对话都带上", x + w, ry + 15.0, clip, look::FAINT);
+            ry += part;
+            self.card([x, ry, w, ROW], ROW, clip, quads);
+            let line = own.split_whitespace().take(80).collect::<Vec<_>>().join(" ");
+            let (say, go) = if own.is_empty() { ("还没写。要它一直记着的规矩写在这里", "写") } else { (line.as_str(), "改") };
+            self.draw_row(x, ry, w, "你写的", ("", look::DIM), (say, look::FAINT), false, true, &[(go, look::FILL3, Hit::EditOwn)], clip, quads);
             ry += ROW;
         }
         for (made, title, none, from, n) in [
@@ -843,6 +869,15 @@ impl State {
         let hint = if cfg!(target_os = "macos") { hint.to_string() } else { hint.replace('⌘', "Ctrl+") };
         self.draw_wide(hints.len(), x + left, y, w - left, h, &hint, quads);
         self.draw_save(x + left, y + h + 10.0, w - left, quads);
+    }
+
+    pub fn draw_own_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, y) = self.draw_head(area, 640.0, "你写的系统提示", "每段对话都带上，接在 EDITH 自己的后面；下一句话起生效，空着存就是不要了", quads);
+        let h = (area[1] + area[3] - y - 92.0).max(72.0);
+        let hint = "如：回答用中文，先说结论。改代码前先看有没有现成的\n回车换行，⌘Enter 保存";
+        let hint = if cfg!(target_os = "macos") { hint.to_string() } else { hint.replace('⌘', "Ctrl+") };
+        self.draw_wide(0, x, y, w, h, &hint, quads);
+        self.draw_save(x, y + h + 10.0, w, quads);
     }
 
     pub fn draw_server_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {

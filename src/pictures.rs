@@ -91,6 +91,8 @@ pub struct Pictures {
     rx: Receiver<Decoded>,
     wake: Arc<dyn Fn() + Send + Sync>,
     frame: u64,
+    /// 放大看的那张的文件原样（复制时再解一遍，不缩）
+    raw: Option<Vec<u8>>,
     /// 这一帧要画的：下面一层的、放大看的
     draws: Vec<(Key, Inst)>,
 }
@@ -151,7 +153,7 @@ impl Pictures {
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let (tx, rx) = channel();
-        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, draws: Vec::new() }
+        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, draws: Vec::new() }
     }
 
     /// 换了大脑：图都不是那边的了
@@ -203,7 +205,14 @@ impl Pictures {
 
     /// 放大看的关掉了：那张大的不留
     pub fn drop_full(&mut self) {
+        self.raw = None;
         self.cache.retain(|k, _| !k.1);
+    }
+
+    /// 放大看的那张，不缩
+    pub fn raw(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let bytes = self.raw.as_ref()?;
+        std::panic::catch_unwind(|| decode(bytes, (u32::MAX, u32::MAX))).ok().flatten()
     }
 
     /// 还没去读的
@@ -229,11 +238,14 @@ impl Pictures {
             }
             return;
         };
+        if keys.iter().any(|k| k.1) {
+            self.raw = Some(bytes.clone());
+        }
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
             for key in keys {
                 // 坏图让解码的库崩了也只是这张看不了
-                let image = std::panic::catch_unwind(|| decode(&bytes, key.1)).ok().flatten();
+                let image = std::panic::catch_unwind(|| decode(&bytes, if key.1 { (FULL, FULL) } else { THUMB })).ok().flatten();
                 let _ = tx.send(Decoded { key, image });
             }
             wake();
@@ -286,13 +298,12 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLa
 }
 
 /// 解码、转正（照片里记的方向）、缩到用得着的大小
-fn decode(bytes: &[u8], full: bool) -> Option<(u32, u32, Vec<u8>)> {
+fn decode(bytes: &[u8], (w, h): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(turn);
-    let (w, h) = if full { (FULL, FULL) } else { THUMB };
     if image.width() > w || image.height() > h {
         image = image.resize(w, h, image::imageops::FilterType::Triangle);
     }
@@ -308,10 +319,10 @@ mod tests {
     fn shrinks_and_refuses_junk() {
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(1000, 100, image::Rgba([9, 8, 7, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let (w, h, pixels) = decode(png.get_ref(), false).unwrap();
+        let (w, h, pixels) = decode(png.get_ref(), THUMB).unwrap();
         assert_eq!((w, h), (THUMB.0, THUMB.0 / 10));
         assert_eq!(&pixels[..4], [9, 8, 7, 255]);
-        assert_eq!(decode(png.get_ref(), true).unwrap().0, 1000);
-        assert!(decode(b"\x89PNG\r\n\x1a\nxxxx", false).is_none() && decode(b"", true).is_none());
+        assert_eq!(decode(png.get_ref(), (FULL, FULL)).unwrap().0, 1000);
+        assert!(decode(b"\x89PNG\r\n\x1a\nxxxx", THUMB).is_none() && decode(b"", THUMB).is_none());
     }
 }

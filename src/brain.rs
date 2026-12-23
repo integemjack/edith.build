@@ -522,6 +522,9 @@ enum Req {
     Bring,
     Take,
     SaveDef { gone: bool },
+    Own { new: bool },
+    Part { title: String, prefs: Value },
+    Parted { id: String },
     Memos { what: (String, bool) },
     Change,
     AddServer,
@@ -609,6 +612,10 @@ pub struct Brain {
     pub defs: Vec<Def>,
     /// 会话上没选过权限的按哪个（空的：还没报，或者那台旧了不会）
     pub usual: String,
+    /// 自己写的那段系统提示（None：还没报，或者那台旧了不会）
+    pub own: Option<String>,
+    /// 刚另开出来的那段：打开它
+    pub parted: Option<String>,
     /// 刚改了它：别的窗口也重新问
     pub eased: bool,
     /// 要改的那个读回来了
@@ -714,6 +721,8 @@ impl Brain {
             skills: Vec::new(),
             defs: Vec::new(),
             usual: String::new(),
+            own: None,
+            parted: None,
             eased: false,
             def: None,
             bring: None,
@@ -1087,6 +1096,36 @@ impl Brain {
         self.request("sessions.branch", json!({ "id": id, "at": at }), Req::Branch { id, say });
     }
 
+    /// 从画着的第 mi 条（一条回答）另开一段要抄多少条历史：后面没有话了就是全部（None）。正在写的、后面那句还没存好的不行
+    pub fn cut(&self, mi: usize) -> Option<Option<usize>> {
+        let (msgs, live) = self.messages();
+        if !self.modern() || !self.connected() || mi >= live || msgs[mi].user {
+            return None;
+        }
+        match msgs[mi + 1..].iter().find(|m| m.user) {
+            Some(next) => next.index.map(Some),
+            None => (!self.generating()).then_some(None),
+        }
+    }
+
+    /// 到这条回答为止抄成新的一段，这段不动；选过的模型、权限也带过去
+    pub fn part(&mut self, mi: usize) {
+        let (Some(keep), Some(conv)) = (self.cut(mi), &self.conv) else { return };
+        let mut prefs = json!({});
+        let p = &conv.prefs;
+        for (key, value, usual) in [("mode", &p.mode, self.usual.as_str()), ("thinking", &p.thinking, ""), ("engine", &p.engine, ""), ("team", &p.team, "default")] {
+            if !value.is_empty() && value != usual {
+                prefs[key] = json!(value);
+            }
+        }
+        let title = self.summaries.iter().find(|s| s.id == conv.id).map(|s| s.title.clone()).unwrap_or_default();
+        let mut params = json!({ "id": conv.id });
+        if let Some(keep) = keep {
+            params["keep"] = json!(keep);
+        }
+        self.request("sessions.fork", params, Req::Part { title, prefs });
+    }
+
     /// 切到第 at 条那里的前一支 / 后一支
     pub fn switch(&mut self, at: usize, step: isize) {
         let Some(conv) = self.conv.as_ref().filter(|_| !self.generating()) else { return };
@@ -1318,6 +1357,14 @@ impl Brain {
 
     pub fn set_usual(&mut self, mode: &str) {
         self.ask_models("modes.default", json!({ "mode": mode }), Req::Usual { new: true });
+    }
+
+    pub fn look_own(&mut self) {
+        self.request("prompt.own", json!({}), Req::Own { new: false });
+    }
+
+    pub fn set_own(&mut self, text: &str) {
+        self.ask_models("prompt.own", json!({ "text": text }), Req::Own { new: true });
     }
 
     /// 打开着的这段没选过权限的话，跟着新的默认走
@@ -1733,13 +1780,19 @@ impl Brain {
                 return;
             }
             // 各写在自己那页上
-            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
+            Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Own { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
                 self.memoing.1 |= matches!(req, Req::Memos { .. });
                 self.page_error = if code == -32601 || msg.starts_with("kind 要是") { "那台机器上的 edith 旧了，还不会这个：等它更新".into() } else { msg };
                 return;
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
+            Err(_) if matches!(req, Req::Own { new: false }) => return self.own = None,
+            // 选过的没带过去也先打开
+            Err(_) if matches!(req, Req::Parted { .. }) => {
+                let Req::Parted { id } = req else { return };
+                return self.parted = Some(id);
+            }
             Err((code, msg)) if matches!(req, Req::Level { .. }) => {
                 let Req::Level { path } = req else { return };
                 self.leveling.remove(&path);
@@ -2035,6 +2088,24 @@ impl Brain {
                     self.eased = true;
                     self.reask();
                 }
+            }
+            Req::Own { new } => {
+                self.own = Some(r["text"].as_str().unwrap_or("").to_string());
+                if new {
+                    (self.waiting, self.saved) = (false, true);
+                }
+            }
+            Req::Part { title, mut prefs } => {
+                let id = r["id"].as_str().unwrap_or("").to_string();
+                if !title.is_empty() {
+                    self.rename(&id, &format!("{title}（另开）"));
+                }
+                prefs["id"] = json!(id);
+                self.request("sessions.prefs", prefs, Req::Parted { id });
+            }
+            Req::Parted { id } => {
+                self.list();
+                self.parted = Some(id);
             }
             Req::Def => {
                 self.waiting = false;
@@ -3487,6 +3558,45 @@ mod tests {
         b.messages().0.iter().filter(|m| m.user).map(|m| m.text().to_string()).collect()
     }
 
+    /// 从一条回答另开一段：只带到那里，原来那段不动，选过的带过去
+    #[test]
+    #[ignore]
+    fn parts_from_an_answer() {
+        let w = World::new("part");
+        let mut b = w.client();
+        for text in ["只聊天 一", "只聊天 二", "只聊天 三"] {
+            say(&mut b, text);
+        }
+        b.choose(Pref::Thinking, "low");
+        until(&mut [&mut b], "记下选的", |b| idle(b[0]));
+        let (old, all) = (b.current().unwrap().to_string(), said(&b));
+        // 用户的话不行，回答都行，最后那条是整段
+        assert!(b.cut(0).is_none() && b.cut(1).is_some_and(|k| k.is_some()) && b.cut(5) == Some(None));
+        for (mi, want) in [(3, 2), (5, 3)] {
+            b.open(&old);
+            until(&mut [&mut b], "原来那段", |b| idle(b[0]) && said(b[0]).len() == 3);
+            b.part(mi);
+            until(&mut [&mut b], "另开", |b| b[0].parted.is_some());
+            let new = b.parted.take().unwrap();
+            assert_ne!(new, old);
+            b.open(&new);
+            until(&mut [&mut b], "打开新的", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded && b[0].conv.as_ref().unwrap().known);
+            assert_eq!((said(&b), stored(&b).len()), (all[..want].to_vec(), want * 2));
+            assert_eq!((b.title().as_str(), b.conv.as_ref().unwrap().prefs.thinking.as_str()), ("只聊天 一（另开）", "low"));
+            assert!(b.conv.as_ref().unwrap().forks.is_empty());
+        }
+        b.set_own("先说结论");
+        until(&mut [&mut b], "写系统提示", |b| idle(b[0]));
+        say(&mut b, "只聊天 四");
+        assert_eq!(said(&b).len(), 4);
+        // 系统提示带上了；第三句也在，前面是抄来的
+        let sent = requests(&w).last().unwrap()["messages"].to_string();
+        assert!(sent.contains("先说结论") && sent.contains("只聊天 三"), "{sent}");
+        b.open(&old);
+        until(&mut [&mut b], "回原来那段", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
+        assert_eq!(said(&b), all);
+    }
+
     /// 改了重发、原样重发、切回去；Friday 那边看到的是同一份
     #[test]
     #[ignore]
@@ -3849,6 +3959,14 @@ mod tests {
         b.set_usual("plan");
         until(&mut [&mut b], "改默认权限", |b| b[0].pending.is_empty());
         assert_eq!((b.usual.as_str(), b.conv.as_ref().unwrap().prefs.mode.as_str()), ("plan", "plan"));
+
+        // 自己写的系统提示：写了、清掉
+        b.set_own("  先说结论\n用中文 ");
+        done(&mut b, "写系统提示");
+        assert!(std::mem::take(&mut b.saved) && b.own.as_deref() == Some("先说结论\n用中文"));
+        b.set_own("");
+        done(&mut b, "清掉系统提示");
+        assert!(std::mem::take(&mut b.saved) && b.own.as_deref() == Some(""));
 
         // 子智能体、命令：加、改名、删；名字撞了说清楚
         b.save_def(Made::Agent, "", ["reviewer", "改完代码看一遍", "Read, Grep", "你只看\n不改"]);
