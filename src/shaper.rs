@@ -27,7 +27,8 @@ pub struct Done {
     pub ms: f64,
 }
 
-type Queue = Arc<(Mutex<Vec<Job>>, Condvar)>;
+/// 等着排的，和「窗口关了，别等了」
+type Queue = Arc<(Mutex<(Vec<Job>, bool)>, Condvar)>;
 
 pub struct Shaper {
     q: Queue,
@@ -38,7 +39,7 @@ pub struct Shaper {
 
 impl Shaper {
     pub fn new(fs: &FontSystem, wake: impl Fn() + Send + 'static) -> Shaper {
-        let q: Queue = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let q: Queue = Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
         let (tx, rx): (Sender<Done>, Receiver<Done>) = channel();
         let locale = fs.locale().to_string();
         let db = fs.db().clone();
@@ -51,9 +52,13 @@ impl Shaper {
                     let job = {
                         let (m, cv) = &*q2;
                         let mut v = m.lock().unwrap();
-                        while v.is_empty() {
+                        while v.0.is_empty() && !v.1 {
                             v = cv.wait(v).unwrap();
                         }
+                        if v.1 {
+                            return;
+                        }
+                        let v = &mut v.0;
                         let best = (0..v.len()).max_by_key(|&i| v[i].prio).unwrap();
                         v.swap_remove(best)
                     };
@@ -74,7 +79,7 @@ impl Shaper {
     /// 排一段；同一段（key）已经在排队的换成这个
     pub fn push(&self, job: Job) {
         let (m, cv) = &*self.q;
-        let mut v = m.lock().unwrap();
+        let v = &mut m.lock().unwrap().0;
         if let Some(old) = v.iter_mut().find(|j| j.key == job.key) {
             *old = job;
         } else {
@@ -85,7 +90,7 @@ impl Shaper {
 
     /// 只留 keep(优先级) 为真的（滚走了的预排不要了）
     pub fn retain_above_fn(&self, keep: impl Fn(u64) -> bool) {
-        self.q.0.lock().unwrap().retain(|j| keep(j.prio));
+        self.q.0.lock().unwrap().0.retain(|j| keep(j.prio));
     }
 
     pub fn try_recv(&mut self) -> Option<Done> {
@@ -111,7 +116,14 @@ impl Shaper {
     }
 
     pub fn queued(&self) -> usize {
-        self.q.0.lock().unwrap().len()
+        self.q.0.lock().unwrap().0.len()
+    }
+}
+
+impl Drop for Shaper {
+    fn drop(&mut self) {
+        self.q.0.lock().unwrap().1 = true;
+        self.q.1.notify_one();
     }
 }
 

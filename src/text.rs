@@ -135,10 +135,11 @@ impl TextSys {
         }
         self.items.clear();
         (self.top, self.sheet) = (false, false);
-        // 很久没用的标签丢掉
-        if self.labels.len() > 3000 {
+        // 很久没用的标签丢掉；一下子攒多了（拖窗口）不等
+        let long = if self.labels.len() > 3000 { 120 } else { 600 };
+        if long == 120 || self.frame % long == 0 {
             let f = self.frame;
-            self.labels.retain(|_, l| f - l.used < 120);
+            self.labels.retain(|_, l| f - l.used < long);
         }
     }
 

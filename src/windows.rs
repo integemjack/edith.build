@@ -131,6 +131,7 @@ impl Opts {
             shot_after: self.shot_after.max(120),
             quit_after: None,
             bench: None,
+            hud: self.hud && self.bench.is_none(),
             click: Vec::new(),
             drag: Vec::new(),
             typing: Vec::new(),

@@ -160,6 +160,8 @@ enum UserEvent {
 #[derive(Clone, Default)]
 struct Opts {
     bench: Option<String>,
+    /// 记每帧花多久、显示在标题栏上（`EDITH_HUD=1`，跑分时总是记）
+    hud: bool,
     frames: usize,
     shot: Option<String>,
     shot_after: usize,
@@ -279,6 +281,7 @@ fn opts() -> Opts {
         }
         i += if took { 2 } else { 1 };
     }
+    o.hud = o.bench.is_some() || std::env::var("EDITH_HUD").is_ok();
     o
 }
 
@@ -2241,7 +2244,7 @@ impl State {
 
     fn render(&mut self, o: &Opts, proxy: &Post) -> bool {
         let t_frame = Instant::now();
-        if self.frame_no > 0 && (self.bench_ready || o.bench.is_none()) {
+        if self.frame_no > 0 && o.hud && (self.bench_ready || o.bench.is_none()) {
             self.stats.interval.push((t_frame - self.last).as_secs_f64() * 1000.0);
         }
         self.last = t_frame;
@@ -2365,7 +2368,7 @@ impl State {
             if self.alone.is_some() && self.window.title() != title {
                 self.window.set_title(&title);
             }
-            let hud = if o.bench.is_some() || std::env::var("EDITH_HUD").is_ok() { 300.0 } else { f32::MAX };
+            let hud = if o.hud { 300.0 } else { f32::MAX };
             let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - tx - 16.0).clamp(40.0, hud)));
             self.text.push(Src::Label(k), tx, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
         }
@@ -2674,25 +2677,27 @@ impl State {
         }
 
         // ---- 性能读数 ----
-        let n = self.stats.cpu.len();
-        let recent = &self.stats.cpu[n.saturating_sub(120)..];
-        let cs = self.chat.stats;
-        let hud = format!(
-            "CPU {:.1} ms（p95 {:.1}）· 排版 {:.2} ms · 等 {:.1} ms · 占位 {} · 后台排 {}（队列 {}）· {} 段 · {:.2}M 字",
-            recent.last().copied().unwrap_or(0.0),
-            pct(recent, 0.95),
-            cs.layout_ms,
-            cs.wait_ms,
-            cs.waiting,
-            self.shaper.shaped,
-            self.shaper.queued(),
-            self.chat.segs.len(),
-            self.chat.total_chars() as f64 / 1e6
-        );
-        let (k, lw, lh) = self.text.label(&hud, 11.0, false, None);
-        let (hx, hy2) = (right - lw - 14.0, (HEADER_H - lh) / 2.0);
-        if hx > cx + 340.0 && (o.bench.is_some() || std::env::var("EDITH_HUD").is_ok()) {
-            self.text.push(Src::Label(k), hx, hy2, NO_CLIP, look::FAINT);
+        if o.hud {
+            let n = self.stats.cpu.len();
+            let recent = &self.stats.cpu[n.saturating_sub(120)..];
+            let cs = self.chat.stats;
+            let hud = format!(
+                "CPU {:.1} ms（p95 {:.1}）· 排版 {:.2} ms · 等 {:.1} ms · 占位 {} · 后台排 {}（队列 {}）· {} 段 · {:.2}M 字",
+                recent.last().copied().unwrap_or(0.0),
+                pct(recent, 0.95),
+                cs.layout_ms,
+                cs.wait_ms,
+                cs.waiting,
+                self.shaper.shaped,
+                self.shaper.queued(),
+                self.chat.segs.len(),
+                self.chat.total_chars() as f64 / 1e6
+            );
+            let (k, lw, lh) = self.text.label(&hud, 11.0, false, None);
+            let (hx, hy2) = (right - lw - 14.0, (HEADER_H - lh) / 2.0);
+            if hx > cx + 340.0 {
+                self.text.push(Src::Label(k), hx, hy2, NO_CLIP, look::FAINT);
+            }
         }
 
         // 一层一层的底板：各从哪开始
@@ -2796,7 +2801,7 @@ impl State {
                 self.dbg_text_ms
             );
         }
-        if self.bench_ready || o.bench.is_none() {
+        if o.hud && (self.bench_ready || o.bench.is_none()) {
             self.stats.cpu.push(total - waited);
             self.stats.frame.push(total);
             self.stats.layout.push(self.chat.stats.layout_ms);

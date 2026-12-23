@@ -27,6 +27,10 @@ const BUBBLE_PAD: [f32; 2] = [14.0, 9.0];
 const MAX_TEXT_W: f32 = 720.0;
 const VISIBLE: u64 = 1 << 40;
 
+/// 看得见的上下各留多少排好的：至少几段（比预排的多，免得刚排好又收），再远的总共多少字
+const NEAR: usize = 12;
+const ROOM: usize = 40_000;
+
 pub struct MsgView {
     pub id: String,
     pub user: bool,
@@ -423,7 +427,7 @@ impl Chat {
     }
 
     fn body_h(&self, seg: &Seg) -> f32 {
-        if seg.st == St::Done && seg.laid_w > 0.0 {
+        if seg.laid_w > 0.0 {
             seg.height * (seg.laid_w / self.text_w(seg)).max(0.5)
         } else {
             let w = self.text_w(seg);
@@ -653,6 +657,25 @@ impl Chat {
             }
         }
         self.seq += 1;
+        self.forget_far(first, last);
+    }
+
+    /// 滚远了的把排好的字形收掉（一个字要几百字节，63 万字全留着要四百多兆），高度留着，回来再排
+    fn forget_far(&mut self, first: usize, last: usize) {
+        let n = self.segs.len();
+        let mut far = |at: &mut dyn Iterator<Item = usize>| {
+            let mut room = ROOM;
+            for (n, i) in at.enumerate() {
+                let seg = &mut self.segs[i];
+                if n >= NEAR && room == 0 && seg.st == St::Done && !seg.live {
+                    seg.pieces.iter_mut().for_each(doc::forget);
+                    seg.st = St::Fresh;
+                }
+                room = room.saturating_sub(seg.chars);
+            }
+        };
+        far(&mut (0..first).rev());
+        far(&mut (last + 1..n));
     }
 
     /// 把摆好的段登记给文字和底板；还没排好的画占位条
@@ -1060,6 +1083,46 @@ pub fn mark_dirty(b: &mut cosmic_text::Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn far_segments_give_their_glyphs_back() {
+        let mut fs = crate::fonts::load();
+        let mut shaper = Shaper::new(&fs, || {});
+        let mut chat = Chat::new();
+        for i in 0..80 {
+            let lines = (0..40).map(|n| Line::Body(format!("第 {i} 条第 {n} 行，说一段不长不短的话，凑够一行多一点点，好让它折一下行再接着往下写。"))).collect();
+            chat.push_message(MsgView { id: format!("h{i}"), user: false, lines }, false);
+        }
+        let mut look = |chat: &mut Chat| {
+            for _ in 0..200 {
+                let placed = chat.layout([0.0, 0.0, 700.0, 600.0], &mut fs, &shaper);
+                chat.prefetch(&placed, &mut fs, &shaper);
+                if chat.waiting.is_empty() && shaper.queued() == 0 {
+                    return;
+                }
+                while let Some(d) = shaper.recv_until(Instant::now() + std::time::Duration::from_millis(5)) {
+                    chat.apply(d);
+                }
+            }
+            panic!("一直没排完");
+        };
+        look(&mut chat);
+        let end = chat.segs.len() - 1;
+        let shaped = |chat: &Chat, i: usize| chat.segs[i].pieces.iter().flat_map(|p| &p.buffer.lines).any(|l| !matches!(l.layout_opt(), None));
+        let (tall, h) = (chat.h(end), |c: &Chat| c.segs.iter().filter(|s| s.st == St::Done).count());
+        assert!(chat.at_bottom && shaped(&chat, end));
+        // 一路翻到顶：底下的收掉了，高度没变
+        for i in (0..end).rev() {
+            (chat.anchor, chat.off, chat.at_bottom) = (i, 0.0, false);
+            look(&mut chat);
+            assert!(h(&chat) < 60, "留着 {} 段", h(&chat));
+        }
+        assert!(chat.segs[end].st == St::Fresh && !shaped(&chat, end) && chat.h(end) == tall);
+        // 再翻回来：重新排好，还是那么高
+        chat.at_bottom = true;
+        look(&mut chat);
+        assert!(chat.segs[end].st == St::Done && shaped(&chat, end) && chat.h(end) == tall);
+    }
 
     #[test]
     fn finding_stays_put_while_things_change() {

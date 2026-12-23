@@ -222,6 +222,16 @@ impl Piece {
     }
 }
 
+/// 收掉排好的字形，只留文字。换成新的行：`reset_shaping` 只是标成不用了，占的地方还留着
+pub fn forget(p: &mut Piece) {
+    for l in &mut p.buffer.lines {
+        let mut new = BufferLine::new(l.text(), l.ending(), l.attrs_list().clone(), Shaping::Advanced);
+        new.set_align(l.align());
+        *l = new;
+    }
+    p.maths = Vec::new();
+}
+
 /// 把一段的几块排好：返回（高，最右）
 pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
     let (mut y, mut row_h, mut right) = (0f32, 0f32, 0f32);
