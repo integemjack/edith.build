@@ -39,12 +39,20 @@ fn schedule(t: &Value) -> String {
     }
 }
 
+/// 只做一次的没做成（错过了、没发出去、断了）：助手那头暂停着留下的，不是人暂停的
+fn failed(t: &Value) -> bool {
+    let last = t["history"].as_array().and_then(|h| h.last()).and_then(|h| h["status"].as_str());
+    t["paused"] == true && t["trigger"]["kind"] == "once" && matches!(last, Some("failed" | "missed"))
+}
+
 /// 第二行：现在怎么样、跑过几次、在哪段会话、上次说了什么
 fn detail(t: &Value) -> String {
     let text = |key: &str| t[key].as_str().unwrap_or("");
     let mut parts = Vec::new();
     if !text("runStartedAt").is_empty() {
         parts.push("正在做".to_string());
+    } else if failed(t) {
+        parts.push("没做成".into());
     } else if t["paused"] == true {
         parts.push("暂停了".into());
     } else if !text("nextRun").is_empty() {
@@ -116,6 +124,10 @@ impl State {
                 let asked = confirm == Some(LOOPS + i);
                 let (paused, running) = (t["paused"] == true, t["runStartedAt"].is_string());
                 let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉…", look::FILL3, Hit::Confirm(LOOPS + i))];
+                // 没做成的一次：要么马上跑、要么删
+                if failed(t) {
+                    all.remove(0);
+                }
                 if !running {
                     all.insert(0, ("马上跑", look::FILL3, Hit::LoopRun(i)));
                 }
@@ -150,6 +162,8 @@ mod tests {
         .map(|t| schedule(&t));
         assert_eq!(said, ["自己定节奏", "每 10 分钟", "每 2 小时", "每天一次", "每 3 天", "每天 9:00", "工作日 9:30", "每周一、三 10:05"]);
         assert_eq!(detail(&json!({ "paused": true, "nextRun": "2026-12-23T01:00:00Z", "runCount": 2, "targetLabel": "会话：甲", "lastResult": "都\n过了" })), "暂停了 · 跑过 2 次 · 会话：甲 · 上次：都 过了");
+        let once = json!({ "paused": true, "trigger": { "kind": "once" }, "history": [{ "status": "missed" }], "lastResult": "错过了" });
+        assert_eq!(detail(&once), "没做成 · 上次：错过了");
         assert!(detail(&json!({ "nextRun": "2026-12-23T01:00:00Z" })).starts_with("下次 "));
         assert_eq!(detail(&json!({ "nextRun": "2026-12-23T01:00:00Z", "runStartedAt": "2026-12-23T01:00:00Z" })), "正在做");
     }
