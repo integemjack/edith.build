@@ -98,8 +98,8 @@ impl State {
     pub fn update_words(&mut self) {
         let aide = self.at_aide() && !self.in_sheet() && self.focus_id() == Some(0);
         let typing = if aide { self.aide.connected() } else { self.page.is_none() && self.focus_id().is_none() && self.brain.completes };
-        let c = self.field();
-        let now = if typing && c.selection().is_none() { token(&c.text[..c.cursor]) } else { None };
+        // 设置开着、没点在哪一格里时没有输入框可看
+        let now = typing.then(|| self.field()).filter(|c| c.selection().is_none()).and_then(|c| token(&c.text[..c.cursor]));
         let w = &mut self.words;
         if now.as_ref().map(|t| t.1) != w.shut {
             w.shut = None;

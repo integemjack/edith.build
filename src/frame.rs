@@ -38,7 +38,7 @@ pub fn bare(attrs: WindowAttributes) -> WindowAttributes {
     #[cfg(target_os = "macos")]
     let attrs = {
         use winit::platform::macos::WindowAttributesExtMacOS;
-        attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+        attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true).with_transparent(GLASS)
     };
     attrs
 }
@@ -66,6 +66,36 @@ pub fn seat(window: &Window) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn seat(_: &Window) {}
+
+/// 侧边栏微微透出窗口后面的东西：系统的毛玻璃垫在画布下面（「减少透明度」开着时系统自己换成不透的）。
+/// 摆在整个窗口后面，别处画的都是不透的，看不见它
+pub const GLASS: bool = cfg!(target_os = "macos");
+
+#[cfg(target_os = "macos")]
+pub fn glass(window: &Window) -> bool {
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Some(main) = objc2::MainThreadMarker::new() else { return false };
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return false };
+    if own() {
+        return false;
+    }
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    // 画布自己是内容视图，毛玻璃只能放到它外面那层、垫在它下面
+    let Some(outer) = (unsafe { view.superview() }) else { return false };
+    let back = NSVisualEffectView::initWithFrame(objc2::MainThreadOnly::alloc(main), outer.bounds());
+    back.setMaterial(NSVisualEffectMaterial::Sidebar);
+    back.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    back.setState(NSVisualEffectState::FollowsWindowActiveState);
+    back.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    outer.addSubview_positioned_relativeTo(&back, NSWindowOrderingMode::Below, Some(view));
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn glass(_: &Window) -> bool {
+    false
+}
 
 /// 在哪条边、哪个角上
 fn edge(x: f32, y: f32, w: f32, h: f32) -> Option<ResizeDirection> {

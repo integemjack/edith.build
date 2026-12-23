@@ -15,6 +15,8 @@ pub struct Gpu {
     pub config: wgpu::SurfaceConfiguration,
     pub can_capture: bool,
     pub adapter_name: String,
+    /// 窗口能透（frame::glass 摆好了后面那层）
+    pub clear: bool,
 }
 
 impl Gpu {
@@ -35,19 +37,22 @@ impl Gpu {
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
         let can_capture = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let size = window.inner_size();
+        // 画的都是预乘过的，PostMultiplied 在 Metal 上也按预乘的合
+        let glass = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied].into_iter().find(|m| crate::frame::GLASS && caps.alpha_modes.contains(m));
+        let clear = glass.is_some() && crate::frame::glass(&window);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if can_capture { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: glass.filter(|_| clear).unwrap_or(wgpu::CompositeAlphaMode::Opaque),
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        Gpu { instance, device, queue, surface, config, can_capture, adapter_name }
+        Gpu { instance, device, queue, surface, config, can_capture, adapter_name, clear }
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -65,6 +70,15 @@ pub fn rgba(hex: u32, a: f32) -> [f32; 4] {
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
     [f((hex >> 16) & 255), f((hex >> 8) & 255), f(hex & 255), a]
+}
+
+/// 微透的底：系统按编码后的颜色合成，这里写的是线性的，先折回去，叠出来才是这个颜色
+pub fn sheer(hex: u32, a: f32) -> [f32; 4] {
+    let [r, g, b, _] = rgba(hex, 1.0);
+    let encode = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let one = |v: f32| decode(encode(v) * a) / a;
+    [one(r), one(g), one(b), a]
 }
 
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
@@ -282,15 +296,15 @@ pub fn capture(gpu: &Gpu, texture: &wgpu::Texture, path: &str) {
     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
     let data = slice.get_mapped_range().expect("map capture");
     let bgra = matches!(gpu.config.format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+    let side = crate::look::hex(crate::look::SIDE);
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         let row = &data[(y * bpr) as usize..(y * bpr + w * 4) as usize];
         for px in row.as_chunks::<4>().0 {
-            if bgra {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-            } else {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
+            let [r, g, b] = if bgra { [px[2], px[1], px[0]] } else { [px[0], px[1], px[2]] };
+            // 微透的地方后面是什么这里看不到：当是侧边栏的底色
+            let on = |v: u8, shift: u32| v.saturating_add(((side >> shift & 255) * (255 - px[3] as u32) / 255) as u8);
+            rgba.extend_from_slice(&[on(r, 16), on(g, 8), on(b, 0), 255]);
         }
     }
     drop(data);

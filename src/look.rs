@@ -81,6 +81,22 @@ pub fn at_night<T>(draw: impl FnOnce() -> T) -> T {
     out
 }
 
+/// 现在穿的是深色的
+fn dark() -> bool {
+    hex(BG) >> 8 & 255 < 128
+}
+
+/// 侧边栏的底盖住后面多少：微微透一点，字照样清楚
+pub fn sheer() -> f32 {
+    if dark() { 0.72 } else { 0.55 }
+}
+
+/// 铺在微透的底上的块、线：和 FILL1 / FILL2 / FILL3 差不多深，也透（正文色盖一层，盖多少）
+pub fn veil(fill: u32) -> f32 {
+    let all = if dark() { [0.01, 0.018, 0.04] } else { [0.06, 0.09, 0.16] };
+    all[(fill - FILL1) as usize]
+}
+
 /// 角色换成颜色；本来就是颜色的不动
 pub fn hex(c: u32) -> u32 {
     if c < ROLE {

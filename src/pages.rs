@@ -1396,6 +1396,7 @@ impl State {
 
     /// 段名、目录名、别的目录里的会话、「还有几段」
     fn side_line(&mut self, line: Line, y: f32, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
+        let wash = self.wash();
         let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, line.high() - 4.0];
         let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > list[1] && self.mouse.1 < list[3];
         let dir_of = |st: &State, d: Option<usize>| match d {
@@ -1417,7 +1418,7 @@ impl State {
             Line::There(d, n) => {
                 let Some(s) = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)).cloned() else { return };
                 if over {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, list));
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, list));
                 }
                 self.words(&s.title, 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0, list, look::SOFT);
                 self.words(&brain::ago(s.updated, now), 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, list, look::FAINT);
@@ -1476,12 +1477,13 @@ impl State {
         if self.place.is_none() {
             return;
         }
+        let wash = self.wash();
         // 会话要大脑管得了设置（全权的连接）才谈得上助手
         let mut y = HEADER_H;
         if self.brain.manage {
             let r = [8.0, y, SIDEBAR_W - 17.0, 32.0];
             if self.at_aide() || inside(r, self.mouse.0, self.mouse.1) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if self.at_aide() { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, NO_CLIP));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if self.at_aide() { look::FILL2 } else { look::FILL1 }), 10.0, NO_CLIP));
             }
             let lw = self.words(if self.aide.on_call() { "助手 · 在说话" } else { "助手" }, 13.5, true, 18.0, y + 6.0, 100.0, NO_CLIP, look::INK);
             if self.aide.fresh {
@@ -1500,7 +1502,7 @@ impl State {
                 let (k, lw, lh) = self.text.label(label, 12.0, false, None);
                 let r = [x, y, lw + 20.0, 24.0];
                 if on == every || inside(r, self.mouse.0, self.mouse.1) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on == every { look::FILL2 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if on == every { look::FILL2 } else { look::FILL1 }), 6.0, NO_CLIP));
                 }
                 self.text.push(Src::Label(k), x + 10.0, y + (24.0 - lh) / 2.0, NO_CLIP, if on == every { look::INK } else { look::DIM });
                 self.hits.push((r, Hit::EveryDir(on)));
@@ -1543,7 +1545,7 @@ impl State {
             let over = inside(r, self.mouse.0, self.mouse.1) && self.mouse.1 > top && self.mouse.1 < bottom;
             let (asked, renaming) = (self.side.confirm.as_ref() == Some(&s.id), self.side.rename.as_ref().is_some_and(|x| x.0 == s.id));
             if sel || over || asked {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if sel { look::FILL2 } else { look::FILL1 }, 1.0), 10.0, list));
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if sel { look::FILL2 } else { look::FILL1 }), 10.0, list));
             }
             self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
             let asks = self.brain.approvals.iter().any(|a| a.session == s.id) || self.brain.questions.iter().any(|q| q.session == s.id);
@@ -1564,7 +1566,7 @@ impl State {
             self.words(&s.title, 13.5, sel, 18.0, y + 9.0, tw, list, if sel { look::INK } else { look::SOFT });
             if digit {
                 let b = [SIDEBAR_W - 35.0, y + 9.0, 18.0, 18.0];
-                quads.push(Quad::new(b[0], b[1], b[2], b[3], rgba(look::FILL3, 1.0), 6.0, list));
+                quads.push(Quad::new(b[0], b[1], b[2], b[3], wash(look::FILL3), 6.0, list));
                 let (k, lw, lh) = self.text.label(&(n + 1).to_string(), 11.5, true, None);
                 self.text.push(Src::Label(k), b[0] + (b[2] - lw) / 2.0, b[1] + (b[3] - lh) / 2.0, list, look::SOFT);
             } else if let Some(color) = dot {
@@ -1609,7 +1611,7 @@ impl State {
                 _ if every || s.dir.is_empty() => brain::ago(s.updated, now),
                 _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
             };
-            self.words(&sub, 11.5, false, 18.0, y + 30.0, right - 24.0, list, if asked { look::RED } else { look::FAINT });
+            self.words(&sub, 11.5, false, 18.0, y + 30.0, right - 24.0, list, if asked { look::RED } else { if sel { look::DIM } else { look::FAINT } });
         }
     }
 

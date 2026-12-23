@@ -50,6 +50,7 @@ impl State {
                 }
             }
             Hit::AideNumber(key, n) => self.aide.tell("改设置", "assistant.settings.update", json!({ key: n })),
+            Hit::AidePick(key, value) => self.aide.tell("改设置", "assistant.settings.update", json!({ key: value })),
             Hit::AideClear => {
                 self.aide.tell("清空", "assistant.clear", json!({}));
                 self.unconfirm();
@@ -87,6 +88,25 @@ impl State {
             .chain(models.iter().enumerate().map(|(i, (id, name))| (name.as_str(), *id == now, Hit::AideEngine(key, i + 1))))
             .collect();
         self.picks(&all, at, clip, quads)
+    }
+
+    /// 替你开的会话还能挑的两样：派不派子智能体、想多深（按上面挑的模型能调的）
+    fn draw_opened(&mut self, config: &Value, [x, mut y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let chosen = |key: &str| config[key].as_str().unwrap_or("").to_string();
+        let engine = Some(chosen("sessionEngineID")).filter(|id| !id.is_empty()).unwrap_or(self.brain.default_model.clone());
+        let have = self.brain.models.iter().find(|m| m.id == engine).map(|m| m.levels.clone()).unwrap_or_default();
+        let levels = ["off", "low", "medium", "high", "xhigh", "max"].into_iter().filter(|l| have.iter().any(|h| h == l));
+        let levels: Vec<_> = levels.map(|l| (l, crate::brain::level_name(l, have.len()))).collect();
+        for (key, name, all) in [("sessionTeamMode", "做法", vec![("delegatesHeavy", "需要时派子智能体"), ("ultra", "工作流")]), ("sessionThinking", "思考", levels)] {
+            if all.is_empty() {
+                continue;
+            }
+            let now = chosen(key);
+            self.words(name, 12.0, false, x + 14.0, y + 7.0, 40.0, clip, look::DIM);
+            let all: Vec<_> = std::iter::once(("", "跟新对话一样")).chain(all).map(|(v, label)| (label, v == now, Hit::AidePick(key, v))).collect();
+            y = self.picks(&all, [x + 48.0, y, w - 48.0], clip, quads) + 4.0;
+        }
+        y
     }
 
     pub fn draw_more(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -129,6 +149,9 @@ impl State {
             y += 58.0;
             if open == Some(i) {
                 y = self.pick_model(key, none, [x, y, w], clip, quads) + 4.0;
+                if key == "sessionEngineID" {
+                    y = self.draw_opened(&config, [x, y, w], clip, quads);
+                }
             }
         }
 

@@ -95,6 +95,19 @@ impl Msg {
     }
 }
 
+/// 思考档位叫什么；一共就两档的是开关
+pub fn level_name(level: &str, of: usize) -> &'static str {
+    match level {
+        "off" => "关",
+        "low" => "低",
+        "medium" if of == 2 => "开",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "很高",
+        _ => "最高",
+    }
+}
+
 /// 打「/」能用的一条命令、技能（commands.list）
 pub struct Command {
     pub name: String,

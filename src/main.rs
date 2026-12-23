@@ -510,6 +510,8 @@ enum Hit {
     AideMore,
     AideJob(usize),
     AideNumber(&'static str, i64),
+    /// 助手替你开的会话怎么做、想多深：存成什么、选的
+    AidePick(&'static str, &'static str),
     /// 声纹（print.rs）：开始登记；恢复成登记时的、删掉
     PrintStart,
     PrintDo(&'static str),
@@ -1368,15 +1370,7 @@ impl State {
             }
             Pref::Thinking => {
                 let levels = model.map_or(&[][..], |m| &m.levels);
-                let name = |level: &str| match level {
-                    "off" => "关",
-                    "low" => "低",
-                    "medium" if levels.len() == 2 => "开",
-                    "medium" => "中",
-                    "high" => "高",
-                    _ => "最高",
-                };
-                (levels.iter().map(|l| (l.clone(), name(l).to_string(), String::new())).collect(), prefs.thinking)
+                (levels.iter().map(|l| (l.clone(), brain::level_name(l, levels.len()).to_string(), String::new())).collect(), prefs.thinking)
             }
             Pref::Context => {
                 let Some(u) = self.brain.conv.as_ref().and_then(|c| c.usage.clone()) else { return (Vec::new(), 0) };
@@ -2009,23 +2003,30 @@ impl State {
         (line, self.brain.connected() && self.brain.status.is_empty())
     }
 
+    /// 侧边栏里块、线的颜色：底是微透的就也透一点
+    fn wash(&self) -> impl Fn(u32) -> [f32; 4] + use<> {
+        let clear = self.gpu.clear;
+        move |fill| if clear { rgba(look::INK, look::veil(fill)) } else { rgba(fill, 1.0) }
+    }
+
     fn draw_sidebar(&mut self, h: f32, quads: &mut Vec<Quad>) {
         let clip = [0.0, 0.0, SIDEBAR_W, h];
-        quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
-        quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+        let wash = self.wash();
+        quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, if self.gpu.clear { gfx::sheer(look::SIDE, look::sheer()) } else { rgba(look::SIDE, 1.0) }, 0.0, NO_CLIP));
+        quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, wash(look::FILL2), 0.0, NO_CLIP));
         let name = self.place.as_ref().map_or("选一个目录".into(), Place::name);
         let left = frame::left() / self.zoom;
         let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - left - 62.0));
         let r = [left, HEAD_Y, lw + 18.0, 28.0];
         if self.picking_place() || inside(r, self.mouse.0, self.mouse.1) {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Label(k), left + 9.0, (HEADER_H - lh) / 2.0, clip, look::INK);
         self.hits.push((r, Hit::Picker));
         // 新对话
         let r = [SIDEBAR_W - 41.0, HEAD_Y, 32.0, 28.0];
         if inside(r, self.mouse.0, self.mouse.1) {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Icon(icon::Icon::Compose, 18), r[0] + 7.0, r[1] + 5.0, clip, look::SOFT);
         self.explain("新对话", r, clip);
@@ -2044,14 +2045,14 @@ impl State {
         }
         let (line, fine) = self.state_line();
         let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 74.0));
-        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, wash(look::FILL2), 0.0, clip));
         let color = if fine { look::GREEN } else { look::AMBER };
         if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
             self.hits.push(([0.0, h - 36.0, SIDEBAR_W - 48.0, 36.0], Hit::Connect));
         }
         let r = [SIDEBAR_W - 38.0, h - 32.0, 28.0, 28.0];
         if inside(r, self.mouse.0, self.mouse.1) {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, clip));
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Icon(icon::Icon::Gear, 17), r[0] + 5.5, r[1] + 5.5, clip, look::SOFT);
         self.explain("设置", r, clip);
@@ -2106,6 +2107,9 @@ impl State {
 
         // ---- 左：会话列表 ----
         if self.side() > 0.0 {
+            if self.gpu.clear {
+                under.push(Quad::new(SIDEBAR_W, 0.0, w, full, rgba(look::BG, 1.0), 0.0, NO_CLIP));
+            }
             self.draw_sidebar(full, &mut under);
             self.draw_rails(0, &mut under);
         }
@@ -2520,7 +2524,8 @@ impl State {
         let view_tex = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         {
-            let bg = rgba(look::BG, 1.0);
+            // 侧边栏那一条留着透的底，别处 redraw 开头铺了一块
+            let bg = if self.gpu.clear && self.side() > 0.0 { [0.0; 4] } else { rgba(look::BG, 1.0) };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2528,7 +2533,7 @@ impl State {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: bg[3] as f64 }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2885,7 +2890,9 @@ impl App {
         } else if let Some(size) = kept.borrow().size().filter(|_| !o.sized) {
             (o.width, o.height) = size;
         }
-        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_inner_size(LogicalSize::new(o.width, o.height)).with_window_icon(icon());
+        // 指定了深浅色的：垫在侧边栏后面的那层跟着
+        let theme = o.look.as_ref().map(|l| if l.ends_with("dark") { winit::window::Theme::Dark } else { winit::window::Theme::Light });
+        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height)).with_window_icon(icon());
         #[cfg(target_os = "linux")]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
         let attrs = match (from, at) {
