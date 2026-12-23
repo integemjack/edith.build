@@ -43,7 +43,7 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "›" => Icon::Right,
         "更新" | "再试" | "再连一次" | "连一下" | "重发" | "重开" | "换掉" | "换密钥" | "换一个" | "重新登记" => Icon::Refresh,
         "下载" | "下载模型" | "装上" | "从 GitHub 装" => Icon::Download,
-        "停" | "停下" | "停掉" => Icon::Stop,
+        "停下" | "停掉" => Icon::Stop,
         "暂停" => Icon::Pause,
         "恢复" if matches!(hit, Hit::LoopPause(_)) => Icon::Play,
         "播放" => Icon::Play,

@@ -95,11 +95,11 @@ impl Board {
     }
 
     /// 名字、短号里有这几个字的：叫什么、在干什么、短号；在忙的先
-    pub fn named(&self, part: &str) -> impl Iterator<Item = (String, String, String)> {
+    pub fn named(&self, part: &str) -> Vec<(String, String, String)> {
         let part = part.to_lowercase();
         let hit = move |r: &&Row| r.title.to_lowercase().contains(&part) || r.short.contains(&part);
         let (busy, idle): (Vec<&Row>, Vec<&Row>) = self.rows.iter().filter(hit).partition(|r| r.status != "idle");
-        busy.into_iter().chain(idle).map(|r| (r.title.clone(), format!("{}　{}", r.short, r.line), r.short.clone())).collect::<Vec<_>>().into_iter()
+        busy.into_iter().chain(idle).map(|r| (r.title.clone(), format!("{}　{}", r.short, r.line), r.short.clone())).collect()
     }
 
     /// 几段在干活（等额度的到点自己接着做，也算）、几段在等用户
@@ -303,7 +303,7 @@ mod tests {
         let mut b = Board::default();
         let row = |id: &str, title: &str, status: &str| serde_json::json!({ "conversationID": id, "shortID": format!("#{id}"), "title": title, "status": status, "statusText": status });
         b.set(&serde_json::json!({ "machines": [{ "entries": [row("2db6", "画的图", "idle"), row("58e3", "改图标", "running"), row("e333", "查日志", "idle")] }] }));
-        let named = |part: &str| b.named(part).map(|w| w.2).collect::<Vec<_>>();
+        let named = |part: &str| b.named(part).into_iter().map(|w| w.2).collect::<Vec<_>>();
         // 在忙的先；名字、短号都能找
         assert_eq!(named(""), ["#58e3", "#2db6", "#e333"]);
         assert_eq!(named("图"), ["#58e3", "#2db6"]);

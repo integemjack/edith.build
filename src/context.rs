@@ -16,6 +16,8 @@ const ROW: f32 = 28.0;
 pub enum Do {
     Cut,
     Copy,
+    /// 复制对话里选着的（输入框里也选着字时不拿它的）
+    Heard,
     Paste,
     /// 全选：框里的、对话的
     All,
@@ -92,6 +94,8 @@ impl State {
             self.pop(items);
             return true;
         }
+        // 点在终端外面了：复制、粘贴说的都不是终端
+        self.terms.focused = false;
         if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::Field(_) | Hit::Composer)) {
             self.pop_field(hit, x, y);
         } else if on.contains(&Hit::Code) {
@@ -138,10 +142,9 @@ impl State {
     fn pop_field(&mut self, hit: Hit, x: f32, y: f32) {
         let here = match hit {
             Hit::Field(i) => self.focus_id() == Some(i),
-            _ => self.page.is_none() && self.focus_id().is_none() && !self.in_terminal(),
+            _ => self.page.is_none() && self.focus_id().is_none(),
         };
         if !here || self.field().selection().is_none() {
-            self.terms.focused = false;
             self.press_page(Some(hit));
             if hit == Hit::Composer {
                 self.press_text(Hold::Composer, x, y);
@@ -203,7 +206,7 @@ impl State {
     fn pop_chat(&mut self, x: f32, y: f32) {
         let mut items = Vec::new();
         if self.chat.selected_text().is_some_and(|t| !t.is_empty()) {
-            items.push(("复制", Hit::Context(Do::Copy)));
+            items.push(("复制", Hit::Context(Do::Heard)));
         }
         let link = match self.chat.target(x, y) {
             Some(Target::Link(url)) => {
@@ -257,6 +260,7 @@ impl State {
         let Hit::Context(what) = hit else { return Popped::On(hit) };
         match what {
             Do::Copy => self.copy_picked(),
+            Do::Heard => self.copy(self.chat.selected_text().unwrap_or_default()),
             Do::Cut => self.cut_picked(),
             Do::All => self.pick_all(false),
             Do::Chat => self.pick_all(true),

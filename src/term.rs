@@ -784,7 +784,7 @@ impl State {
         }
         let running = at.is_some_and(|i| jobs[i].running);
         let mut x = r[0] + r[2] - 10.0;
-        for (icon, label, hit, on) in [(Icon::Expand, "收起", Hit::Terminal, true), (Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Close, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Refresh, "重开", Hit::Reopen, ended && at.is_none()), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Close, "关掉", Hit::StopJob, at.is_some() && !running)] {
+        for (icon, label, hit, on) in [(Icon::Expand, "收起", Hit::Terminal, true), (Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Close, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Close, "关掉", Hit::StopJob, at.is_some() && !running)] {
             if on {
                 x -= 28.0;
                 let b = [x, r[1] + 3.0, 28.0, BAR - 5.0];

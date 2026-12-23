@@ -106,6 +106,7 @@ impl State {
         }
         if now != w.token {
             (w.sel, w.scroll) = (0, 0.0);
+            w.list.clear();
             // 刚开始打「/」：命令可能刚加、刚改过
             if now.as_ref().is_some_and(|t| t.0 == '/') && w.token.as_ref().is_none_or(|t| t.0 != '/') {
                 if aide {
@@ -116,6 +117,8 @@ impl State {
             }
             w.token = now;
         }
+        // 会话的单子会自己重排（忙的在前）：选着的还是那一段
+        let on = w.list.get(w.sel).map(|w| w.put.clone()).filter(|put| !put.is_empty());
         w.list = match &w.token {
             Some(t) if w.shut == Some(t.1) => Vec::new(),
             Some(('/', _, name)) => {
@@ -130,14 +133,14 @@ impl State {
                 sorted.map(|c| Word { name: format!("/{}", c.name), about: about(c), put: String::new() }).collect()
             }
             // 选一段会话：填它的短号，写在最前面就是直接发给它
-            Some((_, _, name)) if aide => self.aide.board.named(name).map(|(name, about, put)| Word { name, about, put }).collect(),
+            Some((_, _, name)) if aide => self.aide.board.named(name).into_iter().map(|(name, about, put)| Word { name, about, put }).collect(),
             Some((_, _, name)) => {
                 self.brain.find_files(name);
                 self.brain.named.iter().map(|path| Word { name: path.clone(), about: String::new(), put: String::new() }).collect()
             }
             None => Vec::new(),
         };
-        w.sel = w.sel.min(w.list.len().saturating_sub(1));
+        w.sel = on.and_then(|on| w.list.iter().position(|w| w.put == on)).unwrap_or(w.sel).min(w.list.len().saturating_sub(1));
     }
 
     /// 单子开着时的键；归它管的回 true

@@ -408,19 +408,21 @@ impl State {
         let working = self.brain.generating();
         let mut news = Node::new(Role::Label);
         news.set_live(Live::Polite);
+        let (line, fine) = self.state_line();
         let news_text = if let Some((t, _)) = &self.toast {
             t.clone()
         } else if let Some(a) = self.brain.asking() {
             format!("等你批准：{}", a.summary)
         } else if self.brain.questioned().is_some() {
             "它有问题问你".into()
+        } else if !fine {
+            clean(&line)
         } else if working {
             "正在回答".into()
         } else if *busy {
             "回答完了".into()
         } else {
-            let (line, fine) = self.state_line();
-            if fine { String::new() } else { clean(&line) }
+            String::new()
         };
         *busy |= working;
         news.set_value(news_text);

@@ -197,7 +197,7 @@ pub struct Aide {
     checked: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
     returned: Option<(String, Vec<Attachment>)>,
-    draft: String,
+    pub draft: String,
     /// 助手的状态、设置，聊天工具，本地能力
     pub state: Value,
     pub channels: Vec<Value>,
@@ -285,6 +285,8 @@ pub struct Aide {
     pub alert: bool,
     /// 说了先不答的卡片
     later: std::collections::HashSet<String>,
+    /// 摆着的是哪一张
+    showing: String,
     /// 正写着的是哪个问题的回答：开始写的时候挂着的那个（写到一半才冒出来的不算，那句是跟助手说的）
     answers: Option<String>,
     picks: Picks,
@@ -312,9 +314,10 @@ impl Aide {
         self.voice["active"] == true
     }
 
-    /// 等着你点头的：最近的先
+    /// 等着你点头的：最近的先；已经摆出来的一张先答完，别在手按下去时换掉
     fn waiting(&self) -> Option<&Entry> {
-        self.entries.iter().rev().take(200).find(|e| e.waiting() && !self.later.contains(&e.id))
+        let all = || self.entries.iter().rev().take(200).filter(|e| e.waiting() && !self.later.contains(&e.id));
+        all().find(|e| e.id == self.showing).or_else(|| all().next())
     }
 
     /// 挂着的问题（要批准的不算）
@@ -358,6 +361,16 @@ impl Aide {
             let id = conn.request(method, params);
             self.asked.insert(id, what);
         }
+    }
+
+    /// 没送成的一句：还给输入框
+    fn give_back(&mut self, text: String, files: Vec<Attachment>) {
+        let (had, kept) = self.returned.get_or_insert_default();
+        if !had.is_empty() && !text.is_empty() {
+            had.push('\n');
+        }
+        had.push_str(&text);
+        kept.extend(files);
     }
 
     pub fn tell(&mut self, what: &'static str, method: &str, params: Value) {
@@ -408,6 +421,14 @@ impl Aide {
                 }
                 Incoming::Closed(why) => {
                     self.conn = None;
+                    let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
+                    lost.sort_by_key(|l| l.0);
+                    for (_, what) in lost {
+                        if let Ask::Say(text, files) = what {
+                            self.give_back(text, files);
+                            self.note = Some("和助手断开了，刚才那句不一定送到了，放回输入框里".into());
+                        }
+                    }
                     self.added = Some(Err("和助手断开了，再试一次".into()));
                     self.trying = None;
                     self.read = Some((self.tries, Err((0, "和助手断开了，再试一次".into()))));
@@ -527,7 +548,7 @@ impl Aide {
             (Ask::Loop(_), Err((_, e))) => self.note = Some(format!("没建成：{e}")),
             (Ask::Hello | Ask::Subscribe, Err((_, e))) => self.status = format!("连不上助手：{e}"),
             (Ask::Say(text, files), Err((_, e))) => {
-                self.returned = Some((text, files));
+                self.give_back(text, files);
                 self.note = Some(format!("没发出去：{e}"));
             }
             (Ask::Voice, Err((_, e))) => {
@@ -744,6 +765,13 @@ impl State {
         self.aide.installing = Some(rx);
     }
 
+    /// 跟它说了一半的：写着的字、传完了的附件
+    pub fn unsaid(&mut self) -> (String, Vec<Attachment>) {
+        let mut files = std::mem::take(&mut self.brain.aside);
+        files.retain(|f| f.path.is_some());
+        (std::mem::take(&mut self.aide.draft), files)
+    }
+
     /// 换了地方：那台的助手不看了
     pub fn drop_aide(&mut self) {
         (self.page, self.back) = (None, None);
@@ -809,11 +837,11 @@ impl State {
         }
         // 没发成的还给输入框
         if self.at_aide() && !self.in_sheet() && let Some((text, files)) = self.aide.returned.take() {
-            if self.brain.aside.is_empty() {
-                self.brain.aside = files;
-            }
-            if let Some(f) = self.page.as_mut().map(|p| &mut p.fields[0]).filter(|f| f.text.is_empty()) {
-                f.set(&text);
+            // 已经在写下一句了：接在前面
+            self.brain.aside.splice(0..0, files);
+            if let Some(f) = self.page.as_mut().map(|p| &mut p.fields[0]) {
+                let now = f.take();
+                f.set(&if now.is_empty() || text.is_empty() { text + &now } else { format!("{text}\n{now}") });
             }
         }
         // 正看着哪段：它就不用再来说一遍
@@ -1089,10 +1117,19 @@ impl State {
     }
 
     /// 卡片的按钮各放哪（从卡片左上角量）、几行；放不下的换行，太长的截到一行
-    fn card_keys(&mut self, buttons: &[(String, u32, Hit)], w: f32) -> (Vec<[f32; 2]>, usize) {
+    fn card_keys(&mut self, buttons: &mut [(String, u32, Hit)], w: f32) -> (Vec<[f32; 2]>, usize) {
         let (mut x, mut row, mut at) = (14.0, 0, Vec::new());
-        for (label, bg, hit) in buttons {
-            let bw = self.button_w(label, *hit, *bg).min(w - 28.0);
+        for (label, bg, hit) in buttons.iter_mut() {
+            let mut bw = self.button_w(label, *hit, *bg);
+            if bw > w - 28.0 {
+                let mut n = label.chars().count();
+                let whole = std::mem::take(label);
+                while bw > w - 28.0 && n > 1 {
+                    n -= 1;
+                    *label = whole.chars().take(n).chain(['…']).collect();
+                    bw = self.button_w(label, *hit, *bg);
+                }
+            }
             if x > 14.0 && x + bw > w - 14.0 {
                 (x, row) = (14.0, row + 1);
             }
@@ -1103,8 +1140,8 @@ impl State {
     }
 
     fn aide_card_h(&mut self, w: f32) -> f32 {
-        let Some((lines, buttons)) = self.aide_card(w) else { return 0.0 };
-        let rows = self.card_keys(&buttons, w).1;
+        let Some((lines, mut buttons)) = self.aide_card(w) else { return 0.0 };
+        let rows = self.card_keys(&mut buttons, w).1;
         lines.len().min(8) as f32 * 21.0 + if rows == 0 { 22.0 } else { 40.0 + rows as f32 * 34.0 }
     }
 
@@ -1175,7 +1212,8 @@ impl State {
         }
 
         let top = self.draw_chosen(r, true, quads);
-        if let Some((mut lines, buttons)) = self.aide_card(r[2]) {
+        if let Some((mut lines, mut buttons)) = self.aide_card(r[2]) {
+            self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
             let more = lines.len() > 8;
             lines.truncate(8);
             if more {
@@ -1187,7 +1225,7 @@ impl State {
             for (i, line) in lines.iter().enumerate() {
                 self.words(line, 13.5, false, x + 16.0, y + 12.0 + i as f32 * 21.0, r[2] - 32.0, NO_CLIP, look::INK);
             }
-            let (at, rows) = self.card_keys(&buttons, r[2]);
+            let (at, rows) = self.card_keys(&mut buttons, r[2]);
             for ((label, bg, hit), [bx, by]) in buttons.into_iter().zip(at) {
                 self.button(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, quads);
             }

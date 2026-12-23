@@ -151,8 +151,7 @@ struct Opts {
     shot: Option<String>,
     shot_after: usize,
     quit_after: Option<f32>,
-    /// 到第几秒在哪点一下：x,y,秒（测试用，和真的点击走同一个入口）
-    /// 在哪、第几秒、是不是右键
+    /// 测试用，和真的点击走同一个入口：在哪、第几秒、是不是右键
     click: Vec<(f64, f64, f32, bool)>,
     roll: Vec<(f32, f32)>,
     /// 到第几秒从哪拖到哪：x0,y0,x1,y1,秒（测试用）
@@ -465,9 +464,8 @@ enum Hit {
     AddServer,
     CheckServer(usize),
     SignIn(usize),
-    /// 终端：开 / 收、退了的重开
+    /// 终端：开 / 收
     Terminal,
-    Reopen,
     SwitchServer(usize),
     RemoveServer(usize),
     /// 密钥：加一个、换掉第几个的、删
@@ -1045,8 +1043,13 @@ impl State {
     /// 换到另一个目录：断开这边的，从头来
     fn go_to(&mut self, place: Place, o: &Opts, proxy: &Post) {
         self.park();
+        // 同一台机器上助手还是那个：跟它说了一半的留着
+        let kept = self.place.as_ref().is_some_and(|p| p.host == place.host).then(|| self.unsaid());
         self.drop_aide();
         self.brain = Brain::new();
+        if let Some((draft, files)) = kept {
+            (self.aide.draft, self.brain.aside) = (draft, files);
+        }
         self.chat.clear();
         self.open.clear();
         (self.menu, self.setup) = (None, None);
@@ -1119,6 +1122,7 @@ impl State {
 
     /// 粘贴：复制的文件、图片当附件，别的当字
     fn paste(&mut self) {
+        self.drop_ring();
         let field = self.page.is_some() || self.focus_id().is_some();
         let single = field && self.field().wide.is_none();
         let files = held().is_none().then(board).and_then(Result::ok);
@@ -1296,6 +1300,7 @@ impl State {
     }
 
     fn open(&mut self, id: &str) {
+        self.menu = None;
         self.park();
         self.close_find();
         self.opened = OpenTiming { req: Some(Instant::now()), ..Default::default() };
@@ -1304,7 +1309,7 @@ impl State {
     }
 
     fn new_conversation(&mut self) {
-        (self.page, self.back) = (None, None);
+        (self.page, self.back, self.menu) = (None, None, None);
         self.park();
         self.close_find();
         self.brain.new_conversation();
@@ -1567,6 +1572,10 @@ impl State {
     fn draw_menu(&mut self, quads: &mut Vec<Quad>) {
         let Some((pref, from, sel, scroll)) = self.menu.as_ref().map(|m| (m.pref, m.from, m.sel, m.scroll)) else { return };
         let (list, now) = self.choices(pref);
+        // 开着时会话没了、换成没有这几档的模型了
+        if list.is_empty() {
+            return self.menu = None;
+        }
         let rows = heights(&list, pref);
         let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0;
         let full: f32 = rows.iter().sum();
@@ -2452,21 +2461,22 @@ impl State {
         let mut card = None;
         if self.panel.shown {
             let telling = self.running_agent().is_some();
-            let pn = &mut self.panel;
+            let solid = self.panel.panel3d;
             let p = [cx + cw, 0.0, w - cx - cw, h];
             under.push(Quad::new(p[0], p[1], p[2], p[3], rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
             under.push(Quad::new(p[0], p[1], 1.0, p[3], rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
             let hy = HEAD_Y;
             let mut x = p[0] + 14.0;
-            for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !pn.panel3d), ("3D 总览", Hit::Panel3d, pn.panel3d)] {
+            for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !solid), ("3D 总览", Hit::Panel3d, solid)] {
                 let (k, lw, lh) = self.text.label(label, 13.0, on, None);
                 let r = [x, hy, lw + 20.0, 28.0];
                 under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(if on { look::FILL2 } else { look::SIDE }, 1.0), 6.0, NO_CLIP));
                 self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, if on { look::INK } else { look::DIM });
                 self.hits.push((r, hit));
-                self.names.push(reader::Name { r, word: String::new(), on: None, picked: Some(on), sheet: false });
+                self.picked(r, on);
                 x += r[2] + 4.0;
             }
+            let pn = &mut self.panel;
             {
                 let s = &pn.tree.s;
                 let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.tree.now) == agents::St::Run).count();
@@ -3544,7 +3554,6 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.terms.focused = st.terms.shown;
                                 st.toggle_terminal();
                             }
-                            Some(Hit::Reopen) => st.open_terminal(),
                             Some(Hit::Dictate) => st.dictate(),
                             Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
                             Some(Hit::StopJob) => st.stop_job(),
@@ -3679,6 +3688,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::Ime(ime) => {
                 if std::env::var("EDITH_IME_LOG").is_ok() {
                     eprintln!("ime {ime:?}");
+                }
+                // 输入法吃掉的键不会当普通键报上来：在打字了，圈就该放掉
+                if matches!(&ime, Ime::Commit(_)) || matches!(&ime, Ime::Preedit(s, _) if !s.is_empty()) {
+                    st.drop_ring();
                 }
                 st.move_preedit();
                 let term = if st.in_terminal() { st.terminal() } else { None };
