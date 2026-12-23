@@ -490,10 +490,28 @@ fn bytes_of(key: &Key, text: Option<&str>, mods: ModifiersState, mode: TermMode)
     Some(out.into_bytes())
 }
 
+/// 自己开的一个
+struct Mine {
+    place: Place,
+    /// 越大越是刚看过的：回到这个目录就接着看它
+    seen: u64,
+    born: Instant,
+    /// 刚起来就退了：留着，让人看见为什么
+    brief: bool,
+    t: Terminal,
+}
+
+/// 标签上写什么：shell 报的多半是「用户@机器:目录」，只留目录名
+fn tab_name(title: &str) -> &str {
+    let there = title.split_once(':').filter(|(who, _)| who.contains('@') && !who.contains(' '));
+    let name = there.map_or(title, |(_, dir)| crate::places::leaf(dir.trim())).trim();
+    if name.is_empty() { "终端" } else { name }
+}
+
 /// 窗口里的终端们
 #[derive(Default)]
 pub struct Terminals {
-    all: Vec<(Place, Terminal)>,
+    all: Vec<Mine>,
     /// 接着看的后台命令；现在看的是哪个（没有就是自己的终端）
     far: Vec<(String, Terminal)>,
     tab: Option<String>,
@@ -506,12 +524,11 @@ pub struct Terminals {
     body: [f32; 4],
     cw: f32,
     cursor: [f32; 2],
-    since: Option<Instant>,
 }
 
 impl Terminals {
     pub fn every(&mut self) -> impl Iterator<Item = &mut Terminal> {
-        self.all.iter_mut().map(|t| &mut t.1).chain(self.far.iter_mut().map(|t| &mut t.1))
+        self.all.iter_mut().map(|m| &mut m.t).chain(self.far.iter_mut().map(|t| &mut t.1))
     }
 }
 
@@ -565,14 +582,51 @@ impl State {
     }
 
     fn shell(&mut self) -> Option<&mut Terminal> {
-        let place = self.place.as_ref()?;
-        self.terms.all.iter_mut().find(|(p, _)| p == place).map(|(_, t)| t)
+        let at = self.shell_at()?;
+        Some(&mut self.terms.all[at].t)
     }
 
-    /// 点了哪个标签：0 是自己的终端
+    /// 自己在这个目录开的那些，先开的在前
+    fn shells(&self) -> Vec<usize> {
+        (0..self.terms.all.len()).filter(|i| Some(&self.terms.all[*i].place) == self.place.as_ref()).collect()
+    }
+
+    fn shell_at(&self) -> Option<usize> {
+        self.shells().into_iter().max_by_key(|i| self.terms.all[*i].seen)
+    }
+
+    fn next_seen(&self) -> u64 {
+        self.terms.all.iter().map(|m| m.seen).max().unwrap_or(0) + 1
+    }
+
+    /// 点了哪个标签：先是自己的，后面是后台命令
     pub fn pick_terminal(&mut self, i: usize) {
-        self.terms.tab = i.checked_sub(1).and_then(|i| self.jobs().get(i).map(|j| j.id.clone()));
+        let mine = self.shells();
+        self.terms.tab = i.checked_sub(mine.len().max(1)).and_then(|i| self.jobs().get(i).map(|j| j.id.clone()));
+        if let Some(at) = mine.get(i) {
+            self.terms.all[*at].seen = self.next_seen();
+        }
         self.terms.focused = true;
+    }
+
+    /// 关掉正看着的自己的这个（里面在跑的也停了）；一个不剩就收起来
+    pub fn close_terminal(&mut self) {
+        if let Some(at) = self.shell_at().filter(|_| self.terms.tab.is_none()) {
+            self.terms.all.remove(at);
+        }
+        if self.shell_at().is_none() {
+            (self.terms.shown, self.terms.focused) = (false, false);
+        }
+    }
+
+    /// 右键菜单里、不管字的那几项
+    pub fn terminal_items(&self) -> Vec<(&'static str, Hit)> {
+        let job = self.terms.tab.as_ref().and_then(|id| self.jobs().into_iter().find(|j| j.id == *id));
+        let end = match job {
+            Some(j) => Some((if j.running { "停掉这个命令" } else { "关掉" }, Hit::StopJob)),
+            None => self.shell_at().map(|_| ("关掉这个终端", Hit::CloseTerminal)),
+        };
+        std::iter::once(("再开一个终端", Hit::NewTerminal)).chain(end).collect()
     }
 
     /// 停掉（跑完的收掉）看着的这个：还在跑的，网关会告诉开它的会话
@@ -632,21 +686,25 @@ impl State {
         }
     }
 
-    /// 起一个（退了的换掉）
+    /// 起一个，看着它；正看着的那个退了就换掉它
     pub fn open_terminal(&mut self) {
         let Some(place) = self.place.clone() else { return };
-        self.terms.all.retain(|(p, _)| *p != place);
+        let gone = self.shell_at().filter(|at| self.terms.all[*at].t.ended);
+        let seen = self.next_seen();
         let proxy = self.proxy.clone();
         match Terminal::open(&place, move || {
             let _ = proxy.send_event(crate::UserEvent::Wake);
         }) {
             Ok(t) => {
-                self.terms.all.push((place, t));
-                self.terms.since = Some(Instant::now());
-                self.terms.focused = true;
+                let mine = Mine { place, seen, born: Instant::now(), brief: false, t };
+                match gone {
+                    Some(at) => self.terms.all[at] = mine,
+                    None => self.terms.all.push(mine),
+                }
+                (self.terms.tab, self.terms.focused) = (None, true);
             }
             Err(e) => {
-                self.terms.shown = false;
+                self.terms.shown &= self.shell_at().is_some();
                 self.toast = Some((format!("开不了终端：{e}"), Instant::now() + crate::Duration::from_secs(4)));
             }
         }
@@ -654,8 +712,16 @@ impl State {
 
     /// 占下面多高；换了地方、还没开过的现开
     pub fn terminal_height(&mut self, h: f32) -> f32 {
-        for (_, t) in &mut self.terms.all {
-            t.poll();
+        // shell 自己退的（打了 exit）：收掉
+        let had = self.shell_at().is_some();
+        self.terms.all.retain_mut(|m| {
+            let was = m.t.ended;
+            m.t.poll();
+            m.brief |= m.t.ended && !was && m.born.elapsed().as_secs() < 3;
+            !m.t.ended || m.brief
+        });
+        if had && self.shell_at().is_none() && self.terms.tab.is_none() {
+            (self.terms.shown, self.terms.focused) = (false, false);
         }
         self.follow_jobs();
         if !self.terms.shown {
@@ -665,14 +731,6 @@ impl State {
             let focused = self.terms.focused;
             self.open_terminal();
             self.terms.focused &= focused;
-        }
-        // shell 自己退的（打了 exit）：收起来。刚起来就退的留着，让人看见为什么
-        let young = self.terms.since.is_some_and(|t| t.elapsed().as_secs() < 3);
-        if self.terms.tab.is_none() && self.shell().is_some_and(|t| t.ended) && !young {
-            let place = self.place.clone();
-            self.terms.all.retain(|(p, _)| Some(p) != place.as_ref());
-            (self.terms.shown, self.terms.focused) = (false, false);
-            return 0.0;
         }
         let want = if self.terms.height > 0.0 { self.terms.height } else { 300.0 };
         want.min(h - HEADER_H - 200.0).max(120.0).round()
@@ -693,20 +751,26 @@ impl State {
         let at = self.terms.tab.as_ref().and_then(|id| jobs.iter().position(|j| j.id == *id));
         let place = self.place.as_ref().map(Place::detail).unwrap_or_default();
         let name = if ended { format!("终端退了 · {place}") } else if name.is_empty() { format!("终端 · {place}") } else { name };
-        // 没有后台命令时只有一行名字；有的话一个个排成标签
-        let each = if jobs.is_empty() { r[2] - 160.0 } else { ((r[2] - 190.0) / (jobs.len() + 1) as f32).min(240.0) };
+        // 只有一个时只写一行名字；多了一个个排成标签：自己的在前，后台命令在后
+        let shells = self.shells();
+        let own = shells.len().max(1);
+        let single = own + jobs.len() == 1;
+        let each = if single { r[2] - 160.0 } else { ((r[2] - 190.0) / (own + jobs.len()) as f32).min(240.0) };
+        let mine = self.shell_at().and_then(|at| shells.iter().position(|i| *i == at)).unwrap_or(0);
+        let names: Vec<String> = shells.iter().map(|i| tab_name(&self.terms.all[*i].t.title).to_string()).collect();
         let mut tx = r[0] + PAD;
-        for i in 0..=jobs.len() {
-            let on = i == at.map_or(0, |at| at + 1);
-            let (label, dot) = match i.checked_sub(1).map(|i| &jobs[i]) {
-                None => (if jobs.is_empty() { name.as_str() } else { "终端" }, None),
+        for i in 0..own + jobs.len() {
+            let on = i == at.map_or(mine, |at| at + own);
+            let numbered = if own > 1 && i < own { format!("{} {}", i + 1, names[i]) } else { "终端".into() };
+            let (label, dot) = match i.checked_sub(own).map(|i| &jobs[i]) {
+                None => (if single { name.as_str() } else { numbered.as_str() }, None),
                 Some(j) if j.running => (j.command.lines().next().unwrap_or(""), Some(look::BLUE)),
                 Some(j) => (j.command.lines().next().unwrap_or(""), Some(if j.exit == Some(0) { look::GREEN } else { look::RED })),
             };
             let left = if dot.is_some() { 13.0 } else { 0.0 };
             let (k, lw, lh) = self.text.label(label, 12.0, false, Some((each - left - 18.0).max(20.0)));
             let tab = [tx - 8.0, r[1] + 4.0, left + lw + 16.0, BAR - 7.0];
-            if !jobs.is_empty() {
+            if !single {
                 if on || inside(tab, self.mouse.0, self.mouse.1) {
                     quads.push(Quad::new(tab[0], tab[1], tab[2], tab[3], rgba(if on { look::FILL2 } else { look::FILL1 }, 1.0), 6.0, NO_CLIP));
                 }
@@ -715,12 +779,12 @@ impl State {
             if let Some(color) = dot {
                 quads.push(Quad::new(tx, r[1] + BAR / 2.0 - 3.0, 6.0, 6.0, rgba(color, 1.0), 3.0, NO_CLIP));
             }
-            self.text.push(Src::Label(k), tx + left, r[1] + (BAR - lh) / 2.0, NO_CLIP, if on && !jobs.is_empty() { look::INK } else { look::DIM });
+            self.text.push(Src::Label(k), tx + left, r[1] + (BAR - lh) / 2.0, NO_CLIP, if on && !single { look::INK } else { look::DIM });
             tx += tab[2] + 4.0;
         }
         let running = at.is_some_and(|i| jobs[i].running);
         let mut x = r[0] + r[2] - 10.0;
-        for (icon, label, hit, on) in [(Icon::Expand, "收起", Hit::Terminal, true), (Icon::Refresh, "重开", Hit::Reopen, ended && at.is_none()), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Close, "关掉", Hit::StopJob, at.is_some() && !running)] {
+        for (icon, label, hit, on) in [(Icon::Expand, "收起", Hit::Terminal, true), (Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Close, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Refresh, "重开", Hit::Reopen, ended && at.is_none()), (Icon::Stop, "停掉", Hit::StopJob, running), (Icon::Close, "关掉", Hit::StopJob, at.is_some() && !running)] {
             if on {
                 x -= 28.0;
                 let b = [x, r[1] + 3.0, 28.0, BAR - 5.0];
@@ -735,10 +799,10 @@ impl State {
         let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 6.0];
         self.terms.body = body;
         let focused = self.terms.focused && self.focused && self.page.is_none() && !self.behind;
-        let (place, tab) = (self.place.clone(), self.terms.tab.clone());
+        let (own_at, tab) = (self.shell_at(), self.terms.tab.clone());
         let found = match &tab {
             Some(id) => self.terms.far.iter_mut().find(|f| f.0 == *id).map(|(_, t)| t),
-            None => self.terms.all.iter_mut().find(|(p, _)| Some(p) == place.as_ref()).map(|(_, t)| t),
+            None => own_at.map(|at| &mut self.terms.all[at].t),
         };
         if let Some(t) = found {
             t.resize((body[2] / cw) as usize, (body[3] / CELL_H) as usize);
@@ -1000,6 +1064,12 @@ mod tests {
         assert_eq!(typed("好", none), Some("好".into()));
         assert_eq!(paint(Color::Indexed(196), Flags::empty()), 0xff0000);
         assert_eq!(paint(Color::Indexed(232), Flags::empty()), 0x080808);
+    }
+
+    #[test]
+    fn names_a_tab_by_its_directory() {
+        let names = ["wang@mac:/a b/work", "wang@mac: ~", "npm run dev", "vim: a@b.txt", ""].map(tab_name);
+        assert_eq!(names, ["work", "~", "npm run dev", "vim: a@b.txt", "终端"]);
     }
 
     #[cfg(unix)]

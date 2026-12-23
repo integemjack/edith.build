@@ -20,8 +20,12 @@ pub enum Do {
     /// 全选：框里的、对话的
     All,
     Chat,
-    /// 指着的链接、代码块
+    /// 指着的链接、文件；文件从工作目录算起的写法、写进输入框、在访达里看
     Link,
+    Short,
+    Quote,
+    Reveal,
+    /// 指着的代码块
     Code(usize, usize),
     /// 会话单独开窗口
     Alone(usize),
@@ -32,6 +36,7 @@ pub struct Popup {
     items: Vec<(&'static str, Hit)>,
     /// 哪段会话的：菜单开着时列表可能动，点的时候再找它在第几
     who: Option<String>,
+    /// 指着的链接、文件
     link: String,
     /// 画出来的每一项在哪
     rows: Vec<[f32; 4]>,
@@ -67,11 +72,24 @@ impl State {
         // 弹窗挡着的不算
         let on: Vec<Hit> = self.hits.iter().rev().filter(|h| inside(h.0, x, y)).map(|h| h.1).take_while(|h| *h != Hit::Sheet).collect();
         if !self.in_sheet() && self.terms.shown && inside(self.terms.rect, x, y) {
-            if !self.on_terminal_edge(x, y) && self.press_terminal(x, y, MouseButton::Right) && self.hold == Hold::None {
-                let picked = self.terminal().and_then(|t| t.selected()).is_some();
-                let copy = picked.then_some(("复制", Hit::Context(Do::Copy)));
-                self.pop(copy.into_iter().chain([("粘贴", Hit::Context(Do::Paste))]).collect());
+            if self.on_terminal_edge(x, y) {
+                return true;
             }
+            let mut items = Vec::new();
+            if self.press_terminal(x, y, MouseButton::Right) {
+                // 里面的程序自己要鼠标
+                if self.hold != Hold::None {
+                    return true;
+                }
+                if self.terminal().and_then(|t| t.selected()).is_some() {
+                    items.push(("复制", Hit::Context(Do::Copy)));
+                }
+                items.push(("粘贴", Hit::Context(Do::Paste)));
+            } else if let Some(i) = on.iter().find_map(|h| if let Hit::TerminalTab(i) = h { Some(*i) } else { None }) {
+                self.pick_terminal(i);
+            }
+            items.extend(self.terminal_items());
+            self.pop(items);
             return true;
         }
         if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::Field(_) | Hit::Composer)) {
@@ -82,6 +100,8 @@ impl State {
         } else if self.in_sheet() {
         } else if let Some(i) = on.iter().find_map(|h| if let Hit::Row(i) = h { Some(*i) } else { None }) {
             self.pop_row(i);
+        } else if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::File(_) | Hit::Leaf(_))) {
+            self.pop_file(hit);
         } else if self.panel.shown && inside(self.panel.view_rect, x, y) {
             return false;
         } else if (self.page.is_none() || self.aide.shown) && inside(self.list_rect, x, y) {
@@ -152,6 +172,33 @@ impl State {
         }
     }
 
+    /// 文件页里的一个文件、目录
+    fn pop_file(&mut self, hit: Hit) {
+        let mut all = Vec::new();
+        let (path, gone) = match hit {
+            Hit::File(i) => {
+                let Some(c) = self.brain.changes.get(i).cloned() else { return };
+                let gone = c.status == "D";
+                all.push((!gone, "看全文", Hit::WholeFile(i)));
+                all.push((c.known && !self.brain.generating(), "撤回…", Hit::Confirm(i)));
+                (c.path, gone)
+            }
+            Hit::Leaf(i) => match self.leaf_path(i) {
+                Some(path) => (path, false),
+                None => return,
+            },
+            _ => return,
+        };
+        let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
+        let reveal = if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" };
+        let short = self.brain.short(&path) != path;
+        all.extend([(true, "写进话里", Do::Quote), (true, "复制路径", Do::Link), (short, "复制相对路径", Do::Short), (here && !gone, reveal, Do::Reveal)].map(|(on, label, what)| (on, label, Hit::Context(what))));
+        self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
+        if let Some(p) = &mut self.popup {
+            p.link = path;
+        }
+    }
+
     /// 对话里：选着的字、指着的链接和代码、这一条
     fn pop_chat(&mut self, x: f32, y: f32) {
         let mut items = Vec::new();
@@ -202,6 +249,11 @@ impl State {
             let Some(i) = self.brain.summaries.iter().position(|s| s.id == *who) else { return Popped::Done };
             hit = moved(hit, i);
         }
+        // 改动列表也会变
+        if let Hit::WholeFile(at) | Hit::Confirm(at) = &mut hit {
+            let Some(i) = self.brain.changes.iter().position(|c| c.path == p.link) else { return Popped::Done };
+            *at = i;
+        }
         let Hit::Context(what) = hit else { return Popped::On(hit) };
         match what {
             Do::Copy => self.copy_picked(),
@@ -211,6 +263,12 @@ impl State {
             Do::Paste if self.in_terminal() => self.paste_terminal(),
             Do::Paste => self.paste(),
             Do::Link => self.copy(p.link),
+            Do::Short => {
+                let path = self.brain.short(&p.link).to_string();
+                self.copy(path);
+            }
+            Do::Quote => self.quote_path(&p.link),
+            Do::Reveal => self.show_file(p.link),
             Do::Code(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);
                 self.copy(code);

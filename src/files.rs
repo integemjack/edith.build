@@ -140,15 +140,25 @@ impl State {
             },
             Hit::Quote(i) => {
                 if let Some(r) = row(tree, i) {
-                    let path = self.brain.short(&r.path).to_string();
-                    self.page = None;
-                    self.composer.insert(&if path.contains(char::is_whitespace) { format!("\"{path}\" ") } else { format!("{path} ") });
-                    self.relayout_composer();
+                    self.quote_path(&r.path);
                 }
             }
             _ => return false,
         }
         true
+    }
+
+    /// 把这个路径写进输入框
+    pub fn quote_path(&mut self, path: &str) {
+        let path = self.brain.short(path).to_string();
+        self.page = None;
+        self.composer.insert(&if path.contains(char::is_whitespace) { format!("\"{path}\" ") } else { format!("{path} ") });
+        self.relayout_composer();
+    }
+
+    /// 目录里第几行是哪个
+    pub fn leaf_path(&mut self, i: usize) -> Option<String> {
+        self.tree()?.rows.get(i).map(|r| r.path.clone()).filter(|p| !p.is_empty())
     }
 
     pub fn draw_files(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {

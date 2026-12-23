@@ -447,6 +447,8 @@ enum Hit {
     Dictate,
     /// 终端那条上：换到哪个、停掉看着的后台命令
     TerminalTab(usize),
+    NewTerminal,
+    CloseTerminal,
     StopJob,
     /// 默认权限选第几种
     Usual(usize),
@@ -3456,6 +3458,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Dictate) => st.dictate(),
                             Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
                             Some(Hit::StopJob) => st.stop_job(),
+                            Some(Hit::NewTerminal) => st.open_terminal(),
+                            Some(Hit::CloseTerminal) => st.close_terminal(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
                             Some(Hit::Edit(at)) => st.edit(at),
                             Some(Hit::Retry(at)) => {
