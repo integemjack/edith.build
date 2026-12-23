@@ -14,6 +14,7 @@ use crate::chat::MsgView;
 use crate::doc::{Line, Tone};
 use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
+use crate::shapes::{self, Shape, Sign};
 use crate::timeline::{self, Rec, Track};
 
 /// 对话要怎么重画
@@ -63,6 +64,8 @@ pub struct Tool {
     pub lines: Option<(u64, u64)>,
     pub arguments: Value,
     pub result: String,
+    /// 前面放哪个立体图标（没说照名字认）
+    pub shape: Option<Shape>,
 }
 
 pub struct Msg {
@@ -2725,7 +2728,7 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
 
 fn tool(id: String, name: String, arguments: &Value, status: &'static str) -> Block {
     let arguments = parsed(arguments);
-    Block::Tool(Box::new(Tool { id, name, brief: brief(&arguments), status, lines: None, arguments, result: String::new() }))
+    Block::Tool(Box::new(Tool { id, name, brief: brief(&arguments), status, lines: None, arguments, result: String::new(), shape: None }))
 }
 
 /// 参数有的是写成字的 JSON
@@ -2951,7 +2954,8 @@ fn aside(text: &str, id: &str) -> Option<Block> {
     if result.is_empty() {
         return note(name);
     }
-    Some(Block::Tool(Box::new(Tool { id: id.to_string(), name, status: "点开看", result, ..Default::default() })))
+    let shape = Some(if name.starts_with("后台命令") { Shape::Run } else { Shape::Read });
+    Some(Block::Tool(Box::new(Tool { id: id.to_string(), name, status: "点开看", result, shape, ..Default::default() })))
 }
 
 /// 后台命令送来的（跑完了、打出要它留意的行）→ 一行说明和其余的内容。同 edith-friday 的 agent_terminals
@@ -3048,7 +3052,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
                 }
-                lines.push(Line::Head { key, text: format!("思考 · {} 字", t.chars().count()), open: on, think: true });
+                lines.push(Line::Head { key, text: format!("思考 · {} 字", t.chars().count()), open: on, sign: Sign::default() });
                 if on {
                     detail(&mut lines, t, Tone::Plain);
                 }
@@ -3090,7 +3094,8 @@ fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
     } else if t.name == "request_secret" {
         format!("要密钥 {} · {}", t.brief, if t.status == "在跑" { "等你填" } else if t.result.contains("没给密钥") { "没给" } else { t.status })
     } else { format!("{}{brief} · {}{changed}", tool_title(&t.name), t.status) };
-    lines.push(Line::Head { key: t.id.clone(), text, open: on, think: false });
+    let sign = Sign { shape: t.shape.unwrap_or_else(|| shapes::of_tool(&t.name)), run: t.status == "在跑", bad: matches!(t.status, "失败" | "没做成") };
+    lines.push(Line::Head { key: t.id.clone(), text, open: on, sign });
     if on {
         opened(lines, t);
     }

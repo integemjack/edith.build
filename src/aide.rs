@@ -19,6 +19,7 @@ use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pages::{Kind, Page};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
+use crate::shapes::{self, Shape, Sign};
 use crate::text::Src;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
@@ -26,6 +27,8 @@ use crate::{keys_w, look, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 
 /// 一次要多少条
 const BATCH: usize = 60;
+/// 说着话的卡片里，图标占多宽
+const TALK: f32 = 30.0;
 /// 连着多久算稳：这之后断了自己再接
 const STEADY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -54,6 +57,21 @@ impl Entry {
         self.data["question"].is_object() && state(&self.data["question"]) == "pending"
     }
 
+    /// 前面放哪个立体图标
+    fn shape(&self) -> Shape {
+        match self.kind.as_str() {
+            "tool" => shapes::of_tool(self.data["name"].as_str().unwrap_or("")),
+            // 会话的回执：现在怎么样了；闲着的看这一轮怎么结束的
+            "receipt" => match (self.data["status"].as_str(), self.data["brief"]["status"].as_str()) {
+                (Some("approval" | "question"), _) | (_, Some("question")) => Shape::Wait,
+                (Some("quota"), _) | (_, Some("quota")) => Shape::Clock,
+                (Some("error"), _) | (_, Some("error" | "stopped")) => Shape::Fail,
+                _ => Shape::Done,
+            },
+            _ => Shape::Read,
+        }
+    }
+
     /// 画成对话里的一条；不给人看的（它自己说不用说的）是 None
     fn msg(&self) -> Option<Msg> {
         if self.data["silent"] == true {
@@ -67,7 +85,8 @@ impl Entry {
                 m.files = files.iter().map(|f| f.to_string()).collect();
                 return Some(m);
             }
-            "assistant" if self.text.is_empty() && self.streaming => vec![Block::Note("在想…".into())],
+            // 在想：输入框上面那条说着（doing.rs）
+            "assistant" if self.text.is_empty() && self.streaming => return None,
             "assistant" => vec![Block::Text(self.text.clone())],
             // 一行能说完的画一行，长的收着
             _ => {
@@ -80,7 +99,7 @@ impl Entry {
                     vec![Block::Note(head)]
                 } else {
                     let status = if tool { "用了工具" } else { "点开看" };
-                    vec![Block::Tool(Box::new(Tool { id: self.id.clone(), name: head, status, result, ..Default::default() }))]
+                    vec![Block::Tool(Box::new(Tool { id: self.id.clone(), name: head, status, result, shape: Some(self.shape()), ..Default::default() }))]
                 }
             }
         };
@@ -245,7 +264,7 @@ pub struct Aide {
     since: Option<Instant>,
     installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
-    talk: Option<Talk>,
+    pub talk: Option<Talk>,
     pub wave: Arc<Mutex<Wave>>,
     voice: Value,
     told: Option<Receiver<String>>,
@@ -319,6 +338,19 @@ impl Aide {
 
     pub fn enabled(&self) -> bool {
         self.state["enabled"] == true
+    }
+
+    /// 正在用的工具：编号、对着什么、哪一类
+    pub fn using(&self) -> Option<(String, String, Shape)> {
+        let s = |k: &str| self.state["doing"][k].as_str().unwrap_or("");
+        let name = s("name");
+        let words = format!("{} {}", brain::tool_title(name), s("brief"));
+        (!name.is_empty()).then(|| (s("id").to_string(), words.trim_end().to_string(), shapes::of_tool(name)))
+    }
+
+    /// 正在写回答
+    pub fn writing(&self) -> bool {
+        self.entries.last().is_some_and(|e| e.kind == "assistant" && e.streaming && !e.text.trim().is_empty())
     }
 
     pub fn reacting(&self) -> bool {
@@ -1116,7 +1148,7 @@ impl State {
         let mut r = self.aide_field(area);
         r[1] -= self.files_h(r[2], true);
         let top = area[1] + 44.0;
-        [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
+        [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - self.doing_h() - 8.0 - top).max(0.0)]
     }
 
     /// 输入框上面那张卡片：在说话的样子、要你点头的（说着话也看得见）。几行字、几个按钮
@@ -1170,7 +1202,7 @@ impl State {
                 }
             }
         }
-        (!text.is_empty()).then(|| (text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0)).collect(), all))
+        (!text.is_empty()).then(|| (text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0 - if a.talk.is_some() { TALK } else { 0.0 })).collect(), all))
     }
 
     /// 卡片的按钮各放哪（从卡片左上角量）、几行；放不下的换行，太长的截到一行
@@ -1224,14 +1256,13 @@ impl State {
         }
         let left = self.buttons(right, y, &all, NO_CLIP, quads);
         let w = self.words("助手", 15.0, true, x, y + 4.0, 80.0, NO_CLIP, look::INK);
-        let note = match (connected && self.aide.enabled(), reacting, self.aide.board.working()) {
-            (false, ..) if off => "现在关着，不盯会话、也不回话".into(),
-            (false, ..) => String::new(),
-            (_, true, _) => "在想…".into(),
-            (.., (0, 0)) => "没有会话在干活".into(),
-            (.., (n, 0)) => format!("{n} 段会话在干活"),
-            (.., (0, n)) => format!("{n} 段会话在等你"),
-            (.., (n, waits)) => format!("{n} 段会话在干活，{waits} 段在等你"),
+        let note = match (connected && self.aide.enabled(), self.aide.board.working()) {
+            (false, _) if off => "现在关着，不盯会话、也不回话".into(),
+            (false, _) => String::new(),
+            (_, (0, 0)) => "没有会话在干活".into(),
+            (_, (n, 0)) => format!("{n} 段会话在干活"),
+            (_, (0, n)) => format!("{n} 段会话在等你"),
+            (_, (n, waits)) => format!("{n} 段会话在干活，{waits} 段在等你"),
         };
         self.words(&note, 12.0, false, x + w + 12.0, y + 6.5, left - x - w - 24.0, NO_CLIP, look::DIM);
 
@@ -1270,7 +1301,7 @@ impl State {
             return;
         }
 
-        let top = self.draw_chosen(r, true, quads);
+        let mut top = self.draw_chosen(r, true, quads);
         if let Some((mut lines, mut buttons)) = self.aide_card(r[2]) {
             self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
             let more = lines.len() > 8;
@@ -1281,14 +1312,22 @@ impl State {
             let h = self.aide_card_h(r[2]);
             let y = top - h - 6.0;
             quads.push(Quad::new(x, y, r[2], h, rgba(if self.aide.talk.is_some() || self.told_directly().is_some() { look::FILL2 } else { look::AMBER_BG }, 1.0), 16.0, NO_CLIP));
+            // 说着话：前面是在听 / 在想 / 在说的样子
+            let side = if self.aide.talk.is_some() { TALK } else { 0.0 };
+            if side > 0.0 {
+                let shape = if self.aide.voice["state"] == "thinking" { Shape::Think } else { Shape::Hear };
+                self.shapes.put("talk", Sign { shape, run: self.aide.talking(), bad: false }, [x + 10.0, y + 8.0, 28.0, 28.0], NO_CLIP, 1.0);
+            }
             for (i, line) in lines.iter().enumerate() {
-                self.words(line, 13.5, false, x + 16.0, y + 12.0 + i as f32 * 21.0, r[2] - 32.0, NO_CLIP, look::INK);
+                self.words(line, 13.5, false, x + 16.0 + side, y + 12.0 + i as f32 * 21.0, r[2] - 32.0 - side, NO_CLIP, look::INK);
             }
             let (at, rows) = self.card_keys(&mut buttons, r[2]);
             for ((label, bg, hit), [bx, by]) in buttons.into_iter().zip(at) {
                 self.button(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, quads);
             }
+            top = y;
         }
+        self.draw_doing(x, top, r[2]);
         quads.push(Quad::fill(r, look::FILL1, 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));

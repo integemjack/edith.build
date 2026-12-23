@@ -183,6 +183,7 @@ impl Rec {
             lines: None,
             arguments: serde_json::json!({ "task": self.task }),
             result: self.reply.clone(),
+            shape: Some(crate::shapes::Shape::Team),
         }
     }
 

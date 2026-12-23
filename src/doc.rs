@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::look;
+use crate::shapes::{Shape, Sign};
 use crate::math::{self, Formula, Placed};
 use crate::code::{self, Hl, Tok};
 use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
@@ -15,7 +16,7 @@ pub const LINE: f32 = 24.0;
 const MONO_FONT: f32 = 13.0;
 const MONO_LINE: f32 = 20.0;
 const SMALL: f32 = 13.0;
-const SMALL_LINE: f32 = 22.0;
+pub const SMALL_LINE: f32 = 22.0;
 /// 列表、引用往里缩一层
 const INDENT: f32 = 24.0;
 const CODE_PAD: f32 = 14.0;
@@ -49,7 +50,7 @@ pub enum Line {
     /// 用户说的，原样
     Plain(String),
     /// 能展开的一行（工具、思考）：点了切换 key
-    Head { key: String, text: String, open: bool, think: bool },
+    Head { key: String, text: String, open: bool, sign: Sign },
     /// 展开的内容
     Detail { text: String, tone: Tone },
     Note(String),
@@ -58,6 +59,9 @@ pub enum Line {
     /// 回答里单独一行的图（大脑那台上的路径、说明）
     Picture { path: String, alt: String },
 }
+
+/// 工具、思考那行前面的立体图标多大
+pub const SIGN: f32 = 20.0;
 
 /// 附件那行的键（Piece::action）
 pub const FILE: &str = "file:";
@@ -150,6 +154,8 @@ pub struct Piece {
     pub links: Vec<String>,
     /// 点了切换展开
     pub action: Option<String>,
+    /// 前面放的立体图标
+    pub sign: Option<Sign>,
     /// 有行内代码、删除线、链接：画的时候要按字形找
     pub marks: bool,
     formulas: Vec<Arc<Formula>>,
@@ -709,6 +715,7 @@ struct Draft {
     quote: u8,
     links: Vec<String>,
     action: Option<String>,
+    sign: Option<Sign>,
     marks: bool,
     formulas: Vec<Arc<Formula>>,
     lines: Vec<Styled>,
@@ -775,6 +782,7 @@ impl<'a> Builder<'a> {
             quote: d.quote,
             links: d.links,
             action: d.action,
+            sign: d.sign,
             marks: d.marks,
             formulas: d.formulas,
             maths: Vec::new(),
@@ -788,7 +796,7 @@ impl<'a> Builder<'a> {
 
     fn start(&mut self, kind: Kind, gap: f32, quote: u8) -> &mut Draft {
         self.finish_piece();
-        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, marks: false, formulas: Vec::new(), lines: Vec::new() })
+        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, sign: None, marks: false, formulas: Vec::new(), lines: Vec::new() })
     }
 
     /// 接在同样缩进的正文后面；不能接就另起一块
@@ -814,10 +822,11 @@ impl<'a> Builder<'a> {
                 self.flow(0.0, 0).lines.push((t.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
-            Line::Head { key, text, open, think } => {
-                let base = sans(SMALL, SMALL_LINE, if *think { look::DIM } else { look::HEAD });
+            Line::Head { key, text, open, sign } => {
+                let base = sans(SMALL, SMALL_LINE, if sign.shape == Shape::Think { look::DIM } else { look::HEAD });
                 let shown = format!("{} {text}", if *open { "▾" } else { "▸" });
-                let d = self.start(Kind::Flow { indent: 0.0 }, 0.0, 0);
+                let d = self.start(Kind::Flow { indent: SIGN + 6.0 }, 0.0, 0);
+                d.sign = Some(*sign);
                 d.action = Some(key.clone());
                 d.lines.push((shown, AttrsList::new(&base), None));
                 Ctx::None
@@ -849,7 +858,7 @@ impl<'a> Builder<'a> {
                     Tone::Add => mono(12.0, 18.0, look::GREEN),
                     Tone::Del => mono(12.0, 18.0, look::RED),
                 };
-                self.flow(18.0, 0).lines.push((text.clone(), AttrsList::new(&base), None));
+                self.flow(SIGN + 6.0, 0).lines.push((text.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
             Line::Body(t) => self.markdown(i, t.trim_end_matches('\r'), ctx),

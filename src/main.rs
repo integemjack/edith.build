@@ -27,6 +27,7 @@ mod desktop_theme;
 mod dictate;
 mod diff;
 mod doc;
+mod doing;
 mod files;
 mod find;
 mod folders;
@@ -68,6 +69,7 @@ mod signin;
 mod signs;
 mod term;
 mod shaper;
+mod shapes;
 mod text;
 mod timbre;
 mod timeline;
@@ -798,6 +800,13 @@ struct State {
     toast: Option<(String, Instant)>,
     /// 到这时候醒来重画一次
     wake_at: Option<Instant>,
+    /// 立体图标（shapes.rs）；在干什么那一条（doing.rs）
+    shapes: shapes::Shapes,
+    strip: doing::Strip,
+    /// 立体图标在动：什么时候再画一遍、这一遍不用重摆；上一帧各层从哪开始、3D 总览在哪
+    spin_at: Option<Instant>,
+    spinning: bool,
+    laid: Option<([usize; 4], Option<[f32; 4]>)>,
     cursor: CursorIcon,
     menu: Option<Menu>,
     popup: Option<context::Popup>,
@@ -1339,10 +1348,14 @@ impl State {
         self.chat.truncate_messages(same);
         for (i, m) in msgs.iter().enumerate() {
             let writing = live && i + 1 == msgs.len();
+            if i < same && i < from && changed <= Changed::Older && i + 1 < msgs.len() && rows[i].is_empty() {
+                continue;
+            }
+            let view = brain::view(m, &rows[i], &self.open).thinking(writing);
             if i >= same {
-                self.chat.push_message(brain::view(m, &rows[i], &self.open), writing);
-            } else if i >= from || changed > Changed::Older || i + 1 == msgs.len() || !rows[i].is_empty() {
-                self.chat.update_message(i, brain::view(m, &rows[i], &self.open), writing);
+                self.chat.push_message(view, writing);
+            } else {
+                self.chat.update_message(i, view, writing);
             }
         }
         if !live {
@@ -2271,6 +2284,7 @@ impl State {
         self.chat_rect = [cx, 0.0, cw, h];
         self.move_preedit();
         self.text.begin();
+        self.shapes.begin();
         self.pictures.begin(&self.gpu.device, &self.gpu.queue);
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
@@ -2376,11 +2390,13 @@ impl State {
         self.relayout_composer();
         let cr = self.composer_rect();
         let picking = self.page.is_some() || cover;
+        self.follow_doing(self.at_aide());
         let above = if picking {
             cr[1]
         } else {
             let y = self.draw_attached(cr, &mut under);
-            self.draw_above([cr[0], y, cr[2], cr[3]], &mut under)
+            let y = self.draw_above([cr[0], y, cr[2], cr[3]], &mut under);
+            self.draw_doing(cr[0], y, cr[2])
         };
         let area = [cx, HEADER_H, cw, h - HEADER_H];
         let list = if self.at_aide() { self.aide_list(area) } else { [cx, HEADER_H, cw, above - 6.0 - HEADER_H] };
@@ -2422,12 +2438,14 @@ impl State {
         } else if picking {
             if self.aide.shown {
                 self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+                self.put_signs(list);
                 self.chat_zone(self.hits.len());
                 self.draw_pictures(list, &mut under);
             }
             self.draw_page(area, &mut under);
         } else {
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
+            self.put_signs(list);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
             self.draw_message_actions(list);
@@ -2711,6 +2729,7 @@ impl State {
         under.extend(over.into_iter().chain(above).chain(top));
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
         self.pictures.upload(&self.gpu.queue, [w, h], scale);
+        self.shapes.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale);
         if let Some((u, inst, _)) = &scene_u {
             self.panel.scene.update(&self.gpu.device, &self.gpu.queue, u, inst);
         }
@@ -2742,51 +2761,9 @@ impl State {
             _ => return o.quit_after.is_none_or(|t| self.started.elapsed().as_secs_f32() < t),
         };
         let acquire = t_acq.elapsed().as_secs_f64() * 1000.0;
-        let view_tex = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        {
-            // 侧边栏那一条留着透的底，别处 redraw 开头铺了一块
-            let bg = if self.gpu.clear && self.side() > 0.0 { [0.0; 4] } else { rgba(look::BG, 1.0) };
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view_tex,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: bg[3] as f64 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.quads.draw(&mut pass, 0..at[0]);
-            if let Some((_, _, view)) = &scene_u {
-                let (fw, fh) = (self.gpu.config.width, self.gpu.config.height);
-                let vx = (view[0] * scale).max(0.0);
-                let vy = (view[1] * scale).max(0.0);
-                let vw = (view[2] * scale).min(fw as f32 - vx).max(1.0);
-                let vh = (view[3] * scale).min(fh as f32 - vy).max(1.0);
-                pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
-                pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
-                self.panel.scene.draw(&mut pass);
-                pass.set_viewport(0.0, 0.0, fw as f32, fh as f32, 0.0, 1.0);
-                pass.set_scissor_rect(0, 0, fw, fh);
-            }
-            self.pictures.draw(&mut pass, false);
-            self.text.render(&mut pass, 0);
-            self.quads.draw(&mut pass, at[0]..at[1]);
-            self.pictures.draw(&mut pass, true);
-            self.text.render(&mut pass, 1);
-            for layer in [2, 3] {
-                self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
-                self.text.render(&mut pass, layer);
-            }
-        }
-        self.gpu.queue.submit(Some(enc.finish()));
+        let view = scene_u.map(|(_, _, view)| view);
+        self.laid = Some((at, view));
+        self.paint(&frame.texture, at, view);
         let total = t_frame.elapsed().as_secs_f64() * 1000.0 - acquire;
         if total - waited > 12.0 && std::env::var("EDITH_DEBUGCHAT").is_ok() {
             eprintln!(
@@ -2837,6 +2814,7 @@ impl State {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.text.trim();
+        self.keep_spinning();
         if let Some(b) = o.bench.as_deref()
             && self.bench_done(b, o)
         {
@@ -2844,6 +2822,57 @@ impl State {
             quit = true;
         }
         !quit
+    }
+
+    /// 把摆好的画上去。at：各层底板从哪开始；scene：3D 总览在哪
+    fn paint(&self, texture: &wgpu::Texture, at: [usize; 4], scene: Option<[f32; 4]>) {
+        let scale = self.scale();
+        let view_tex = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        {
+            // 侧边栏那一条留着透的底，别处 redraw 开头铺了一块
+            let bg = if self.gpu.clear && self.side() > 0.0 { [0.0; 4] } else { rgba(look::BG, 1.0) };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view_tex,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: bg[3] as f64 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.quads.draw(&mut pass, 0..at[0]);
+            if let Some(view) = &scene {
+                let (fw, fh) = (self.gpu.config.width, self.gpu.config.height);
+                let vx = (view[0] * scale).max(0.0);
+                let vy = (view[1] * scale).max(0.0);
+                let vw = (view[2] * scale).min(fw as f32 - vx).max(1.0);
+                let vh = (view[3] * scale).min(fh as f32 - vy).max(1.0);
+                pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
+                self.panel.scene.draw(&mut pass);
+                pass.set_viewport(0.0, 0.0, fw as f32, fh as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, fw, fh);
+            }
+            self.pictures.draw(&mut pass, false);
+            self.text.render(&mut pass, 0);
+            self.shapes.draw(&mut pass);
+            self.quads.draw(&mut pass, at[0]..at[1]);
+            self.pictures.draw(&mut pass, true);
+            self.text.render(&mut pass, 1);
+            for layer in [2, 3] {
+                self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
+                self.text.render(&mut pass, layer);
+            }
+        }
+        self.gpu.queue.submit(Some(enc.finish()));
     }
 
     fn bench_done(&mut self, b: &str, o: &Opts) -> bool {
@@ -3093,6 +3122,14 @@ impl State {
         }
     }
 
+    /// 工具、思考那行前面的
+    fn put_signs(&mut self, list: [f32; 4]) {
+        let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
+        for (key, sign, r) in &self.chat.signs {
+            self.shapes.put(key, *sign, *r, clip, 1.0);
+        }
+    }
+
     /// 最晚到这时候重画一次
     pub fn wake_by(&mut self, at: Instant) {
         self.wake_at = Some(self.wake_at.map_or(at, |t| t.min(at)));
@@ -3143,6 +3180,7 @@ impl App {
         let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
+        let shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
         let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format, window.scale_factor() > 1.25);
         let p = post.clone();
         let shaper = Shaper::new(&text.fs, move || {
@@ -3265,6 +3303,11 @@ impl App {
             held: None,
             toast: None,
             wake_at: None,
+            shapes,
+            strip: Default::default(),
+            spin_at: None,
+            spinning: false,
+            laid: None,
             cursor: CursorIcon::Default,
             menu: None,
             popup: None,
@@ -4078,16 +4121,21 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
-            for st in self.windows.iter_mut().filter(|s| s.wake_at.is_some_and(|at| at <= now)) {
-                st.wake_at = None;
-                st.window.request_redraw();
+            for st in &mut self.windows {
+                if st.wake_at.is_some_and(|at| at <= now) {
+                    st.wake_at = None;
+                    st.window.request_redraw();
+                } else if st.spin_at.is_some_and(|at| at <= now) {
+                    st.spin_at = None;
+                    st.spin();
+                }
             }
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.settle(el);
-        el.set_control_flow(self.windows.iter().filter_map(|s| s.wake_at).min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 

@@ -18,6 +18,7 @@ use crate::{inside, look};
 use crate::doc::{self, Builder, Ctx, Kind, Line, Piece, META_CODE, META_LINK, META_STRIKE};
 use crate::gfx::{rgba, Quad};
 use crate::shaper::{Done, Job, Shaper};
+use crate::shapes::{Shape, Sign};
 use crate::text::{Src, TextSys};
 
 pub use crate::doc::{FONT, LINE};
@@ -35,6 +36,19 @@ pub struct MsgView {
     pub id: String,
     pub user: bool,
     pub lines: Vec<Line>,
+}
+
+impl MsgView {
+    /// 正在写的一条，最后是思考：还在想，那行的图标转着
+    pub fn thinking(mut self, writing: bool) -> MsgView {
+        if writing
+            && let Some(Line::Head { sign, .. }) = self.lines.iter_mut().rev().find(|l| !matches!(l, Line::Detail { .. }))
+            && sign.shape == Shape::Think
+        {
+            sign.run = true;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +152,8 @@ pub struct Chat {
     pub bubbles: Vec<(usize, [f32; 4])>,
     /// 上一帧看得见的图：路径、留给它的框
     pub pictures: Vec<(String, [f32; 4])>,
+    /// 上一帧看得见的立体图标：哪一行的、什么样、放在哪
+    pub signs: Vec<(String, Sign, [f32; 4])>,
     /// 选中的：按下的那头、现在的那头
     pub sel: Option<(Pos, Pos)>,
     /// 上次查找之后内容动过
@@ -169,6 +185,7 @@ impl Chat {
             clip: [0.0; 4],
             bubbles: Vec::new(),
             pictures: Vec::new(),
+            signs: Vec::new(),
             sel: None,
             edited: false,
             found: Vec::new(),
@@ -684,6 +701,7 @@ impl Chat {
         self.shown.clear();
         self.bubbles.clear();
         self.pictures.clear();
+        self.signs.clear();
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let tw = (rect[2] - 48.0).min(MAX_TEXT_W);
         let x0 = rect[0] + (rect[2] - tw) / 2.0;
@@ -721,6 +739,9 @@ impl Chat {
                 let found = &self.found[from..from + self.found[from..].partition_point(|s| s.seg == i)];
                 draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, found, self.here.map(|h| h.1), text, quads);
                 for p in &seg.pieces {
+                    if let (Some(sign), Some(key)) = (p.sign, &p.action) {
+                        self.signs.push((key.clone(), sign, [tx - 1.0, body_y + p.y + (doc::SMALL_LINE - doc::SIGN) / 2.0, doc::SIGN, doc::SIGN]));
+                    }
                     let y = body_y + p.y - doc::PIC_H - 6.0;
                     if let Kind::Picture(path) = &p.kind
                         && y < clip[3]
@@ -1158,7 +1179,7 @@ mod tests {
         let mut fs = FontSystem::new();
         let mut chat = Chat::new();
         (chat.width, chat.clip) = (800.0, [0.0, 0.0, 800.0, 600.0]);
-        let head = |open| Line::Head { key: "t1".into(), text: "run_shell".into(), open, think: false };
+        let head = |open| Line::Head { key: "t1".into(), text: "run_shell".into(), open, sign: Default::default() };
         let body = || ["见 [说明](https://a.example/x)", "", "```rust", "fn main() {}", "```"].map(|l| Line::Body(l.into()));
         chat.push_message(MsgView { id: "h1".into(), user: false, lines: [vec![head(false)], body().into()].concat() }, false);
         chat.layout_sync(0, &mut fs, 700.0);
