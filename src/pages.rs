@@ -333,6 +333,7 @@ impl State {
     }
 
     pub fn search(&mut self) {
+        self.fold(false);
         self.side.leave();
         self.side.searching = true;
         let end = self.side.search.text.len();
@@ -1414,6 +1415,7 @@ impl State {
     pub fn press_dirs(&mut self, hit: Hit, o: &Opts) -> bool {
         let at = |st: &State, d: usize| st.brain.others.as_ref().and_then(|o| o.get(d)).map(|o| o.0.clone());
         match hit {
+            Hit::Fold => self.fold(!self.folded),
             Hit::EveryDir(on) => {
                 self.kept.borrow_mut().show_dirs(on);
                 self.side_scroll = 0.0;

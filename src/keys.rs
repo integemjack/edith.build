@@ -24,12 +24,13 @@ pub enum Act {
     Dictate,
     Terminal,
     Agents,
+    Fold,
     Open,
     Settings,
 }
 
 /// 做什么、存的名字、写给人看的、本来的键
-const ACTS: [(Act, &str, &str, &str); 9] = [
+const ACTS: [(Act, &str, &str, &str); 10] = [
     (Act::New, "new", "新对话", "cmd+n"),
     (Act::Another, "another", "再开一个窗口", "cmd+shift+n"),
     (Act::Find, "find", "在对话里找", "cmd+f"),
@@ -37,6 +38,7 @@ const ACTS: [(Act, &str, &str, &str); 9] = [
     (Act::Dictate, "dictate", "语音输入", "cmd+d"),
     (Act::Terminal, "terminal", "终端", if MAC { "cmd+j" } else { "cmd+`" }),
     (Act::Agents, "agents", "智能体面板", "cmd+t"),
+    (Act::Fold, "fold", "会话列表", "cmd+b"),
     (Act::Open, "open", "换目录", "cmd+o"),
     (Act::Settings, "settings", "设置", "cmd+,"),
 ];
@@ -153,6 +155,7 @@ impl State {
                 self.panel.shown = !self.panel.shown;
                 self.panel.version = u64::MAX;
             }
+            Act::Fold => self.fold(!self.folded),
             Act::Open if !self.picking_place() && self.alone.is_none() => self.pick_place(),
             Act::Settings if self.alone.is_none() => self.open_settings(),
             _ => {}

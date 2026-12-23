@@ -513,6 +513,7 @@ enum Hit {
     BoardTell(Option<usize>),
     /// 会话列表：别的目录的也列不列；换到那个目录、打开那里的第几段、把一个目录的全列出来
     EveryDir(bool),
+    Fold,
     GoDir(usize),
     There(usize, usize),
     MoreIn(Option<usize>),
@@ -614,6 +615,8 @@ struct State {
     kept: Rc<RefCell<kept::Kept>>,
     /// 界面放大了多少
     zoom: f32,
+    /// 会话列表收着
+    folded: bool,
     terms: term::Terminals,
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
@@ -1889,6 +1892,18 @@ impl State {
         }
     }
 
+    /// 连着哪里、连得怎么样；连好了没有
+    fn state_line(&self) -> (String, bool) {
+        let line = match &self.place {
+            None => "还没打开目录".into(),
+            _ if self.setup.is_some() => self.setup.clone().unwrap(),
+            _ if !self.brain.status.is_empty() => self.brain.status.clone(),
+            Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
+            _ => format!("● {}", self.brain.server),
+        };
+        (line, self.brain.connected() && self.brain.status.is_empty())
+    }
+
     fn draw_sidebar(&mut self, h: f32, quads: &mut Vec<Quad>) {
         let clip = [0.0, 0.0, SIDEBAR_W, h];
         quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, rgba(look::SIDE, 1.0), 0.0, NO_CLIP));
@@ -1920,16 +1935,10 @@ impl State {
             self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
             self.hits.push((r, Hit::Update));
         }
-        let line = match &self.place {
-            None => "还没打开目录".into(),
-            _ if self.setup.is_some() => self.setup.clone().unwrap(),
-            _ if !self.brain.status.is_empty() => self.brain.status.clone(),
-            Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
-            _ => format!("● {}", self.brain.server),
-        };
+        let (line, fine) = self.state_line();
         let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 74.0));
         quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
-        let color = if self.brain.connected() && self.brain.status.is_empty() { look::GREEN } else { look::AMBER };
+        let color = if fine { look::GREEN } else { look::AMBER };
         if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
             self.hits.push(([0.0, h - 36.0, SIDEBAR_W - 48.0, 36.0], Hit::Connect));
         }
@@ -1985,7 +1994,7 @@ impl State {
         }
 
         // ---- 左：会话列表 ----
-        if self.alone.is_none() {
+        if self.side() > 0.0 {
             self.draw_sidebar(full, &mut under);
         }
 
@@ -2021,9 +2030,31 @@ impl State {
             self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Terminal, &mut under);
             right -= 8.0;
         }
+        // 没有列表：系统的三个按钮在这行左边
+        let mut tx = if self.side() > 0.0 { cx + 12.0 } else { frame::left() / self.zoom };
+        if self.alone.is_some() {
+            tx += 8.0;
+        } else {
+            let mut keys = vec![(icon::Icon::Side, if self.folded { "展开会话列表" } else { "收起会话列表" }, Hit::Fold)];
+            if self.folded && self.place.is_some() {
+                keys.push((icon::Icon::Compose, "新对话", Hit::New));
+            }
+            for (icon, what, hit) in keys {
+                let r = [tx, HEAD_Y, 32.0, 28.0];
+                if inside(r, self.mouse.0, self.mouse.1) {
+                    under.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 1.0), 6.0, NO_CLIP));
+                }
+                self.text.push(Src::Icon(icon, 18), r[0] + 7.0, r[1] + 5.0, NO_CLIP, look::SOFT);
+                if let Some(color) = self.nudge().filter(|_| self.folded && hit == Hit::Fold) {
+                    under.push(Quad::new(r[0] + 24.0, r[1] + 3.0, 7.0, 7.0, rgba(color, 1.0), 3.5, NO_CLIP));
+                }
+                self.explain(what, r, NO_CLIP);
+                self.hits.push((r, hit));
+                tx += 34.0;
+            }
+            tx += 6.0;
+        }
         if !title.is_empty() {
-            // 单独一段的窗口：系统的三个按钮在这行左边
-            let tx = if self.alone.is_some() { frame::left() / self.zoom + 8.0 } else { cx + 24.0 };
             if self.alone.is_some() && self.window.title() != title {
                 self.window.set_title(&title);
             }
@@ -2113,14 +2144,14 @@ impl State {
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
         if !picking && self.brain.conv.is_none() && !self.brain.has_conn() {
-            let text = self.setup.clone().unwrap_or_else(|| format!("{}\n\n点左下角那行重新连", self.brain.status));
+            let text = self.setup.clone().unwrap_or_else(|| format!("{}\n\n点{}那行重新连", self.brain.status, if self.side() > 0.0 { "左下角" } else { "上面" }));
             for (i, line) in wrap(&text, 14.0, (cw - 80.0).min(620.0)).iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
             }
         }
         if !picking && self.brain.conv.is_none() && self.brain.connected() {
-            let (k, lw, _) = self.text.label("左边选一段会话，或者直接在下面说话开始新对话", 14.0, false, None);
+            let (k, lw, _) = self.text.label(if self.folded { "直接在下面说话开始新对话" } else { "左边选一段会话，或者直接在下面说话开始新对话" }, 14.0, false, None);
             self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, look::FAINT);
         }
         if !picking {
@@ -2156,16 +2187,18 @@ impl State {
             }
             self.text.top = false;
         }
-        // 单独一段的窗口没有左下角那行：断了、连不上写在上面，点了就再连
-        if self.alone.is_some() && !self.brain.connected() && self.brain.conv.is_some() {
-            let status = self.brain.status.clone();
+        // 单独一段的窗口、列表收着时没有左下角那行：断了、连不上写在上面，点了就再连
+        let (status, fine) = self.state_line();
+        if self.side() == 0.0 && !fine && self.place.is_some() && (self.folded || self.brain.conv.is_some()) {
             let (k, lw, lh) = self.text.label(&status, 12.0, false, Some(cw - 60.0));
             let r = [cx + (cw - lw) / 2.0 - 12.0, HEADER_H + 8.0, lw + 24.0, lh + 10.0];
             over.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::AMBER_BG, 1.0), 6.0, NO_CLIP));
             self.text.top = true;
             self.text.push(Src::Label(k), r[0] + 12.0, r[1] + 5.0, NO_CLIP, look::INK);
             self.text.top = false;
-            self.hits.push((r, Hit::Connect));
+            if self.alone.is_some() || !self.brain.has_conn() && self.setup.is_none() {
+                self.hits.push((r, Hit::Connect));
+            }
         }
         self.draw_dragged(&mut over);
         // 翻上去了：一下回到最下面
@@ -2754,6 +2787,7 @@ impl App {
             }),
         };
         let zoom = from.map_or_else(|| kept.borrow().zoom(), |i| self.windows[i].zoom);
+        let folded = from.map_or_else(|| kept.borrow().folded(), |i| self.windows[i].folded);
         let (scheme, dark) = match o.look.as_deref().and_then(|l| l.split_once(',')) {
             _ if from.is_some() => from.map(|i| (self.windows[i].scheme.clone(), self.windows[i].dark)).unwrap(),
             Some((name, mode)) => (name.to_string(), mode == "dark"),
@@ -2842,6 +2876,7 @@ impl App {
             update: from.and_then(|i| self.windows[i].update.clone()),
             relaunch: false,
             zoom,
+            folded,
             alone,
             elsewhere: HashSet::new(),
             want: None,

@@ -33,6 +33,8 @@ struct Data {
     no_tray: bool,
     /// 会话列表里也列别的目录的
     every_dir: bool,
+    /// 会话列表收着
+    folded: bool,
     /// 改过的快捷键（keys.rs）
     keys: BTreeMap<String, String>,
 }
@@ -84,6 +86,15 @@ impl Kept {
 
     pub fn show_dirs(&mut self, on: bool) {
         self.data.every_dir = on;
+        self.save();
+    }
+
+    pub fn folded(&self) -> bool {
+        self.data.folded
+    }
+
+    pub fn fold(&mut self, on: bool) {
+        self.data.folded = on;
         self.save();
     }
 

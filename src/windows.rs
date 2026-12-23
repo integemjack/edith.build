@@ -35,9 +35,31 @@ pub enum Want {
 }
 
 impl State {
-    /// 侧边栏多宽：单独一段会话的窗口没有
+    /// 侧边栏多宽：收着的、单独一段会话的窗口没有
     pub fn side(&self) -> f32 {
-        if self.alone.is_some() { 0.0 } else { SIDEBAR_W }
+        if self.alone.is_some() || self.folded { 0.0 } else { SIDEBAR_W }
+    }
+
+    /// 收起、展开会话列表
+    pub fn fold(&mut self, on: bool) {
+        if self.folded != on && self.alone.is_none() {
+            self.folded = on;
+            self.side.leave();
+            self.kept.borrow_mut().fold(on);
+        }
+    }
+
+    /// 列表收着时按钮上的点：有会话在等人，或者有做完没看的
+    pub fn nudge(&self) -> Option<u32> {
+        let here = self.brain.current();
+        let asks = |s: &String| Some(s.as_str()) != here;
+        if self.brain.approvals.iter().any(|a| asks(&a.session)) || self.brain.questions.iter().any(|q| asks(&q.session)) {
+            return Some(look::AMBER);
+        }
+        if self.brain.unseen.iter().any(asks) {
+            return Some(look::GREEN);
+        }
+        (self.aide.fresh || self.update.is_some()).then_some(look::ACCENT)
     }
 
     /// 在列表的一段上按下：按住 ⌘ 直接单独开；不然等松手，看是点还是拖
