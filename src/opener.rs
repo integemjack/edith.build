@@ -33,6 +33,7 @@ pub struct Fetch {
     file: std::fs::File,
     pub got: u64,
     pub size: u64,
+    from: crate::Instant,
 }
 
 impl Fetch {
@@ -48,7 +49,7 @@ impl Fetch {
         let name: String = path.rsplit(['/', '\\']).next().unwrap_or("").chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
         let to = dir.join(format!("{stamp}-{name}"));
-        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0 })
+        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now() })
     }
 
     /// 又来一截；取完了回放在哪
@@ -88,9 +89,17 @@ impl State {
             if let Err(why) = open_file(Path::new(&path)) {
                 self.say(why);
             }
-        } else if self.brain.fetch.is_none()
-            && let Err(why) = self.brain.fetch_file(&path, &self.places.dir().join("opened"))
-        {
+        } else if let Some(fetch) = self.brain.fetch.take() {
+            // 再点一下是停下（双击的第二下不算）；在取别的就先等它
+            if fetch.path == path && fetch.from.elapsed().as_millis() > 600 {
+                fetch.drop_it();
+            } else if fetch.path == path {
+                self.brain.fetch = Some(fetch);
+            } else {
+                self.say(format!("还在取「{}」，取完再开这个", fetch.path.rsplit(['/', '\\']).next().unwrap_or("")));
+                self.brain.fetch = Some(fetch);
+            }
+        } else if let Err(why) = self.brain.fetch_file(&path, &self.places.dir().join("opened")) {
             self.say(why);
         }
         true
@@ -114,7 +123,7 @@ impl State {
         let what = kind(path)?;
         let full = self.brain.full(path);
         Some(match &self.brain.fetch {
-            Some(f) if f.path == full => format!("正在取回来 {:.0}%", f.got as f64 / f.size.max(1) as f64 * 100.0),
+            Some(f) if f.path == full => format!("停下 · 取了 {:.0}%", f.got as f64 / f.size.max(1) as f64 * 100.0),
             _ if matches!(what, "视频" | "声音") => "播放".into(),
             _ => "打开".into(),
         })
@@ -126,6 +135,11 @@ impl brain::Brain {
         self.fetch = Some(Fetch::new(path, dir).map_err(|e| format!("存不下：{e}"))?);
         self.fetch_on();
         Ok(())
+    }
+
+    /// 等的就是这一截
+    pub fn fetching(&self, path: &str, offset: u64) -> bool {
+        self.fetch.as_ref().is_some_and(|f| f.path == path && f.got == offset)
     }
 
     /// 来了一截，或者没取成

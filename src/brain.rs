@@ -535,7 +535,7 @@ enum Req {
     /// 别的目录里的会话
     Others,
     /// 取回来的一截
-    Fetch,
+    Fetch { path: String, offset: u64 },
     /// 按内容找会话
     Search { query: String },
     /// 能打的「/」、按名字找的文件
@@ -1613,7 +1613,7 @@ impl Brain {
 
     pub fn fetch_on(&mut self) {
         let Some((path, offset)) = self.fetch.as_ref().map(|f| (f.path.clone(), f.got)) else { return };
-        self.request("files.get", json!({ "path": path, "offset": offset }), Req::Fetch);
+        self.request("files.get", json!({ "path": path, "offset": offset }), Req::Fetch { path, offset });
     }
 
     fn read_on(&mut self, path: &str) {
@@ -1872,7 +1872,13 @@ impl Brain {
                 self.levels.insert(path, Err(if code == -32601 { "那台机器上的 edith 旧了，还不会列目录：等它更新".into() } else { msg }));
                 return;
             }
-            Err((_, msg)) if matches!(req, Req::Fetch) => return self.fetch_got(Err(msg)),
+            Err((_, msg)) if matches!(req, Req::Fetch { .. }) => {
+                let Req::Fetch { path, offset } = req else { return };
+                if self.fetching(&path, offset) {
+                    self.fetch_got(Err(msg));
+                }
+                return;
+            }
             Err(_) if matches!(req, Req::Others) => return self.others = Some(Vec::new()),
             Err(_) if matches!(req, Req::Space) => return self.space = None,
             Err((_, msg)) if matches!(req, Req::Cleared) => {
@@ -2287,7 +2293,9 @@ impl Brain {
                     self.look_changes(&id);
                 }
             }
-            Req::Fetch => {
+            // 停下的、停了又重新取的：晚到的那截不要
+            Req::Fetch { path, offset } if !self.fetching(&path, offset) => {}
+            Req::Fetch { .. } => {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).unwrap_or_default();
                 self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0))));

@@ -697,6 +697,9 @@ impl State {
         self.follow_def();
         self.follow_viewer();
         self.follow_fetch();
+        if std::mem::take(&mut self.aide.board.done) && self.kept.borrow().every_dir() {
+            self.brain.list_others();
+        }
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
         }

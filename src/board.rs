@@ -30,12 +30,15 @@ pub struct Board {
     scroll: f32,
     /// 上回画在哪（没画是空的）
     at: [f32; 4],
+    /// 有一段刚跑完：左边列着别的目录的话要重新列一遍
+    pub done: bool,
 }
 
 impl Board {
     pub fn set(&mut self, board: &Value) {
         let text = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
         let all = board["machines"].as_array().into_iter().flatten().flat_map(|m| m["entries"].as_array().into_iter().flatten());
+        let was: Vec<String> = self.rows.iter().filter(|r| r.status == "running").map(|r| r.id.clone()).collect();
         self.rows = all
             .map(|e| {
                 let mut line = vec![text(e, "statusText")];
@@ -47,6 +50,7 @@ impl Board {
                 Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), line: line.join(" · ") }
             })
             .collect();
+        self.done |= was.iter().any(|id| !self.rows.iter().any(|r| r.id == *id && r.status == "running"));
     }
 
     pub fn working(&self) -> usize {
@@ -215,6 +219,10 @@ mod tests {
         assert_eq!(b.told("#3F2A11112222 好").map(|r| r.id.as_str()), Some("3f2a1111-2222"));
         // 对上两段、没写完、太短、不是开头的
         assert!(["#3f2 好", "#3f2a", "#3f 好", "看看 #3f2a 的", "#beef 好"].iter().all(|t| b.told(t).is_none()));
+        // 跑着的那段停了才算跑完一段
+        assert!(!b.done);
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "running")] }] }));
+        assert!(std::mem::take(&mut b.done));
         assert_eq!([rest("#3f2a 再跑一遍"), rest("再跑一遍"), rest("#标题 好")], ["再跑一遍", "再跑一遍", "#标题 好"]);
     }
 }
