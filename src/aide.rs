@@ -84,8 +84,12 @@ impl Entry {
         };
         let settled = [&self.data["approval"]["text"], &self.data["question"]["answer"], &self.data["error"]];
         blocks.extend(settled.iter().filter_map(|v| v.as_str()).filter(|t| !t.is_empty()).map(|t| Block::Note(t.to_string())));
-        blocks.extend(files.iter().map(|f| Block::Note(format!("附件：{f}"))));
-        Some(Msg::new(self.id.clone(), false, blocks))
+        // 念给你听的（发成语音了，正文里没有）
+        blocks.extend(self.data["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(|v| Block::Note(format!("语音：{v}"))));
+        // 发给你的文件：图直接画出来，点了放大；别的点名字打开
+        let mut m = Msg::new(self.id.clone(), false, blocks);
+        m.files = files.iter().map(|f| f.to_string()).collect();
+        Some(m)
     }
 }
 
