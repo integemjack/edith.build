@@ -1,55 +1,58 @@
 #!/usr/bin/env python3
-"""画图标：三条并行的时间线拼成一个 E，亮着的点是正在干的那个。出 assets/icon.png（1024）、icon.icns、icon.ico，和菜单栏用的 tray.png（只有黑，系统自己换颜色）。"""
-import os, subprocess, tempfile
+"""出各处的图标：Friday 的波浪环，用 icon3d.swift 真的建模打光渲染出来（两三分钟，要 Mac），垫一块平的纯色底。
+出 assets/icon.png（1024）、icon.icns、icon.ico、icon-256.png，和菜单栏用的 tray.png（只有黑，系统自己换颜色）。
+渲染好的留在 assets/icon-3d.png，只改尺寸时不重画；要重画删掉它。"""
+import math, os, subprocess, tempfile
 from PIL import Image, ImageDraw, ImageFilter
 
-S = 4  # 先画大四倍再缩，边缘才平
-N = 1024 * S
-here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets")
+here = os.path.dirname(os.path.abspath(__file__))
+assets = os.path.join(here, "..", "assets")
+at = lambda name: os.path.join(assets, name)
+
+if not os.path.exists(at("icon-3d.png")):
+    with tempfile.TemporaryDirectory() as t:
+        subprocess.run(["swiftc", "-O", os.path.join(here, "icon3d.swift"), "-o", f"{t}/icon3d"], check=True)
+        subprocess.run([f"{t}/icon3d", at("icon-3d.png"), "1024", "1500"], check=True)
+BACK = (0x17, 0x16, 0x2B, 255)
+ring = Image.open(at("icon-3d.png")).convert("RGBA")
+ring = ring.crop(ring.getbbox())
+k = 1024 * 0.73 / max(ring.size)
+ring = ring.resize((round(ring.width * k), round(ring.height * k)), Image.LANCZOS)
+back = Image.new("RGBA", (4096, 4096), (0, 0, 0, 0))  # 先画大四倍再缩，边缘才平
+ImageDraw.Draw(back).rounded_rectangle([0, 0, 4095, 4095], 920, fill=BACK)
+full = back.resize((1024, 1024), Image.LANCZOS)
+full.alpha_composite(ring, ((1024 - ring.width) // 2, (1024 - ring.height) // 2))
 
 
-def box(d, x0, y0, x1, y1, r, fill):
-    d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], r * S, fill=fill)
+def fit(img, n):
+    small = img.resize((n, n), Image.LANCZOS)
+    return small.filter(ImageFilter.UnsharpMask(0.6, 60, 0)) if n <= 64 else small  # 缩得很小时边会糊
 
 
-img = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-# 影子
-shadow = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-box(ImageDraw.Draw(shadow), 100, 112, 924, 936, 185, (0, 0, 0, 90))
-img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(14 * S)))
-d = ImageDraw.Draw(img)
-box(d, 100, 100, 924, 924, 185, (0x1D, 0x20, 0x25, 255))
-
-LINE, BLUE = (0xE9, 0xE6, 0xDF, 255), (0x5A, 0xA9, 0xFF, 255)
-x, w = 298, 76
-box(d, x, 286, x + w, 738, w / 2, LINE)  # 竖的：主智能体
-box(d, x, 286, 726, 286 + w, w / 2, LINE)
-box(d, x, 474, 610, 474 + w, w / 2, BLUE)  # 正在干的
-box(d, x, 662, 726, 662 + w, w / 2, LINE)
-box(d, x, 286, x + w, 738, w / 2, LINE)
-cx, cy = 676, 474 + w / 2
-glow = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-ImageDraw.Draw(glow).ellipse([(cx - 74) * S, (cy - 74) * S, (cx + 74) * S, (cy + 74) * S], fill=(0x5A, 0xA9, 0xFF, 110))
-img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(20 * S)))
-ImageDraw.Draw(img).ellipse([(cx - 42) * S, (cy - 42) * S, (cx + 42) * S, (cy + 42) * S], fill=(0xBF, 0xDD, 0xFF, 255))
-
-icon = img.resize((1024, 1024), Image.LANCZOS)
-icon.save(os.path.join(here, "icon.png"))
-# Windows、Linux 不留 macOS 那圈空
-full = icon.crop((88, 88, 936, 936))
-full.save(os.path.join(here, "icon.ico"), sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
-full.resize((256, 256), Image.LANCZOS).save(os.path.join(here, "icon-256.png"))
+# macOS 的图标四周留一圈空、带影子
+icon = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+shadow = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+shadow.paste((0, 0, 0, 110), (100, 112), fit(full, 824).getchannel("A").point(lambda a: a * 110 // 255))
+icon.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(14)))
+icon.alpha_composite(fit(full, 824), (100, 100))
+icon.save(at("icon.png"))
 with tempfile.TemporaryDirectory(suffix=".iconset") as t:
     for n in (16, 32, 128, 256, 512):
-        icon.resize((n, n), Image.LANCZOS).save(f"{t}/icon_{n}x{n}.png")
-        icon.resize((n * 2, n * 2), Image.LANCZOS).save(f"{t}/icon_{n}x{n}@2x.png")
-    subprocess.run(["iconutil", "-c", "icns", t, "-o", os.path.join(here, "icon.icns")], check=True)
+        fit(icon, n).save(f"{t}/icon_{n}x{n}.png")
+        fit(icon, n * 2).save(f"{t}/icon_{n}x{n}@2x.png")
+    subprocess.run(["iconutil", "-c", "icns", t, "-o", at("icon.icns")], check=True)
+# Windows、Linux 占满
+sizes = (16, 24, 32, 48, 64, 128, 256)
+fit(full, 256).save(at("icon.ico"), sizes=[(n, n) for n in sizes], append_images=[fit(full, n) for n in sizes[:-1]])
+fit(full, 256).save(at("icon-256.png"))
 
-# 菜单栏：18 点见方的两倍图；线粗一点，不要底
-bar = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+# 菜单栏：18 点见方的两倍图，同一个波浪环的影子，中间一颗球
+S = 1152
+bar = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 d = ImageDraw.Draw(bar)
-INK, w = (0, 0, 0, 255), 124
-for x0, y0, x1, y1 in [(180, 120, 180 + w, 904), (180, 120, 844, 120 + w), (180, 450, 600, 450 + w), (180, 780, 844, 780 + w)]:
-    box(d, x0, y0, x1, y1, w / 2, INK)
-d.ellipse([(690) * S, 440 * S, (690 + 144) * S, (440 + 144) * S], fill=INK)
-bar.resize((36, 36), Image.LANCZOS).save(os.path.join(here, "tray.png"))
+wave = lambda t: 0.78 * math.cos(7 * (t - 1.48)) + 0.22 * math.cos(3 * t + 0.6)  # 同 icon3d.swift
+edge = [(math.cos(t) * r + S / 2, S / 2 - math.sin(t) * r) for t in (i * math.tau / 720 for i in range(720)) for r in [S * (0.445 + 0.045 * wave(t))]]
+d.polygon(edge, fill=(0, 0, 0, 255))
+for r, a in ((0.27, 0), (0.165, 255)):
+    d.ellipse([S * (0.5 - r), S * (0.5 - r), S * (0.5 + r), S * (0.5 + r)], fill=(0, 0, 0, a))
+bar.resize((36, 36), Image.LANCZOS).save(at("tray.png"))
