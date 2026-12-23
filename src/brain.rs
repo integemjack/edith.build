@@ -168,6 +168,9 @@ pub struct Memo {
 /// 能选的一个模型（models.list）
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Model {
+    /// 细项现在是什么（旧的 edith 没有，是 null）、能不能看图
+    pub tune: Value,
+    pub vision: bool,
     pub id: String,
     pub title: String,
     pub levels: Vec<String>,
@@ -1218,13 +1221,14 @@ impl Brain {
     }
 
     /// 存一个（给了 id 是改）。密钥空着就用那边存着的
-    pub fn save_model(&mut self, id: Option<&str>, url: &str, key: &str, model: &str, title: &str, secret: &str) {
+    pub fn save_model(&mut self, id: Option<&str>, url: &str, key: &str, model: &str, title: &str, secret: &str, tune: Value) {
         let mut params = json!({ "baseURL": url, "model": model, "title": title, "secret": secret });
         for (name, value) in [("id", id.unwrap_or("")), ("apiKey", key)] {
             if !value.is_empty() {
                 params[name] = json!(value);
             }
         }
+        params.as_object_mut().unwrap().extend(tune.as_object().cloned().unwrap_or_default());
         self.ask_models("models.save", params, Req::SaveModel);
     }
 
@@ -1854,6 +1858,8 @@ impl Brain {
                 self.manage = all.iter().all(|m| m["fixed"].is_boolean());
                 self.unset = all.is_empty();
                 let model = |m: &Value| Model {
+                    tune: m["tune"].clone(),
+                    vision: m["vision"] == true,
                     id: text(&m["id"]),
                     title: text(&m["title"]),
                     levels: levels(m),
@@ -3003,13 +3009,15 @@ mod tests {
         b.offered_models(&url, "");
         until(&mut [&mut b], "问完", |b| !b[0].waiting);
         assert!(b.page_error.contains("直接填模型名") && b.offered.is_empty(), "{}", b.page_error);
-        b.save_model(None, "127.0.0.1", "", "fake", "", "");
+        b.save_model(None, "127.0.0.1", "", "fake", "", "", json!({}));
         until(&mut [&mut b], "存完", |b| !b[0].waiting);
         assert!(b.page_error.contains("http"), "{}", b.page_error);
-        b.save_model(None, &url, "k", "fake", "假的", "");
+        b.save_model(None, &url, "k", "fake", "假的", "", json!({ "vision": "no", "thinking": "toggle", "extraBody": "{\"top_p\": 0.9}" }));
         until(&mut [&mut b], "存好", |b| b[0].saved && b[0].models.len() == 1 && b[0].pending.is_empty());
         let m = b.models[0].clone();
         assert_eq!((m.title.as_str(), m.name.as_str(), m.key, m.fixed, b.default_model.as_str()), ("假的", "fake", true, false, m.id.as_str()));
+        assert_eq!((m.vision, m.tune["vision"].as_str(), m.tune["thinking"].as_str(), m.levels.len()), (false, Some("no"), Some("toggle"), 2));
+        assert_eq!(m.tune["extraBody"], "{\"top_p\": 0.9}");
         say(&mut b, "只聊天");
         let id = b.current().unwrap().to_string();
         b.rename(&id, "新名字");

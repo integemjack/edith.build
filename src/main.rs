@@ -329,6 +329,8 @@ enum Hit {
     Models,
     NewModel,
     EditModel(usize),
+    /// 模型的细项：展开（空的），或者哪一项改成什么
+    Fine(&'static str, &'static str),
     Preset(usize),
     Offered,
     Offer(usize),

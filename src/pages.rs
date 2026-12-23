@@ -39,8 +39,8 @@ pub enum Kind {
     Agents,
     /// 在填的那个子智能体、命令、技能：哪一样、原来叫什么（空的是新加）
     Def { made: brain::Made, old: String },
-    /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字
-    Models { editing: bool, id: Option<String>, secret: &'static str },
+    /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字；fine：展开着的细项（能不能看图、思考怎么开）
+    Models { editing: bool, id: Option<String>, secret: &'static str, fine: Option<(&'static str, &'static str)> },
     /// 找一个本地模型来下（local.rs）
     Fetch(crate::local::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
@@ -108,6 +108,15 @@ impl Page {
     pub fn is_changes(&self) -> bool {
         matches!(self.kind, Kind::Changes { .. })
     }
+}
+
+/// 思考怎么开：存的写法、叫什么
+const THINKING: [(&str, &str); 4] = [("effort", "分低中高"), ("toggle", "只能开关（enable_thinking）"), ("thinkingType", "只能开关（thinking.type）"), ("none", "不会思考")];
+
+/// 细项里挑一个的那两样现在是什么
+fn fine(tune: &serde_json::Value) -> (&'static str, &'static str) {
+    let vision = ["yes", "no"].into_iter().find(|v| tune["vision"] == **v).unwrap_or("auto");
+    (vision, THINKING.iter().map(|t| t.0).find(|t| tune["thinking"] == **t).unwrap_or("auto"))
 }
 
 /// 差异里折好的一行：+ / − / 空格 / …、行号（折下来的是 0）、字
@@ -485,9 +494,24 @@ impl State {
                 if let (Some(p), Some(name)) = (self.page.as_mut(), self.brain.offered.get(i)) {
                     p.fields[2].set(name);
                     p.focus = 2;
+                    self.brain.offered.clear(); // 挑好了收起，下面的细项露出来
                 }
             }
             Hit::SaveModel => self.save_model(),
+            Hit::Fine(part, to) => {
+                let field = Composer::new(&mut self.text.fs, 14.0);
+                if let Some(Page { kind: Kind::Models { fine, .. }, fields, .. }) = self.page.as_mut() {
+                    if fields.len() == 4 {
+                        fields.push(field);
+                    }
+                    let (vision, thinking) = fine.unwrap_or(("auto", "auto"));
+                    *fine = Some(match part {
+                        "vision" => (to, thinking),
+                        "thinking" => (vision, to),
+                        _ => (vision, thinking),
+                    });
+                }
+            }
             Hit::DefaultModel(i) => {
                 if let Some(id) = model(self, i) {
                     self.brain.default_model(&id);
@@ -877,19 +901,25 @@ impl State {
 
     pub fn list_models(&mut self) {
         self.brain.page_error.clear();
-        self.sheet(Page::new(Kind::Models { editing: false, id: None, secret: "" }));
+        self.sheet(Page::new(Kind::Models { editing: false, id: None, secret: "", fine: None }));
     }
 
     fn edit_model(&mut self, id: Option<String>) {
         self.brain.offered.clear();
         self.brain.page_error.clear();
         let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
-        let mut p = Page::new(Kind::Models { editing: true, id, secret: "" });
-        p.fields = (0..4).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        // 细项动过的直接展开
+        let fine = old.as_ref().map(|m| fine(&m.tune)).filter(|f| *f != ("auto", "auto") || old.as_ref().is_some_and(|m| m.tune["extraBody"] != ""));
+        let fine = fine.filter(|_| old.as_ref().is_some_and(|m| m.tune.is_object()));
+        let mut p = Page::new(Kind::Models { editing: true, id, secret: "", fine });
+        p.fields = (0..if fine.is_some() { 5 } else { 4 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[1].secret = true;
         if let Some(m) = old {
             for (i, text) in [(0, &m.url), (2, &m.name), (3, &m.title)] {
                 p.fields[i].set(text);
+            }
+            if let Some(extra) = p.fields.get_mut(4) {
+                extra.set(m.tune["extraBody"].as_str().unwrap_or(""));
             }
             p.focus = 2;
         }
@@ -900,11 +930,12 @@ impl State {
         if self.brain.waiting {
             return;
         }
-        if let Some(Page { kind: Kind::Models { id, secret, .. }, fields, .. }) = &self.page {
+        if let Some(Page { kind: Kind::Models { id, secret, fine, .. }, fields, .. }) = &self.page {
             let at = |i: usize| fields[i].text.trim();
             // 地址改成别家的了：密钥的名字按地址起
             let secret = SERVICES.iter().find(|s| s.2 == *secret && host(s.1) == host(at(0))).map_or("", |s| s.2);
-            self.brain.save_model(id.as_deref(), at(0), at(1), at(2), at(3), secret);
+            let tune = fine.map_or_else(|| serde_json::json!({}), |(vision, thinking)| serde_json::json!({ "vision": vision, "thinking": thinking, "extraBody": at(4) }));
+            self.brain.save_model(id.as_deref(), at(0), at(1), at(2), at(3), secret, tune);
         }
     }
 
@@ -1003,8 +1034,35 @@ impl State {
             }
             y += 44.0;
         }
-        y += 4.0;
         let bx = x + label_w;
+        let fine = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Models { fine, .. }) => *fine,
+            _ => None,
+        };
+        // 旧的 edith 没有细项；接口报的那一长串出来时先让开
+        let known = old.as_ref().map_or_else(|| self.brain.models.iter().all(|m| m.tune.is_object()), |m| m.tune.is_object());
+        match fine.filter(|_| self.brain.offered.is_empty()) {
+            Some((vision, thinking)) => {
+                let seen = old.as_ref().filter(|m| m.tune["known"] == true && m.tune["vision"] == "auto");
+                let auto = seen.map_or("自动".into(), |m| format!("自动：试过，{}", if m.vision { "能看" } else { "看不了" }));
+                self.words("看图", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
+                let all = [("auto", auto.as_str()), ("yes", "能看"), ("no", "看不了")].map(|(v, label)| (label, v == vision, Hit::Fine("vision", v)));
+                y = self.picks(&all, [bx, y, w - label_w], NO_CLIP, quads);
+                let usual = old.as_ref().map_or("", |m| m.tune["usual"].as_str().unwrap_or(""));
+                let auto = THINKING.iter().find(|t| t.0 == usual).map_or("自动".into(), |t| format!("自动：{}", t.1));
+                self.words("思考", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
+                let all: Vec<_> = std::iter::once(("auto", auto.as_str())).chain(THINKING).map(|(v, label)| (label, v == thinking, Hit::Fine("thinking", v))).collect();
+                y = self.picks(&all, [bx, y, w - label_w], NO_CLIP, quads);
+                self.words("额外参数", 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
+                self.draw_field(4, [bx, y, w - label_w, 36.0], "每次都带上的 JSON，如 {\"top_p\": 0.9}；可以空着", NO_CLIP, quads);
+                y += 48.0;
+            }
+            None if known && fine.is_none() && self.brain.offered.is_empty() => {
+                self.button(bx, y, "看图、思考、额外参数…", look::FILL1, look::SOFT, Hit::Fine("", ""), quads);
+                y += 40.0;
+            }
+            None => y += 4.0,
+        }
         let r = self.button(bx, y, "保存", look::TINT, look::INK, Hit::SaveModel, quads);
         // 一个都没有时一打开就是这张表：本地模型在列表那页
         let back = if self.brain.models.is_empty() { "用本地模型" } else { "取消" };
