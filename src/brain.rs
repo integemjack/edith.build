@@ -905,6 +905,7 @@ impl Brain {
         self.looked = (String::new(), true);
         self.live.clear();
         self.out.clear();
+        self.hint.clear();
         self.waiting = false;
         self.missing = false;
         match conn {
@@ -1293,7 +1294,11 @@ impl Brain {
     /// 最后一轮出错停下了：是哪句话（第几条）、已经做了一些没有、该去改的模型（第几个）
     pub fn failed(&self) -> Option<(usize, bool, Option<usize>)> {
         let conv = self.conv.as_ref().filter(|c| c.loaded && self.connected() && !self.generating())?;
-        let last = conv.history.last().filter(|m| !m.user)?;
+        let last = conv.history.last()?;
+        // 最后一句是你的、又没在干：大脑收下了还没轮到就没了
+        if last.user {
+            return Some((last.index?, true, None));
+        }
         let Some(Block::Note(why)) = last.blocks.last().filter(|b| matches!(b, Block::Note(t) if t.starts_with(FAILED) || t.starts_with("EDITH 中途退出") || t.contains("没收完"))) else { return None };
         let at = conv.history.iter().rev().find(|m| m.user)?.index?;
         let begun = last.blocks.iter().any(|b| matches!(b, Block::Text(_) | Block::Tool(_)));
@@ -2810,6 +2815,9 @@ fn result_status(text: &str) -> Option<&'static str> {
     if text.starts_with("用户没批准") {
         return Some("没批准");
     }
+    if text.starts_with("错误：EDITH 中途退出了") {
+        return Some("没做完");
+    }
     ["没有权限", "没做：", "不许：", "出错", "失败"].iter().any(|start| text.starts_with(start)).then_some("失败")
 }
 
@@ -3776,6 +3784,7 @@ mod tests {
             "x_edith_steps": [{ "type": "tool", "call": "a", "ok": false }, { "type": "end", "stopped": false, "error": "EDITH 中途退出了，这一轮没做完" }] });
         let mut msgs = history(&[json!({ "role": "user", "content": "改", "x_edith_at": 1 }), call, json!({ "role": "tool", "tool_call_id": "a", "content": "未能打开文件" })], 0);
         assert_eq!(tool_mut(msgs.last_mut().unwrap(), "a").unwrap().status, "失败");
+        assert_eq!(result_status("错误：EDITH 中途退出了，不知道做没做完。接着做之前先看看现在是什么样"), Some("没做完"));
     }
 
     #[test]
