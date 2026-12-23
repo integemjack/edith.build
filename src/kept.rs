@@ -31,6 +31,8 @@ struct Data {
     maximized: bool,
     /// 不要菜单栏的图标
     no_tray: bool,
+    /// 会话列表里也列别的目录的
+    every_dir: bool,
     /// 改过的快捷键（keys.rs）
     keys: BTreeMap<String, String>,
 }
@@ -73,6 +75,15 @@ impl Kept {
 
     pub fn switch_tray(&mut self) {
         self.data.no_tray ^= true;
+        self.save();
+    }
+
+    pub fn every_dir(&self) -> bool {
+        self.data.every_dir
+    }
+
+    pub fn show_dirs(&mut self, on: bool) {
+        self.data.every_dir = on;
         self.save();
     }
 

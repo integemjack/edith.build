@@ -532,6 +532,8 @@ pub struct Question {
 
 enum Req {
     List,
+    /// 别的目录里的会话
+    Others,
     /// 按内容找会话
     Search { query: String },
     /// 能打的「/」、按名字找的文件
@@ -635,6 +637,8 @@ pub struct Brain {
     pub kept: Option<String>,
     /// 内容里有要找的词的会话（id、那一段）；问的是什么、问到了没有
     pub inside: Vec<(String, String)>,
+    /// 这台机器上别的目录里的会话：（目录，会话）。没问过是 None
+    pub others: Option<Vec<(String, Vec<Summary>)>>,
     looked: (String, bool),
     /// 能打的「/」；按名字找到的文件，问的是什么、问到了没有。completes：那边的 edith 会不会这两样
     pub completes: bool,
@@ -749,6 +753,7 @@ impl Brain {
             secrets: None,
             kept: None,
             inside: Vec::new(),
+            others: None,
             looked: (String::new(), true),
             completes: false,
             commands: Vec::new(),
@@ -962,6 +967,12 @@ impl Brain {
         }
         self.listing = true;
         self.request("sessions.list", json!({}), Req::List);
+    }
+
+    pub fn list_others(&mut self) {
+        if self.manage {
+            self.request("sessions.elsewhere", json!({}), Req::Others);
+        }
     }
 
     // ---------------- 界面要做的 ----------------
@@ -1846,6 +1857,7 @@ impl Brain {
                 self.levels.insert(path, Err(if code == -32601 { "那台机器上的 edith 旧了，还不会列目录：等它更新".into() } else { msg }));
                 return;
             }
+            Err(_) if matches!(req, Req::Others) => return self.others = Some(Vec::new()),
             Err(_) if matches!(req, Req::Space) => return self.space = None,
             Err((_, msg)) if matches!(req, Req::Cleared) => {
                 self.waiting = false;
@@ -1891,7 +1903,9 @@ impl Brain {
         match req {
             Req::List => {
                 self.listing = false;
-                self.listed = true;
+                if !std::mem::replace(&mut self.listed, true) {
+                    self.list_others();
+                }
                 self.summaries = r.as_array().into_iter().flatten().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary).collect();
                 // 连上时已经在干的几轮：交来的那句在这里
                 for s in r.as_array().into_iter().flatten() {
@@ -1909,6 +1923,10 @@ impl Brain {
                 if std::mem::take(&mut self.relist) {
                     self.list();
                 }
+            }
+            Req::Others => {
+                let one = |d: &Value| (d["dir"].as_str().unwrap_or("").to_string(), d["sessions"].as_array().into_iter().flatten().map(summary).collect());
+                self.others = Some(r.as_array().into_iter().flatten().map(one).collect());
             }
             Req::Get { id, t } => {
                 let Some(conv) = self.conv.as_mut().filter(|c| c.id == id) else { return };

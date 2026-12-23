@@ -523,6 +523,11 @@ enum Hit {
     BoardIdle,
     BoardOpen(usize),
     BoardTell(Option<usize>),
+    /// 会话列表：别的目录的也列不列；换到那个目录、打开那里的第几段、把一个目录的全列出来
+    EveryDir(bool),
+    GoDir(usize),
+    There(usize, usize),
+    MoreIn(Option<usize>),
     AideDecide(bool),
     AideChoose(usize),
     AideTalk,
@@ -2994,7 +2999,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             st.terminal().map(|t| t.write("\r"));
                         } else if st.word_key(NamedKey::Enter) {
                         } else if st.focus_id().is_some() {
-                            let _ = st.enter();
+                            if let Some(place) = st.enter() {
+                                st.choose_place(place, &o, &post);
+                            }
                         } else {
                             let text = st.composer.text.clone();
                             st.send(text);
@@ -3022,6 +3029,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::HoveredFile(_) => st.dropping = st.page.is_none(),
             WindowEvent::Focused(on) => {
                 st.focused = on;
+                if on && st.kept.borrow().every_dir() {
+                    st.brain.list_others();
+                }
                 if !on {
                     st.let_go(None);
                     st.keep(false);

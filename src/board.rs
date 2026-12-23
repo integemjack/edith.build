@@ -4,7 +4,6 @@ use serde_json::Value;
 
 use crate::composer::Go;
 use crate::gfx::{NO_CLIP, Quad, rgba};
-use crate::places::Place;
 use crate::{Hit, Opts, State, inside, look};
 
 const ROW: f32 = 48.0;
@@ -113,10 +112,7 @@ impl State {
                     self.say("不知道它在哪个目录".into());
                 } else {
                     // 别的目录里的：换过去再打开
-                    let host = self.place.as_ref().and_then(|p| p.host.clone());
-                    let proxy = self.proxy.clone();
-                    self.go_to(Place { host, dir: row.dir }, o, &proxy);
-                    self.wanted = Some(row.id);
+                    self.go_dir(row.dir, Some(row.id), o);
                 }
             }
             Hit::BoardTell(to) => {
