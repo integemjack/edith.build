@@ -647,6 +647,11 @@ impl State {
             self.terms.far.clear();
         }
         self.terms.far.retain(|(id, _)| self.aide.terminals.iter().any(|t| t["id"] == id.as_str()));
+        // 卡片收起来了、换了会话：不看就别往这儿送（刷屏的命令两头都很忙）。再看时从最近的接着
+        let shown = self.terms.shown;
+        for (id, _) in self.terms.far.extract_if(.., |(id, _)| !shown || !jobs.iter().any(|j| j.id == *id)) {
+            self.aide.ask("term.detach", json!({ "id": id }), crate::aide::Ask::Attach(id));
+        }
         let Some(id) = self.terms.tab.clone() else { return };
         let found = jobs.iter().find(|j| j.id == id);
         if found.is_none() && self.terms.awaited.is_some_and(|t| t.elapsed().as_secs() < 20) {
@@ -661,7 +666,7 @@ impl State {
             }
             return;
         };
-        if !self.terms.far.iter().any(|f| f.0 == id) {
+        if shown && !self.terms.far.iter().any(|f| f.0 == id) {
             self.terms.far.push((id.clone(), Terminal::far(&id)));
             self.aide.ask("term.attach", json!({ "id": id }), crate::aide::Ask::Attach(id.clone()));
         }

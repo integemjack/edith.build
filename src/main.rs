@@ -196,6 +196,13 @@ struct Opts {
     panel3d: bool,
 }
 
+impl Opts {
+    /// 测试用的点击、打字还有没做的：得一直画着等到点。做完就照平时的，有事才画（量得准，漏了重画也看得出来）
+    fn steps_left(&self) -> bool {
+        !(self.click.is_empty() && self.roll.is_empty() && self.drag.is_empty() && self.drop.is_empty() && self.typing.is_empty())
+    }
+}
+
 fn opts() -> Opts {
     let mut o = Opts {
         frames: 600,
@@ -3088,7 +3095,7 @@ impl State {
 
     fn needs_frames(&self, o: &Opts) -> bool {
         let dragging = matches!(self.hold, Hold::Chat(_)) && self.chat.sel.is_some() && (self.mouse.1 < self.list_rect[1] || self.mouse.1 > self.list_rect[1] + self.list_rect[3]);
-        dragging || self.hold == Hold::Code || o.quit_after.is_some() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
+        dragging || self.hold == Hold::Code || o.steps_left() || o.bench.is_some() || (o.shot.is_some() && self.frame_no < o.shot_after)
     }
 }
 
@@ -3396,6 +3403,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if !st.render(&o, &post) && first {
                     el.exit();
                     return;
+                }
+                if let Some(t) = o.quit_after {
+                    st.wake_by(st.started + Duration::from_secs_f32(t));
                 }
                 if st.poke {
                     st.window.request_redraw();
