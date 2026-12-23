@@ -33,6 +33,11 @@ pub fn clock(at: i64, today: NaiveDate) -> String {
     day + &t.format("%-H:%M").to_string()
 }
 
+/// RFC 3339 的一刻在这台的哪天：「2026-12-23」；读不懂是空的
+pub fn day(at: &str) -> String {
+    DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Local).format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

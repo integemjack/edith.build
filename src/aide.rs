@@ -99,6 +99,8 @@ pub enum Ask {
     HooksSave,
     /// 脚本工具（scripts.rs）：列、存哪个、它以前的几版
     Scripts,
+    /// 成绩（marks.rs）
+    Marks,
     ScriptSave(String),
     ScriptBefore(String),
     /// 本地模型（local.rs）；找模型、看有哪几档：第几次问的
@@ -196,6 +198,9 @@ pub struct Aide {
     pub plugins: Option<Vec<Value>>,
     /// 脚本工具（没有是那头太旧）；存好了、以前的几版回来了
     pub scripts: Option<Vec<Value>>,
+    /// 成绩；这次打开问过了
+    pub marks: Value,
+    pub marked: bool,
     pub ran: Option<(String, crate::scripts::News)>,
     pub hooks: Value,
     pub plugged: bool,
@@ -277,7 +282,7 @@ impl Aide {
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
         (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.seen) = (false, false, false, false, false, None);
-        (self.stored, self.sized) = (false, false);
+        (self.stored, self.sized, self.marked) = (false, false, false);
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -445,6 +450,7 @@ impl Aide {
                 self.plugins.get_or_insert_default();
             }
             (Ask::Scripts, r) => self.scripts = r.ok().and_then(|v| v["scriptTools"].as_array().cloned()),
+            (Ask::Marks, r) => self.marks = r.unwrap_or_default(),
             (Ask::ScriptSave(name), r) => self.ran = Some((name, crate::scripts::News::Saved(r.map_err(|e| e.1)))),
             (Ask::ScriptBefore(name), r) => {
                 let all = r.ok().and_then(|v| v["versions"].as_array().cloned()).unwrap_or_default();
@@ -680,6 +686,7 @@ impl State {
         self.follow_loops(o);
         self.follow_store(o);
         self.follow_plugins(o);
+        self.follow_marks(o);
         self.follow_script();
         self.follow_local(o);
         self.follow_abilities();

@@ -87,7 +87,7 @@ impl State {
     fn list_memos(&mut self, query: String) {
         self.brain.page_error.clear();
         self.brain.forget_memos();
-        let mut p = Page::new(Kind::Memory { open: None, editing: None, query: query.clone() });
+        let mut p = Page::new(Kind::Memory { open: None, editing: None, query: query.clone(), away: false });
         let mut search = Composer::new(&mut self.text.fs, 14.0);
         search.set(&query);
         p.fields = vec![search];
@@ -202,7 +202,7 @@ impl State {
         if let Some(memo) = id.as_ref().and_then(|id| self.brain.memos.iter().find(|m| m.id == *id)) {
             field.set(&memo.text);
         }
-        let mut p = Page::new(Kind::Memory { open: None, editing: Some(id.unwrap_or_default()), query });
+        let mut p = Page::new(Kind::Memory { open: None, editing: Some(id.unwrap_or_default()), query, away: false });
         p.fields = vec![field];
         self.sheet(p);
     }
@@ -369,6 +369,17 @@ impl State {
             Hit::PinMemo => {
                 if let Some((id, pinned)) = opened.and_then(|id| self.brain.memos.iter().find(|m| m.id == id)).map(|m| (m.id.clone(), m.pinned)) {
                     self.brain.pin_memo(&id, !pinned);
+                }
+            }
+            Hit::AwayMemos => {
+                if let Some(Page { kind: Kind::Memory { open, away, .. }, scroll, confirm, .. }) = self.page.as_mut() {
+                    (*open, *away, *scroll, *confirm) = (None, !*away, 0.0, None);
+                }
+            }
+            Hit::PutMemo => {
+                if let (Some(id), Some(Page { kind: Kind::Memory { open, away, .. }, .. })) = (opened, self.page.as_mut()) {
+                    *open = None;
+                    self.brain.put_memo(&id, !*away);
                 }
             }
             Hit::RemoveMemo => {
@@ -888,15 +899,24 @@ impl State {
         self.draw_field(0, [x, y, w - add_w - 8.0, 36.0], "搜记忆", NO_CLIP, quads);
         self.button(x + w - add_w, y + 4.0, "记一条", look::TINT, look::INK, Hit::NewMemo, quads);
         let typed = self.page.as_ref().map_or(String::new(), |p| p.fields[0].text.trim().to_string());
-        self.brain.look_memos(&typed);
-        let mut opened = None;
-        if let Some(Page { kind: Kind::Memory { open, query, .. }, .. }) = self.page.as_mut() {
-            opened = open.clone();
+        let (mut opened, mut away) = (None, false);
+        if let Some(Page { kind: Kind::Memory { open, query, away: a, .. }, .. }) = self.page.as_mut() {
+            (opened, away) = (open.clone(), *a);
             if *query != typed {
-                *query = typed;
+                *query = typed.clone();
             }
         }
-        let top = self.draw_page_error(x, y + 46.0, w);
+        self.brain.look_memos(&typed, away);
+        // 成绩、归档了几条：都是后到的，一直留着这一行，免得列表往下跳
+        let (marks, put, top) = (crate::marks::line(&self.aide.marks), self.brain.memo_away.unwrap_or(0), y + 46.0);
+        let mut right = x + w;
+        if put > 0 || away {
+            let turn = if away { "看在用的".to_string() } else { format!("归档的 {put} 条") };
+            right = self.buttons(right, top, &[(&turn, look::FILL2, Hit::AwayMemos)], NO_CLIP, quads);
+        }
+        let said = if away { "归档了的不再带给它，也查不到；恢复了从现在重新数" } else { &marks };
+        self.words(said, 12.0, false, x, top + 6.0, right - x - 12.0, NO_CLIP, look::DIM);
+        let top = self.draw_page_error(x, top + 38.0, w);
         let bottom = area[1] + area[3];
         let clip = [area[0], top, area[0] + area[2], bottom];
         let memos = self.brain.memos.clone();
@@ -905,7 +925,7 @@ impl State {
         let total = memos.len() as f32 * ROW + if lines.is_empty() { 0.0 } else { tall } + 50.0;
         let mut ry = top - self.scrolled(top, bottom, total);
         if memos.is_empty() && self.brain.page_error.is_empty() {
-            let none = if self.brain.asking_memos() { "正在读…" } else if self.page.as_ref().is_some_and(|p| p.fields[0].text.trim().is_empty()) { "还没有。对它说「记住……」，或者自己记一条" } else { "没有搜到" };
+            let none = if self.brain.asking_memos() { "正在读…" } else if self.page.as_ref().is_some_and(|p| !p.fields[0].text.trim().is_empty()) { "没有搜到" } else if away { "没有归档的" } else { "还没有。对它说「记住……」，或者自己记一条" };
             self.words(none, 12.5, false, x, ry + 8.0, w, clip, look::FAINT);
         }
         let confirm = self.page.as_ref().is_some_and(|p| p.confirm.is_some());
@@ -935,13 +955,18 @@ impl State {
                     self.words(&flat, 14.0, false, x, ty, w, clip, look::INK);
                     ty += 22.0;
                 }
-                let mut note = if m.pinned { format!("常驻 · {}", m.note) } else { m.note.clone() };
+                let pinned = m.pinned && !away;
+                let mut note = if pinned { format!("常驻 · {}", m.note) } else { m.note.clone() };
                 note = note.trim_end_matches(" · ").to_string();
-                self.words(&note, 11.5, false, x, ty - 1.0, w, clip, if m.pinned { look::ACCENT } else { look::FAINT });
+                self.words(&note, 11.5, false, x, ty - 1.0, w, clip, if pinned { look::ACCENT } else { look::FAINT });
                 if on {
                     let pin = if m.pinned { "不常驻" } else { "设为常驻" };
                     let all: &[(&str, u32, Hit)] = if confirm {
                         &[("删掉", look::RED_BG, Hit::RemoveMemo), ("留着", look::FILL3, Hit::Unconfirm)]
+                    } else if away {
+                        &[("恢复", look::FILL3, Hit::PutMemo), ("删掉…", look::FILL3, Hit::Confirm(0))]
+                    } else if self.brain.memo_away.is_some() {
+                        &[("改", look::FILL3, Hit::EditMemo), (pin, look::FILL3, Hit::PinMemo), ("归档", look::FILL3, Hit::PutMemo), ("删掉…", look::FILL3, Hit::Confirm(0))]
                     } else {
                         &[("改", look::FILL3, Hit::EditMemo), (pin, look::FILL3, Hit::PinMemo), ("删掉…", look::FILL3, Hit::Confirm(0))]
                     };

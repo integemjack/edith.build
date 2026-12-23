@@ -37,6 +37,7 @@ mod sweep;
 mod kept;
 mod keys;
 mod local;
+mod marks;
 mod loops;
 mod install;
 mod look;
@@ -483,6 +484,9 @@ enum Hit {
     EditMemo,
     PinMemo,
     RemoveMemo,
+    /// 看归档了的 / 在用的；归档、恢复点开的那条
+    AwayMemos,
+    PutMemo,
     /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、哪样活用第几个模型、批不批、选第几个、说话 / 挂断、装语音
     Aide,
     AideInstall,

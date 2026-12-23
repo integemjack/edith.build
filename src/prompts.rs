@@ -237,7 +237,10 @@ impl State {
                         act.push(("退回这版…", look::FILL3, Hit::Confirm(i + 1)));
                     }
                 }
-                let about = format!("{} · {}", text(v, "time"), text(v, "shortID"));
+                let mut about = format!("{} · {}", text(v, "time"), text(v, "shortID"));
+                if let Some(score) = crate::marks::of(&self.aide.marks, text(v, "shortID")) {
+                    about += &format!(" · 30 天 {score}");
+                }
                 self.draw_row(x, y, w, text(v, "message"), (if i == 0 { "现在用的" } else { "" }, look::DIM), (&about, look::FAINT), false, asked || more > 0.0, &act, clip, quads);
             }
             y += ROW;

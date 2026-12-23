@@ -66,8 +66,8 @@ pub enum Kind {
     Bring { carry: bool, found: Option<crate::bring::Bring> },
     /// 旧对话里明文写着的密钥（sweep.rs）：找到的（还没回来的是 None）
     Sweep(Option<crate::sweep::Sweep>),
-    /// 点开的那条、在改哪条（空的是新记）、搜的什么
-    Memory { open: Option<String>, editing: Option<String>, query: String },
+    /// 点开的那条、在改哪条（空的是新记）、搜的什么；看的是归档了的
+    Memory { open: Option<String>, editing: Option<String>, query: String, away: bool },
     /// 助手、设置里它的那页、给它加一个聊天工具（aide.rs）
     Aide,
     AideSettings,

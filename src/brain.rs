@@ -522,7 +522,7 @@ enum Req {
     Bring,
     Take,
     SaveDef { gone: bool },
-    Memos { query: String },
+    Memos { what: (String, bool) },
     Change,
     AddServer,
     SaveMemo,
@@ -627,7 +627,9 @@ pub struct Brain {
     /// 记忆页；memoing：问的是什么、问到了没有
     pub memos: Vec<Memo>,
     pub memo_total: usize,
-    memoing: (Option<String>, bool),
+    /// 归档了几条（旧的大脑没有）
+    pub memo_away: Option<u64>,
+    memoing: (Option<(String, bool)>, bool),
     /// 补的那句交到了谁那里；没交到的把话还回来
     pub told: Option<Result<String, (String, String)>>,
     /// 打开着的会话派出去的子智能体
@@ -724,6 +726,7 @@ impl Brain {
             to_open: None,
             memos: Vec::new(),
             memo_total: 0,
+            memo_away: None,
             memoing: (None, true),
             told: None,
             agents: Vec::new(),
@@ -1380,12 +1383,13 @@ impl Brain {
     }
 
     /// 记忆页的列表；上一次的还没回来就先等着
-    pub fn look_memos(&mut self, query: &str) {
-        if self.memoing.0.as_deref() == Some(query) || !self.memoing.1 || !self.connected() {
+    pub fn look_memos(&mut self, query: &str, away: bool) {
+        let what = (query.to_string(), away);
+        if self.memoing.0.as_ref() == Some(&what) || !self.memoing.1 || !self.connected() {
             return;
         }
-        self.memoing = (Some(query.to_string()), false);
-        self.request("memory.list", json!({ "query": query }), Req::Memos { query: query.to_string() });
+        self.memoing = (Some(what.clone()), false);
+        self.request("memory.list", json!({ "query": query, "archived": away }), Req::Memos { what });
     }
 
     pub fn asking_memos(&self) -> bool {
@@ -1407,6 +1411,11 @@ impl Brain {
 
     pub fn pin_memo(&mut self, id: &str, pinned: bool) {
         self.ask_models("memory.set", json!({ "id": id, "pinned": pinned }), Req::Change);
+    }
+
+    /// 归档 / 恢复
+    pub fn put_memo(&mut self, id: &str, away: bool) {
+        self.ask_models("memory.set", json!({ "id": id, "archived": away }), Req::Change);
     }
 
     pub fn remove_memo(&mut self, id: &str) {
@@ -1992,16 +2001,22 @@ impl Brain {
                 let one = |s: &Value| Secret { name: s["name"].as_str().unwrap_or("").into(), users: users(s), from: s["from"].as_str().map(|from| (from.to_string(), s["at"].as_i64().unwrap_or(0))) };
                 self.secrets = Some(r["secrets"].as_array().into_iter().flatten().map(one).collect());
             }
-            Req::Memos { query } => {
+            Req::Memos { what } => {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                 self.memoing.1 = true;
-                if self.memoing.0.as_ref().is_none_or(|now| *now == query) {
+                if self.memoing.0.as_ref().is_none_or(|now| *now == what) {
                     self.memo_total = r["total"].as_u64().unwrap_or(0) as usize;
+                    self.memo_away = r["archived"].as_u64();
                     self.memos = r["items"].as_array().into_iter().flatten().map(|m| {
                         let project = text(&m["project"]);
-                        let day: String = text(&m["updated_at"]).chars().take(10).collect();
+                        let day = |key: &str| crate::when::day(m[key].as_str().unwrap_or(""));
+                        let n = |key: &str| m[key].as_u64().unwrap_or(0);
+                        // 交付之后判过几次、成了几次
+                        let judged = Some(n("wins") + n("losses")).filter(|j| *j > 0).map(|j| format!("，判过 {j} 次成 {} 次", n("wins"))).unwrap_or_default();
+                        let used = Some(n("uses")).filter(|u| *u > 0).map(|u| format!("用了 {u} 次{judged}"));
+                        let gone = (m["state"] == "archived").then(|| format!("{} 归档：{}", day("archived_at"), text(&m["archive_reason"])));
                         let of = project.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).map(|name| format!("只在 {name}"));
-                        Memo { id: text(&m["id"]), text: text(&m["text"]), note: [Some(day), of].into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
+                        Memo { id: text(&m["id"]), text: text(&m["text"]), note: [Some(gone.unwrap_or_else(|| day("updated_at"))), of, used].into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
                     }).collect();
                 }
             }
@@ -3875,7 +3890,7 @@ mod tests {
         done(&mut b, "记一条");
         b.save_memo("", "回复用中文");
         done(&mut b, "再记一条");
-        b.look_memos("署名");
+        b.look_memos("署名", false);
         done(&mut b, "搜");
         assert_eq!((b.memos.len(), b.memo_total, b.memos[0].pinned), (1, 1, false));
         let id = b.memos[0].id.clone();
@@ -3884,13 +3899,27 @@ mod tests {
         b.save_memo(&id, "提交说明不加署名");
         done(&mut b, "改");
         b.forget_memos();
-        b.look_memos("");
+        b.look_memos("", false);
         done(&mut b, "重读");
         assert_eq!(b.memos.len(), 2);
         assert!(b.memos.iter().any(|m| m.id == id && m.pinned && m.text == "提交说明不加署名"));
+        // 归档了的不在这儿，那边看得到，能拿回来
+        b.put_memo(&id, true);
+        done(&mut b, "归档");
+        b.look_memos("", false);
+        done(&mut b, "归档完重读");
+        assert_eq!((b.memos.len(), b.memo_away), (1, Some(1)));
+        b.look_memos("", true);
+        done(&mut b, "看归档的");
+        assert!(b.memos.len() == 1 && b.memos[0].id == id && b.memos[0].note.contains("归档：手动归档"), "{}", b.memos[0].note);
+        b.put_memo(&id, false);
+        done(&mut b, "恢复");
+        b.look_memos("", false);
+        done(&mut b, "恢复完重读");
+        assert_eq!((b.memos.len(), b.memo_away), (2, Some(0)));
         b.remove_memo(&id);
         done(&mut b, "删");
-        b.look_memos("");
+        b.look_memos("", false);
         done(&mut b, "删完重读");
         assert_eq!(b.memos.len(), 1);
     }
