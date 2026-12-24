@@ -283,6 +283,8 @@ pub enum Pref {
     Context,
     /// 输入框里的加号：附件、权限、模式
     Plus,
+    /// 助手替你开的会话用哪个模型（助手的设置，不是这段会话的）
+    Opened,
 }
 
 impl Pref {
@@ -292,7 +294,7 @@ impl Pref {
             Pref::Thinking => "thinking",
             Pref::Engine => "engine",
             Pref::Team => "team",
-            Pref::Context | Pref::Plus => "",
+            Pref::Context | Pref::Plus | Pref::Opened => "",
         }
     }
 }
@@ -539,13 +541,15 @@ pub struct Conv {
     unsaved: Vec<(&'static str, String)>,
     /// prefs 是那边报来的（没报来之前是空的，只有这会儿选的）
     known: bool,
+    /// 在干的这一轮用的是哪些（做完了是 None）
+    ran: Option<Prefs>,
     pub forks: Vec<Fork>,
     pub usage: Option<Usage>,
 }
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, under: None, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, forks: Vec::new(), usage: None }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, under: None, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, ran: None, forks: Vec::new(), usage: None }
     }
 }
 
@@ -1230,7 +1234,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
-            Pref::Context | Pref::Plus => return,
+            Pref::Context | Pref::Plus | Pref::Opened => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个
@@ -1239,6 +1243,25 @@ impl Brain {
         if !self.pending.values().any(|req| matches!(req, Req::Prefs { id: other } if *other == id)) {
             self.save_prefs(&id);
         }
+    }
+
+    /// 在干的这一轮还用着原来的、下一轮才换的：哪几样、原来是哪个（权限马上算数，不在里面）
+    pub fn next_turn(&self) -> Vec<(&'static str, String)> {
+        let Some((c, ran)) = self.conv.as_ref().filter(|_| self.generating()).and_then(|c| Some((c, c.ran.as_ref()?))) else { return Vec::new() };
+        let mut all = Vec::new();
+        let (was, now) = (self.model_of(&ran.engine), self.model_of(&c.prefs.engine));
+        if let Some(was) = was.filter(|was| now.is_some_and(|now| now.id != was.id)) {
+            all.push(("模型", self.model_name(was)));
+        }
+        if ran.thinking != c.prefs.thinking {
+            let levels = was.map_or(0, |m| m.levels.len());
+            all.push(("思考", if ran.thinking.is_empty() { "默认".into() } else { level_name(&ran.thinking, levels).to_string() }));
+        }
+        let flow = |p: &Prefs| p.team == "workflow";
+        if flow(ran) != flow(&c.prefs) {
+            all.push(("模式", if flow(ran) { "工作流" } else { "需要时派" }.into()));
+        }
+        all
     }
 
     fn save_prefs(&mut self, id: &str) {
@@ -1518,6 +1541,10 @@ impl Brain {
     }
 
     fn speak(&mut self, id: &str, say: Say, p: &Prefs) {
+        let going = self.live.contains_key(id);
+        if let Some(c) = self.conv.as_mut().filter(|c| c.id == id && !going) {
+            c.ran = Some(p.clone());
+        }
         // interject：闲着就开始一轮，正在干就补充进这一轮
         let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": if say.later { "queue" } else { "interject" }, "session": id });
         let images: Vec<&String> = say.files.iter().filter(|f| is_image(f)).collect();
@@ -2044,6 +2071,11 @@ impl Brain {
                     };
                 }
             }
+        }
+        // 别处开始的、排着轮到的：开始时选着的就是它用的
+        let going = self.generating();
+        if let Some(c) = self.conv.as_mut().filter(|c| going && c.known && c.ran.is_none()) {
+            c.ran = Some(c.prefs.clone());
         }
         closed
     }
@@ -2763,6 +2795,9 @@ impl Brain {
             }
             "done" => {
                 let live = self.live.remove(session);
+                if let Some(c) = self.conv.as_mut().filter(|c| c.id == session) {
+                    c.ran = None;
+                }
                 self.list();
                 // 别的会话派来的：回答自己送回去，那边做完了再说。派出去的还没回来：等它们回来再开的那一轮
                 let sent = live.as_ref().is_some_and(|live| self.sent(session, live));
@@ -4723,6 +4758,24 @@ mod tests {
         assert_eq!((sent["model"].as_str(), sent["reasoning_effort"].as_str()), (Some("other"), Some("high")), "{sent}");
         assert!(sent["messages"][0]["content"].as_str().unwrap().contains("工作方式：工作流"));
         let want = Prefs { mode: "full".into(), thinking: "high".into(), engine: "E2".into(), team: "workflow".into() };
+        // 在干的时候换：说得出还用着的是哪个，换回来、做完了就不说
+        b.send(r#"调用工具 run_shell 参数 {"command":"sleep 2"}"#.into(), false);
+        until(&mut [&mut b], "在干", |b| b[0].generating());
+        assert!(b.next_turn().is_empty(), "{:?}", b.next_turn());
+        b.choose(Pref::Mode, "auto");
+        b.choose(Pref::Engine, "edith");
+        b.choose(Pref::Team, "default");
+        assert_eq!(b.next_turn(), [("模型", "另一个".to_string()), ("模式", "工作流".to_string())]);
+        b.choose(Pref::Engine, "E2");
+        b.choose(Pref::Team, "workflow");
+        assert!(b.next_turn().is_empty(), "{:?}", b.next_turn());
+        b.choose(Pref::Thinking, "low");
+        assert_eq!(b.next_turn(), [("思考", "高".to_string())]);
+        until(&mut [&mut b], "做完", |b| idle(b[0]));
+        assert!(b.next_turn().is_empty());
+        b.choose(Pref::Thinking, "high");
+        b.choose(Pref::Mode, "full");
+        until(&mut [&mut b], "记下", |b| idle(b[0]));
         let id = b.current().unwrap().to_string();
         let mut again = w.client();
         again.open(&id);

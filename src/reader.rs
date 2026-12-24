@@ -170,10 +170,10 @@ impl State {
             5
         } else if x < self.side() {
             1
-        } else if x > chat[0] + chat[2] {
-            4
-        } else if y < HEADER_H {
+        } else if y < HEADER_H && x < chat[0] + chat[2] {
             0
+        } else if !self.on_chat(x, y) {
+            4
         } else if y > chat[1] + chat[3] {
             TERM
         } else if y > self.composer_rect()[1] - 1.0 && (self.page.is_none() || self.aide.shown) && !self.card_full() {

@@ -1527,7 +1527,7 @@ impl State {
     }
 
     /// 菜单里有哪些、现在选的是第几个
-    fn choices(&self, pref: Pref) -> (Vec<Choice>, usize) {
+    pub fn choices(&self, pref: Pref) -> (Vec<Choice>, usize) {
         let fixed = |all: &[(&str, &str, &str)]| all.iter().map(|(v, l, d)| (v.to_string(), l.to_string(), d.to_string())).collect::<Vec<Choice>>();
         let prefs = self.brain.conv.as_ref().map(|c| c.prefs.clone()).unwrap_or_default();
         let model = self.brain.model();
@@ -1544,6 +1544,13 @@ impl State {
                     all.push((MANAGE.into(), "加、改模型…".into(), String::new()));
                 }
                 (all, model.map(|m| m.id.clone()).unwrap_or_default())
+            }
+            Pref::Opened => {
+                let now = self.aide.state["config"]["sessionEngineID"].as_str().unwrap_or("").to_string();
+                let about = |id: &str| self.brain.models.iter().find(|m| m.id == id).map_or(String::new(), |m| self.aide.usage.of(m).to_string());
+                let usual = self.aide_models().into_iter().find(|m| m.0 == self.brain.default_model).map_or(String::new(), |m| m.1);
+                let all = self.aide_models().into_iter().map(|(id, name)| (id.clone(), name, about(&id)));
+                (std::iter::once((String::new(), "跟新对话一样".into(), usual)).chain(all).collect(), now)
             }
             Pref::Thinking => {
                 let levels = model.map_or(&[][..], |m| &m.levels);
@@ -1587,8 +1594,10 @@ impl State {
             return self.open_models();
         }
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
-        if pref != Pref::Context {
-            self.brain.choose(pref, value);
+        match pref {
+            Pref::Context => {}
+            Pref::Opened => self.aide.tell("改设置", "assistant.settings.update", serde_json::json!({ "sessionEngineID": value })),
+            _ => self.brain.choose(pref, value),
         }
     }
 
@@ -1687,6 +1696,16 @@ impl State {
             let color = if value == "full" { look::AMBER } else { look::DIM };
             x += item(self, quads, x, label, color, Hit::Menu(Pref::Plus), false, 120.0);
         }
+        // 在干的这一轮还用原来的（同 Friday）：停上去说是哪个
+        let next = self.brain.next_turn();
+        if !next.is_empty() {
+            let (k, lw, lh) = self.text.label("下一轮生效", 12.0, false, None);
+            let r = [x, y, lw + 16.0, 26.0];
+            self.text.push(Src::Label(k), x + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::AMBER);
+            let still = next.iter().map(|(what, was)| format!("{what}还是「{was}」")).collect::<Vec<_>>().join("，");
+            self.explain(&format!("在干的这一轮{still}，做完了再换"), r, NO_CLIP);
+            x += r[2] + 2.0;
+        }
         let usage = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| (u.part(), u.percent(), u.compact.unwrap_or(u.limit) as f32 / u.limit as f32));
         if let Some((part, percent, full)) = usage {
             let (k, lw, lh) = self.text.label(&percent, 12.5, false, None);
@@ -1710,17 +1729,28 @@ impl State {
             item(self, quads, right, &engine, look::DIM, Hit::Models, true, 200.0);
             return;
         }
-        let (k, lw, lh) = self.text.label(&engine, 12.5, false, Some((right - x - ARROW - 24.0).clamp(24.0, 244.0)));
+        self.draw_named(&engine, [right, y, right - x - 24.0], Pref::Engine, "", quads);
+    }
+
+    /// 靠右的一个「名字 ▾」，点了出菜单：窄了只截名字，停上去看全的（about 是另外要说明的）
+    pub fn draw_named(&mut self, name: &str, [right, y, room]: [f32; 3], pref: Pref, about: &str, quads: &mut Vec<Quad>) {
+        let whole = self.text.label(name, 12.5, false, None).1;
+        let (k, lw, lh) = self.text.label(name, 12.5, false, Some((room - ARROW).clamp(24.0, 244.0)));
         let (arrow, _, ah) = self.text.label("▾", 12.5, false, None);
         let wide = lw + ARROW + 16.0;
         let r = [right - wide, y, wide, 26.0];
-        under(self, r, Hit::Menu(Pref::Engine), quads);
+        let open = self.menu.as_ref().is_some_and(|m| m.pref == pref);
+        if open || (self.menu.is_none() && inside(r, self.mouse.0, self.mouse.1)) {
+            quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
+        }
         self.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
         self.text.push(Src::Label(arrow), r[0] + 8.0 + lw + ARROW - 10.0, y + (26.0 - ah) / 2.0, NO_CLIP, look::DIM);
-        if lw + 1.0 < whole {
-            self.explain(&engine, r, NO_CLIP);
+        if !about.is_empty() {
+            self.explain(&format!("{name}：{about}"), r, NO_CLIP);
+        } else if lw + 1.0 < whole {
+            self.explain(name, r, NO_CLIP);
         }
-        self.hits.push((r, Hit::Menu(Pref::Engine)));
+        self.hits.push((r, Hit::Menu(pref)));
     }
 
     /// 弹着的菜单（画在上面那层）
@@ -1992,6 +2022,11 @@ impl State {
             self.button(cr[0] + cr[2] - 34.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Unqueue(i), quads);
         }
         y
+    }
+
+    /// 在对话那块里，不在右边、上面的卡片那块
+    fn on_chat(&self, x: f32, y: f32) -> bool {
+        x < self.chat_rect[0] + self.chat_rect[2] && y >= self.chat_rect[1]
     }
 
     fn composer_rect(&self) -> [f32; 4] {
@@ -2365,7 +2400,8 @@ impl State {
         let scale = self.scale();
         let (w, h) = self.logical();
         self.follow_shells();
-        let mut cw = w - self.side() - self.lay_cards(w, h);
+        let [wide, low] = self.lay_cards(w, h);
+        let mut cw = w - self.side() - wide;
         // 一张卡片盖着对话那块
         let cover = self.card_full();
         if o.bench.as_deref() == Some("resize") && self.bench_ready {
@@ -2373,7 +2409,7 @@ impl State {
             self.bench_frames += 1;
         }
         let cx = self.side();
-        self.chat_rect = [cx, 0.0, cw, h];
+        self.chat_rect = [cx, low, cw, h - low];
         self.move_preedit();
         self.text.begin();
         self.shapes.begin();
@@ -2510,8 +2546,9 @@ impl State {
             let y = self.draw_attached(cr, &mut under);
             self.draw_above([cr[0], y, cr[2], cr[3]], &mut under)
         };
-        let area = [cx, HEADER_H, cw, h - HEADER_H];
-        let list = if self.at_aide() { self.aide_list(area) } else { [cx, HEADER_H, cw, above - 6.0 - HEADER_H] };
+        let head = low.max(HEADER_H);
+        let area = [cx, head, cw, h - head];
+        let list = if self.at_aide() { self.aide_list(area) } else { [cx, head, cw, (above - 6.0 - head).max(0.0)] };
         self.list_rect = if cover { [0.0; 4] } else { list };
         // 后台排好的先换上
         while let Some(d) = self.shaper.try_recv() {
@@ -2574,7 +2611,7 @@ impl State {
             }
             if !picking && self.chat.near_top(0.0) {
                 let (k, lw, _) = self.text.label("正在读前面的…", 12.0, false, None);
-                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, HEADER_H + 4.0, NO_CLIP, look::DIM);
+                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, head + 4.0, NO_CLIP, look::DIM);
             }
         }
         self.chat.stats.wait_ms = waited;
@@ -2608,17 +2645,17 @@ impl State {
                 let wide = |s: &mut Self, t| if t == "再连一次" { 28.0 } else { s.text.label(t, 13.0, false, None).1 + 22.0 };
                 let mut x = cx + (cw - all.iter().map(|b| wide(self, b.0) + 8.0).sum::<f32>() + 8.0) / 2.0;
                 for (label, fill, hit) in all {
-                    x += self.button(x, h * 0.4 + lines.len() as f32 * 23.0 + 14.0, label, fill, look::INK, hit, &mut under)[2] + 8.0;
+                    x += self.button(x, low + (h - low) * 0.4 + lines.len() as f32 * 23.0 + 14.0, label, fill, look::INK, hit, &mut under)[2] + 8.0;
                 }
             }
             for (i, line) in lines.iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
-                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
+                self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, low + (h - low) * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
             }
         }
         if !picking && self.brain.conv.is_none() && self.brain.connected() {
             let (k, lw, _) = self.text.label(if self.folded || self.brain.summaries.is_empty() { "直接在下面说话开始新对话" } else { "左边选一段会话，或者直接在下面说话开始新对话" }, 14.0, false, None);
-            self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, h * 0.42, NO_CLIP, look::FAINT);
+            self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, low + (h - low) * 0.42, NO_CLIP, look::FAINT);
         }
         if !picking {
             under.push(Quad::fill(cr, look::FILL1, 16.0, NO_CLIP));
@@ -2646,13 +2683,14 @@ impl State {
             self.draw_menu(&mut over);
             self.draw_words(cr, &mut over);
             if self.page.is_none() {
-                self.draw_find([cx + cw - 366.0, HEADER_H + 8.0, 350.0, 42.0], &mut over);
+                self.draw_find([cx + cw - 366.0, head + 8.0, 350.0, 42.0], &mut over);
             }
             self.text.top = false;
         }
         if self.at_aide() && !self.in_sheet() && !cover {
             let r = self.aide_field(self.split_aide(area).0);
             self.text.top = true;
+            self.draw_menu(&mut over);
             self.draw_words(r, &mut over);
             self.text.top = false;
         }
@@ -3114,7 +3152,7 @@ impl State {
         let n = self.clicked(x, y);
         let target = self.chat.target(x, y);
         let had: Option<(Pos, Pos)> = self.chat.sel;
-        let Some(pos) = self.chat.hit(x, y).filter(|_| y > HEADER_H) else { return };
+        let Some(pos) = self.chat.hit(x, y).filter(|_| y > HEADER_H.max(self.chat_rect[1])) else { return };
         // 按住 Shift 点：从原来那头选到这里
         self.chat.sel = Some((had.filter(|_| self.mods.shift_key()).map_or(pos, |s| s.0), pos));
         if n > 1 {
@@ -3152,7 +3190,7 @@ impl State {
         let on_rail = self.rail_at(x, y).map(|r| r.of);
         let slid = on_rail != std::mem::replace(&mut self.on_rail, on_rail);
         match self.hold.clone() {
-            Hold::None => slid || y < HEADER_H || self.tipping.is_some() || self.card_full() || x > self.chat_rect[0] + self.chat_rect[2] || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            Hold::None => slid || y < HEADER_H || self.tipping.is_some() || self.card_full() || !self.on_chat(x, y) || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
             Hold::Chat(_) => {
                 let (at, clicks) = (self.clicks.1, self.clicks.2);
                 if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
@@ -3803,7 +3841,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
                 } else if st.wheel_terminal(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
-                } else if !st.card_full() && mx < st.chat_rect[0] + st.chat_rect[2] {
+                } else if !st.card_full() && st.on_chat(mx, my) {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
                         _ => st.chat.scroll_by(-dy),

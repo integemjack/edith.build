@@ -1177,7 +1177,7 @@ impl State {
         let w = (area[2] - 48.0).min(760.0);
         let lines = self.page.as_ref().and_then(|p| p.fields.first()).map_or(chat::LINE, |f| f.lines_h);
         let h = (lines.min(chat::LINE * 8.0) + 24.0).max(48.0);
-        [area[0] + (area[2] - w) / 2.0, area[1] + area[3] - h - 16.0, w, h]
+        [area[0] + (area[2] - w) / 2.0, area[1] + area[3] - h - 38.0, w, h]
     }
 
     /// 对话画在哪：上面留一行标题，下面留输入框和要你点头的
@@ -1391,6 +1391,13 @@ impl State {
         field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, hint, on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
+        // 框下面同对话那边：它替你开的会话用哪个模型（同 Friday）
+        let (all, now) = self.choices(crate::brain::Pref::Opened);
+        if all.len() > 1 {
+            let one = &all[now];
+            let name = if now == 0 && !one.2.is_empty() { &one.2 } else { &one.1 };
+            self.draw_named(&format!("开会话用 {name}"), [r[0] + r[2] - 6.0, r[1] + r[3] + 5.0, r[2] - 24.0], crate::brain::Pref::Opened, "助手替你开会话时用它；没选就跟新对话一样", quads);
+        }
         if self.chat.near_top(area[3]) {
             self.aide.load_older();
         }

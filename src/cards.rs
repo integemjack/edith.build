@@ -1,5 +1,6 @@
 //! 右边那一列卡片：智能体、网页、终端。开着几张就上下排几张，左边线、两张之间能拖；
 //! 一张能放大到盖住对话，也能在新窗口里打开（那个窗口里只有它）。
+//! 窗口窄得并排放不下时，看着的那张排到对话上面，输入框一直露着。
 
 use winit::window::CursorIcon;
 
@@ -32,6 +33,9 @@ const GAP: f32 = 8.0;
 /// 一张最窄；对话最少留多宽
 const LEAST: f32 = 320.0;
 const CHAT: f32 = 380.0;
+/// 排在对话上面时：卡片最矮、对话（连输入框）最少留多高
+const LOW: f32 = 150.0;
+const TALK: f32 = 230.0;
 /// 卡片的标题栏多高
 pub const BAR: f32 = 38.0;
 
@@ -49,6 +53,11 @@ pub struct Cards {
     rects: Vec<(Card, [f32; 4])>,
     /// 这一列的左边线
     left: f32,
+    /// 最后打开的：排到对话上面时只放得下它
+    last: Option<Card>,
+    /// 排在对话上面时占多高（几分之几）；这一帧它的下边在哪，没排在上面是 0
+    tall: Option<f32>,
+    under: f32,
     room: f32,
 }
 
@@ -119,8 +128,13 @@ impl State {
         self.logical().0 - self.side() < LEAST + CHAT
     }
 
-    /// 排这一列；返回占多宽（放大的那张盖在对话上面，不算）
-    pub fn lay_cards(&mut self, w: f32, h: f32) -> f32 {
+    /// 排在对话上面时最高能多高；太矮放不下是 None
+    fn headroom(&self, h: f32) -> Option<f32> {
+        Some(h - HEADER_H - GAP - TALK).filter(|most| *most >= LOW)
+    }
+
+    /// 排这一列；返回右边占多宽、上面占到哪（放大的那张盖在对话上面，不算）
+    pub fn lay_cards(&mut self, w: f32, h: f32) -> [f32; 2] {
         let cx = self.side();
         let open: Vec<Card> = ALL.into_iter().filter(|c| self.card_open(*c)).collect();
         if self.cards.full.as_ref().is_some_and(|f| f.1 != self.seeing() || !open.contains(&f.0)) {
@@ -128,20 +142,32 @@ impl State {
         }
         self.cards.rects.clear();
         let area = [cx, HEADER_H + GAP, w - cx - GAP, h - HEADER_H - GAP * 2.0];
-        let mut wide = 0.0;
-        if !open.is_empty() && !self.tight() {
+        let (mut wide, mut tall) = (0.0, 0.0);
+        if self.tight() {
+            if let Some(most) = self.headroom(h).filter(|_| self.cards.last.is_some_and(|c| open.contains(&c))) {
+                tall = ((h - HEADER_H) * self.cards.tall.unwrap_or(0.5)).round().clamp(LOW, most);
+            }
+        } else if open.is_empty() {
+            self.cards.last = None;
+        } else {
+            self.cards.last = self.cards.last.filter(|c| open.contains(c)).or(open.last().copied());
             let usual = if open == [Card::Tree] { 0.34 } else { 0.46 };
             let part = self.kept.borrow().cards().unwrap_or(usual);
             wide = (w * part).round().clamp(LEAST, w - cx - CHAT);
         }
         self.cards.room = w;
         self.cards.left = w - wide;
+        self.cards.under = 0.0;
         if let Some(c) = self.cards.only.or(self.cards.full.as_ref().map(|f| f.0)) {
             self.cards.rects.push((c, [cx + GAP, area[1], area[2] - GAP, area[3]]));
         } else if wide > 0.0 {
             self.cards.rects = stack(&open, self.cards.share.unwrap_or([1.0, 1.3, 1.0]), [w - wide, area[1], wide - GAP, area[3]]);
+        } else if let Some(c) = self.cards.last.filter(|_| tall > 0.0) {
+            self.cards.rects.push((c, [cx + GAP, area[1], area[2] - GAP, tall]));
+            self.cards.under = area[1] + tall;
         }
-        if self.cards.only.is_some() { 0.0 } else { wide }
+        let top = if self.cards.under > 0.0 { self.cards.under + GAP } else { 0.0 };
+        if self.cards.only.is_some() { [0.0; 2] } else { [wide, top] }
     }
 
     /// 标题行的按钮、快捷键：开着就收起，没开就开
@@ -162,7 +188,8 @@ impl State {
             Card::Web => self.open_web(),
             Card::Term => self.enter_terminal(),
         }
-        self.cards.full = self.tight().then(|| (c, self.seeing()));
+        self.cards.last = Some(c);
+        self.cards.full = (self.tight() && self.headroom(self.logical().1).is_none()).then(|| (c, self.seeing()));
     }
 
     pub fn shut_card(&mut self, c: Card) {
@@ -171,7 +198,7 @@ impl State {
             Card::Web => (self.web.shown, self.web.keys) = (false, None),
             Card::Term => (self.terms.shown, self.terms.focused) = (false, false),
         }
-        self.cards.full = None;
+        (self.cards.full, self.cards.last) = (None, None);
     }
 
     pub fn press_card(&mut self, what: Do) {
@@ -205,12 +232,15 @@ impl State {
         x
     }
 
-    /// 鼠标在能拖的边上：左边线是 0，第几张的下边是几
+    /// 鼠标在能拖的边上：左边线（排在对话上面时是下边线）是 0，第几张的下边是几
     fn card_edge(&self, x: f32, y: f32) -> Option<usize> {
         if self.card_full() || self.in_sheet() {
             return None;
         }
         let first = self.cards.rects.first()?.1;
+        if self.cards.under > 0.0 {
+            return inside([first[0], self.cards.under, first[2], GAP], x, y).then_some(0);
+        }
         if (x - (first[0] - GAP / 2.0)).abs() <= GAP / 2.0 && y > first[1] {
             return Some(0);
         }
@@ -219,7 +249,7 @@ impl State {
     }
 
     pub fn card_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
-        self.card_edge(x, y).map(|i| if i == 0 { CursorIcon::ColResize } else { CursorIcon::RowResize })
+        self.card_edge(x, y).map(|i| if i == 0 && self.cards.under == 0.0 { CursorIcon::ColResize } else { CursorIcon::RowResize })
     }
 
     pub fn press_card_edge(&mut self, x: f32, y: f32) -> bool {
@@ -231,6 +261,9 @@ impl State {
     }
 
     pub fn drag_card_edge(&mut self, i: usize, x: f32, y: f32) {
+        if self.cards.under > 0.0 {
+            return self.cards.tall = Some((y - GAP * 1.5 - HEADER_H) / (self.logical().1 - HEADER_H));
+        }
         if i == 0 {
             return self.kept.borrow_mut().widen_cards(((self.cards.room - x - GAP / 2.0) / self.cards.room).clamp(0.1, 0.9));
         }
