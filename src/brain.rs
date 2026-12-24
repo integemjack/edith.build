@@ -1075,7 +1075,10 @@ impl Brain {
 
     /// 这段派出去的（子智能体、下面的会话）还没回来
     fn awaits(&self, id: &str) -> bool {
-        self.summaries.iter().any(|s| s.id == id && s.team) || self.live.iter().any(|(kid, live)| self.sent(kid, live) && self.below(kid, id))
+        // 刚开的那段列表里还没有（正在取）：看它那句话是谁传来的
+        let by = format!("（{}）", id.get(..8).unwrap_or(id));
+        let told = |kid: &str, live: &Live| !self.summaries.iter().any(|s| s.id == kid) && live.msgs.iter().any(|m| m.from.as_ref().is_some_and(|from| from.ends_with(&by)));
+        self.summaries.iter().any(|s| s.id == id && s.team) || self.live.iter().any(|(kid, live)| self.sent(kid, live) && (self.below(kid, id) || told(kid, live)))
     }
 
     /// 打开着的会话还有东西在动（主智能体或者后台的子智能体）

@@ -107,7 +107,7 @@ impl State {
     }
 
     pub fn at_web(&self) -> bool {
-        self.card_on(Card::Web) && !self.in_sheet()
+        self.card_on(Card::Web) && !self.covered()
     }
 
     /// 键盘归网页吗

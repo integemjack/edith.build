@@ -682,7 +682,7 @@ impl State {
 
     /// 键盘归终端吗
     pub fn in_terminal(&self) -> bool {
-        self.card_on(Card::Term) && self.terms.focused && !self.in_sheet()
+        self.card_on(Card::Term) && self.terms.focused && !self.covered()
     }
 
     /// 快捷键：开着但没在里面打字就先进去

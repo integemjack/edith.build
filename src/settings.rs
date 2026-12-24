@@ -427,19 +427,10 @@ impl State {
 
     /// 弹窗：后面的压暗，左栏几组，右边标题行、当前那页
     pub fn draw_sheet(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
-        self.hits.clear(); // 后面的都点不着
-        self.zones.clear();
-        self.lanes_at = None;
-        self.hits.push(([0.0, 0.0, w, h], Hit::Sheet));
-        quads.push(Quad::new(0.0, 0.0, w, h, rgba(0, if self.dark { 0.5 } else { 0.28 }), 0.0, NO_CLIP));
         let (sw, sh) = ((w - 80.0).min(1040.0), (h - 80.0).min(740.0));
         let (x, y) = (((w - sw) / 2.0).round(), ((h - sh) / 2.0).round());
         let split = x + LEFT;
-        // 一圈淡影、一道边
-        for grow in [14.0, 8.0, 3.0] {
-            quads.push(Quad::new(x - grow, y - grow + 4.0, sw + grow * 2.0, sh + grow * 2.0, rgba(0, 0.05), 16.0 + grow, NO_CLIP));
-        }
-        quads.push(crate::gfx::rim([x, y, sw, sh], self.scale(), 16.0, NO_CLIP));
+        self.cover(w, h, [x, y, sw, sh], quads);
         quads.push(Quad::new(x, y, sw, sh, rgba(look::SIDE, 1.0), 16.0, [x, y, split, y + sh]));
         quads.push(Quad::new(x, y, sw, sh, rgba(look::BG, 1.0), 16.0, [split, y, x + sw, y + sh]));
         quads.push(Quad::new(split, y, 1.0, sh, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));

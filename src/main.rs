@@ -13,6 +13,7 @@ mod agents;
 mod aide;
 mod aidemore;
 mod aloud;
+mod ask;
 mod board;
 mod brain;
 mod bring;
@@ -376,7 +377,7 @@ enum Hit {
     Rename(usize),
     AskRemove(usize),
     /// 后一个：下面的子会话一起
-    Remove(usize, bool),
+    Remove(bool),
     Keep,
     /// 模型那页：打开、加一个、改第几个、哪家服务、问有哪些、用报的第几个、存、回到列表、设为默认、问要不要删、真的删
     Models,
@@ -785,6 +786,8 @@ struct State {
     /// 设置盖着的那页（没有就是对话）；正在画被盖着的
     back: Option<Page>,
     behind: bool,
+    /// 问着要不要删的那段会话（ask.rs 的弹窗）
+    asking: Option<String>,
     /// 上回报给输入法的光标位置；在 X11 上；上回在哪个框里打字
     ime_area: Cell<Option<[f32; 4]>>,
     x11: bool,
@@ -1220,7 +1223,7 @@ impl State {
 
     /// 现在的输入框收不收附件：会话的、助手的收
     fn takes_files(&self) -> bool {
-        self.page.as_ref().is_none_or(|p| matches!(p.kind, pages::Kind::Aide))
+        self.asking.is_none() && self.page.as_ref().is_none_or(|p| matches!(p.kind, pages::Kind::Aide))
     }
 
     /// 粘贴：复制的文件、图片当附件，太长的字也是（plain：就要字），别的当字
@@ -2348,10 +2351,13 @@ impl State {
         self.names.clear();
         self.lanes_at = None;
         // 设置开着：先把它盖着的照常画上（鼠标不算在上面），最后画它
-        let (sheet, mouse) = (self.in_sheet(), self.mouse);
+        let (sheet, asked, mouse) = (self.in_sheet(), self.still_asked(), self.mouse);
         if sheet {
             std::mem::swap(&mut self.page, &mut self.back);
-            (self.behind, self.mouse) = (true, (-1.0, -1.0));
+            self.behind = true;
+        }
+        if sheet || asked {
+            self.mouse = (-1.0, -1.0);
         }
         let web_open = self.card_on(Card::Web);
 
@@ -2734,11 +2740,18 @@ impl State {
         self.text.sheet = true;
         if sheet {
             std::mem::swap(&mut self.page, &mut self.back);
-            (self.behind, self.mouse) = (false, mouse);
+            self.behind = false;
+            if !asked {
+                self.mouse = mouse;
+            }
             self.draw_sheet(w, h, &mut above);
             self.update_ime_area();
         }
         self.text.top = true;
+        if asked {
+            self.mouse = mouse;
+            self.draw_ask(w, h, &mut top);
+        }
         self.draw_frame(w, &mut top);
         if let Some((text, until)) = self.toast.clone() {
             if Instant::now() < until {
@@ -3369,6 +3382,7 @@ impl App {
             page: None,
             back: None,
             behind: false,
+            asking: None,
             ime_area: Cell::new(None),
             x11: on_x11(el),
             typing_at: (false, None),
@@ -3692,7 +3706,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 st.mods = m.state();
                 st.let_go_mods();
                 let alone = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
-                st.held = (st.mods == alone && !st.in_sheet()).then(Instant::now);
+                st.held = (st.mods == alone && !st.covered()).then(Instant::now);
                 if st.held.is_some() {
                     let soon = Instant::now() + HOLD;
                     st.wake_by(soon);
@@ -3735,6 +3749,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                 }
             }
+            WindowEvent::MouseWheel { .. } if st.asking.is_some() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 st.drop_ring();
                 st.popup = None;
@@ -3789,6 +3804,16 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         let hit = st.hits.iter().rev().find(|h| inside(h.0, mx, my)).map(|h| h.1);
                         if st.recording.is_some() && !matches!(hit, Some(Hit::SetKey(_))) {
                             st.recording = None;
+                        }
+                        // 问着要不要删：只有那几个按钮和窗口自己的点得着
+                        if st.asking.is_some() {
+                            if hit == Some(Hit::CloseWindow) {
+                                st.closing = true;
+                            } else if !st.press_frame(hit, button, mx, my) && button == MouseButton::Left {
+                                st.answer_remove(hit);
+                            }
+                            st.window.request_redraw();
+                            return;
                         }
                         // 菜单开着：点哪都先收起来
                         if st.menu.is_some() {
@@ -4075,6 +4100,21 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 st.held = None;
                 if st.popup.is_some() {
                     st.poke = st.popup_key(&event.logical_key);
+                    st.window.request_redraw();
+                    if st.poke {
+                        self.press_there(el, id);
+                    }
+                    return;
+                }
+                if st.asking.is_some() {
+                    let quits = (st.mods.super_key() || st.mods.control_key()) && matches!(&event.logical_key, Key::Character(c) if c == "q");
+                    if quits {
+                        el.exit();
+                    } else if event.logical_key == Key::Named(NamedKey::Escape) {
+                        st.leave();
+                    } else {
+                        st.ring_key(&event.logical_key, event.repeat);
+                    }
                     st.window.request_redraw();
                     if st.poke {
                         self.press_there(el, id);

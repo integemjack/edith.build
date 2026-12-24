@@ -165,7 +165,7 @@ impl State {
     /// 哪一组
     fn group_of(&self, x: f32, y: f32) -> usize {
         let chat = self.chat_rect;
-        if self.in_sheet() {
+        if self.covered() {
             5
         } else if x < self.side() {
             1
@@ -190,7 +190,7 @@ impl State {
         let mut words: Vec<Vec<(i32, i32, String)>> = vec![Vec::new(); stops.len()];
         let mut bits: Vec<Bit> = Vec::new();
         let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
-        let floor = if self.in_sheet() { 2 } else { 0 };
+        let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
             let (text, w, h, key) = match it.src {
                 Src::Label(k) => {
@@ -412,7 +412,9 @@ impl State {
         let mut news = Node::new(Role::Label);
         news.set_live(Live::Polite);
         let (line, fine) = self.state_line();
-        let news_text = if let Some((t, _)) = &self.toast {
+        let news_text = if let Some(title) = self.asking.as_ref().and_then(|id| self.title_of(id)) {
+            format!("要删除「{title}」吗")
+        } else if let Some((t, _)) = &self.toast {
             t.clone()
         } else if let Some(a) = self.brain.asking() {
             format!("等你批准：{}", a.summary)
@@ -445,7 +447,11 @@ impl State {
                 TABS => Role::TabList,
                 _ => Role::Group,
             });
-            n.set_label(if i == 2 && self.page.is_some() { "这一页" } else { GROUPS[i] });
+            n.set_label(match i {
+                2 if self.page.is_some() => "这一页",
+                5 if self.asking.is_some() => "要不要删",
+                _ => GROUPS[i],
+            });
             n.set_children(kids);
             nodes.push((key, n));
             top.push(key);

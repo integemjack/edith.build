@@ -181,8 +181,6 @@ pub struct Side {
     pub keying: bool,
     /// 正在改哪段会话的名字
     pub rename: Option<(String, Composer)>,
-    /// 问着要不要删的
-    pub confirm: Option<String>,
     /// 按目录分时，全列出来的目录
     wide: std::collections::HashSet<String>,
 }
@@ -191,12 +189,12 @@ impl Side {
     pub fn new(fs: &mut glyphon::FontSystem) -> Side {
         let mut key = Composer::new(fs, 14.0);
         key.secret = true;
-        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, confirm: None, wide: Default::default() }
+        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, wide: Default::default() }
     }
 
     /// 不在这边打字了
     pub fn leave(&mut self) {
-        (self.searching, self.rename, self.confirm) = (false, None, None);
+        (self.searching, self.rename) = (false, None);
     }
 }
 
@@ -275,7 +273,7 @@ impl State {
 
     /// 在哪个小输入框里（没有就是下面的大输入框，或者页上没有能打字的）
     pub fn focus_id(&self) -> Option<usize> {
-        if self.behind {
+        if self.behind || self.asking.is_some() {
             return Some(usize::MAX); // 被盖着的都不在打字
         }
         if self.side.rename.is_some() {
@@ -306,6 +304,9 @@ impl State {
     }
 
     pub fn field(&mut self) -> &mut Composer {
+        if self.asking.is_some() {
+            return &mut self.sink;
+        }
         let full = self.card_full();
         match (self.focus_id(), &mut self.page) {
             (Some(RENAME), _) => &mut self.side.rename.as_mut().unwrap().1,
@@ -424,9 +425,10 @@ impl State {
 
     /// Esc：从最上面的一层退；退了回 true
     pub fn leave(&mut self) -> bool {
-        if self.viewing.take().is_some() {
+        if self.asking.take().is_some() {
+        } else if self.viewing.take().is_some() {
             self.pictures.drop_full();
-        } else if matches!(self.focus_id(), Some(SEARCH | RENAME)) || self.side.confirm.is_some() {
+        } else if matches!(self.focus_id(), Some(SEARCH | RENAME)) {
             if self.side.searching {
                 self.side.search.take();
             }
@@ -474,7 +476,7 @@ impl State {
             return true;
         }
         // 点了别处：不搜了、名字不改了
-        if !matches!(hit, Some(Hit::Field(SEARCH | RENAME) | Hit::Remove(..))) {
+        if !matches!(hit, Some(Hit::Field(SEARCH | RENAME))) {
             self.side.leave();
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
@@ -540,18 +542,7 @@ impl State {
                     self.side.rename = Some((id, name));
                 }
             }
-            Hit::AskRemove(i) => self.side.confirm = session(self, i).map(|s| s.0),
-            Hit::Remove(i, kids) => {
-                // 等着点的时候列表动过：点的不是刚才问的那段就不删
-                if let Some((id, _)) = session(self, i).filter(|s| self.side.confirm.as_ref() == Some(&s.0)) {
-                    if self.brain.current().is_some_and(|now| now == id || kids && self.brain.below(now, &id)) {
-                        self.cancel_edit();
-                        self.page = None;
-                    }
-                    self.brain.remove(&id, kids);
-                }
-                self.side.leave();
-            }
+            Hit::AskRemove(i) => self.asking = session(self, i).map(|s| s.0),
             Hit::Keep | Hit::Unconfirm => {}
             Hit::Models => self.open_models(),
             Hit::NewModel => self.edit_model(None),
@@ -1737,8 +1728,8 @@ impl State {
             let r = [x - 10.0, y + 2.0, SIDEBAR_W - 7.0 - x, ROW_H - 4.0];
             self.kin_lines(k, y, list, quads);
             let over = self.over(r) && self.mouse.1 > top && self.mouse.1 < bottom;
-            let (asked, renaming) = (self.side.confirm.as_ref() == Some(&s.id), self.side.rename.as_ref().is_some_and(|x| x.0 == s.id));
-            if sel || over || asked {
+            let renaming = self.side.rename.as_ref().is_some_and(|x| x.0 == s.id);
+            if sel || over {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if sel { look::FILL2 } else { look::FILL1 }), 10.0, list));
             }
             self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
@@ -1777,56 +1768,36 @@ impl State {
                 self.shapes.keep(&format!("side:{}", s.id), shape, side_sign(y), list);
             }
             // 第二行右边：移上去才有的
-            let mut links: Vec<(&str, u32, Hit)> = Vec::new();
-            if asked {
-                links = vec![("删掉", look::RED, Hit::Remove(i, false)), ("留着", look::SOFT, Hit::Keep)];
-                if k.kids > 0 {
-                    links = vec![("一起删", look::RED, Hit::Remove(i, true)), ("只删它", look::RED, Hit::Remove(i, false)), ("不删", look::SOFT, Hit::Keep)];
-                }
-            } else if over && self.brain.connected() {
-                if self.brain.manage {
-                    if self.alone.is_none() {
-                        links.push(("新建子会话", look::DIM, Hit::Under(i)));
-                    }
-                    links.push((if s.pinned { "不置顶" } else { "置顶" }, look::DIM, Hit::Pin(i)));
-                }
-                if self.brain.manage && !busy {
-                    links.push(("改名", look::DIM, Hit::Rename(i)));
-                }
-                if self.brain.manage && !busy && self.alone.is_none() {
-                    links.push(("带走", look::DIM, Hit::Give(crate::give::Do::Open(i))));
-                }
-                links.push(("删除", look::DIM, Hit::AskRemove(i)));
+            let mut links = Vec::new();
+            if over && self.brain.connected() {
+                let (can, free, whole) = (self.brain.manage, !busy, self.alone.is_none());
+                let all = [
+                    (can && whole, Icon::Plus, "新建子会话", Hit::Under(i)),
+                    (can, if s.pinned { Icon::Unpin } else { Icon::Pin }, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
+                    (can && free, Icon::Pencil, "改名", Hit::Rename(i)),
+                    (can && free && whole, Icon::Leave, "带走", Hit::Give(crate::give::Do::Open(i))),
+                    (true, Icon::Trash, "删除", Hit::AskRemove(i)),
+                ];
+                links.extend(all.into_iter().filter(|l| l.0).map(|l| (l.1, l.2, l.3)));
             }
             let mut right = SIDEBAR_W - 16.0;
-            for (label, color, hit) in links.into_iter().rev() {
-                if let Some((icon, _)) = crate::signs::sign(label, hit, 0).filter(|_| !asked) {
-                    let b = [right - 24.0, y + 26.0, 24.0, 22.0];
-                    self.small_sign(icon, label, b, list, color);
-                    self.hit_in(b, list, hit);
-                    right = b[0];
-                    continue;
-                }
-                let (k, lw, _) = self.text.label(label, 11.5, false, None);
-                let b = [right - lw - 10.0, y + 26.0, lw + 10.0, 22.0];
-                let hot = self.over(b);
-                self.text.push(Src::Label(k), b[0] + 5.0, y + 30.0, list, if hot { look::INK } else { color });
+            for (icon, label, hit) in links.into_iter().rev() {
+                let b = [right - 24.0, y + 26.0, 24.0, 22.0];
+                self.small_sign(icon, label, b, list, look::DIM);
                 self.hit_in(b, list, hit);
                 right = b[0];
             }
             let sub = match () {
-                _ if asked && k.kids > 0 => format!("有 {} 段子会话", k.kids),
-                _ if asked => "删掉不能恢复".to_string(),
                 _ if k.text.is_some() => k.text.clone().unwrap_or_default(),
                 _ if self.elsewhere.contains(&s.id) => format!("{} · 单独开着", brain::ago(s.updated, now)),
                 _ if every || k.deep + k.kids > 0 || s.dir.is_empty() => brain::ago(s.updated, now),
                 _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
             };
-            let color = if asked { look::RED } else { if sel { look::DIM } else { look::FAINT } };
+            let color = if sel { look::DIM } else { look::FAINT };
             // 主会话：右边有按钮时只写有几段子会话，时间不写
             let room = k.kids == 0 || right > SIDEBAR_W - 20.0;
-            let used = if asked { 0.0 } else { self.kin_count(k, None, [x, y], room, list, color) };
-            if room || asked {
+            let used = self.kin_count(k, None, [x, y], room, list, color);
+            if room {
                 self.words(&sub, 11.5, false, x + used, y + 30.0, right - 6.0 - x - used, list, color);
             }
         }

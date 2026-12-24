@@ -163,7 +163,7 @@ impl State {
 
     /// 正问着要不要删
     fn asked(&self) -> bool {
-        self.side.confirm.is_some() || self.page.as_ref().is_some_and(|p| p.confirm.is_some())
+        self.asking.is_some() || self.page.as_ref().is_some_and(|p| p.confirm.is_some())
     }
 
     /// 鼠标还是它自己的
