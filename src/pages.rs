@@ -1306,7 +1306,12 @@ impl State {
                 }
                 self.hit_in(r, clip, Hit::File(i));
                 let left = if confirm == Some(i) {
-                    self.buttons(x + w, ry + 3.0, &[("撤回", look::RED_BG, Hit::Revert(i)), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads)
+                    let left = self.buttons(x + w, ry + 3.0, &[("撤回", look::RED_BG, Hit::Revert(i)), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads);
+                    if self.brain.is_mixed(&c.path) {
+                        self.text_right("后来改的也会没，整份换回去？", left - 6.0, ry + 9.0, clip, look::RED) - 6.0
+                    } else {
+                        left
+                    }
                 } else if over {
                     let mut all = vec![("看全文", look::FILL3, Hit::WholeFile(i)), ("撤回…", look::FILL3, Hit::Confirm(i))];
                     all.truncate(if can && c.known { 2 } else { 1 });
@@ -1371,9 +1376,10 @@ impl State {
         }
     }
 
-    pub fn text_right(&mut self, t: &str, right: f32, y: f32, clip: [f32; 4], color: u32) {
+    pub fn text_right(&mut self, t: &str, right: f32, y: f32, clip: [f32; 4], color: u32) -> f32 {
         let (k, lw, _) = self.text.label(t, 12.5, false, None);
         self.text.push(Src::Label(k), right - lw, y, clip, color);
+        right - lw
     }
 
     // ---------------- 会话列表 ----------------

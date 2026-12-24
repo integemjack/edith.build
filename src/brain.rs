@@ -762,6 +762,8 @@ pub struct Brain {
     pub hint: String,
     /// 没发成的原因：左下角那行放不下，弹出来说
     pub refused: Option<String>,
+    /// 撤不开的改动：(会话, 路径)
+    mixed: Vec<(String, String)>,
     /// 没发出去的话：还给输入框
     pub returned: Option<String>,
     /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
@@ -875,6 +877,7 @@ impl Brain {
             clock: None,
             hint: String::new(),
             refused: None,
+            mixed: Vec::new(),
             returned: None,
             models: Vec::new(),
             default_model: String::new(),
@@ -1758,11 +1761,18 @@ impl Brain {
         }
     }
 
-    /// 撤回一个文件的改动；None 是全部
+    /// 撤回一个文件的改动；None 是全部。说过分不开的再撤一次：整份换回去
     pub fn revert(&mut self, path: Option<&str>) {
         if let Some(id) = self.current().map(str::to_string) {
-            self.request("changes.revert", json!({ "session": id, "path": path }), Req::Revert { id });
+            let force = path.is_some_and(|path| self.is_mixed(path));
+            self.mixed.retain(|(_, had)| path != Some(had));
+            self.request("changes.revert", json!({ "session": id, "path": path, "force": force }), Req::Revert { id });
         }
+    }
+
+    /// 后来别处也改了同一段、撤过一次没撤的
+    pub fn is_mixed(&self, path: &str) -> bool {
+        self.mixed.iter().any(|(id, had)| self.current() == Some(id) && had == path)
     }
 
     /// 读大脑那台的一个文件，读完放进 read
@@ -2485,14 +2495,20 @@ impl Brain {
                 }
             }
             Req::Revert { id } => {
-                let failed: Vec<String> = r["failed"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|f| format!("{}：{}", f["path"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or("")))
-                    .collect();
+                let mut failed = Vec::new();
+                for f in r["failed"].as_array().into_iter().flatten() {
+                    let path = f["path"].as_str().unwrap_or("");
+                    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    if f["mixed"] == true {
+                        self.mixed.push((id.clone(), path.to_string()));
+                        failed.push(format!("{name} 没撤：你或别的会话后来也改了同一段。再撤一次就整份换回去"));
+                    } else {
+                        failed.push(format!("{name} 没撤成：{}", f["error"].as_str().unwrap_or("")));
+                    }
+                }
                 if !failed.is_empty() {
-                    self.status = format!("没撤回成：{}", failed.join("；"));
+                    let more = if failed.len() > 2 { format!("\n还有 {} 个没撤", failed.len() - 2) } else { String::new() };
+                    self.refused = Some(failed[..failed.len().min(2)].join("\n") + &more);
                 }
                 if self.current() == Some(&id) {
                     self.look_changes(&id);
@@ -3682,6 +3698,17 @@ mod tests {
         let d = b.diff.take().unwrap().1.unwrap();
         assert_eq!((d["old"].as_str(), d["new"].as_str()), (Some("一\n二\n"), Some("一\n三\n四\n")));
         b.revert(None);
+        until(&mut [&mut b], "撤回", |b| idle(b[0]) && b[0].changes.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "一\n二\n");
+        // 它改完我也改了同一行：先不撤、说原因，再撤一次才整份换回去
+        say(&mut b, r#"调用工具 read_file 参数 {"path":"a.txt"}"#);
+        say(&mut b, &format!("调用工具 write_file 参数 {}", json!({ "path": "a.txt", "content": "一\n三\n" })));
+        std::fs::write(&path, "一\n我的\n").unwrap();
+        b.revert(Some(&c.path));
+        until(&mut [&mut b], "说没撤", |b| b[0].refused.is_some());
+        assert!(b.is_mixed(&c.path) && b.refused.take().unwrap().starts_with("a.txt 没撤"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "一\n我的\n");
+        b.revert(Some(&c.path));
         until(&mut [&mut b], "撤回", |b| idle(b[0]) && b[0].changes.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "一\n二\n");
         // GBK 的文件看到的是正常的字
