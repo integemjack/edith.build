@@ -578,6 +578,8 @@ enum Hit {
     Said(u64),
     Lane(usize),
     GoDir(usize),
+    /// 把找不到了的那个目录的会话接到这里
+    Adopt(usize),
     There(usize, usize),
     MoreIn(Option<usize>),
     AideDecide(bool),

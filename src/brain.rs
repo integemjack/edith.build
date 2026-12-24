@@ -583,6 +583,9 @@ enum Req {
     List,
     /// 别的目录里的会话
     Others,
+    /// 哪些找不到了的目录可能就是这里
+    Strays,
+    Adopt,
     /// 取回来的一截
     Fetch { path: String, offset: u64, t: Instant },
     /// 按内容找会话
@@ -704,6 +707,8 @@ pub struct Brain {
     pub fetched: Option<Result<std::path::PathBuf, String>>,
     /// 这台机器上别的目录里的会话：（目录，会话）。没问过是 None
     pub others: Option<Vec<(String, Vec<Summary>)>>,
+    /// 找不到了、可能是改成了这里的目录，和它有几段会话
+    pub strays: Vec<(String, u64)>,
     looked: (String, bool),
     /// 能打的「/」；按名字找到的文件，问的是什么、问到了没有。completes：那边的 edith 会不会这两样
     pub completes: bool,
@@ -833,6 +838,7 @@ impl Brain {
             kept: None,
             inside: Vec::new(),
             others: None,
+            strays: Vec::new(),
             sized: 0,
             fetch: None,
             fetched: None,
@@ -1081,6 +1087,14 @@ impl Brain {
     pub fn list_others(&mut self) {
         if self.manage {
             self.request("sessions.elsewhere", json!({}), Req::Others);
+        }
+    }
+
+    /// 把找不到了的那个目录的会话接到这里
+    pub fn adopt(&mut self, i: usize) {
+        if i < self.strays.len() {
+            let dir = std::mem::take(&mut self.strays).swap_remove(i).0;
+            self.request("sessions.adopt", json!({ "dir": dir }), Req::Adopt);
         }
     }
 
@@ -2037,6 +2051,8 @@ impl Brain {
                 return;
             }
             Err(_) if matches!(req, Req::Others) => return self.others = Some(Vec::new()),
+            Err(_) if matches!(req, Req::Strays) => return,
+            Err((_, msg)) if matches!(req, Req::Adopt) => return self.refused = Some(msg),
             Err(_) if matches!(req, Req::Space) => return self.space = None,
             Err((_, msg)) if matches!(req, Req::Cleared) => {
                 self.waiting = false;
@@ -2088,7 +2104,8 @@ impl Brain {
         match req {
             Req::List => {
                 self.listing = false;
-                if !std::mem::replace(&mut self.listed, true) {
+                let first_time = !std::mem::replace(&mut self.listed, true);
+                if first_time {
                     self.list_others();
                 }
                 let rows = r.as_array().or(r["sessions"].as_array()).map_or(&[][..], |v| v);
@@ -2099,6 +2116,10 @@ impl Brain {
                 self.summaries.retain(|s| !old.contains(s.id.as_str()));
                 self.summaries.extend(rows.iter().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary));
                 self.summaries.sort_by_key(|s| std::cmp::Reverse(s.updated)); // 新的在前
+                // 头一次在这个目录用：说不定是别的目录改了名、挪过来的
+                if first_time && self.summaries.is_empty() {
+                    self.request("sessions.strays", json!({}), Req::Strays);
+                }
                 // 连上时已经在干的几轮：交来的那句在这里
                 for s in rows {
                     if let (Some(id), Some(turn)) = (s["id"].as_str(), s["turn"]["id"].as_str())
@@ -2115,6 +2136,11 @@ impl Brain {
                 if std::mem::take(&mut self.relist) {
                     self.list();
                 }
+            }
+            Req::Strays => self.strays = r.as_array().into_iter().flatten().filter_map(|d| Some((d["dir"].as_str()?.into(), d["count"].as_u64()?))).collect(),
+            Req::Adopt => {
+                self.list();
+                self.list_others();
             }
             Req::Others => {
                 let one = |d: &Value| (d["dir"].as_str().unwrap_or("").to_string(), d["sessions"].as_array().into_iter().flatten().map(summary).collect());
@@ -3542,6 +3568,27 @@ mod tests {
         b.open(&id);
         until(&mut [b], "重新打开", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
         assert_eq!(live, stored(b));
+    }
+
+    /// 目录挪走了：在新地方打开，给出原来的几段，点一下接过来
+    #[cfg(unix)]
+    #[test]
+    fn sessions_come_along_to_a_new_place() {
+        let mut w = World::new("moved");
+        let mut b = w.client();
+        say(&mut b, "只聊天");
+        drop(b);
+        let root = w.root.clone();
+        std::fs::rename(root.join("work"), root.join("放一边")).unwrap();
+        w.root = root.join("新家");
+        std::fs::create_dir_all(w.root.join("work/.git")).unwrap();
+        std::os::unix::fs::symlink(root.join("home"), w.root.join("home")).unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "问到", |b| !b[0].strays.is_empty());
+        assert!(b.strays.len() == 1 && b.strays[0].0.ends_with("/work") && b.strays[0].1 == 1 && b.summaries.is_empty());
+        b.adopt(0);
+        until(&mut [&mut b], "接过来", |b| b[0].summaries.len() == 1);
+        assert!(b.strays.is_empty() && b.refused.is_none());
     }
 
     #[test]

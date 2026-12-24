@@ -1549,6 +1549,7 @@ impl State {
                 let dir = d.map_or_else(|| self.place.as_ref().map(|p| p.dir.clone()), |d| at(self, d));
                 self.side.wide.extend(dir);
             }
+            Hit::Adopt(i) => self.brain.adopt(i),
             Hit::GoDir(d) => {
                 if let Some(dir) = at(self, d) {
                     self.go_dir(dir, None, o);
@@ -1612,6 +1613,20 @@ impl State {
                 x += r[2] + 2.0;
             }
             y += 30.0;
+        }
+        // 这个目录还没有会话，旁边有个找不到了的：多半是改了名、挪过来的
+        if self.brain.summaries.is_empty() && self.side.search.text.is_empty() {
+            for (i, (dir, count)) in self.brain.strays.clone().into_iter().enumerate() {
+                let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
+                if self.over(r) {
+                    quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, NO_CLIP));
+                }
+                let name = Place { host: None, dir: dir.clone() }.name();
+                self.words(&format!("把「{name}」的 {count} 段会话接到这里"), 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0, NO_CLIP, look::ACCENT);
+                self.words("原来的目录找不到了，是挪到这里了吗", 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, NO_CLIP, look::FAINT);
+                self.hits.push((r, Hit::Adopt(i)));
+                y += ROW_H;
+            }
         }
         let top = y;
         let list = [0.0, top, SIDEBAR_W, bottom];
