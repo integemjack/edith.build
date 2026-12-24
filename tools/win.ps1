@@ -5,7 +5,7 @@
 #   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  wheel:x,y,格数    屏幕上的点
 #   key:^k             SendKeys 的写法；vk:nihao 一个个真按下去（输入法收得到），空格也行
 #   lang:0804          换成这种语言的输入法
-#   rect               窗口在哪；place:x,y,w,h 挪过去
+#   rect               窗口在哪、每英寸多少点；place:x,y,w,h 挪过去
 #   screen:w,h         改屏幕多大；scale:n 放大到推荐的往上第几档（1 是 125%，2 是 150%）。单独用，pid 给 0 也行
 #   shot:文件          整个屏幕
 #   sleep:毫秒
@@ -26,6 +26,9 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DEVMODE {
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short spec, driver, size, extra; public int fields, x, y, orient, fixedOut;
@@ -47,7 +50,8 @@ if ($args.Count -eq 1 -and $args[0] -match '^screen:(\d+),(\d+)$') { "屏幕改�
 if ($args.Count -eq 1 -and $args[0] -match '^scale:(\d)$') { "放大往上 $($Matches[1]) 档：$([U]::SystemParametersInfoW(0x9F, $Matches[1], [IntPtr]::Zero, 1))"; exit 0 }
 $tops = $A::RootElement.FindAll($S::Children, $mine)
 if ($tops.Count -eq 0) { Write-Output "没有窗口"; exit 1 }
-$win = $tops[0]
+# 藏着的小窗（托盘图标、收消息的）也在里面：最大的那个才是
+$win = $tops | Sort-Object { $r = $_.Current.BoundingRectangle; $r.Width * $r.Height } -Descending | Select-Object -First 1
 $handle = [IntPtr]$win.Current.NativeWindowHandle
 $all = { $win.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition) }
 function Find([string]$name) {
@@ -101,7 +105,7 @@ foreach ($step in $args) {
       }
     }
     'lang' { $l = [U]::LoadKeyboardLayoutW("0000$what", 1); "输入法 $what：$l"; [void][U]::PostMessageW($handle, 0x50, [IntPtr]::Zero, $l) }
-    'rect' { $r = $win.Current.BoundingRectangle; '{0:0},{1:0},{2:0},{3:0} {4}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name }
+    'rect' { $r = $win.Current.BoundingRectangle; $dpi = [U]::GetDpiForWindow($handle); $as = [U]::GetAwarenessFromDpiAwarenessContext([U]::GetWindowDpiAwarenessContext($handle)); '{0:0},{1:0},{2:0},{3:0} {4} dpi={5}/{6}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name, $dpi, $as }
     'place' { $x, $y, $w, $h = [int[]]($what -split ','); [void][U]::MoveWindow($handle, $x, $y, $w, $h, $true) }
     'shot' {
       $b = [System.Windows.Forms.SystemInformation]::VirtualScreen

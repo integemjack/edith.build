@@ -111,6 +111,13 @@ def at():
     return [int(v) for v in do("rect", quiet=True).split(" ")[0].split(",")]
 
 
+def forget():
+    """窗口上次在哪、多大：当成没开过"""
+    at = os.path.join(ROOT, "config", "state.json")
+    if os.path.exists(at):
+        os.remove(at)
+
+
 def say(text, wait):
     do("set:给 EDITH 的话=" + text, "sleep:300", "press:发送", f"sleep:{wait}")
 
