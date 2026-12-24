@@ -240,6 +240,18 @@ pub struct Model {
     pub standin: Option<(String, i64)>,
 }
 
+/// 整家关掉的服务
+#[derive(Clone)]
+pub struct Off {
+    pub url: String,
+    /// 密钥叫什么、有没有
+    pub secret: String,
+    pub key: bool,
+    pub models: Vec<String>,
+    /// 排在第几家
+    pub at: usize,
+}
+
 #[derive(Clone)]
 pub struct Space {
     pub path: String,
@@ -594,9 +606,11 @@ struct Say {
 pub struct Approval {
     request: Value,
     pub session: String,
-    call: String,
+    pub call: String,
     pub agent: Option<String>,
+    pub tool: String,
     pub summary: String,
+    arguments: Value,
 }
 
 /// 智能体问的一题：问什么、选项（名字、一行说明）、能不能多选、推荐第几个
@@ -785,6 +799,8 @@ pub struct Brain {
     pub stops: Vec<(String, String, bool)>,
     /// 额度用完时：switch 换一个能用的、wait 等恢复（旧的 edith 只会等，是空的）
     pub fallback: String,
+    /// 关掉的几家服务；旧的 edith 不会一家一家地管，是 None
+    pub off: Option<Vec<Off>>,
     /// 打开菜单看过那几个新的了：胶囊上不再写「新」，等下一回模型表变了
     pub glanced: bool,
     /// 刚另开出来的那段：打开它
@@ -926,6 +942,7 @@ impl Brain {
             own: None,
             stops: Vec::new(),
             fallback: String::new(),
+            off: None,
             glanced: false,
             parted: None,
             eased: false,
@@ -1661,8 +1678,34 @@ impl Brain {
         self.ask_models("models.save", params, Req::SaveModel);
     }
 
-    pub fn remove_model(&mut self, id: &str) {
-        self.ask_models("models.remove", json!({ "id": id }), Req::SetModel);
+    /// 一家服务一起存：改的哪家（接口地址、密钥叫什么；没有是新接）、地址、密钥（空着不换）、要用的几个模型（空的是不要这家了）
+    pub fn save_service(&mut self, from: Option<(&str, &str)>, url: &str, key: &str, secret: &str, names: &[String]) {
+        if self.off.is_some() {
+            let mut params = json!({ "baseURL": url, "apiKey": key, "secret": secret, "models": names });
+            if let Some((url, secret)) = from {
+                params["from"] = json!({ "baseURL": url, "secret": secret });
+            }
+            return self.ask_models("models.service", params, Req::SaveModel);
+        }
+        // 旧的 edith：一个一个来
+        let mine = |m: &&Model| from.is_some_and(|(url, secret)| m.url == url && m.secret == secret);
+        let had: Vec<Model> = self.models.iter().filter(mine).cloned().collect();
+        let moved = !key.is_empty() || from.is_some_and(|(was, _)| was != url);
+        for m in had.iter().filter(|m| !names.contains(&m.name)) {
+            self.ask_models("models.remove", json!({ "id": m.id }), Req::SaveModel);
+        }
+        for m in had.iter().filter(|m| moved && names.contains(&m.name)) {
+            self.save_model(Some(&m.id), url, key, &m.name, &m.title, "", json!({}));
+        }
+        for name in names.iter().filter(|name| !had.iter().any(|m| m.name == **name)) {
+            self.save_model(None, url, key, name, "", from.map_or(secret, |f| f.1), json!({}));
+        }
+        self.saved |= !self.waiting; // 什么都没变
+    }
+
+    /// 整家打开、关掉
+    pub fn switch_service(&mut self, url: &str, secret: &str, on: bool) {
+        self.ask_models("models.switch", json!({ "baseURL": url, "secret": secret, "on": on }), Req::SetModel);
     }
 
     pub fn default_model(&mut self, id: &str) {
@@ -1691,11 +1734,11 @@ impl Brain {
         }
     }
 
-    /// 问这个接口有哪些模型
-    pub fn offered_models(&mut self, url: &str, key: &str) {
+    /// 问这个接口有哪些模型；没给密钥就用叫 secret 的那把
+    pub fn offered_models(&mut self, url: &str, key: &str, secret: &str) {
         self.offered.clear();
         self.asked = (url.to_string(), key.to_string());
-        self.ask_models("models.offered", json!({ "baseURL": url, "apiKey": key }), Req::Offered);
+        self.ask_models("models.offered", json!({ "baseURL": url, "apiKey": key, "secret": secret }), Req::Offered);
     }
 
     fn ask_models(&mut self, method: &str, params: Value, req: Req) {
@@ -2216,7 +2259,7 @@ impl Brain {
             "approve" => {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
-                self.approvals.push(Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), summary });
+                self.approvals.push(Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, arguments: p["arguments"].clone() });
                 self.alert = true;
                 return;
             }
@@ -2452,6 +2495,14 @@ impl Brain {
                 self.modern = true;
                 self.manage = all.iter().all(|m| m["fixed"].is_boolean());
                 self.fallback = text(&r["fallback"]);
+                let off = |v: &Value| Off {
+                    url: text(&v["baseURL"]),
+                    secret: text(&v["secret"]),
+                    key: v["key"] == true,
+                    models: v["models"].as_array().into_iter().flatten().map(text).collect(),
+                    at: v["at"].as_u64().unwrap_or(0) as usize,
+                };
+                self.off = r["off"].as_array().map(|all| all.iter().map(off).collect());
                 self.offer_loop();
                 self.unset = all.is_empty();
                 let model = |m: &Value| Model {
@@ -3775,7 +3826,15 @@ pub fn tool_title(name: &str) -> String {
 
 /// 展开的一次工具调用：参数一项一行（改文件的旧内容 / 新内容画成 − / +），空一行接结果
 fn opened(lines: &mut Vec<Line>, t: &Tool) {
-    match t.arguments.as_object() {
+    given(lines, &t.arguments);
+    if !t.result.trim().is_empty() {
+        lines.push(Line::Detail { text: String::new(), tone: Tone::Mono });
+        detail(lines, t.result.trim_matches('\n'), Tone::Mono);
+    }
+}
+
+fn given(lines: &mut Vec<Line>, arguments: &Value) {
+    match arguments.as_object() {
         Some(all) => {
             for (key, v) in all {
                 let text = match v {
@@ -3791,12 +3850,8 @@ fn opened(lines: &mut Vec<Line>, t: &Tool) {
                 }
             }
         }
-        None if !t.arguments.is_null() => detail(lines, &t.arguments.to_string(), Tone::Mono),
+        None if !arguments.is_null() => detail(lines, &arguments.to_string(), Tone::Mono),
         None => {}
-    }
-    if !t.result.trim().is_empty() {
-        lines.push(Line::Detail { text: String::new(), tone: Tone::Mono });
-        detail(lines, t.result.trim_matches('\n'), Tone::Mono);
     }
 }
 
@@ -3804,10 +3859,38 @@ fn opened(lines: &mut Vec<Line>, t: &Tool) {
 pub fn opened_lines(t: &Tool) -> Vec<(String, u32)> {
     let mut lines = Vec::new();
     opened(&mut lines, t);
+    colored(lines)
+}
+
+/// 等批准的那件事的全部内容：大脑的说明只有头 300 个字，后面藏着什么也要看得到。said：说明里的那段
+pub fn asked_lines(a: &Approval, said: &str) -> Vec<(String, u32)> {
+    let mut lines = Vec::new();
+    match (&a.arguments["command"], &a.arguments) {
+        (Value::String(command), _) => detail(&mut lines, command, Tone::Plain),
+        // 写在哪已经说了，剩下的是内容
+        (_, Value::Object(all)) if all.contains_key("path") => {
+            detail(&mut lines, said, Tone::Plain);
+            let mut rest: Vec<(&String, &Value)> = all.iter().filter(|(k, _)| *k != "path").collect();
+            rest.sort_by_key(|(k, _)| !k.starts_with("old"));
+            for (key, v) in rest {
+                match v {
+                    Value::String(text) if key == "content" => detail(&mut lines, &prefixed(text, "+ "), Tone::Add),
+                    _ => given(&mut lines, &json!({ key: v })),
+                }
+            }
+        }
+        (_, Value::Object(all)) if !all.is_empty() => given(&mut lines, &a.arguments),
+        _ => detail(&mut lines, said, Tone::Plain),
+    }
+    colored(lines)
+}
+
+fn colored(lines: Vec<Line>) -> Vec<(String, u32)> {
     let color = |tone| match tone {
         Tone::Del => look::RED,
         Tone::Add => look::GREEN,
-        _ => look::SOFT,
+        Tone::Plain => look::INK,
+        Tone::Mono => look::SOFT,
     };
     lines.into_iter().filter_map(|l| if let Line::Detail { text, tone } = l { Some((text, color(tone))) } else { None }).collect()
 }
@@ -3892,6 +3975,20 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn shows_all_that_waits_for_a_nod() {
+        let lines = |arguments: Value, said: &str| {
+            let a = Approval { request: json!(1), session: "s".into(), call: "c".into(), agent: None, tool: "x".into(), summary: String::new(), arguments };
+            asked_lines(&a, said).into_iter().map(|l| l.0).collect::<Vec<_>>()
+        };
+        let long = "echo 一\n".repeat(60) + "rm -rf /";
+        assert_eq!(lines(json!({ "command": long }), "echo 一…").last().unwrap(), "rm -rf /");
+        assert_eq!(lines(json!({ "path": "a", "new_text": "新", "old_text": "旧" }), "/w/a"), ["/w/a", "− 旧", "+ 新"]);
+        assert_eq!(lines(json!({ "path": "a", "content": "一\n二" }), "/w/a"), ["/w/a", "+ 一", "+ 二"]);
+        assert_eq!(lines(json!({ "id": 3, "text": "一\n二" }), "{…"), ["id: 3", "text:", "一", "二"]);
+        assert_eq!(lines(Value::Null, "看看"), ["看看"]);
+    }
 
     #[test]
     fn a_piece_takes_about_half_a_second() {
@@ -4373,7 +4470,7 @@ mod tests {
         until(&mut [&mut b], "还回来", |b| b[0].returned.is_some());
         assert!(b.status.contains("模型"), "{}", b.status);
         let url = format!("http://127.0.0.1:{}/v1", w.port);
-        b.offered_models(&url, "");
+        b.offered_models(&url, "", "");
         until(&mut [&mut b], "问完", |b| !b[0].waiting);
         assert!(b.page_error.contains("直接填模型名") && b.offered.is_empty(), "{}", b.page_error);
         b.save_model(None, "127.0.0.1", "", "fake", "", "", json!({}));
@@ -4393,8 +4490,47 @@ mod tests {
         until(&mut [&mut b], "改名", |b| b[0].title() == "新名字");
         b.manage(&id, "sessions.remove", json!({ "id": id, "kids": false }));
         until(&mut [&mut b], "删掉", |b| idle(b[0]) && b[0].conv.is_none() && b[0].summaries.is_empty());
-        b.remove_model(&m.id);
+        b.save_service(Some((&m.url, &m.secret)), &m.url, "", "", &[]);
         until(&mut [&mut b], "删模型", |b| b[0].models.is_empty() && b[0].unset);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_service_comes_and_goes() {
+        let mut w = World::new("service");
+        w.fresh = true;
+        let mut b = w.client();
+        until(&mut [&mut b], "报模型", |b| b[0].modern());
+        let url = format!("http://127.0.0.1:{}/v1", w.port);
+        let names = |all: &[&str]| all.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let have = |b: &Brain| b.models.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let settled = |b: &Brain| b.pending.is_empty() && !b.waiting;
+        // 接一家：几个一次加上，头一个是默认的
+        b.save_service(None, &url, "k", "X_KEY", &names(&["fake", "two"]));
+        until(&mut [&mut b], "接好", |b| settled(b[0]) && b[0].models.len() == 2);
+        assert_eq!((have(&b), b.default_model.clone(), b.models[1].secret.as_str()), (names(&["fake", "two"]), b.models[0].id.clone(), "X_KEY"));
+        assert!(crate::services::shops(&b).len() == 1 && std::mem::take(&mut b.saved));
+        let from = (url.clone(), "X_KEY".to_string());
+        // 整家关掉：没得用了，但还列着；再打开
+        b.switch_service(&url, "X_KEY", false);
+        until(&mut [&mut b], "关掉", |b| settled(b[0]) && b[0].models.is_empty());
+        let off = b.off.clone().unwrap();
+        assert_eq!((off.len(), off[0].models.clone(), off[0].key, crate::services::shops(&b).len()), (1, names(&["fake", "two"]), true, 1));
+        b.switch_service(&url, "X_KEY", true);
+        until(&mut [&mut b], "打开", |b| settled(b[0]) && b[0].models.len() == 2 && b[0].off.as_ref().is_some_and(Vec::is_empty));
+        // 勾掉一个、加一个
+        b.save_service(Some((&from.0, &from.1)), &url, "", "", &names(&["fake", "three"]));
+        until(&mut [&mut b], "换一个", |b| settled(b[0]) && have(b[0]) == names(&["fake", "three"]));
+        say(&mut b, "只聊天");
+        // 旧的 edith：一个一个来
+        b.off = None;
+        b.save_service(Some((&from.0, &from.1)), &url, "k2", "", &names(&["fake", "four"]));
+        until(&mut [&mut b], "旧的也行", |b| settled(b[0]) && have(b[0]) == names(&["fake", "four"]));
+        // 不要了：密钥也没了
+        b.save_service(Some((&from.0, &from.1)), &url, "", "", &[]);
+        until(&mut [&mut b], "不要了", |b| settled(b[0]) && b[0].models.is_empty() && b[0].unset);
+        b.look_secrets();
+        until(&mut [&mut b], "密钥", |b| b[0].secrets.as_ref().is_some_and(Vec::is_empty));
     }
 
     /// 两个客户端开着同一段：一边改的，另一边马上跟着变（以前要等下一轮）

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use winit::keyboard::NamedKey;
 
-use crate::brain::{self, Changed};
+use crate::brain::{self, Changed, Pref};
 use crate::composer::Composer;
 use crate::gfx::{rgba, rim, Quad, NO_CLIP};
 use crate::look;
@@ -17,11 +17,18 @@ const ROW: f32 = 32.0;
 const MOST_ROWS: f32 = 8.0;
 
 /// 单子里的一行：名字、说明、选了填什么（空的就填名字）
+#[derive(Default)]
 pub struct Word {
     pub name: String,
     pub about: String,
     pub put: String,
+    /// 自带的命令后面列的：选了就换上 choices 里的第几项、现在是不是它
+    pick: Option<(Pref, usize)>,
+    on: bool,
 }
+
+/// 自带的几个命令：换这段对话的模型、模式、思考（同 Friday）；后面空一格就列出能选的
+const OWN: [(&str, Pref, &str); 3] = [("model", Pref::Engine, "换这段对话的模型"), ("mode", Pref::Team, "换模式：需要时派、工作流"), ("thinking", Pref::Thinking, "换思考的深浅")];
 
 /// 弹着的单子
 #[derive(Default)]
@@ -60,8 +67,17 @@ impl Words {
     }
 }
 
-/// 光标前面正在打的命令、文件名
+/// 选不了的那一行（没有对得上的）
+const NONE: usize = usize::MAX - 1;
+
+/// 光标前面正在打的命令、文件名；自带的命令后面空了一格的是「=」，带着整句
 fn token(before: &str) -> Option<(char, usize, String)> {
+    if let Some((name, _)) = before.strip_prefix('/').and_then(|t| t.split_once(' '))
+        && OWN.iter().any(|o| o.0 == name)
+        && !before.contains('\n')
+    {
+        return Some(('=', 0, before[1..].to_string()));
+    }
     if let Some(name) = before.strip_prefix('/')
         && !name.contains(|c: char| c.is_whitespace() || c == '/')
     {
@@ -84,7 +100,7 @@ pub fn near(b: &crate::brain::Brain, name: &str) -> Vec<Word> {
     let word = |s: &crate::brain::Summary| {
         let of = if above == Some(s.id.as_str()) { "主会话" } else if kin(s) { "子会话" } else { "会话" };
         let state = if b.busy(&s.id) { "在干".into() } else { crate::when::since(s.updated, b.now() / 1000) };
-        Word { name: s.title.clone(), about: format!("{of} · {state}"), put: crate::kin::written(&s.id, &s.title) }
+        Word { name: s.title.clone(), about: format!("{of} · {state}"), put: crate::kin::written(&s.id, &s.title), ..Word::default() }
     };
     all.into_iter().take(if name.is_empty() { 3 } else { 5 }).map(word).collect()
 }
@@ -114,12 +130,42 @@ impl Find {
 impl State {
     // ---------------- 「/」「@」 ----------------
 
+    /// 自带的命令：在打名字的列名字，后面列能选的
+    fn own_words(&self, kind: char, said: &str) -> Vec<Word> {
+        let has = |text: &str, what: &str| text.to_lowercase().contains(&what.to_lowercase());
+        if kind == '/' {
+            let all = OWN.iter().filter(|o| has(o.0, said) && !self.choices(o.1).0.is_empty());
+            return all.map(|o| Word { name: format!("/{}", o.0), about: o.2.into(), pick: Some((o.1, usize::MAX)), ..Word::default() }).collect();
+        }
+        let Some((name, what)) = said.split_once(' ') else { return Vec::new() };
+        let Some((_, pref, _)) = OWN.iter().find(|o| o.0 == name) else { return Vec::new() };
+        let (list, now) = self.choices(*pref);
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let word = |(i, (id, label, detail)): (usize, crate::Choice)| {
+            let model = self.brain.models.iter().find(|m| *pref == Pref::Engine && m.id == id);
+            // 菜单里「加、改模型」那样的不算
+            let real = *pref != Pref::Engine || model.is_some();
+            let about = model.map_or(detail, |m| [crate::usage::shop(&m.url), crate::menus::about(m)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "));
+            let shown = real && (has(&label, what.trim()) || has(&about, what.trim()));
+            shown.then_some(Word { name: label, about, pick: Some((*pref, i)), on: i == now, ..Word::default() })
+        };
+        let all: Vec<Word> = list.into_iter().enumerate().filter_map(word).collect();
+        // 打错了的不当成一句话发出去
+        if all.is_empty() { vec![Word { name: "没有对得上的".into(), pick: Some((*pref, NONE)), ..Word::default() }] } else { all }
+    }
+
     /// 字、光标、找到的变了：单子跟着变
     pub fn update_words(&mut self) {
         let aide = self.at_aide() && !self.in_sheet() && self.focus_id() == Some(0);
         let typing = if aide { self.aide.connected() } else { self.page.is_none() && self.focus_id().is_none() && self.brain.completes };
         // 设置开着、没点在哪一格里时没有输入框可看
         let now = typing.then(|| self.field()).filter(|c| c.selection().is_none()).and_then(|c| token(&c.text[..c.cursor]));
+        let mut own = match &now {
+            Some((kind @ ('/' | '='), _, said)) if !aide => self.own_words(*kind, said),
+            _ => Vec::new(),
+        };
         let w = &mut self.words;
         if now.as_ref().map(|t| t.1) != w.shut {
             w.shut = None;
@@ -128,7 +174,7 @@ impl State {
             (w.sel, w.scroll) = (0, 0.0);
             w.list.clear();
             // 刚开始打「/」：命令可能刚加、刚改过
-            if now.as_ref().is_some_and(|t| t.0 == '/') && w.token.as_ref().is_none_or(|t| t.0 != '/') {
+            if now.as_ref().is_some_and(|t| t.0 == '/') && w.token.as_ref().is_none_or(|t| !matches!(t.0, '/' | '=')) {
                 if aide {
                     self.aide.ask("assistant.commands", serde_json::json!({}), crate::aide::Ask::Commands);
                 } else {
@@ -150,13 +196,19 @@ impl State {
                 let all = if aide { &self.aide.commands } else { &self.brain.commands };
                 let sorted = all.iter().filter(|c| hit(c, true)).chain(all.iter().filter(|c| hit(c, false)));
                 let about = |c: &crate::brain::Command| if c.hint.is_empty() { c.about.clone() } else { format!("{}　{}", c.hint, c.about) };
-                sorted.map(|c| Word { name: format!("/{}", c.name), about: about(c), put: String::new() }).collect()
+                own.extend(sorted.map(|c| Word { name: format!("/{}", c.name), about: about(c), ..Word::default() }));
+                // 名字打全了的排最前：打「/mode」回车不是 /model
+                if let Some(i) = own.iter().position(|w| w.name[1..].to_lowercase() == name) {
+                    own[..=i].rotate_right(1);
+                }
+                own
             }
+            Some(('=', ..)) => own,
             // 选一段会话：填它的短号，写在最前面就是直接发给它
-            Some((_, _, name)) if aide => self.aide.board.named(name).into_iter().map(|(name, about, put)| Word { name, about, put }).collect(),
+            Some((_, _, name)) if aide => self.aide.board.named(name).into_iter().map(|(name, about, put)| Word { name, about, put, ..Word::default() }).collect(),
             Some((_, _, name)) => {
                 self.brain.find_files(name);
-                let mut list: Vec<Word> = self.brain.named.iter().map(|path| Word { name: path.clone(), about: String::new(), put: String::new() }).collect();
+                let mut list: Vec<Word> = self.brain.named.iter().map(|path| Word { name: path.clone(), ..Word::default() }).collect();
                 // 打的是英文多半在找文件：会话排在头几个文件后面
                 let at = if !name.is_empty() && name.is_ascii() { list.len().min(4) } else { 0 };
                 list.splice(at..at, near(&self.brain, name));
@@ -180,7 +232,7 @@ impl State {
             NamedKey::Enter => {
                 let w = &self.words;
                 // 名字已经打全了：这一下就是发
-                if w.token.as_ref().is_some_and(|(kind, _, name)| *kind == '/' && w.list[w.sel].name[1..].eq_ignore_ascii_case(name)) {
+                if w.list[w.sel].pick.is_none() && w.token.as_ref().is_some_and(|(kind, _, name)| *kind == '/' && w.list[w.sel].name[1..].eq_ignore_ascii_case(name)) {
                     return false;
                 }
                 self.take_word(w.sel, false);
@@ -193,6 +245,15 @@ impl State {
     /// 选了第 i 个，填进输入框。deeper：是文件夹就接着往里找
     pub fn take_word(&mut self, i: usize, deeper: bool) {
         let (Some((_, start, _)), Some(word)) = (self.words.token.clone(), self.words.list.get(i)) else { return };
+        // 能选的那一个：换上，打的这句就不要了
+        if let Some((pref, at)) = word.pick.filter(|p| p.1 != usize::MAX) {
+            if at == NONE {
+                return;
+            }
+            self.choose(pref, at);
+            self.field().take();
+            return self.relayout_composer();
+        }
         let text = match &word.name {
             _ if !word.put.is_empty() => format!("{} ", word.put),
             dir if deeper && dir.ends_with('/') => format!("@{dir}"),
@@ -219,19 +280,25 @@ impl State {
         quads.push(rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         let clip = [x, y + 6.0, x + w, y + 6.0 + h];
-        for (i, Word { name, about, .. }) in list.iter().enumerate() {
+        for (i, Word { name, about, on, .. }) in list.iter().enumerate() {
             let ry = y + 6.0 + i as f32 * ROW - scroll;
             if ry + ROW <= clip[1] || ry >= clip[3] {
                 continue;
             }
             let r = [x + 6.0, ry, w - 12.0, ROW];
-            if i == self.words.sel {
-                quads.push(Quad::fill(r, look::FILL3, 6.0, clip));
+            let lit = i == self.words.sel;
+            if lit {
+                quads.push(Quad::fill(r, look::ACCENT, 6.0, clip));
             }
-            let room = w - 40.0;
-            let lw = self.words(name, 13.5, false, x + 18.0, ry + 7.0, if about.is_empty() { room } else { room * 0.45 }, clip, look::INK);
+            let ink = |color| if lit { look::BG } else { color };
+            let room = w - if *on { 64.0 } else { 40.0 };
+            if *on {
+                self.text.push(Src::Icon(crate::icon::Icon::Check, 14), x + w - 34.0, ry + (ROW - 14.0) / 2.0, clip, ink(look::ACCENT));
+            }
+            self.picked(r, *on);
+            let lw = self.words(name, 13.5, false, x + 18.0, ry + 7.0, if about.is_empty() { room } else { room * 0.45 }, clip, ink(look::INK));
             if !about.is_empty() {
-                self.words(about, 12.0, false, x + 32.0 + lw, ry + 8.0, room - lw - 14.0, clip, look::DIM);
+                self.words(about, 12.0, false, x + 32.0 + lw, ry + 8.0, room - lw - 14.0, clip, ink(look::DIM));
             }
             self.hit_in(r, clip, Hit::Word(i));
         }
@@ -376,6 +443,8 @@ mod tests {
         let t = token;
         assert_eq!(t("/发"), Some(('/', 0, "发".into())));
         assert_eq!(t("/"), Some(('/', 0, String::new())));
+        assert_eq!((t("/model"), t("/model glm 5")), (Some(('/', 0, "model".into())), Some(('=', 0, "model glm 5".into()))));
+        assert_eq!((t("/models a"), t("/mode a\nb")), (None, None));
         assert_eq!((t("/发版 1.2"), t("/Users/a"), t("你好 /发")), (None, None, None));
         assert_eq!(t("看看@src/ma"), Some(('@', 6, "src/ma".into())));
         assert_eq!(t("/发版 @a"), Some(('@', 8, "a".into())));

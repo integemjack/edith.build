@@ -52,6 +52,7 @@ mod keys;
 mod local;
 mod login;
 mod marks;
+mod menus;
 mod loops;
 mod install;
 mod look;
@@ -70,6 +71,7 @@ mod ring;
 mod roster;
 mod scene3d;
 mod scripts;
+mod services;
 mod settings;
 mod signin;
 mod side;
@@ -395,19 +397,18 @@ enum Hit {
     /// 后一个：下面的子会话一起
     Remove(usize),
     Keep,
-    /// 模型那页：打开、加一个、改第几个、哪家服务、问有哪些、用报的第几个、存、回到列表、设为默认、问要不要删、真的删
+    /// 模型那页：打开、接一家、改第几个模型的选项、照哪家填、存选项、设为默认
     Models,
     NewModel,
     EditModel(usize),
-    /// 模型的细项：展开（空的），或者哪一项改成什么
+    /// 那页的一家服务（services.rs）
+    Serve(services::Do),
+    /// 模型的选项：哪一项改成什么
     Fine(&'static str, &'static str),
     Preset(usize),
     /// 去第几家那边拿密钥
     KeyPage(usize),
-    Offered,
-    Offer(usize),
     SaveModel,
-    BackToModels,
     DefaultModel(usize),
     /// 登录这个模型那家的控制台、不等了
     Console(usize),
@@ -419,7 +420,6 @@ enum Hit {
     /// 弹窗里（ask.rs）：做（连下面的子会话）、不做
     Sure(bool),
     Unsure,
-    RemoveModel(usize),
     /// 文件卡片：开、收；里面的几个按钮
     Changes,
     Files(files::Do),
@@ -633,6 +633,10 @@ enum Hit {
     AideChoose(usize),
     /// 多选的这一题勾好了
     AideChosen,
+    AideSkip,
+    /// 菜单里的第几行是一家服务、登录它的控制台（menus.rs）
+    Shop(usize),
+    ShopLogin(usize),
     /// 问你的先不答：卡片收起来，接着跟助手说话
     AideLater,
     AideTalk,
@@ -668,26 +672,12 @@ enum Hit {
 }
 
 /// 弹着的菜单
-struct Menu {
-    pref: Pref,
-    /// 从哪个按钮弹出来的
-    from: [f32; 4],
-    /// 键盘走到第几项
-    sel: usize,
-    scroll: f32,
-}
 
 /// 菜单的一项：值、写什么、说明
 type Choice = (String, String, String);
 
 /// 菜单里的小标题：不能选
 const HEAD: &str = "#";
-
-/// 菜单里每一行多高：有说明的两行，别的一行（加号里的照各自的，别的菜单一样高）
-fn heights(list: &[Choice], pref: Pref) -> Vec<f32> {
-    let tall = pref != Pref::Plus && list.iter().any(|c| !c.2.is_empty());
-    list.iter().map(|c| if c.0 == HEAD { 26.0 } else if tall || !c.2.is_empty() { 46.0 } else { 30.0 }).collect()
-}
 
 /// 鼠标按着在干什么
 #[derive(Clone, PartialEq)]
@@ -894,7 +884,7 @@ struct State {
     spinning: bool,
     laid: Option<([usize; 4], Option<[f32; 4]>)>,
     cursor: CursorIcon,
-    menu: Option<Menu>,
+    menu: Option<menus::Menu>,
     popup: Option<context::Popup>,
     /// 正在改历史第几条、改之前输入框里的草稿和挂着的附件
     editing: Option<(usize, String, Vec<Attachment>)>,
@@ -1531,7 +1521,7 @@ impl State {
         if self.brain.questioned().is_some_and(|q| q.secret.is_none()) && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
             if !text.trim().is_empty() {
                 self.composer.take();
-                self.answer_ask(text.trim().to_string());
+                self.answer_typed(&text);
             }
             return;
         }
@@ -1612,7 +1602,8 @@ impl State {
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {
                 let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m))).collect();
-                if let Some(label) = model.filter(|m| !self.aide.usage.signing(m)).and_then(|m| self.aide.usage.sign_in(m)) {
+                // 只有一家时写在模型后面，几家的在各自那块里（menus.rs）
+                if let Some(label) = model.filter(|m| self.one_shop() && !self.aide.usage.signing(m)).and_then(|m| self.aide.usage.sign_in(m)) {
                     all.push((CONSOLE.into(), format!("{label}…"), String::new()));
                 }
                 if self.brain.manage && self.alone.is_none() {
@@ -1639,17 +1630,7 @@ impl State {
                 }
                 return (all, 0);
             }
-            Pref::Context => {
-                let Some(u) = self.brain.conv.as_ref().and_then(|c| c.usage.clone()) else { return (Vec::new(), 0) };
-                let about = if u.guessed { "约 " } else { "" };
-                let mut lines = vec![format!("上下文用了 {} / {about}{}（{}）", brain::tokens(u.used()), brain::tokens(u.limit), u.percent())];
-                lines.extend(u.parts.iter().filter(|p| p.1 > 0).map(|(name, n)| format!("{name}　{}", brain::tokens(*n))));
-                lines.extend(u.compact.map(|n| format!("到 {} 时自动把前面的压短", brain::tokens(n))));
-                if u.guessed {
-                    lines.push("服务没报最多装多长；在 设置 › 模型 里能填".into());
-                }
-                return (lines.into_iter().map(|l| (String::new(), l, String::new())).collect(), usize::MAX);
-            }
+            Pref::Context => return (Vec::new(), usize::MAX), // 自己画（menus.rs）
         };
         let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
         (list, at)
@@ -1879,86 +1860,6 @@ impl State {
         }
     }
 
-    /// 弹着的菜单（画在上面那层）
-    fn draw_menu(&mut self, quads: &mut Vec<Quad>) {
-        let Some((pref, from, sel, scroll)) = self.menu.as_ref().map(|m| (m.pref, m.from, m.sel, m.scroll)) else { return };
-        let (list, now) = self.choices(pref);
-        // 开着时会话没了、换成没有这几档的模型了
-        if list.is_empty() {
-            return self.menu = None;
-        }
-        let rows = heights(&list, pref);
-        let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0
-            + if matches!(pref, Pref::Engine | Pref::Opened) && self.brain.models.iter().any(|m| m.fresh) { 30.0 } else { 0.0 };
-        let full: f32 = rows.iter().sum();
-        let h = full.min((from[1] - HEADER_H - 30.0).max(46.0));
-        let scroll = scroll.clamp(0.0, full - h);
-        let left = self.chat_rect[0];
-        let x = from[0].min(self.chat_rect[0] + self.chat_rect[2] - w - 8.0).max(left + 8.0);
-        let y = from[1] - h - 18.0;
-        quads.push(gfx::rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
-        quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
-        let clip = [x, y + 6.0, x + w, y + 6.0 + h];
-        let mut next = y + 6.0 - scroll;
-        for (i, ((value, label, detail), row)) in list.iter().zip(rows).enumerate() {
-            let ry = next;
-            next += row;
-            if ry + row <= clip[1] || ry >= clip[3] {
-                continue;
-            }
-            let r = [x + 6.0, ry, w - 12.0, row];
-            if value == HEAD {
-                let (k, _, lh) = self.text.label(label, 11.5, true, None);
-                self.text.push(Src::Label(k), x + 14.0, ry + row - lh - 3.0, clip, look::DIM);
-                continue;
-            }
-            let on = self.ticked(pref, i, now);
-            // 没有说明的写在中间
-            let tall = if detail.is_empty() { row } else { 30.0 };
-            if i == sel && pref != Pref::Context {
-                quads.push(Quad::fill(r, look::FILL3, 6.0, clip));
-            }
-            if pref == Pref::Plus && i == 0 {
-                self.text.push(Src::Icon(icon::Icon::Clip, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, look::SOFT);
-            } else if on {
-                self.text.push(Src::Icon(icon::Icon::Check, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, look::ACCENT);
-            }
-            let fresh = matches!(pref, Pref::Engine | Pref::Opened) && self.brain.models.iter().any(|m| m.fresh && m.id == *value);
-            let (k, lw, lh) = self.text.label(label, 13.5, false, Some(w - if fresh { 78.0 } else { 48.0 }));
-            self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, look::INK);
-            if fresh {
-                self.draw_new([x + 40.0 + lw, ry + tall / 2.0], clip, quads);
-            }
-            if !detail.is_empty() {
-                let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
-                self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, look::DIM);
-            }
-            self.picked(r, on);
-            // 滚到外面的一截点不着
-            let top = r[1].max(clip[1]);
-            self.hits.push(([r[0], top, r[2], (r[1] + r[3]).min(clip[3]) - top], Hit::Pick(i)));
-        }
-        if let Some(m) = self.menu.as_mut() {
-            m.scroll = scroll;
-        }
-    }
-
-    /// 键盘走到的那项露出来
-    fn menu_go(&mut self, step: isize) {
-        let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return };
-        let list = self.choices(pref).0;
-        let rows = heights(&list, pref);
-        let m = self.menu.as_mut().unwrap();
-        m.sel = m.sel.min(list.len()).saturating_add_signed(step).min(list.len().saturating_sub(1));
-        // 小标题跳过去（它前后总有能选的）
-        if list.get(m.sel).is_some_and(|c| c.0 == HEAD) {
-            m.sel = m.sel.saturating_add_signed(step.signum());
-        }
-        let shown = (m.from[1] - HEADER_H - 30.0).max(46.0);
-        let top: f32 = rows[..m.sel].iter().sum();
-        m.scroll = m.scroll.clamp(top + rows.get(m.sel).unwrap_or(&0.0) - shown, top);
-    }
-
     /// 每条话下面（用户的靠右，回答靠左）：分支箭头、在念的一直在，别的鼠标移上去才有
     fn draw_message_actions(&mut self, list: [f32; 4]) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
@@ -2129,7 +2030,7 @@ impl State {
             y -= 34.0;
             let mut x = cr[0] + 16.0;
             if let Some(i) = model {
-                x += self.button(x, y, "改模型", look::TINT, look::INK, Hit::EditModel(i), quads)[2] + 8.0;
+                x += self.button(x, y, "改模型", look::TINT, look::INK, Hit::Serve(services::Do::Of(i)), quads)[2] + 8.0;
             }
             let (word, hit) = if begun { ("接着做", Hit::GoOn) } else { ("再试一次", Hit::Retry(at)) };
             self.button(x, y, word, if model.is_some() { look::FILL2 } else { look::TINT }, look::INK, hit, quads);
@@ -2302,43 +2203,18 @@ impl State {
         }
     }
 
-    /// 输入框上面：等批准的事（说明 + 三个按钮）、补充交过去了的提示。返回它们的上沿
+    /// 输入框上面：等批准的事、问你的题、补充交过去了的提示。返回它们的上沿
     fn draw_above(&mut self, cr: [f32; 4], under: &mut Vec<Quad>) -> f32 {
-        let Some(a) = self.brain.asking() else {
-            if let Some(y) = self.draw_quiz(cr, under) {
-                return y;
-            }
-            if self.brain.hint.is_empty() {
-                return cr[1];
-            }
-            let hint = self.brain.hint.clone();
-            let (k, _, lh) = self.text.label(&hint, 12.0, false, Some(cr[2] - 32.0));
-            self.text.push(Src::Label(k), cr[0] + 16.0, cr[1] - lh - 6.0, NO_CLIP, look::DIM);
-            return cr[1] - lh - 6.0;
-        };
-        let mut lines = wrap(&a.summary, 13.5, cr[2] - 36.0);
-        let more = lines.len().saturating_sub(10);
-        if more > 0 {
-            lines.truncate(10);
-            lines.push(format!("……还有 {more} 行没显示"));
+        if let Some(y) = self.draw_approval(cr, under).or_else(|| self.draw_quiz(cr, under)) {
+            return y;
         }
-        let h = lines.len() as f32 * 21.0 + 66.0;
-        let y = cr[1] - h - 8.0;
-        under.push(Quad::new(cr[0], y, cr[2], h, rgba(look::AMBER_BG, 1.0), 16.0, NO_CLIP));
-        for (i, line) in lines.iter().enumerate() {
-            let (k, _, _) = self.text.label(line, 13.5, false, Some(cr[2] - 32.0));
-            self.text.push(Src::Label(k), cr[0] + 16.0, y + 14.0 + i as f32 * 21.0, NO_CLIP, look::INK);
+        if self.brain.hint.is_empty() {
+            return cr[1];
         }
-        let mut x = cr[0] + 14.0;
-        for (label, decision, bg) in [("允许", "allow", look::GREEN_BG), ("这个会话里都行", "always", look::FILL3), ("拒绝", "deny", look::FILL3)] {
-            let (k, lw, lh) = self.text.label(label, 13.0, false, None);
-            let r = [x, y + h - 40.0, lw + 24.0, 28.0];
-            under.push(Quad::fill(r, bg, 6.0, NO_CLIP));
-            self.text.push(Src::Label(k), r[0] + 12.0, r[1] + (28.0 - lh) / 2.0, NO_CLIP, look::INK);
-            self.hits.push((r, Hit::Answer(decision)));
-            x += r[2] + 8.0;
-        }
-        y
+        let hint = self.brain.hint.clone();
+        let (k, _, lh) = self.text.label(&hint, 12.0, false, Some(cr[2] - 32.0));
+        self.text.push(Src::Label(k), cr[0] + 16.0, cr[1] - lh - 6.0, NO_CLIP, look::DIM);
+        cr[1] - lh - 6.0
     }
 
     /// 一个按钮，返回它占的框
@@ -3386,10 +3262,8 @@ impl State {
 
     /// 鼠标移到（移出）哪条话、菜单里的哪项上了；要重画回 true
     fn over_changed(&mut self, x: f32, y: f32) -> bool {
-        if let Some(m) = self.menu.as_mut() {
-            if let Some(Hit::Pick(i)) = self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
-                m.sel = i;
-            }
+        if self.menu.is_some() {
+            self.over_menu(x, y);
             return true;
         }
         if self.words.holds(x, y) {
@@ -3470,8 +3344,10 @@ impl App {
             (o.width, o.height) = if c == Card::Term { (860.0, 560.0) } else { (1100.0, 800.0) };
         } else if alone.is_some() {
             (o.width, o.height) = (720.0, 780.0);
-        } else if let Some(size) = kept.borrow().size().filter(|_| !o.sized) {
-            (o.width, o.height) = size;
+        }
+        let main = only.is_none() && alone.is_none();
+        if !(main && o.sized) {
+            (o.width, o.height) = kept.borrow().size((o.width, o.height), main, el);
         }
         // 指定了深浅色的：垫在侧边栏后面的那层跟着
         let theme = o.look.as_ref().map(|l| if l.ends_with("dark") { winit::window::Theme::Dark } else { winit::window::Theme::Light });
@@ -3480,12 +3356,12 @@ impl App {
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
         let attrs = match (from, at) {
             (None, _) if o.sized => attrs,
-            (None, _) => kept.borrow().place(attrs, el),
+            (None, _) => kept.borrow().place(attrs, (o.width, o.height), el),
             (_, Some(at)) => attrs.with_position(at),
             // 从哪个窗口开的，就错开一点放
-            (Some(i), None) => match self.windows[i].window.outer_position() {
-                Ok(p) => attrs.with_position(PhysicalPosition::new(p.x + 60, p.y + 60)),
-                Err(_) => attrs,
+            (Some(i), None) => match kept::beside(&self.windows[i].window, (o.width, o.height)) {
+                Some(p) => attrs.with_position(p),
+                None => attrs,
             },
         };
         let window = Arc::new(el.create_window(attrs.with_visible(false)).expect("window"));
@@ -3817,8 +3693,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 if let Some(i) = self.o.roll.iter().position(|r| t >= r.1) {
                     let (dy, _) = self.o.roll.remove(i);
-                    if st.aide.shown || st.viewing.is_some() {
-                        // 助手页照鼠标在哪滚
+                    if st.aide.shown || st.viewing.is_some() || st.page.is_none() {
+                        // 照鼠标在哪滚
                         let delta = MouseScrollDelta::PixelDelta((0.0, -dy as f64 * scale).into());
                         self.window_event(el, id, WindowEvent::MouseWheel { device_id: winit::event::DeviceId::dummy(), delta, phase: winit::event::TouchPhase::Moved });
                         return;
@@ -3986,8 +3862,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / s, p.y as f32 / s),
                 };
                 let (mx, my) = st.mouse;
-                if let Some(m) = st.menu.as_mut() {
-                    m.scroll -= dy;
+                if st.menu.is_some() {
+                    st.wheel_menu(dy);
                 } else if st.viewing.is_some() {
                     st.viewed.1 -= dy;
                 } else if st.in_sheet() {
@@ -4000,7 +3876,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_files(mx, my, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
+                } else if st.wheel_quiz(mx, my, dy) || st.wheel_files(mx, my, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if !st.card_full() && st.on_chat(mx, my) {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
@@ -4048,13 +3924,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                         // 菜单开着：点哪都先收起来
                         if st.menu.is_some() {
-                            match hit {
-                                Some(Hit::Pick(i)) => {
-                                    if st.pick(i) {
-                                        st.pick_files(&post);
-                                    }
-                                }
-                                _ => st.menu = None,
+                            if st.press_menu(hit) {
+                                st.pick_files(&post);
                             }
                             st.window.request_redraw();
                             return;
@@ -4134,13 +4005,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Attach) => st.pick_files(&post),
                             Some(Hit::Menu(pref)) => {
                                 let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
-                                let sel = Some(st.choices(pref).1).filter(|i| *i != usize::MAX).unwrap_or(0);
-                                st.menu = Some(Menu { pref, from, sel, scroll: 0.0 });
-                                if matches!(pref, Pref::Engine | Pref::Opened) {
-                                    st.look_for_new();
-                                }
+                                st.open_menu(pref, from);
                                 st.retry_aide();
-                                st.menu_go(0);
                             }
                             Some(Hit::DropFile(i)) => {
                                 let list = if st.page.is_some() { &mut st.brain.aside } else { &mut st.brain.files };
@@ -4425,11 +4291,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::ArrowUp) if st.menu.is_some() => st.menu_go(-1),
                     Key::Named(NamedKey::ArrowDown) if st.menu.is_some() => st.menu_go(1),
                     Key::Named(NamedKey::Enter) if st.menu.is_some() => {
-                        let i = st.menu.as_ref().map_or(0, |m| m.sel);
-                        if st.pick(i) {
+                        if st.menu_enter() {
                             st.pick_files(&post);
                         }
                     }
+                    Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) if st.menu.is_some() => _ = st.menu_into(*key == NamedKey::ArrowRight),
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
                     Key::Named(key) if !cmd && st.picture_key(*key) => {}
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}

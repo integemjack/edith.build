@@ -72,6 +72,16 @@ struct Bar {
     below: String,
 }
 
+impl Bar {
+    fn tall(&self) -> f32 {
+        32.0 + if self.below.is_empty() { 0.0 } else { 17.0 }
+    }
+}
+
+fn bars_h(all: &[Bar], low: &[(String, bool)]) -> f32 {
+    all.iter().map(Bar::tall).sum::<f32>() + low.len() as f32 * 17.0 + if low.is_empty() { 0.0 } else { 4.0 }
+}
+
 /// 能问的才有
 fn key(m: &Model) -> Option<Key> {
     (!m.secret.is_empty() || m.url.starts_with("power://")).then(|| (m.url.clone(), m.secret.clone()))
@@ -165,18 +175,94 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// 两个模型是不是同一家
-pub fn same(a: &Model, b: &Model) -> bool {
-    key(a) == key(b)
+/// 是不是同一家服务的：接口地址、密钥都一样
+pub fn same_shop(a: &Model, b: &Model) -> bool {
+    a.url.trim_end_matches('/') == b.url.trim_end_matches('/') && a.secret == b.secret
 }
 
 /// 接口地址里的那台：「api.deepseek.com」
-fn host(url: &str) -> &str {
+pub fn host(url: &str) -> &str {
     match url.strip_prefix("power://") {
         Some("claudecode") => "Claude Code",
+        Some("llm") => "本地",
         Some(name) => name,
         None => url.split('/').nth(2).unwrap_or(""),
     }
+}
+
+/// 常见的几家叫什么、标记上写什么、什么底色（同 Friday）
+const SHOPS: [(&str, &str, &str, u32); 32] = [
+    ("aliyuncs.com", "阿里云百炼", "百炼", 0xFF6A00),
+    ("qianwenaiapi.com", "阿里云百炼", "百炼", 0xFF6A00),
+    ("volces.com", "火山方舟", "方舟", 0x1664FF),
+    ("deepseek.com", "DeepSeek", "DS", 0x4D6BFE),
+    ("moonshot.cn", "Kimi", "Kimi", 0x7B61FF),
+    ("moonshot.ai", "Kimi", "Kimi", 0x7B61FF),
+    ("kimi.com", "Kimi", "Kimi", 0x7B61FF),
+    ("bigmodel.cn", "智谱", "GLM", 0x2F6BFF),
+    ("z.ai", "智谱", "GLM", 0x2F6BFF),
+    ("baidubce.com", "百度千帆", "文心", 0x2932E1),
+    ("tencent.com", "腾讯混元", "混元", 0x0052D9),
+    ("minimaxi.com", "MiniMax", "MiniMax", 0xFF4D4F),
+    ("minimax.io", "MiniMax", "MiniMax", 0xFF4D4F),
+    ("stepfun.com", "阶跃星辰", "Step", 0x005CFF),
+    ("lingyiwanwu.com", "零一万物", "Yi", 0x00B37E),
+    ("xf-yun.com", "讯飞星火", "星火", 0x1A6DFF),
+    ("baichuan-ai.com", "百川智能", "百川", 0xFF7A00),
+    ("siliconflow.cn", "硅基流动", "硅基", 0x7C3AED),
+    ("ppinfra.com", "PPIO 派欧云", "PPIO", 0x0EA5E9),
+    ("openai.com", "OpenAI", "OpenAI", 0x10A37F),
+    ("anthropic.com", "Claude", "Claude", 0xD97757),
+    ("googleapis.com", "Gemini", "Gemini", 0x4285F4),
+    ("x.ai", "xAI Grok", "Grok", 0x3A3A3C),
+    ("mistral.ai", "Mistral", "Mistral", 0xFA520F),
+    ("groq.com", "Groq", "Groq", 0xF55036),
+    ("together.xyz", "Together AI", "Together", 0x0F6FFF),
+    ("fireworks.ai", "Fireworks AI", "Fireworks", 0x6720FF),
+    ("perplexity.ai", "Perplexity", "Pplx", 0x20808D),
+    ("cohere.ai", "Cohere", "Cohere", 0x39594D),
+    ("cohere.com", "Cohere", "Cohere", 0x39594D),
+    ("openrouter.ai", "OpenRouter", "Router", 0x6467F2),
+    ("huggingface.co", "Hugging Face", "HF", 0xFFD21E),
+];
+
+fn known(at: &str) -> Option<&'static (&'static str, &'static str, &'static str, u32)> {
+    SHOPS.iter().find(|shop| at.strip_suffix(shop.0).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
+}
+
+/// 这家的标记：写什么、什么底色；不认得的取地址里的头两个字母，没有底色
+pub fn mark(url: &str) -> (String, Option<u32>) {
+    match url.strip_prefix("power://") {
+        Some("claudecode") => return ("Claude".into(), Some(0xD97757)),
+        Some("llm") => return ("本地".into(), Some(0x6E6E73)),
+        _ => {}
+    }
+    if let Some((.., word, tint)) = known(host(url)) {
+        return (word.to_string(), Some(*tint));
+    }
+    match shop(url).as_str() {
+        "Ollama" => ("Ollama".into(), Some(0x6E6E73)),
+        "LM Studio" => ("LM".into(), Some(0x4F46E5)),
+        at => {
+            // 「api.example.com」取 example
+            let parts: Vec<&str> = at.split(':').next().unwrap_or("").split('.').collect();
+            let word = if parts.iter().all(|p| p.parse::<u8>().is_ok()) { parts[parts.len() - 1] } else { parts[parts.len().saturating_sub(2)] };
+            (word.chars().take(2).collect::<String>().to_uppercase(), None)
+        }
+    }
+}
+
+/// 哪家服务，写给人看的；套餐的地址后面写明是套餐，不认得的写那台的名字
+pub fn shop(url: &str) -> String {
+    let at = host(url);
+    match at.split_once(':') {
+        Some(("127.0.0.1" | "localhost", "11434")) => return "Ollama".into(),
+        Some(("127.0.0.1" | "localhost", "1234")) => return "LM Studio".into(),
+        _ => {}
+    }
+    let Some((_, name, ..)) = known(at) else { return at.into() };
+    let plan = if url.contains("token-plan") { " Token Plan" } else if url.contains("coding") { " Coding Plan" } else { "" };
+    format!("{name}{plan}")
 }
 
 impl State {
@@ -185,8 +271,8 @@ impl State {
         if !self.brain.manage {
             return;
         }
-        let listed = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { editing: false, .. }));
-        let menu = listed || self.menu.as_ref().is_some_and(|m| m.pref == Pref::Engine);
+        let listed = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models));
+        let menu = listed || self.menu.as_ref().is_some_and(|m| matches!(m.pref, Pref::Engine | Pref::Opened));
         if !self.aide.connected() {
             self.aide.usage.hang_up();
             if menu && self.aide.status.is_empty() {
@@ -277,7 +363,7 @@ impl State {
         let Some(k) = key(m).filter(|_| self.brain.manage && self.aide.connected()) else { return false };
         if self.over(r) {
             self.tip = Some((String::new(), r));
-            self.aide.usage.over = Some((k, self.brain.model_name(m), host(&m.url).to_string()));
+            self.aide.usage.over = Some((k, self.brain.model_name(m), shop(&m.url)));
         }
         true
     }
@@ -285,6 +371,51 @@ impl State {
     /// 没停在模型上了
     pub fn leave_usage(&mut self) {
         self.aide.usage.over = None;
+    }
+
+    /// 一家的额度画在菜单上面：几条进度，要说明的（查不了的没有）
+    fn shop_usage(&self, m: &Model, room: f32) -> (Vec<Bar>, Vec<(String, bool)>) {
+        let Some(k) = key(m).filter(|_| self.aide.connected()) else { return Default::default() };
+        let (at, asking) = (now(), self.aide.usage.asking.contains(&k));
+        let Some(v) = self.aide.usage.seen.get(&k) else { return (Vec::new(), if asking { vec![("正在查…".into(), false)] } else { Vec::new() }) };
+        let all = bars(v, at);
+        let mut low: Vec<(String, bool)> = line(v, at).filter(|_| ran_out(v, at).is_some()).into_iter().collect();
+        low.extend(if self.aide.usage.signing(m) { Some("等浏览器里确认…".into()) } else { trouble(v) }.map(|t| (t, false)));
+        (all, low.into_iter().flat_map(|(t, warn)| crate::wrap(&t, 11.5, room).into_iter().map(move |t| (t, warn))).collect())
+    }
+
+    pub fn shop_usage_h(&self, m: &Model, room: f32) -> f32 {
+        let (all, low) = self.shop_usage(m, room);
+        if all.is_empty() && low.is_empty() { 0.0 } else { bars_h(&all, &low) + 12.0 }
+    }
+
+    pub fn draw_shop_usage(&mut self, m: &Model, [x, y, room]: [f32; 3], quads: &mut Vec<Quad>) {
+        let (all, low) = self.shop_usage(m, room);
+        self.draw_bars(&all, &low, [x, y, room], quads);
+        let y = y + bars_h(&all, &low) + 4.0;
+        quads.push(Quad::fill([x, y, room, 1.0], look::FILL3, 0.0, NO_CLIP));
+    }
+
+    fn draw_bars(&mut self, all: &[Bar], low: &[(String, bool)], [x, mut y, room]: [f32; 3], quads: &mut Vec<Quad>) {
+        for b in all {
+            self.words(&b.label, 12.0, false, x, y, room, NO_CLIP, if b.warn { look::AMBER } else { look::INK });
+            quads.push(Quad::new(x, y + 18.0, room, 6.0, rgba(look::FILL3, 1.0), 3.0, NO_CLIP));
+            if b.fill > 0.0 {
+                quads.push(Quad::new(x, y + 18.0, (room * b.fill as f32).max(6.0), 6.0, rgba(if b.warn { look::AMBER } else { look::SOFT }, 1.0), 3.0, NO_CLIP));
+            }
+            if !b.below.is_empty() {
+                self.words(&b.below, 11.0, false, x, y + 27.0, room, NO_CLIP, look::DIM);
+            }
+            y += b.tall();
+        }
+        for (t, warn) in low {
+            self.words(t, 11.5, false, x, y + 2.0, room, NO_CLIP, if *warn { look::AMBER } else { look::DIM });
+            y += 17.0;
+        }
+        // 倒计时跟着走
+        if all.iter().any(|b| !b.below.is_empty()) {
+            self.wake_by(Instant::now() + Duration::from_secs(1));
+        }
     }
 
     /// 浮条：模型、哪家，几条进度，上次什么时候查的
@@ -309,8 +440,7 @@ impl State {
         let room = WIDE - 28.0;
         let heads = [(self.text.label(&name, 13.0, true, Some(room)), look::INK), (self.text.label(&host, 11.5, false, Some(room)), look::DIM)];
         let low = below.into_iter().flat_map(|(t, warn)| crate::wrap(&t, 11.5, room).into_iter().map(move |t| (t, warn))).collect::<Vec<_>>();
-        let tall = |b: &Bar| 32.0 + if b.below.is_empty() { 0.0 } else { 17.0 };
-        let h = 58.0 + all.iter().map(tall).sum::<f32>() + low.len() as f32 * 17.0 + if low.is_empty() { 0.0 } else { 4.0 };
+        let h = 58.0 + bars_h(&all, &low);
         // 浮在上面；上面放不下时往下
         let x = (r[0] + (r[2] - WIDE) / 2.0).clamp(6.0, (w - WIDE - 6.0).max(6.0));
         let y = if r[1] - 6.0 - h > 6.0 { r[1] - 6.0 - h } else { r[1] + r[3] + 6.0 };
@@ -323,23 +453,8 @@ impl State {
             y += h + 1.0;
         }
         y += 7.0;
-        for b in &all {
-            self.words(&b.label, 12.0, false, x, y, room, NO_CLIP, if b.warn { look::AMBER } else { look::INK });
-            quads.push(Quad::new(x, y + 18.0, room, 6.0, rgba(look::FILL3, 1.0), 3.0, NO_CLIP));
-            if b.fill > 0.0 {
-                quads.push(Quad::new(x, y + 18.0, (room * b.fill as f32).max(6.0), 6.0, rgba(if b.warn { look::AMBER } else { look::SOFT }, 1.0), 3.0, NO_CLIP));
-            }
-            if !b.below.is_empty() {
-                self.words(&b.below, 11.0, false, x, y + 27.0, room, NO_CLIP, look::DIM);
-            }
-            y += tall(b);
-        }
-        for (t, warn) in low {
-            self.words(&t, 11.5, false, x, y + 2.0, room, NO_CLIP, if warn { look::AMBER } else { look::DIM });
-            y += 17.0;
-        }
-        // 倒计时跟着走
-        if all.iter().any(|b| !b.below.is_empty()) || asking {
+        self.draw_bars(&all, &low, [x, y, room], quads);
+        if asking {
             self.wake_by(Instant::now() + Duration::from_secs(1));
         }
     }

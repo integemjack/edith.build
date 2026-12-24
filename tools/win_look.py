@@ -30,7 +30,7 @@ class Model(BaseHTTPRequestHandler):
         text = lambda m: m["content"] if isinstance(m["content"], str) else (m["content"] or [{}])[0].get("text", "")
         last = max(i for i, m in enumerate(asked) if m["role"] == "user")
         said, used = text(asked[last]), len([m for m in asked[last:] if m["role"] == "tool"])
-        call = lambda name, **k: {"tool_calls": [{"index": 0, "id": f"c{time.time()}", "type": "function", "function": {"name": name, "arguments": json.dumps(k, ensure_ascii=False)}}]}
+        call = lambda tool, **k: {"tool_calls": [{"index": 0, "id": f"c{time.time()}", "type": "function", "function": {"name": tool, "arguments": json.dumps(k, ensure_ascii=False)}}]}
         steps = []
         if "干活" in said:
             steps = [
@@ -40,6 +40,14 @@ class Model(BaseHTTPRequestHandler):
             ]
         elif "慢慢跑" in said:
             steps = [call("run_shell", command="1..8 | ForEach-Object { \"第 $_ 下\"; Start-Sleep 1 }")]
+        elif "问我" in said:
+            place = [{"label": "SQLite（推荐）", "description": "一个文件，不用另装服务；备份就是把这个文件拷走"}, {"label": "PostgreSQL", "description": "要另外装一个服务"}]
+            first = [{"label": "进货", "description": "扫码录入"}, {"label": "盘点"}]
+            steps = [call("ask_user", questions=[{"question": "库存存在哪里？", "options": place}, {"question": "先做哪几样？", "multiple": True, "options": first}])]
+        elif "清一下" in said:
+            steps = [call("run_shell", command="\n".join(f"Write-Output '第 {i} 行'" for i in range(1, 41)) + "\nRemove-Item -Recurse -Force build")]
+        elif "要密钥" in said:
+            steps = [call("request_secret", name="SHOP_KEY", reason="要读商店后台今天的订单")]
         done = used >= len(steps)
         delta = {"content": SAMPLE if "样子" in said else "好了，**都做完了**。"} if done else steps[used]
         self.send_response(200)
@@ -59,7 +67,9 @@ for d in ["home", "config", "小店/src"]:
     os.makedirs(os.path.join(ROOT, d), exist_ok=True)
 url = f"http://127.0.0.1:{server.server_port}/v1"
 write = lambda path, text: open(os.path.join(ROOT, path), "w", encoding="utf-8").write(text)
-write("home/config.json", json.dumps({"baseURL": url, "model": "m1", "apiKey": "none", "supportsVision": False, "visionChecked": url + "|m1", "permissionMode": "auto"}))
+write("home/config.json", json.dumps({"baseURL": url, "model": "m1", "apiKey": "none", "supportsVision": False, "visionChecked": url + "|m1", "defaultEngine": "edith",
+    # 再接一家（不真用），看两级的模型菜单
+    "engines": [{"id": name, "title": name, "baseURL": "https://deepseek.example/v1", "model": name, "apiKeySecret": "SHOP2", "contextTokens": 131072, "visionChecked": "https://deepseek.example/v1|" + name} for name in ("第一个", "第二个")]}))
 write("小店/README.md", "# 小店\n\n卖东西的。\n")
 write("小店/src/店.rs", "fn main() {\n    println!(\"开门\");\n}\n")
 subprocess.run('git init -q . && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm "头一次"', shell=True, cwd=WORK)
@@ -76,10 +86,10 @@ def do(*steps, quiet=False):
     return said
 
 
-def start(*more):
-    """起客户端，等到窗口出来、大脑连上"""
+def start(*more, size="1000x690"):
+    """起客户端，等到窗口出来、大脑连上。size 空着就是客户端自己定多大"""
     global app
-    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), "--size", "1100x760", *more], stdout=log, stderr=subprocess.STDOUT)
+    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more], stdout=log, stderr=subprocess.STDOUT)
     for _ in range(60):
         if app.poll() is not None or "EDITH " in do("tree", quiet=True):
             return

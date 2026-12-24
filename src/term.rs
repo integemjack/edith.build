@@ -508,8 +508,11 @@ pub struct Mine {
     t: Terminal,
 }
 
-/// 标签上写什么：shell 报的多半是「用户@机器:目录」，只留目录名
+/// 标签上写什么：shell 报的多半是「用户@机器:目录」，只留目录名；Windows 报的是程序在哪，只留程序名
 fn tab_name(title: &str) -> &str {
+    if let Some(exe) = title.rsplit('\\').next().and_then(|exe| exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE"))) {
+        return if exe.eq_ignore_ascii_case("powershell") { "PowerShell" } else { exe };
+    }
     let there = title.split_once(':').filter(|(who, _)| who.contains('@') && !who.contains(' '));
     let name = there.map_or(title, |(_, dir)| crate::places::leaf(dir.trim())).trim();
     if name.is_empty() { "终端" } else { name }
@@ -1171,6 +1174,8 @@ mod tests {
 
     #[test]
     fn names_a_tab_by_its_directory() {
+        assert_eq!(tab_name("Administrator: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), "PowerShell");
+        assert_eq!((tab_name("C:\\Windows\\system32\\cmd.exe"), tab_name("在编 a.exe 里")), ("cmd", "在编 a.exe 里"));
         let names = ["wang@mac:/a b/work", "wang@mac: ~", "npm run dev", "vim: a@b.txt", ""].map(tab_name);
         assert_eq!(names, ["work", "~", "npm run dev", "vim: a@b.txt", "终端"]);
     }

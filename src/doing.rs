@@ -71,7 +71,7 @@ impl State {
         } else if self.brain.asking().is_some() {
             (Shape::Wait, "等你确认".into())
         } else if let Some(q) = self.brain.questioned() {
-            if q.secret.is_some() { (Shape::Key, "等你填密钥".into()) } else { (Shape::Wait, "在问你".into()) }
+            (Shape::Wait, if q.secret.is_some() { "等你填密钥" } else { "等你回答" }.into())
         } else if let Some(at) = self.brain.resting() {
             (Shape::Wait, format!("等额度，{} 再试", crate::usage::clock(at)))
         } else if let Some(t) = tools().find(|t| t.status == "在跑") {

@@ -175,7 +175,7 @@ struct Picks {
 }
 
 /// 卡片上写什么、这一题的选项。几题的一题一题来（picks.done 是前面答了的），多选的勾好了再往下
-fn asked(card: &Value, picks: &Picks) -> (String, Vec<String>) {
+fn asked(card: &Value, picks: &Picks) -> (String, Vec<(String, String)>) {
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     let all = card["questions"].as_array().map_or(&[][..], Vec::as_slice);
     let Some(q) = all.get(picks.done.len()) else { return (s(card, "session"), Vec::new()) };
@@ -185,8 +185,16 @@ fn asked(card: &Value, picks: &Picks) -> (String, Vec<String>) {
     }
     lines.push(s(q, "question") + if q["multiple"] == true { "（可以多选）" } else { "" });
     let options = q["options"].as_array().map_or(&[][..], Vec::as_slice);
-    lines.extend(options.iter().filter(|o| !s(o, "detail").is_empty()).map(|o| format!("{}：{}", s(o, "label"), s(o, "detail"))));
-    (lines.join("\n").trim().to_string(), options.iter().map(|o| s(o, "label")).collect())
+    (lines.join("\n").trim().to_string(), options.iter().map(|o| (s(o, "label"), s(o, "detail"))).collect())
+}
+
+/// 输入框上面那张卡片：几行字、问题的选项（能不能多选）、几个按钮
+#[derive(Default)]
+struct Card {
+    text: Vec<String>,
+    options: Vec<crate::quiz::Choice>,
+    many: bool,
+    keys: Vec<(String, u32, Hit)>,
 }
 
 /// 问出去的是什么
@@ -457,6 +465,22 @@ impl Aide {
         picks.done.push(on.iter().filter_map(|i| q["options"][*i]["label"].as_str()).collect::<Vec<_>>().join("、"));
         let all = card["questions"].as_array().map_or(0, Vec::len);
         (picks.done.len() >= all).then(|| (id, std::mem::take(&mut picks.done)))
+    }
+
+    /// 剩下的都不选，让它按推荐的做
+    fn skip(&mut self) -> Option<(String, Vec<String>)> {
+        let card = self.asked()?;
+        let (id, all) = (card["id"].as_str()?.to_string(), card["questions"].as_array().map_or(0, Vec::len));
+        let mut done = if self.picks.card == id { std::mem::take(&mut self.picks).done } else { Vec::new() };
+        done.resize(all, String::new());
+        Some((id, done))
+    }
+
+    /// 勾着的几个（多选的打字回答时一起交）
+    fn ticked(&self) -> Vec<&str> {
+        let Some(card) = self.asked().filter(|c| c["id"].as_str() == Some(&self.picks.card)) else { return Vec::new() };
+        let options = &card["questions"][self.picks.done.len()]["options"];
+        self.picks.on.iter().filter_map(|i| options[*i]["label"].as_str()).collect()
     }
 
     pub fn sender(&self) -> Option<crate::proto::Sender> {
@@ -1154,7 +1178,10 @@ impl State {
         let direct = self.told_directly().is_some() || !self.brain.aside.is_empty();
         let asked = self.aide.asked().filter(|_| !direct).and_then(|q| q["id"].as_str()).filter(|id| self.aide.answers.as_deref() == Some(id)).map(str::to_string);
         match asked {
-            Some(id) => self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": [], "reply": text } })),
+            Some(id) => {
+                let reply = [self.aide.ticked(), vec![&text]].concat().join("、");
+                self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": [], "reply": reply } }));
+            }
             None => {
                 let files = std::mem::take(&mut self.brain.aside);
                 let paths: Vec<&str> = files.iter().filter_map(|f| f.path.as_deref()).collect();
@@ -1216,9 +1243,13 @@ impl State {
                     self.aide.tell("转达", "assistant.resolveApproval", json!({ "machineID": "local", "eventID": event, "approved": yes, "entryID": id }));
                 }
             }
-            Hit::AideChoose(_) | Hit::AideChosen => {
-                let at = if let Hit::AideChoose(i) = hit { Some(i) } else { None };
-                if let Some((id, answers)) = self.aide.pick(at) {
+            Hit::AideChoose(_) | Hit::AideChosen | Hit::AideSkip => {
+                let answered = match hit {
+                    Hit::AideChoose(i) => self.aide.pick(Some(i)),
+                    Hit::AideSkip => self.aide.skip(),
+                    _ => self.aide.pick(None),
+                };
+                if let Some((id, answers)) = answered {
                     self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": answers } }));
                 }
             }
@@ -1253,11 +1284,10 @@ impl State {
         [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
     }
 
-    /// 输入框上面那张卡片：在说话的样子、要你点头的（说着话也看得见）。几行字、几个按钮
-    #[allow(clippy::type_complexity)]
-    fn aide_card(&self, w: f32) -> Option<(Vec<String>, Vec<(String, u32, Hit)>)> {
+    /// 输入框上面那张卡片：在说话的样子、要你点头的（说着话也看得见）
+    fn aide_card(&self, w: f32) -> Option<Card> {
         let a = &self.aide;
-        let (mut text, mut all) = (Vec::new(), Vec::new());
+        let (mut text, mut all, mut card_of) = (Vec::new(), Vec::new(), Card::default());
         if a.talk.is_some() {
             let (state, heard) = (a.voice["state"].as_str().unwrap_or(""), a.voice["caption"].as_str().unwrap_or(""));
             let heard = format!("{}{heard}", a.voice["pending"].as_str().unwrap_or(""));
@@ -1293,10 +1323,10 @@ impl State {
                 let q = &card["questions"][picks.done.len()];
                 let many = q["multiple"] == true;
                 let best = q["recommended"].as_u64().or(card["proposal"].is_string().then_some(0));
-                let lit = |i: usize| if many { picks.on.contains(&i) } else { best == Some(i as u64) };
-                all.extend(options.into_iter().enumerate().map(|(i, o)| (o, if lit(i) { look::TINT } else { look::FILL3 }, Hit::AideChoose(i))));
+                let one = |(i, (label, detail)): (usize, (String, String))| crate::quiz::Choice::new(&label, &detail, best == Some(i as u64), many && picks.on.contains(&i), w - 28.0);
+                (card_of.options, card_of.many) = (options.into_iter().enumerate().map(one).collect(), many);
                 if many {
-                    all.push(("选好了".into(), look::GREEN_BG, Hit::AideChosen));
+                    all.push(("确定".into(), if picks.on.is_empty() { look::FILL3 } else { look::TINT }, Hit::AideChosen));
                 }
                 // 会话停在那儿问的：也能去那边答
                 if card["call"].is_string() && let Some(i) = a.board.at_row(card["conversationID"].as_str().unwrap_or("")) {
@@ -1304,11 +1334,13 @@ impl State {
                 }
                 // 「接着做」的有「否」，不用这个
                 if !card["proposal"].is_string() {
+                    all.push(("跳过".into(), look::FILL3, Hit::AideSkip));
                     all.push(("先不答".into(), look::FILL3, Hit::AideLater));
                 }
             }
         }
-        (!text.is_empty()).then(|| (text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0 - if a.talk.is_some() { TALK } else { 0.0 })).collect(), all))
+        let lines = text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0 - if a.talk.is_some() { TALK } else { 0.0 })).collect();
+        (!text.is_empty()).then_some(Card { text: lines, keys: all, ..card_of })
     }
 
     /// 卡片的按钮各放哪（从卡片左上角量）、几行；放不下的换行，太长的截到一行
@@ -1335,9 +1367,15 @@ impl State {
     }
 
     fn aide_card_h(&mut self, w: f32) -> f32 {
-        let Some((lines, mut buttons)) = self.aide_card(w) else { return 0.0 };
-        let rows = self.card_keys(&mut buttons, w).1;
-        lines.len().min(8) as f32 * 21.0 + if rows == 0 { 22.0 } else { 40.0 + rows as f32 * 34.0 }
+        let Some(mut card) = self.aide_card(w) else { return 0.0 };
+        let rows = self.card_keys(&mut card.keys, w).1;
+        card.text.len().min(8) as f32 * 21.0 + self.options_h(&card).1 + if rows == 0 { 22.0 } else { 40.0 + rows as f32 * 34.0 }
+    }
+
+    /// 选项一共多高、给它们多高（放不下的滚着看）
+    fn options_h(&self, card: &Card) -> (f32, f32) {
+        let all = card.options.iter().map(|o| o.tall() + 6.0).sum::<f32>();
+        (all, all.min((self.logical().1 * 0.4).max(100.0)))
     }
 
     pub fn draw_aide(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -1407,7 +1445,8 @@ impl State {
         }
 
         let top = self.draw_chosen(r, true, quads);
-        if let Some((mut lines, mut buttons)) = self.aide_card(r[2]) {
+        if let Some(mut card) = self.aide_card(r[2]) {
+            let mut lines = std::mem::take(&mut card.text);
             self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
             let more = lines.len() > 8;
             lines.truncate(8);
@@ -1416,6 +1455,7 @@ impl State {
             }
             let h = self.aide_card_h(r[2]);
             let y = top - h - 6.0;
+            let (all, seen) = self.options_h(&card);
             quads.push(Quad::new(x, y, r[2], h, rgba(if self.aide.talk.is_some() || self.told_directly().is_some() { look::FILL2 } else { look::AMBER_BG }, 1.0), 16.0, NO_CLIP));
             // 说着话：前面是在听 / 在想 / 在说的样子
             let side = if self.aide.talk.is_some() { TALK } else { 0.0 };
@@ -1428,8 +1468,15 @@ impl State {
             for (i, line) in lines.iter().enumerate() {
                 self.words(line, 13.5, false, x + 16.0 + side, y + 12.0 + i as f32 * 21.0, r[2] - 32.0 - side, NO_CLIP, look::INK);
             }
-            let (at, rows) = self.card_keys(&mut buttons, r[2]);
-            for ((label, bg, hit), [bx, by]) in buttons.into_iter().zip(at) {
+            let from = y + 16.0 + lines.len() as f32 * 21.0;
+            let clip = [x, from, x + r[2], from + seen];
+            let mut oy = if card.options.is_empty() { from } else { self.roll_card(&self.aide.showing.clone(), [x, y, r[2], h], clip, all, quads) };
+            for (i, one) in card.options.iter().enumerate() {
+                self.draw_choice([x + 14.0, oy, r[2] - 28.0, one.tall()], one, card.many, Hit::AideChoose(i), clip, quads);
+                oy += one.tall() + 6.0;
+            }
+            let (at, rows) = self.card_keys(&mut card.keys, r[2]);
+            for ((label, bg, hit), [bx, by]) in card.keys.into_iter().zip(at) {
                 self.button(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, quads);
             }
         }
@@ -1602,7 +1649,7 @@ for line in sys.stdin:
             a.entries = vec![Entry::new(&json!({ "id": "e", "kind": "receipt", "text": "", "data": { "question": card } }))].into();
         };
         show(&mut a, "1", card(json!([q("哪种", false)])));
-        assert_eq!(look(&a), ("#3f2a 登录页\n哪种\n甲：省事".into(), vec!["甲".into(), "乙".into()]));
+        assert_eq!(look(&a), ("#3f2a 登录页\n哪种".into(), vec![("甲".into(), "省事".into()), ("乙".into(), String::new())]));
         assert_eq!(a.pick(Some(1)), Some(("1".into(), vec!["乙".into()])));
         // 几题的一题一题来，多选的勾好了再往下；点错了再点一下去掉
         show(&mut a, "2", card(json!([q("哪种", false), q("平台", true)])));
@@ -1618,6 +1665,12 @@ for line in sys.stdin:
         assert!(a.pick(None).is_none() && a.pick(Some(1)).is_none() && a.picks.done.is_empty());
         assert_eq!(a.pick(None), Some(("3".into(), vec!["乙".into()])));
         assert!(asked(&Value::Null, &Picks::default()).0.is_empty());
+        // 跳过：答过的留着，剩下的都空着；打字回答时勾着的一起交
+        show(&mut a, "4", card(json!([q("哪种", false), q("平台", true)])));
+        assert!(a.pick(Some(0)).is_none() && a.pick(Some(1)).is_none());
+        assert_eq!(a.ticked(), ["乙"]);
+        assert_eq!(a.skip(), Some(("4".into(), vec!["甲".into(), String::new()])));
+        assert!(a.ticked().is_empty());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position};
 use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes};
 
 use crate::State;
@@ -21,6 +22,26 @@ const ZOOMS: [f32; 7] = [0.85, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
 pub const LEAST: (f64, f64) = (760.0, 480.0);
 /// 只有一段会话的窗口最小多大
 const ALONE: (f64, f64) = (480.0, 400.0);
+
+/// 任务栏多高：winit 不说，按 Windows 的算
+const BAR: f64 = 48.0;
+
+/// 开多大：自己拉的能占满屏幕，头一次的四周留点边
+fn fit(last: Option<(f64, f64)>, first: (f64, f64), screen: Option<(f64, f64)>) -> (f64, f64) {
+    let (w, h) = last.unwrap_or(first);
+    let Some((sw, sh)) = screen else { return (w, h) };
+    let (mw, mh) = if last.is_some() { (sw, sh) } else { (sw - 40.0, sh - BAR - 40.0) };
+    (w.min(mw.max(LEAST.0)), h.min(mh.max(LEAST.1)))
+}
+
+/// 从哪个窗口开的就错开一点放，不伸出那块屏幕
+pub fn beside(w: &Window, (width, height): (f64, f64)) -> Option<PhysicalPosition<i32>> {
+    let p = w.outer_position().ok()?;
+    let Some(m) = w.current_monitor() else { return Some(PhysicalPosition::new(p.x + 60, p.y + 60)) };
+    let (s, at, all) = (m.scale_factor(), m.position(), m.size());
+    let shift = |p: i32, from: i32, all: u32, size: f64| (p + 60).min(from + all as i32 - (size * s) as i32).max(from);
+    Some(PhysicalPosition::new(shift(p.x, at.x, all.width, width), shift(p.y, at.y, all.height, height + BAR)))
+}
 
 #[derive(Serialize, Deserialize, Default, PartialEq, Clone)]
 #[serde(default)]
@@ -228,23 +249,42 @@ impl Kept {
         self.data.zoom.filter(|z| (ZOOMS[0]..=ZOOMS[6]).contains(z)).unwrap_or(1.0)
     }
 
-    /// 上次多大
-    pub fn size(&self) -> Option<(f64, f64)> {
+    /// 窗口多大：上次的（main），没有就照 first；屏幕放不下的收小（1080p 放大 150% 只有 1280×720）
+    pub fn size(&self, first: (f64, f64), main: bool, el: &ActiveEventLoop) -> (f64, f64) {
+        let screen = self.screen(el).or_else(|| el.primary_monitor()).map(|m| m.size().to_logical::<f64>(m.scale_factor()).into());
+        fit(self.last().filter(|_| main), first, screen)
+    }
+
+    fn last(&self) -> Option<(f64, f64)> {
         self.data.window.map(|w| (w[2], w[3])).filter(|s| s.0 >= LEAST.0 && s.1 >= LEAST.1)
     }
 
-    /// 放回上次的地方；那块屏幕不在了就由系统放
-    pub fn place(&self, attrs: WindowAttributes, el: &ActiveEventLoop) -> WindowAttributes {
-        let attrs = attrs.with_maximized(self.data.maximized);
-        let Some([x, y, ..]) = self.data.window else { return attrs };
-        let on = el.available_monitors().any(|m| {
+    /// 上次在哪块屏幕上；那块不在了就没有
+    fn screen(&self, el: &ActiveEventLoop) -> Option<MonitorHandle> {
+        let [x, y, ..] = self.data.window?;
+        el.available_monitors().find(|m| {
             // macOS 的坐标按点算，别的按像素
             let s = if cfg!(target_os = "macos") { m.scale_factor() } else { 1.0 };
             let (mx, my) = (m.position().x as f64 / s, m.position().y as f64 / s);
             let (mw, mh) = (m.size().width as f64 / s, m.size().height as f64 / s);
             (mx..mx + mw - 100.0).contains(&(x + 60.0)) && (my..my + mh - 60.0).contains(&(y + 20.0))
-        });
-        if on { attrs.with_position(if cfg!(target_os = "macos") { Position::from(LogicalPosition::new(x, y)) } else { PhysicalPosition::new(x, y).into() }) } else { attrs }
+        })
+    }
+
+    /// 放回上次的地方；那块屏幕不在了就由系统放。Windows 每次往右下错开一点，大窗口会伸出屏幕：自己放中间
+    pub fn place(&self, attrs: WindowAttributes, (w, h): (f64, f64), el: &ActiveEventLoop) -> WindowAttributes {
+        let attrs = attrs.with_maximized(self.data.maximized);
+        if let (Some([x, y, ..]), Some(_)) = (self.data.window, self.screen(el)) {
+            return attrs.with_position(if cfg!(target_os = "macos") { Position::from(LogicalPosition::new(x, y)) } else { PhysicalPosition::new(x, y).into() });
+        }
+        match el.primary_monitor() {
+            Some(m) if cfg!(windows) => {
+                let (s, at, all) = (m.scale_factor(), m.position(), m.size());
+                let mid = |from: i32, all: u32, size: f64| from as f64 + ((all as f64 - size * s) / 2.0).max(0.0);
+                attrs.with_position(PhysicalPosition::new(mid(at.x, all.width, w), mid(at.y, all.height, h + BAR)))
+            }
+            _ => attrs,
+        }
     }
 
     fn see(&mut self, w: &Window) {
@@ -366,6 +406,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fits_small_screens() {
+        let first = (1440.0, 900.0);
+        assert_eq!(fit(None, first, Some((1920.0, 1080.0))), first);
+        assert_eq!(fit(None, first, Some((1280.0, 720.0))), (1240.0, 632.0));
+        // 自己拉满的不收；换了块小屏幕才收
+        assert_eq!(fit(Some((1512.0, 950.0)), first, Some((1512.0, 982.0))), (1512.0, 950.0));
+        assert_eq!(fit(Some((2560.0, 1300.0)), first, Some((1280.0, 720.0))), (1280.0, 720.0));
+        assert_eq!((fit(None, first, None), fit(None, first, Some((640.0, 400.0)))), (first, LEAST));
+    }
+
+    #[test]
     fn drafts_stay_with_their_conversation() {
         let dir = std::env::temp_dir().join(format!("edith-kept-{}", std::process::id()));
         let mut k = Kept::load(&dir);
@@ -377,7 +428,7 @@ mod tests {
         k.data.zoom = Some(1.2);
         k.save();
         let mut k = Kept::load(&dir);
-        assert_eq!((k.draft("a"), k.draft("b"), k.zoom(), k.size()), ("写了一半，又加了点", "", 1.2, Some((900.0, 600.0))));
+        assert_eq!((k.draft("a"), k.draft("b"), k.zoom(), k.last()), ("写了一半，又加了点", "", 1.2, Some((900.0, 600.0))));
         for i in 0..MOST {
             k.put(&i.to_string(), "x");
         }
@@ -386,7 +437,7 @@ mod tests {
         k.data.zoom = Some(9.0);
         assert_eq!(k.zoom(), 1.0);
         std::fs::write(dir.join("state.json"), "{坏").unwrap();
-        assert_eq!(Kept::load(&dir).size(), None);
+        assert_eq!(Kept::load(&dir).last(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -234,11 +234,13 @@ impl State {
             let r = [left, top, right - left, bottom - top];
             let owner = (0..stops.len())
                 .filter(|i| inside(stops[*i].0, left + 2.0, (top + bottom) / 2.0))
+                // 浮在上面的（单数层）不归它盖着的输入框
+                .filter(|i| it.layer % 2 == 0 || !matches!(stops[*i].1, Hit::Composer | Hit::Field(0)))
                 .filter(|i| !matches!(stops[*i].1, Hit::Said(m) if !matches!(said.get(&m), Some(Target::Toggle(_)))))
                 .min_by(|a, b| (stops[*a].0[2] * stops[*a].0[3]).total_cmp(&(stops[*b].0[2] * stops[*b].0[3])));
             if let Some(i) = owner {
                 // 菜单盖着的字（单数层是浮在上面的）不算菜单的
-                if it.layer % 2 == 0 && matches!(stops[i].1, Hit::Pick(_) | Hit::Context(_)) {
+                if it.layer % 2 == 0 && matches!(stops[i].1, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) | Hit::Context(_)) {
                     continue;
                 }
                 words[i].push(((top / 12.0) as i32, left as i32, text));
@@ -282,13 +284,15 @@ impl State {
         // ---- 能按的 ----
         let mut at = None;
         let (ring, field) = (self.ring_at(), self.focus_id().map(Hit::Field).or(self.writing().then_some(Hit::Composer)));
+        // 菜单开着时走到的那项
+        let lit = self.menu_at();
         for (i, &(r, hit)) in stops.iter().enumerate() {
             let key = id(hit, &mut seen);
             words[i].sort();
             let raw = words[i].iter().map(|w| w.2.as_str()).collect::<Vec<_>>().join("，");
             let written = clean(&raw);
             let group = match hit {
-                Hit::Pick(_) => MENU,
+                Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) => MENU,
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };
@@ -323,7 +327,7 @@ impl State {
                 _ => {
                     let on = name.and_then(|n| n.on);
                     let mut n = Node::new(match hit {
-                        Hit::Pick(_) => Role::MenuItem,
+                        Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) => Role::MenuItem,
                         Hit::Settings(_) if floor > 0 => Role::Tab,
                         _ if chosen.is_some() => Role::RadioButton,
                         Hit::Said(m) if matches!(said.get(&m), Some(Target::Link(_))) => Role::Link,
@@ -385,9 +389,10 @@ impl State {
                 }
             };
             node.add_action(Action::Focus);
-            let here = match ring {
-                Some((h, spot)) => h == hit && inside(r, spot.0, spot.1),
-                None => field == Some(hit),
+            let here = match (lit, ring) {
+                (Some(h), _) => h == hit,
+                (_, Some((h, spot))) => h == hit && inside(r, spot.0, spot.1),
+                _ => field == Some(hit),
             };
             if here {
                 at = Some(key);

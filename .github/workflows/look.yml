@@ -51,12 +51,23 @@ jobs:
         run: |
           gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -D brain
           cd brain && 7z x -y *.zip > /dev/null && find . -name edith.exe -exec cp {} . \; ; ls
-      # arm64 那台头一次登录的「隐私设置」盖着整个桌面
+      # arm64 那台头一次登录的「隐私设置」、催更新 WSL 的窗口、开始菜单盖着桌面
       - name: Clear the desktop
         shell: powershell
         run: |
           Get-Process | Where-Object MainWindowTitle | Format-Table -AutoSize Name, MainWindowTitle | Out-String -Width 200
-          Get-Process WWAHost, UserOOBEBroker, CloudExperienceHost*, SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-Process WWAHost, UserOOBEBroker, CloudExperienceHost*, SystemSettings, wsl -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 4
+          (New-Object -ComObject WScript.Shell).SendKeys('{ESC}')
+      # 微软拼音要单独下；下不来就不试打字
+      - name: Pinyin
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN*' | Where-Object State -ne Installed | Add-WindowsCapability -Online
+          Set-WinUserLanguageList en-US, zh-Hans-CN -Force
+          Get-WinUserLanguageList | Format-List LanguageTag, InputMethodTips
       - name: Look
         shell: bash
         run: |

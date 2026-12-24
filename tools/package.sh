@@ -28,10 +28,12 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 BUILD=build; [ -z "${GLIBC:-}" ] || BUILD=zigbuild
 EDITH_DESKTOP_TAG="$TAG" cargo $BUILD --locked --release --target "$TARGET${GLIBC:+.$GLIBC}"
 PROGRAM="target/${TARGET}/release/edith-desktop"
-# 这台机器跑得了的，跑一下看是不是这一版（自动更新换上之前也这么看）
+# 是不是这一版：给这种机器编的跑一下（自动更新换上之前也这么看），别的看里面写没写着
 HOST="$(rustc -vV | sed -n 's/^host: //p')"
-if [ "$TARGET" = "$HOST" ] || [[ "$TARGET $HOST" == *-apple-darwin\ *-apple-darwin ]]; then
+if [ "$TARGET" = "$HOST" ]; then
   [ "$("$PROGRAM" --version)" = "$TAG" ] || { echo "编出来的跑不起来，或者不是 $TAG" >&2; exit 1; }
+else
+  grep -aqF "$TAG" "$PROGRAM" || { echo "编出来的不是 $TAG" >&2; exit 1; }
 fi
 
 # 要带的大脑

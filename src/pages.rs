@@ -14,7 +14,7 @@ use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
-use crate::settings::{ROW, TELL};
+use crate::settings::TELL;
 use crate::side::Side;
 use crate::icon::Icon;
 use crate::text::Src;
@@ -46,10 +46,13 @@ pub enum Kind {
     Own,
     /// 哪些事停下来交给用户
     Stops,
-    /// editing：在填那张表；id：改的哪个（没有是加）；secret：密钥存成什么名字；fine：展开着的细项（能不能看图、思考怎么开）
     /// 用密码登录一次（login.rs）：哪台、从哪页来的、正在登录
     Login { host: String, from: Option<Box<Page>>, busy: bool },
-    Models { editing: bool, id: Option<String>, secret: &'static str, fine: Option<(&'static str, &'static str)> },
+    /// 接着的几家服务（services.rs）；点开的一家、在接的一家
+    Models,
+    Service(Box<crate::services::Form>),
+    /// 改哪个模型的选项：能不能看图、思考怎么开；从哪页来的
+    Fine { id: String, vision: &'static str, thinking: &'static str, from: Option<Box<Page>> },
     /// 找一个本地模型来下（local.rs）
     Fetch(crate::local::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
@@ -118,7 +121,7 @@ impl Page {
 
     /// 左边一组的头一页，不是从里面点开的
     fn is_top(&self) -> bool {
-        matches!(self.kind, Kind::General | Kind::Models { editing: false, .. } | Kind::Agents | Kind::Improve(_) | Kind::Tools { form: None } | Kind::Memory { editing: None, .. } | Kind::AideSettings)
+        matches!(self.kind, Kind::General | Kind::Models | Kind::Agents | Kind::Improve(_) | Kind::Tools { form: None } | Kind::Memory { editing: None, .. } | Kind::AideSettings)
     }
 
     /// 从里面一页回来：单子还没列全时先到能到的地方，列全了再到原来那里；自己滚过就算了
@@ -161,24 +164,6 @@ pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Si
         i if i >= BACK => back.as_ref()?.fields.get(i - BACK),
         _ => page.as_ref()?.fields.get(i),
     }
-}
-
-/// 常用的服务：名字、接口地址、密钥的名字（和 Friday 一样，两边共用一把）
-const SERVICES: [(&str, &str, &str, &str); 10] = [
-    ("DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "https://platform.deepseek.com/api_keys"),
-    ("智谱", "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY", "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys"),
-    ("通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "https://bailian.console.aliyun.com/?apiKey=1#/api-key"),
-    ("Kimi", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", "https://platform.moonshot.cn/console/api-keys"),
-    ("豆包", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY", "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey"),
-    ("硅基流动", "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY", "https://cloud.siliconflow.cn/account/ak"),
-    ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "https://openrouter.ai/settings/keys"),
-    ("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", "https://platform.openai.com/api-keys"),
-    ("Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "https://console.anthropic.com/settings/keys"),
-    ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "https://aistudio.google.com/apikey"),
-];
-
-fn host(url: &str) -> &str {
-    url.split('/').nth(2).unwrap_or(url)
 }
 
 /// 图在框里最大能画多大：不放大，靠左上
@@ -322,7 +307,8 @@ impl State {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Place { .. }) => return self.typed_place(),
             Some(Kind::Login { .. }) => self.login(),
-            Some(Kind::Models { editing: true, .. }) => self.save_model(),
+            Some(Kind::Service(_)) => self.typed_service(),
+            Some(Kind::Fine { .. }) => self.save_fine(),
             _ if self.in_body() => self.field().insert("\n"),
             Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
@@ -353,7 +339,7 @@ impl State {
             self.give_keys(false);
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {
-                Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
+                Kind::Service(_) if self.brain.unset => self.close_page(),
                 Kind::Login { .. } => self.leave_login(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
@@ -362,7 +348,7 @@ impl State {
                     *shown = Default::default();
                     p.fields.clear();
                 }
-                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -441,51 +427,18 @@ impl State {
             }
             Hit::Keep => {}
             Hit::Models => self.open_tab(crate::settings::Tab::Models),
-            Hit::NewModel => self.edit_model(None),
-            Hit::EditModel(i) => {
-                // 对话里出错那行点进来的：下面垫上模型那页
-                if self.page.is_none() {
-                    self.open_tab(crate::settings::Tab::Models);
-                }
-                self.edit_model(model(self, i));
-            }
-            Hit::BackToModels => self.list_models(),
-            Hit::Preset(i) => {
-                let (_, url, key, _) = SERVICES[i];
-                self.brain.offered.clear();
-                self.brain.page_error.clear();
-                if let Some(Page { kind: Kind::Models { secret, .. }, fields, focus, .. }) = self.page.as_mut() {
-                    *secret = key;
-                    fields[0].set(url);
-                    fields[2].set("");
-                    *focus = 1;
-                }
-            }
+            Hit::NewModel => self.open_shop(None),
+            Hit::Serve(what) => self.press_service(what),
+            Hit::EditModel(i) => self.edit_fine(i),
+            Hit::Preset(i) => self.preset(i),
             Hit::OpenLogin => self.open_login(),
             Hit::Login => self.login(),
             Hit::LeaveLogin => self.leave_login(),
-            Hit::KeyPage(i) => crate::open_url(SERVICES[i].3),
-            Hit::Offered => self.ask_offered(),
-            Hit::Offer(i) => {
-                if let (Some(p), Some(name)) = (self.page.as_mut(), self.brain.offered.get(i)) {
-                    p.fields[2].set(name);
-                    p.focus = 2;
-                    self.brain.offered.clear(); // 挑好了收起，下面的细项露出来
-                }
-            }
-            Hit::SaveModel => self.save_model(),
+            Hit::KeyPage(i) => self.key_page(i),
+            Hit::SaveModel => self.save_fine(),
             Hit::Fine(part, to) => {
-                let more = [0; 2].map(|_| Composer::new(&mut self.text.fs, 14.0));
-                if let Some(Page { kind: Kind::Models { fine, .. }, fields, .. }) = self.page.as_mut() {
-                    if fields.len() == 4 {
-                        fields.extend(more);
-                    }
-                    let (vision, thinking) = fine.unwrap_or(("auto", "auto"));
-                    *fine = Some(match part {
-                        "vision" => (to, thinking),
-                        "thinking" => (vision, to),
-                        _ => (vision, thinking),
-                    });
+                if let Some(Page { kind: Kind::Fine { vision, thinking, .. }, .. }) = self.page.as_mut() {
+                    *(if part == "vision" { vision } else { thinking }) = to;
                 }
             }
             Hit::DefaultModel(i) => {
@@ -503,11 +456,6 @@ impl State {
             Hit::Auto(i) => {
                 if let Some(m) = self.brain.models.get(i).cloned() {
                     self.brain.let_auto(&m.id, !m.auto);
-                }
-            }
-            Hit::RemoveModel(i) => {
-                if let Some(id) = model(self, i) {
-                    self.brain.remove_model(&id);
                 }
             }
             Hit::Web(what) => self.press_web(what),
@@ -531,7 +479,7 @@ impl State {
     /// 大脑回了话：页跟着变，该叫人看的叫一声
     pub fn follow_brain(&mut self) {
         if std::mem::take(&mut self.brain.saved) {
-            let models = self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models { .. }));
+            let models = self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models | Kind::Service(_)));
             if !models {
                 self.back_to_list();
             } else if self.brain.unset {
@@ -546,7 +494,7 @@ impl State {
             self.say(format!("话里的密钥收进了密钥库，叫 {names}，它只看得到名字"));
         }
         self.follow_def();
-        self.follow_model_form();
+        self.follow_service();
         self.follow_viewer();
         self.follow_fetch();
         if let Some(url) = self.brain.to_open.take() {
@@ -684,8 +632,9 @@ impl State {
             Some(Kind::General) => self.draw_general(area, quads),
             Some(Kind::Place { .. }) => self.draw_places(area, quads),
             Some(Kind::Login { .. }) => self.draw_login(area, quads),
-            Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
-            Some(Kind::Models { .. }) => self.draw_models(area, quads),
+            Some(Kind::Models) => self.draw_models(area, quads),
+            Some(Kind::Service(_)) => self.draw_service(area, quads),
+            Some(Kind::Fine { .. }) => self.draw_fine(area, quads),
             Some(Kind::File(_)) => self.draw_viewer(area, quads),
             Some(Kind::Agents) => self.draw_agents(area, quads),
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
@@ -812,84 +761,32 @@ impl State {
 
     // ---------------- 模型 ----------------
 
-    pub fn open_models(&mut self) {
-        self.brain.look_models();
-        self.brain.look_secrets();
-        self.aide.usage.refresh();
-        self.list_models();
-        if self.brain.models.is_empty() && self.reachable() {
-            self.edit_model(None);
-        }
-    }
-
-    pub fn list_models(&mut self) {
+    /// 一个模型的选项：叫什么、看不看得了图、怎么想、装多长
+    fn edit_fine(&mut self, i: usize) {
+        let Some(m) = self.brain.models.get(i).cloned() else { return };
         self.brain.page_error.clear();
-        self.sheet(Page::new(Kind::Models { editing: false, id: None, secret: "", fine: None }));
+        let (vision, thinking) = fine(&m.tune);
+        let from = self.page.take().map(Box::new);
+        let mut p = Page::new(Kind::Fine { id: m.id, vision, thinking, from });
+        p.fields = (0..3).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        p.fields[0].set(&m.title);
+        p.fields[1].set(&length(m.tune["contextTokens"].as_u64().unwrap_or(0)));
+        p.fields[2].set(m.tune["extraBody"].as_str().unwrap_or(""));
+        self.page = Some(p);
     }
 
-    fn edit_model(&mut self, id: Option<String>) {
-        self.brain.offered.clear();
-        self.brain.asked = Default::default();
-        self.brain.page_error.clear();
-        let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
-        // 细项动过的直接展开
-        let typed = |m: &crate::brain::Model| m.tune["extraBody"] != "" || m.tune["contextTokens"].as_u64().is_some_and(|n| n > 0);
-        let fine = old.as_ref().map(|m| fine(&m.tune)).filter(|f| *f != ("auto", "auto") || old.as_ref().is_some_and(typed));
-        let fine = fine.filter(|_| old.as_ref().is_some_and(|m| m.tune.is_object()));
-        let mut p = Page::new(Kind::Models { editing: true, id, secret: "", fine });
-        p.fields = (0..if fine.is_some() { 6 } else { 4 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
-        p.fields[1].secret = true;
-        if let Some(m) = old {
-            for (i, text) in [(0, &m.url), (2, &m.name), (3, &m.title)] {
-                p.fields[i].set(text);
-            }
-            if let [_, _, _, _, context, extra] = &mut p.fields[..] {
-                context.set(&length(m.tune["contextTokens"].as_u64().unwrap_or(0)));
-                extra.set(m.tune["extraBody"].as_str().unwrap_or(""));
-            }
-            p.focus = 2;
-        }
-        self.sheet(p);
-    }
-
-    fn ask_offered(&mut self) {
-        if let Some([url, key, ..]) = self.page.as_ref().map(|p| &p.fields[..]) {
-            self.brain.offered_models(url.text.trim(), key.text.trim());
+    pub fn leave_fine(&mut self) {
+        if let Some(Page { kind: Kind::Fine { from, .. }, .. }) = self.page.take() {
+            self.page = from.map(|p| *p);
         }
     }
 
-    /// 填完密钥走到「模型」那格还空着：替它问一次有哪些，不用认得那个小图标
-    pub fn follow_model_form(&mut self) {
-        // 没填密钥问不到：光标放回那格
-        if std::mem::take(&mut self.brain.no_key)
-            && let Some(Page { kind: Kind::Models { editing: true, .. }, focus, .. }) = &mut self.page
-        {
-            *focus = 1;
-        }
-        let Some(Page { kind: Kind::Models { editing: true, .. }, fields, focus: 2, .. }) = &self.page else { return };
-        let (url, key) = (fields[0].text.trim(), fields[1].text.trim());
-        let ready = url.starts_with("http") && !key.is_empty() && fields[2].text.trim().is_empty();
-        if ready && !self.brain.waiting && self.brain.asked != (url.to_string(), key.to_string()) {
-            self.ask_offered();
-        }
-    }
-
-    fn save_model(&mut self) {
-        if self.brain.waiting {
-            return;
-        }
-        // 不知道叫什么就存：列出来让它挑
-        if let Some(p) = self.page.as_mut().filter(|p| p.fields[0].text.trim().starts_with("http") && p.fields[2].text.trim().is_empty()) {
-            p.focus = 2;
-            return self.ask_offered();
-        }
-        if let Some(Page { kind: Kind::Models { id, secret, fine, .. }, fields, .. }) = &self.page {
-            let at = |i: usize| fields[i].text.trim();
-            // 地址改成别家的了：密钥的名字按地址起
-            let secret = SERVICES.iter().find(|s| s.2 == *secret && host(s.1) == host(at(0))).map_or("", |s| s.2);
-            let tune = fine.map_or_else(|| serde_json::json!({}), |(vision, thinking)| serde_json::json!({ "vision": vision, "thinking": thinking, "contextTokens": at(4), "extraBody": at(5) }));
-            self.brain.save_model(id.as_deref(), at(0), at(1), at(2), at(3), secret, tune);
-        }
+    fn save_fine(&mut self) {
+        let Some(Page { kind: Kind::Fine { id, vision, thinking, .. }, fields, .. }) = &self.page else { return };
+        let Some(m) = self.brain.models.iter().find(|m| m.id == *id).filter(|_| !self.brain.waiting).cloned() else { return };
+        let at = |i: usize| fields[i].text.trim().to_string();
+        let tune = if m.tune.is_object() { json!({ "vision": vision, "thinking": thinking, "contextTokens": at(1), "extraBody": at(2) }) } else { json!({}) };
+        self.brain.save_model(Some(&m.id), &m.url, "", &m.name, &at(0), "", tune);
     }
 
     pub fn draw_page_error(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
@@ -900,210 +797,40 @@ impl State {
         y
     }
 
-    fn draw_models(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        if self.tab == crate::settings::Tab::Powers {
-            return self.draw_powers(area, quads);
-        }
-        let (x, w, clip) = self.draw_top(area, "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", &[("加一个", look::TINT, Hit::NewModel)], quads);
-        let (top, bottom) = (clip[1], clip[3]);
-        let models = self.brain.models.clone();
-        let row = 52.0;
-        // 旧的 edith 只会等；就一个模型没得换
-        let (switch, high) = (self.brain.fallback == "switch", models.len() as f32 * row);
-        let rest = if self.brain.fallback.is_empty() || models.len() < 2 { 0.0 } else { 14.0 + ROW };
-        let scroll = self.scrolled(top, bottom, high + rest + self.secrets_height() + 20.0);
-        self.card([x, top - scroll, w, high], row, clip, quads);
-        if rest > 0.0 {
-            let ry = top - scroll + high + 14.0;
-            let say = if switch { "先换同一档的，包月的先、按量的后；恢复了用回来" } else { "停下等着，恢复了自己接着做" };
-            let pick = |on: bool| if on { look::TINT } else { look::FILL3 };
-            let all = [("换一个接着做", pick(switch), Hit::Fallback(true)), ("等恢复", pick(!switch), Hit::Fallback(false))];
-            self.card([x, ry, w, ROW], ROW, clip, quads);
-            self.draw_row(x, ry, w, "额度用完时", ("", look::DIM), (say, look::FAINT), false, true, &all, clip, quads);
-        }
-        self.draw_secrets(x, top - scroll + high + rest, w, clip, quads);
-        let (x, w) = (x + 14.0, w - 28.0);
-        for (i, m) in models.iter().enumerate() {
-            let ry = top + i as f32 * row - scroll;
-            if ry + row < top || ry > bottom {
-                continue;
-            }
-            let r = [x - 10.0, ry + 3.0, w + 20.0, row - 6.0];
-            let over = self.over(r) && self.mouse.1 > top;
-            if over {
-                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
-            }
-            if !m.fixed {
-                self.hit_in(r, clip, Hit::EditModel(i));
-            }
-            let default = m.id == self.brain.default_model;
-            let (right, by) = (x + w, ry + 10.0);
-            let mut all = Vec::new();
-            // 鼠标放上去才有的：键盘在走就都摆出来，读屏软件那边没画也能按
-            let near = over || self.ring.is_some();
-            if !m.fixed || m.url.starts_with("power://") {
-                if !default {
-                    all.push(("设为默认", look::FILL3, Hit::DefaultModel(i)));
-                }
-                // 本地能力带来的在下面删
-                if !m.fixed {
-                    all.push(("删掉…", look::FILL3, Hit::RemoveModel(i)));
-                }
-            }
-            // Claude Code 的活是它自己的智能体干的，不会换到它
-            let swaps = switch && rest > 0.0 && m.url != "power://claudecode";
-            if swaps {
-                all.push((if m.auto { "别换到它" } else { "可以换到它" }, look::FILL3, Hit::Auto(i)));
-            }
-            if !near {
-                if self.heard() {
-                    self.unseen(right, by, &all, clip);
-                }
-                all.clear();
-            }
-            // 要登录才看得到还剩多少的：同一家的摆在头一个上
-            if over || !models[..i].iter().any(|o| crate::usage::same(o, m)) {
-                if self.aide.usage.signing(m) {
-                    all.push(("不等了", look::FILL3, Hit::LeaveConsole));
-                } else if let Some(label) = self.aide.usage.sign_in(m) {
-                    all.push((label, look::FILL3, Hit::Console(i)));
-                }
-            }
-            let left = if all.is_empty() { right } else { self.buttons(right, by, &all, clip, quads) };
-            let room = left - x - 12.0;
-            let lw = self.words(&m.title, 14.0, false, x, ry + 6.0, room - 40.0, clip, look::INK);
-            if default {
-                self.words("默认", 11.5, false, x + lw + 10.0, ry + 8.0, 40.0, clip, look::ACCENT);
-            }
-            let mut detail = if m.url.is_empty() { m.name.clone() } else { format!("{} · {}", m.name, host(&m.url)) };
-            if m.url.starts_with("power://") {
-                detail = format!("{} · 在那台机器上跑", m.name);
-            } else if m.fixed {
-                detail.push_str(" · 不在这里改");
-            } else if !m.key {
-                detail.push_str(" · 没有密钥");
-            }
-            if swaps && !m.auto {
-                detail.push_str(" · 不自动换上");
-            }
-            let (said, warn) = self.aide.usage.says(m);
-            if !said.is_empty() {
-                detail.push_str(" · ");
-            }
-            let dw = self.words(&detail, 11.5, false, x, ry + 27.0, room, clip, look::FAINT);
-            if room - dw > 24.0 {
-                self.words(&said, 11.5, false, x + dw, ry + 27.0, room - dw, clip, if warn { look::AMBER } else { look::SOFT });
-            }
-        }
-    }
-
-    fn draw_model_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(Kind::Models { id, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
-        let title = if id.is_some() { "改模型" } else { "加一个模型" };
-        let (x, w, mut y) = self.draw_head(area, 640.0, title, "兼容 OpenAI 接口的都行；密钥只存在大脑那台机器上", quads);
-        if old.is_none() {
-            let mut hx = x;
-            for (i, s) in SERVICES.iter().enumerate() {
-                let bw = self.text.label(s.0, 13.0, false, None).1 + 22.0;
-                if hx + bw > x + w {
-                    (hx, y) = (x, y + 34.0);
-                }
-                self.button(hx, y, s.0, look::FILL1, look::SOFT, Hit::Preset(i), quads);
-                hx += bw + 6.0;
-            }
-            y += 44.0;
-        }
-        let key = if old.as_ref().is_some_and(|m| m.key) { "存着一把，不换就空着" } else { "那台机器上存过的、本机的服务可以空着" };
+    fn draw_fine(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let Some(Kind::Fine { id, vision, thinking, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (vision, thinking) = (*vision, *thinking);
+        let Some(m) = self.brain.models.iter().find(|m| m.id == *id).cloned() else { return };
+        let (x, w, mut y) = self.draw_head(area, 640.0, &format!("{} 的选项", m.name), "下一句话起生效", quads);
         let label_w = 76.0;
-        let ask_w = 28.0;
-        // 认得是哪家：给去它那边拿密钥的地址
-        let get = self.page.as_ref().and_then(|p| SERVICES.iter().position(|s| host(s.1) == host(p.fields[0].text.trim())));
-        let hints = ["https://…/v1", key, "服务商那边的名字，如 deepseek-chat", "显示用的，空着就用模型名"];
-        for (i, (label, hint)) in ["接口地址", "密钥", "模型", "名字"].into_iter().zip(hints).enumerate() {
-            self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
-            let page = get.filter(|_| i == 1);
-            let get_w = page.map_or(0.0, |_| self.text.label("去拿密钥", 13.0, false, None).1 + 30.0);
-            let fw = w - label_w - if i == 2 { ask_w + 8.0 } else { get_w };
-            if let Some(n) = page {
-                self.button(x + w - get_w + 8.0, y + 4.0, "去拿密钥", look::FILL2, look::SOFT, Hit::KeyPage(n), quads);
+        let (bx, fw) = (x + label_w, w - label_w);
+        self.words("名字", 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
+        self.draw_field(0, [bx, y, fw, 36.0], "显示用的，空着就用模型名", NO_CLIP, quads);
+        y += 48.0;
+        // 旧的 edith 没有细项
+        if m.tune.is_object() {
+            let auto = if m.tune["known"] == true && m.tune["vision"] == "auto" { format!("自动：试过，{}", if m.vision { "能看" } else { "看不了" }) } else { "自动".into() };
+            self.words("看图", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
+            let all = [("auto", auto.as_str()), ("yes", "能看"), ("no", "看不了")].map(|(v, label)| (label, v == vision, Hit::Fine("vision", v)));
+            y = self.picks(&all, [bx, y, fw], NO_CLIP, quads) + 4.0;
+            let usual = m.tune["usual"].as_str().unwrap_or("");
+            let auto = THINKING.iter().find(|t| t.0 == usual).map_or("自动".into(), |t| format!("自动：{}", t.1));
+            self.words("思考", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
+            let all: Vec<_> = std::iter::once(("auto", auto.as_str())).chain(THINKING).map(|(v, label)| (label, v == thinking, Hit::Fine("thinking", v))).collect();
+            y = self.picks(&all, [bx, y, fw], NO_CLIP, quads) + 4.0;
+            let hint = match m.tune["context"].as_u64() {
+                Some(n) => format!("最多装多长，如 {}；空着就按服务报的 {}", if n > 400_000 { "256k" } else { "64k" }, brain::tokens(n)),
+                None => "最多装多长，如 256k、1M；空着就按服务报的".into(),
+            };
+            for (i, label, hint) in [(1, "上下文", hint.as_str()), (2, "额外参数", "每次都带上的 JSON，如 {\"top_p\": 0.9}；可以空着")] {
+                self.words(label, 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
+                self.draw_field(i, [bx, y, fw, 36.0], hint, NO_CLIP, quads);
+                y += 46.0;
             }
-            self.draw_field(i, [x + label_w, y, fw, 36.0], hint, NO_CLIP, quads);
-            if i == 2 {
-                self.button(x + w - ask_w, y + 4.0, "有哪些", look::FILL2, look::SOFT, Hit::Offered, quads);
-            }
-            y += 44.0;
         }
-        let bx = x + label_w;
-        let fine = match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Models { fine, .. }) => *fine,
-            _ => None,
-        };
-        // 旧的 edith 没有细项；接口报的那一长串出来时先让开
-        let known = old.as_ref().map_or_else(|| self.brain.models.iter().all(|m| m.tune.is_object()), |m| m.tune.is_object());
-        match fine.filter(|_| self.brain.offered.is_empty()) {
-            Some((vision, thinking)) => {
-                let seen = old.as_ref().filter(|m| m.tune["known"] == true && m.tune["vision"] == "auto");
-                let auto = seen.map_or("自动".into(), |m| format!("自动：试过，{}", if m.vision { "能看" } else { "看不了" }));
-                self.words("看图", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
-                let all = [("auto", auto.as_str()), ("yes", "能看"), ("no", "看不了")].map(|(v, label)| (label, v == vision, Hit::Fine("vision", v)));
-                y = self.picks(&all, [bx, y, w - label_w], NO_CLIP, quads);
-                let usual = old.as_ref().map_or("", |m| m.tune["usual"].as_str().unwrap_or(""));
-                let auto = THINKING.iter().find(|t| t.0 == usual).map_or("自动".into(), |t| format!("自动：{}", t.1));
-                self.words("思考", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
-                let all: Vec<_> = std::iter::once(("auto", auto.as_str())).chain(THINKING).map(|(v, label)| (label, v == thinking, Hit::Fine("thinking", v))).collect();
-                y = self.picks(&all, [bx, y, w - label_w], NO_CLIP, quads);
-                // 旧的 edith 不认得
-                if self.brain.models.iter().all(|m| !m.tune["contextTokens"].is_null()) {
-                    let hint = match old.as_ref().and_then(|m| m.tune["context"].as_u64()) {
-                        Some(n) => format!("最多装多长，如 {}；空着就按服务报的 {}", if n > 400_000 { "256k" } else { "64k" }, brain::tokens(n)),
-                        None => "最多装多长，如 256k、1M；空着就按服务报的".into(),
-                    };
-                    self.words("上下文", 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
-                    self.draw_field(4, [bx, y, w - label_w, 36.0], &hint, NO_CLIP, quads);
-                    y += 44.0;
-                }
-                self.words("额外参数", 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
-                self.draw_field(5, [bx, y, w - label_w, 36.0], "每次都带上的 JSON，如 {\"top_p\": 0.9}；可以空着", NO_CLIP, quads);
-                y += 48.0;
-            }
-            None if known && fine.is_none() && self.brain.offered.is_empty() => {
-                self.button(bx, y, "看图、思考、上下文、额外参数…", look::FILL1, look::SOFT, Hit::Fine("", ""), quads);
-                y += 40.0;
-            }
-            None => y += 4.0,
-        }
-        let r = self.button(bx, y, "保存", look::TINT, look::INK, Hit::SaveModel, quads);
-        // 一个都没有时一打开就是这张表：本地模型在列表那页
-        let back = if self.brain.models.is_empty() { "用本地模型" } else { "取消" };
-        let b = self.button(bx + r[2] + 8.0, y, back, look::FILL2, look::SOFT, Hit::BackToModels, quads);
-        if self.brain.waiting {
-            self.words("正在问…", 12.5, false, b[0] + b[2] + 12.0, y + 6.0, 200.0, NO_CLIP, look::DIM);
-        }
-        y = self.draw_page_error(bx, y + 38.0, w - label_w);
-        // 接口报的：按填了的字筛，填的正好是其中一个就全列着
-        let typed = self.page.as_ref().map_or(String::new(), |p| p.fields[2].text.trim().to_lowercase());
-        let whole = self.brain.offered.iter().any(|m| m.to_lowercase() == typed);
-        let offered: Vec<(usize, String)> =
-            self.brain.offered.iter().enumerate().filter(|(_, m)| whole || m.to_lowercase().contains(&typed)).map(|(i, m)| (i, m.clone())).collect();
-        if offered.is_empty() {
-            return;
-        }
-        let (top, bottom) = (y + 4.0, area[1] + area[3]);
-        let clip = [area[0], top, area[0] + area[2], bottom];
-        let scroll = self.scrolled(top, bottom, offered.len() as f32 * 28.0 + 16.0);
-        for (n, (i, name)) in offered.iter().enumerate() {
-            let ry = top + n as f32 * 28.0 - scroll;
-            if ry + 28.0 < top || ry > bottom {
-                continue;
-            }
-            let r = [bx, ry, w - label_w, 28.0];
-            if name.to_lowercase() == typed || (self.over(r) && self.mouse.1 > top) {
-                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
-            }
-            self.words(name, 13.0, false, bx + 10.0, ry + 5.0, r[2] - 20.0, clip, look::SOFT);
-            self.hit_in(r, clip, Hit::Offer(*i));
-        }
+        let r = self.button(bx, y + 4.0, "保存", look::TINT, look::INK, Hit::SaveModel, quads);
+        self.button(bx + r[2] + 8.0, y + 4.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
+        self.draw_page_error(bx, y + 42.0, fw);
     }
 
     pub fn text_right(&mut self, t: &str, right: f32, y: f32, clip: [f32; 4], color: u32) -> f32 {

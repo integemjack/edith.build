@@ -64,17 +64,18 @@ impl State {
         }
     }
 
-    /// 能挑的模型：编号、叫什么
+    /// 能挑的模型：编号、叫什么。大脑说这台跑不了的（没有那项能力）不列
     pub fn aide_models(&self) -> Vec<(String, String)> {
         let one = |e: &Value| {
             let id = e["id"].as_str().unwrap_or("").to_string();
             let name = match self.brain.models.iter().find(|m| m.id == id) {
                 Some(m) => self.brain.model_name(m),
-                None => e["title"].as_str().unwrap_or("").to_string(),
+                None if self.brain.models.is_empty() => e["title"].as_str().unwrap_or("").to_string(),
+                None => return None,
             };
-            (id, name)
+            Some((id, name))
         };
-        self.aide.state["engines"].as_array().into_iter().flatten().map(one).collect()
+        self.aide.state["engines"].as_array().into_iter().flatten().filter_map(one).collect()
     }
 
     /// 一排模型，头一个是没挑

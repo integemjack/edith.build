@@ -217,7 +217,7 @@ impl State {
 
     /// 连上了问一遍，之后那头变了会推过来
     pub fn follow_local(&mut self, o: &Opts) {
-        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { .. } | Kind::Fetch(_) | Kind::Tune(..)));
+        let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models | Kind::Fetch(_) | Kind::Tune(..)));
         self.follow_hunt();
         if looking && self.aide.sender().is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);

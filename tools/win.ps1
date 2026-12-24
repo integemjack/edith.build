@@ -3,8 +3,10 @@
 #   press:名字         按（名字开头对上就行；没有能按的就点它中间）
 #   set:名字=字        往输入框里填
 #   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  wheel:x,y,格数    屏幕上的点
-#   key:^k             SendKeys 的写法
-#   rect               窗口在哪；place:x,y,w,h 挪过去；screen:w,h 改屏幕多大（pid 给 0 也行）
+#   key:^k             SendKeys 的写法；vk:nihao 一个个真按下去（输入法收得到），空格也行
+#   lang:0804          换成这种语言的输入法
+#   rect               窗口在哪；place:x,y,w,h 挪过去
+#   screen:w,h         改屏幕多大；scale:n 放大到推荐的往上第几档（1 是 125%，2 是 150%）。单独用，pid 给 0 也行
 #   shot:文件          整个屏幕
 #   sleep:毫秒
 param([int]$Id)
@@ -14,7 +16,13 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.For
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class U {
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint a, int n, IntPtr p, uint f);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte scan, uint f, IntPtr e);
+  [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint k, uint t);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayoutW(string id, uint f);
+  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -31,11 +39,12 @@ public static class U {
   }
 }
 '@
-[void][U]::SetProcessDPIAware()
+[void][U]::SetProcessDpiAwarenessContext([IntPtr]-4); [void][U]::SetThreadDpiAwarenessContext([IntPtr]-4)
 $A = [System.Windows.Automation.AutomationElement]
 $S = [System.Windows.Automation.TreeScope]
 $mine = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $Id)
 if ($args.Count -eq 1 -and $args[0] -match '^screen:(\d+),(\d+)$') { "屏幕改成 $($Matches[1])x$($Matches[2])：$([U]::Screen($Matches[1], $Matches[2]))"; exit 0 }
+if ($args.Count -eq 1 -and $args[0] -match '^scale:(\d)$') { "放大往上 $($Matches[1]) 档：$([U]::SystemParametersInfoW(0x9F, $Matches[1], [IntPtr]::Zero, 1))"; exit 0 }
 $tops = $A::RootElement.FindAll($S::Children, $mine)
 if ($tops.Count -eq 0) { Write-Output "没有窗口"; exit 1 }
 $win = $tops[0]
@@ -85,6 +94,13 @@ foreach ($step in $args) {
     }
     'wheel' { $x, $y, $n = [int[]]($what -split ','); [void][U]::SetCursorPos($x, $y); [U]::mouse_event(0x800, 0, 0, $n * 120, [IntPtr]::Zero) }
     'key' { [System.Windows.Forms.SendKeys]::SendWait($what) }
+    'vk' {
+      foreach ($c in $what.ToUpper().ToCharArray()) {
+        $scan = [U]::MapVirtualKeyW([byte]$c, 0)
+        [U]::keybd_event([byte]$c, $scan, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40; [U]::keybd_event([byte]$c, $scan, 2, [IntPtr]::Zero); Start-Sleep -Milliseconds 80
+      }
+    }
+    'lang' { $l = [U]::LoadKeyboardLayoutW("0000$what", 1); "输入法 $what：$l"; [void][U]::PostMessageW($handle, 0x50, [IntPtr]::Zero, $l) }
     'rect' { $r = $win.Current.BoundingRectangle; '{0:0},{1:0},{2:0},{3:0} {4}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name }
     'place' { $x, $y, $w, $h = [int[]]($what -split ','); [void][U]::MoveWindow($handle, $x, $y, $w, $h, $true) }
     'shot' {

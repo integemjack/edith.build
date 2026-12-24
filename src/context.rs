@@ -365,13 +365,14 @@ impl State {
                 quads.push(Quad::fill([r[0] + 6.0, r[1] + GAP / 2.0 - 0.5, r[2] - 12.0, 1.0], look::FILL3, 0.0, NO_CLIP));
                 continue;
             }
-            if self.over(r) {
-                quads.push(Quad::fill(r, look::FILL3, 6.0, NO_CLIP));
+            let lit = self.over(r);
+            if lit {
+                quads.push(Quad::fill(r, look::ACCENT, 6.0, NO_CLIP));
             }
             if let Some(icon) = icons[i] {
-                self.text.push(Src::Icon(icon, 15), r[0] + 10.0, r[1] + 6.5, NO_CLIP, look::SOFT);
+                self.text.push(Src::Icon(icon, 15), r[0] + 10.0, r[1] + 6.5, NO_CLIP, if lit { look::BG } else { look::SOFT });
             }
-            self.text.push(Src::Label(k), r[0] + left, r[1] + (ROW - lh) / 2.0, NO_CLIP, look::INK);
+            self.text.push(Src::Label(k), r[0] + left, r[1] + (ROW - lh) / 2.0, NO_CLIP, if lit { look::BG } else { look::INK });
             self.hits.push((r, hit));
             p.rows.push((i, r));
         }

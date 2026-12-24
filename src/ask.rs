@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::text::Src;
 use crate::files::bytes;
-use crate::{Hit, State, improve, look, prompts, wrap};
+use crate::{Hit, State, improve, look, prompts, services, wrap};
 
 const PAD: f32 = 22.0;
 /// 名字太长的只写这么多字
@@ -25,7 +25,7 @@ pub struct Question {
 /// 这些不能一点就做
 pub fn asks(hit: Hit) -> bool {
     match hit {
-        Hit::Remove(_) | Hit::RemoveModel(_) | Hit::DropLocal(_) | Hit::DropPower(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) => true,
+        Hit::Remove(_) | Hit::Serve(services::Do::Drop(_)) | Hit::DropLocal(_) | Hit::DropPower(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) => true,
         Hit::RemoveSkill(_) | Hit::RemoveDef(_) | Hit::RemoveScript(_) | Hit::RemovePlugin(_) | Hit::LoopRemove(_) | Hit::RemoveMemo => true,
         Hit::Clear(_) | Hit::ChannelRemove(_) | Hit::Unbind(_) | Hit::AideClear | Hit::DropVoice(_) | Hit::PrintDo("clear") => true,
         Hit::Revert(_) | Hit::RevertAll => true,
@@ -73,9 +73,9 @@ impl State {
                 let (kids, busy) = b.family(i, |id| b.busy(id) || self.aide.board.of(id).is_some_and(|r| r.busy()));
                 session(&s.id, &s.title, kids, busy)
             }
-            Hit::RemoveModel(i) => {
-                let m = b.models.get(i)?;
-                question(&m.id, format!("删掉模型「{}」？", short(&m.title)), "", "删掉")
+            Hit::Serve(services::Do::Drop(i)) => {
+                let (who, name, said) = self.drop_question(i)?;
+                question(who, format!("不要「{}」了？", short(&name)), said, "删掉")
             }
             Hit::DropLocal(i) => {
                 let m = self.local_list("local").get(i)?.clone();

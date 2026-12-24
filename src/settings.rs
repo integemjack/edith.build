@@ -217,7 +217,8 @@ impl State {
             }
             Some(Kind::Own | Kind::Stops | Kind::Improve(_) | Kind::Prompts(_)) => self.list_agents(),
             Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Print) => self.list_aide(),
-            Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Secret(_) | Kind::Sweep(_)) => self.list_models(),
+            Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Service(_)) => self.list_models(),
+            Some(Kind::Fine { .. }) => self.leave_fine(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
             Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),
             _ => {}
@@ -861,20 +862,32 @@ impl State {
     }
 
     pub fn secrets_height(&self) -> f32 {
-        self.brain.secrets.as_ref().map_or(0.0, |all| PART + if all.is_empty() { 34.0 } else { all.len() as f32 * ROW })
+        self.brain.secrets.as_ref().map_or(0.0, |_| match self.other_secrets().len() {
+            0 => PART + 34.0,
+            n => PART + n as f32 * ROW,
+        })
+    }
+
+    /// 上面几家服务用的不再列一遍（在那家里换）：剩下的是第几个
+    fn other_secrets(&self) -> Vec<usize> {
+        let shops = crate::services::shops(&self.brain);
+        let all = self.brain.secrets.iter().flatten().enumerate();
+        all.filter(|(_, s)| !shops.iter().any(|shop| shop.secret == s.name)).map(|(i, _)| i).collect()
     }
 
     /// 模型下面的密钥
     pub fn draw_secrets(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let Some(secrets) = self.brain.secrets.clone() else { return };
-        self.words("密钥", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        let others = self.other_secrets();
+        self.words(if others.len() < secrets.len() { "其他密钥" } else { "密钥" }, 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         self.buttons(x + w, y + 8.0, &[("加一个", look::TINT, Hit::NewSecret), ("查旧对话", look::FILL2, Hit::Sweep(crate::sweep::Do::Open))], clip, quads);
         y += PART;
-        if secrets.is_empty() {
+        if others.is_empty() {
             self.words("还没有。智能体缺哪个会来问你要；你贴在话里的、命令输出里的会自动收进来", 12.5, false, x, y, w, clip, look::FAINT);
         }
-        self.card([x, y, w, secrets.len() as f32 * ROW], ROW, clip, quads);
-        for (i, Secret { name, users, from }) in secrets.iter().enumerate() {
+        self.card([x, y, w, others.len() as f32 * ROW], ROW, clip, quads);
+        for i in others {
+            let Secret { name, users, from } = &secrets[i];
             if y + ROW > clip[1] && y < clip[3] {
                 let detail = match from {
                     Some((from, at)) if users.is_empty() => format!("自动收进来的 · {from} · {}", when::clock(*at / 1000, when::today())),
