@@ -2522,7 +2522,11 @@ impl Brain {
                 } else if !bytes.is_empty() && all.len() < size {
                     self.read_on(&path);
                 } else {
-                    let all = self.reading.remove(&path).unwrap();
+                    let mut all = self.reading.remove(&path).unwrap();
+                    // GBK 这些老编码的文字
+                    if let Some(encoding) = r["charset"].as_str().and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes())) {
+                        all = encoding.decode(&all).0.into_owned().into_bytes();
+                    }
                     self.read.push((path, Ok(all)));
                 }
             }
@@ -3680,6 +3684,11 @@ mod tests {
         b.revert(None);
         until(&mut [&mut b], "撤回", |b| idle(b[0]) && b[0].changes.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "一\n二\n");
+        // GBK 的文件看到的是正常的字
+        std::fs::write(w.root.join("work/老.txt"), b"\xce\xc2\xb6\xc8\xb9\xfd\xb8\xdf\n").unwrap();
+        b.read_file("老.txt");
+        until(&mut [&mut b], "读完", |b| !b[0].read.is_empty());
+        assert_eq!(b.read.pop().unwrap().1.unwrap(), "温度过高\n".as_bytes());
         // 比一块大的文件接着读；没有的说原因
         let big: Vec<u8> = (0..(1usize << 20) + 77).map(|i| i as u8).collect();
         std::fs::write(w.root.join("work/big.png"), &big).unwrap();
