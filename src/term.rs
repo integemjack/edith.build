@@ -177,7 +177,8 @@ impl Terminal {
         let options = Options { shell, working_directory, env, ..Default::default() };
         let pty = tty::new(&options, window(size), 0)?;
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
-        let run = EventLoop::new(term.clone(), ears.clone(), pty, false, false)?;
+        // true：shell 退了，先把它最后说的读完
+        let run = EventLoop::new(term.clone(), ears.clone(), pty, true, false)?;
         let tx = run.channel();
         let _ = ears.back.set(Out::Own(tx.clone()));
         run.spawn();
@@ -1231,5 +1232,37 @@ mod tests {
             assert!(t.ended, "退了没认出来");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 说完就退的：最后说的那几行不能丢。别的子进程也在退（系统说「有一个退了」不分是谁，正好那时去问，它的话可能还没读）
+    #[cfg(unix)]
+    #[test]
+    fn the_last_words_before_leaving_are_kept() {
+        let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("EDITH_SHELL", "/bin/sh") };
+        let place = Place { host: None, dir: std::env::temp_dir().to_string_lossy().into_owned() };
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let going = busy.clone();
+        let others = std::thread::spawn(move || {
+            while going.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::process::Command::new("true").status();
+            }
+        });
+        let mut lost = Vec::new();
+        for _ in 0..40 {
+            let mut t = Terminal::open(&place, || {}).unwrap();
+            t.write("seq 1 500; echo la\"\"st; exit\r");
+            let deadline = Instant::now() + crate::Duration::from_secs(20);
+            while !t.ended && Instant::now() < deadline {
+                t.poll();
+                std::thread::sleep(crate::Duration::from_millis(5));
+            }
+            if !t.ended || !t.screen().contains("last") {
+                lost.push(t.screen());
+            }
+        }
+        busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        others.join().unwrap();
+        assert!(lost.is_empty(), "丢了 {} 次：{}", lost.len(), lost[0]);
     }
 }
