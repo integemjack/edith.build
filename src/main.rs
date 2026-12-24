@@ -918,11 +918,9 @@ struct App {
     one: Option<PathBuf>,
 }
 
-/// 窗口的图标（Windows、Linux 的任务栏用；macOS 用 .app 里的）
+/// 窗口的图标（Windows 用程序里带着的，frame::badge；macOS 用 .app 里的）
+#[cfg(target_os = "linux")]
 fn icon() -> Option<winit::window::Icon> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
     let mut reader = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/icon-256.png")[..])).read_info().ok()?;
     let mut rgba = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut rgba).ok()?;
@@ -3351,12 +3349,9 @@ impl App {
         }
         // 指定了深浅色的：垫在侧边栏后面的那层跟着
         let theme = o.look.as_ref().map(|l| if l.ends_with("dark") { winit::window::Theme::Dark } else { winit::window::Theme::Light });
-        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height)).with_window_icon(icon());
-        // 任务栏上的是另一个
-        #[cfg(windows)]
-        let attrs = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attrs, icon());
+        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height));
         #[cfg(target_os = "linux")]
-        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
+        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop").with_window_icon(icon());
         let attrs = match (from, at) {
             (None, _) if o.sized => attrs,
             (None, _) => kept.borrow().place(attrs, (o.width, o.height), el),
@@ -3368,6 +3363,8 @@ impl App {
             },
         };
         let window = Arc::new(el.create_window(attrs.with_visible(false)).expect("window"));
+        #[cfg(windows)]
+        frame::badge(&window);
         let reader = reader::Reader::new(el, &window, &post);
         window.set_visible(true);
         frame::seat(&window);

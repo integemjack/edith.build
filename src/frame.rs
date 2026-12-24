@@ -85,9 +85,42 @@ pub fn seat(window: &Window) {
         if message as usize == rebuilt { unsafe { DefWindowProcW(window, message, w, l) } } else { unsafe { DefSubclassProc(window, message, w, l) } }
     }
     let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    let h = h.hwnd.get() as *mut c_void;
     let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
     // 再叫一次也只有一份
-    unsafe { SetWindowSubclass(h.hwnd.get() as *mut c_void, handle, 1, RegisterWindowMessageW(name.as_ptr()) as usize) };
+    unsafe { SetWindowSubclass(h, handle, 1, RegisterWindowMessageW(name.as_ptr()) as usize) };
+}
+
+/// 图标挂在窗口类上（程序里带着的那份），要在窗口露出来之前。一露出来任务栏就来要：问窗口的话，
+/// 我们正忙着读字体、起显卡，答不上，它就一直用通用的那个（Windows 11 上见过）
+#[cfg(windows)]
+pub fn badge(window: &Window) {
+    use std::ffi::c_void;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(module: *mut c_void, name: *const u16, kind: u32, w: i32, h: i32, how: u32) -> *mut c_void;
+        #[cfg_attr(target_pointer_width = "32", link_name = "SetClassLongW")]
+        fn SetClassLongPtrW(window: *mut c_void, which: i32, value: isize) -> isize;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    const IMAGE_ICON: u32 = 1;
+    // 大的、小的：给大份的，系统自己缩
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
+    let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    // 几个窗口是同一类，挂一次就都有
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for (which, size) in [(GCLP_HICON, 256), (GCLP_HICONSM, 32)] {
+            // 编号 1 是 build.rs 放进去的
+            let icon = unsafe { LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, IMAGE_ICON, size, size, 0) } as isize;
+            unsafe { SetClassLongPtrW(h.hwnd.get() as *mut c_void, which, icon) };
+        }
+    });
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
