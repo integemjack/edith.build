@@ -49,7 +49,7 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "恢复" if matches!(hit, Hit::LoopPause(_)) => Icon::Play,
         "播放" => Icon::Play,
         "马上跑" | "现在看一次" => Icon::Bolt,
-        "复制" | "复制图片" | "复制全文" => Icon::Copy,
+        "复制" | "复制图片" | "复制全文" | "复制改动" => Icon::Copy,
         "复制路径" => Icon::Link,
         "念" => Icon::Speaker,
         "另开一段" => Icon::Branch,

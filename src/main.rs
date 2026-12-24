@@ -361,6 +361,9 @@ enum Hit {
     RetryNow,
     /// 设置 › 通用 › 对话内容：完整 / 精简
     Full(bool),
+    /// 别的工具里有新东西时：提一句、直接导入、不管；这回的不要
+    News(&'static str),
+    NoNews,
     Composer,
     /// 输入框下面那排：加附件、弹出哪个菜单、菜单里的第几项
     Attach,
@@ -421,6 +424,9 @@ enum Hit {
     /// 设置 › 通用 › 存储：清掉第几样里没用的
     Clear(usize),
     WholeFile(usize),
+    /// 把第几个的改动复制走；省掉的第几段摆出来
+    CopyDiff(usize),
+    Unfold(usize),
     /// 看文件那页
     CopyFile,
     RevealFile,
@@ -733,6 +739,8 @@ struct State {
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
+    /// 别的工具里有、这里没有的（bring.rs）
+    news: Option<bring::News>,
     /// 会话正在带到别处的那一趟（give.rs）
     over: Option<give::Over>,
     /// 连上以后打开哪段（带过去的）
@@ -1001,6 +1009,21 @@ fn open_with_system(what: &str) {
     };
     if let Err(e) = net::command(program).args(args).arg(what).spawn() {
         eprintln!("打不开 {what}：{e}");
+    }
+}
+
+/// 用写字的程序打开（脚本这类，照平时的打开会跑起来）
+fn edit_with_system(path: &str) {
+    let given = std::env::var("EDITH_OPEN").unwrap_or_default();
+    let (program, args): (&str, &[&str]) = if !given.is_empty() {
+        (&given, &["-t"])
+    } else if cfg!(windows) {
+        ("notepad", &[])
+    } else {
+        ("open", &["-t"])
+    };
+    if let Err(e) = net::command(program).args(args).arg(path).spawn() {
+        eprintln!("打不开 {path}：{e}");
     }
 }
 
@@ -2408,10 +2431,12 @@ impl State {
         self.text.push(Src::Icon(icon::Icon::Compose, 18), r[0] + 7.0, r[1] + 5.0, clip, look::SOFT);
         self.explain("新对话", r, clip);
         self.hits.push((r, Hit::New));
-        let bottom = h - if self.update.is_some() { 84.0 } else { 36.0 };
+        let news = h - 36.0 - if self.update.is_some() { 46.0 } else { 0.0 };
+        let bottom = news - if self.update.is_some() { 2.0 } else { 0.0 } - if self.has_news() { 44.0 } else { 0.0 };
         self.draw_conversations(bottom, quads);
         let n = self.hits.len();
         self.zones.iter_mut().filter(|z| z.place == ring::Place::Side).for_each(|z| z.hits.end = n);
+        self.draw_news(news - 40.0, quads);
         // 底部：新版本、连接状态
         if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
             let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
@@ -3463,6 +3488,7 @@ impl App {
             terms: Default::default(),
             aide: Default::default(),
             carrying: None,
+            news: None,
             over: None,
             wanted: None,
             dictation: None,
@@ -4136,6 +4162,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.kept.borrow_mut().show_full(on);
                                 st.brain.changed = st.brain.changed.max(Changed::All);
                             }
+                            Some(Hit::News(mode)) => st.set_news(mode),
+                            Some(Hit::NoNews) => st.skip_news(),
                             Some(hit @ (Hit::SetKey(_) | Hit::ResetKey(_))) => st.press_key(hit),
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {

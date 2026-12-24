@@ -103,7 +103,7 @@ impl State {
 
     pub fn open_files(&mut self) {
         self.brain.stale = true;
-        self.page = Some(Page::new(Kind::Changes { open: None, rows: Vec::new(), note: String::new(), laid: Default::default(), tree: Tree::default() }));
+        self.page = Some(Page::new(Kind::Changes { open: None, rows: Vec::new(), texts: Default::default(), copy: false, note: String::new(), laid: Default::default(), tree: Tree::default() }));
     }
 
     /// 排好每一行（顺手去要还没有的），返回一共多高
@@ -156,9 +156,9 @@ impl State {
         self.relayout_composer();
     }
 
-    /// 目录里第几行是哪个
-    pub fn leaf_path(&mut self, i: usize) -> Option<String> {
-        self.tree()?.rows.get(i).map(|r| r.path.clone()).filter(|p| !p.is_empty())
+    /// 目录里第几行是哪个、是不是目录
+    pub fn leaf_path(&mut self, i: usize) -> Option<(String, bool)> {
+        self.tree()?.rows.get(i).map(|r| (r.path.clone(), r.item.dir)).filter(|r| !r.0.is_empty())
     }
 
     pub fn draw_files(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {

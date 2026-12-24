@@ -651,6 +651,8 @@ enum Req {
     Usual { new: bool },
     Def,
     Bring,
+    /// 自己去看别的工具里有没有新的
+    News,
     Take,
     SaveDef { gone: bool },
     Own { new: bool },
@@ -781,6 +783,7 @@ pub struct Brain {
     pub def: Option<Value>,
     /// 别的工具里找到的、导入完的（bring.rs 拿走）
     pub bring: Option<Value>,
+    pub news: Option<Value>,
     /// 旧对话里找到的密钥、收完的结果（sweep.rs）
     pub found: Option<Value>,
     pub swept: Option<Value>,
@@ -912,6 +915,7 @@ impl Brain {
             eased: false,
             def: None,
             bring: None,
+            news: None,
             found: None,
             swept: None,
             brought: None,
@@ -1700,6 +1704,10 @@ impl Brain {
     }
 
     /// 别的工具里有什么、把这几样拷过来
+    pub fn look_news(&mut self) {
+        self.request("import.list", json!({ "quiet": true }), Req::News);
+    }
+
     pub fn look_bring(&mut self) {
         self.page_error.clear();
         self.request("import.list", json!({}), Req::Bring);
@@ -2186,7 +2194,7 @@ impl Brain {
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
-            Err(_) if matches!(req, Req::Models | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
+            Err(_) if matches!(req, Req::Models | Req::News | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
             Err(_) if matches!(req, Req::Search { .. } | Req::Commands | Req::Named { .. } | Req::Seek { .. }) => {
                 match req {
                     Req::Seek { name } => self.sought = Some((name, None)),
@@ -2596,6 +2604,7 @@ impl Brain {
                 self.look_commands();
             }
             Req::Bring => self.bring = Some(r),
+            Req::News => self.news = Some(r),
             Req::Scan => self.found = Some(r),
             Req::Sweep => {
                 (self.waiting, self.swept) = (false, Some(r));

@@ -124,7 +124,8 @@ pub enum Kind {
     /// 登记声纹（print.rs）
     Print,
     /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
-    Changes { open: Option<String>, rows: Vec<Row>, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
+    /// texts：点开那个的旧的、新的；copy：读到了就把改动复制走
+    Changes { open: Option<String>, rows: Vec<Row>, texts: (String, String), copy: bool, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
     /// 看一个文件（viewer.rs）
     File(Box<crate::viewer::Viewer>),
 }
@@ -244,10 +245,11 @@ fn host(url: &str) -> &str {
 /// 差异按宽度折行：等宽字，汉字算两个
 fn lay(rows: &[Row], columns: usize) -> Vec<Laid> {
     let mut out = Vec::new();
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         let (mark, at, text) = match row {
-            Row::Gap(n) => {
-                out.push(('…', 0, format!("{n} 行没变")));
+            // 点了摆出来：记着是第几个
+            Row::Gap(_, n) => {
+                out.push(('…', i, format!("展开 {n} 行没变的")));
                 continue;
             }
             Row::Same(at, t) => (' ', *at, t),
@@ -633,14 +635,26 @@ impl State {
             }
             Hit::File(i) => {
                 let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) else { return true };
-                if let Some(Page { kind: Kind::Changes { open, rows, note, laid, .. }, .. }) = self.page.as_mut() {
+                if let Some(Page { kind: Kind::Changes { open, .. }, .. }) = self.page.as_mut() {
                     if open.as_ref() == Some(&path) {
                         *open = None;
                     } else {
-                        (*rows, *note, *laid) = (Vec::new(), "正在读…".into(), Default::default());
-                        *open = Some(path.clone());
-                        self.brain.look_diff(&path);
+                        self.open_diff(path, false);
                     }
+                }
+            }
+            Hit::CopyDiff(i) => {
+                let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) else { return true };
+                match self.page.as_ref().map(|p| &p.kind) {
+                    Some(Kind::Changes { open, rows, .. }) if open.as_ref() == Some(&path) && !rows.is_empty() => self.copy_diff(),
+                    Some(Kind::Changes { .. }) => self.open_diff(path, true),
+                    _ => {}
+                }
+            }
+            Hit::Unfold(i) => {
+                if let Some(Page { kind: Kind::Changes { rows, texts, laid, .. }, .. }) = self.page.as_mut() {
+                    diff::unfold(rows, i, &texts.1);
+                    *laid = Default::default();
                 }
             }
             Hit::Revert(_) | Hit::RevertAll if self.brain.generating() => {}
@@ -657,6 +671,22 @@ impl State {
             hit => return self.press_settings(hit),
         }
         true
+    }
+
+    /// 点开一个改过的文件；copy：读到了就把改动复制走
+    fn open_diff(&mut self, path: String, then: bool) {
+        self.brain.look_diff(&path);
+        if let Some(Page { kind: Kind::Changes { open, rows, note, laid, copy, .. }, .. }) = self.page.as_mut() {
+            (*rows, *note, *laid, *copy) = (Vec::new(), "正在读…".into(), Default::default(), then);
+            *open = Some(path);
+        }
+    }
+
+    /// 点开着的那个的改动
+    fn copy_diff(&mut self) {
+        let Some(Kind::Changes { open: Some(path), texts, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let status = self.brain.changes.iter().find(|c| c.path == *path).map_or("", |c| &c.status);
+        self.copy(diff::patch(self.brain.short(path), status, &texts.0, &texts.1));
     }
 
     /// 文件在这台上就在访达里指出来，在别的机器上就复制路径
@@ -703,9 +733,10 @@ impl State {
             self.open_models();
         }
         if let Some((path, got)) = self.brain.diff.take()
-            && let Some(Page { kind: Kind::Changes { open, rows, note, laid, .. }, .. }) = self.page.as_mut()
+            && let Some(Page { kind: Kind::Changes { open, rows, texts, copy, note, laid, .. }, .. }) = self.page.as_mut()
             && open.as_ref() == Some(&path)
         {
+            let copy = std::mem::take(copy);
             *laid = Default::default();
             note.clear();
             match got {
@@ -714,11 +745,19 @@ impl State {
                 Ok(d) if d["tooLarge"] == true => *note = "太大了，不显示差异".into(),
                 Ok(d) if d["known"] == false => *note = "不知道原来是什么样，看不了差异".into(),
                 Ok(d) => {
-                    *rows = diff::rows(d["old"].as_str().unwrap_or(""), d["new"].as_str().unwrap_or(""));
+                    let text = |key: &str| d[key].as_str().unwrap_or("").to_string();
+                    *texts = (text("old"), text("new"));
+                    *rows = diff::rows(&texts.0, &texts.1);
                     if rows.is_empty() {
                         *note = "和原来一样".into();
                     }
                 }
+            }
+            let nothing = note.clone();
+            if copy && nothing.is_empty() {
+                self.copy_diff();
+            } else if copy {
+                self.say(format!("没有能复制的：{nothing}"));
             }
         }
         for (path, got) in std::mem::take(&mut self.brain.read) {
@@ -1296,11 +1335,14 @@ impl State {
                     quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::File(i));
-                let left = if over {
-                    let mut all = vec![("看全文", look::FILL3, Hit::WholeFile(i)), ("撤回…", look::FILL3, Hit::Revert(i))];
-                    all.truncate(if can && c.known { 2 } else { 1 });
-                    self.buttons(x + w, ry + 3.0, &all[usize::from(c.status == "D")..], clip, quads)
+                let all = [(c.known, "复制改动", Hit::CopyDiff(i)), (c.status != "D", "看全文", Hit::WholeFile(i)), (can && c.known, "撤回…", Hit::Revert(i))];
+                let all: Vec<_> = all.into_iter().filter(|b| b.0).map(|b| (b.1, look::FILL3, b.2)).collect();
+                let left = if over || open == Some(i) || self.ring.is_some() {
+                    self.buttons(x + w, ry + 3.0, &all, clip, quads)
                 } else {
+                    if self.heard() {
+                        self.unseen(x + w, ry + 3.0, &all, clip);
+                    }
                     x + w
                 };
                 let what = match c.status.as_str() {
@@ -1340,7 +1382,13 @@ impl State {
                     quads.push(Quad::new(x, ly, w, LINE_H, rgba(bg, 1.0), 0.0, clip));
                 }
                 if *mark == '…' {
-                    self.words(&format!("… {text}"), 11.5, false, x + NUMBER_W, ly + 1.0, 200.0, clip, color);
+                    let r = [x, ly, w, LINE_H];
+                    let over = self.over(r) && self.mouse.1 > top;
+                    if over {
+                        quads.push(Quad::new(x, ly, w, LINE_H, rgba(look::FILL2, 1.0), 0.0, clip));
+                    }
+                    self.hit_in(r, clip, Hit::Unfold(*at));
+                    self.words(&format!("… {text}"), 11.5, false, x + NUMBER_W, ly + 1.0, 200.0, clip, if over { look::INK } else { color });
                     continue;
                 }
                 if *at > 0 {
@@ -1895,10 +1943,10 @@ mod tests {
 
     #[test]
     fn long_lines_fold_and_keep_one_number() {
-        let rows = [Row::Gap(4), Row::Add(12, "abcdef汉字".into()), Row::Same(13, String::new())];
+        let rows = [Row::Gap(7, 4), Row::Add(12, "abcdef汉字".into()), Row::Same(13, String::new())];
         assert_eq!(
             lay(&rows, 7),
-            [('…', 0, "4 行没变".into()), ('+', 12, "abcdef".into()), ('+', 0, "汉字".into()), (' ', 13, String::new())]
+            [('…', 0, "展开 4 行没变的".into()), ('+', 12, "abcdef".into()), ('+', 0, "汉字".into()), (' ', 13, String::new())]
         );
         assert_eq!(fit(1000.0, 500.0, 200.0, 200.0), (200.0, 100.0));
         assert_eq!(fit(10.0, 5.0, 200.0, 200.0), (10.0, 5.0));

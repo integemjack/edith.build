@@ -255,6 +255,10 @@ impl State {
         let around = |words: &[Vec<_>], i: usize, r: [f32; 4]| {
             let holds = |o: [f32; 4]| o[2] > r[2] * 2.0 && inside(o, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
             let row = (0..i).rev().find(|&j| holds(stops[j].0))?;
+            // 改动那几行前面写的是「改了」：说是哪个文件
+            if let Hit::File(at) = stops[row].1 {
+                return self.brain.changes.get(at).map(|c| self.brain.short(&c.path).to_string());
+            }
             words[row].iter().min().map(|w: &(_, _, String)| clean(&w.2))
         };
         // ---- 能按的 ----
@@ -274,6 +278,8 @@ impl State {
             let chosen = match hit {
                 Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
                 Hit::Fallback(switch) => Some(switch == (self.brain.fallback == "switch")),
+                Hit::News(mode) => Some(self.kept.borrow().news() == mode),
+                Hit::Full(full) => Some(full == self.kept.borrow().full()),
                 _ => known.clone().find_map(|n| n.picked),
             };
             let name = known.find(|n| n.picked.is_none());

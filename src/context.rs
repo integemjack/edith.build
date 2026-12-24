@@ -28,6 +28,8 @@ pub enum Do {
     Short,
     Quote,
     Reveal,
+    /// 用平时开它的那个程序打开
+    Outside,
     /// 指着的代码块
     Code(usize, usize),
     /// 会话单独开窗口
@@ -178,16 +180,17 @@ impl State {
     /// 文件页里的一个文件、目录
     fn pop_file(&mut self, hit: Hit) {
         let mut all = Vec::new();
-        let (path, gone) = match hit {
+        let (path, gone, dir) = match hit {
             Hit::File(i) => {
                 let Some(c) = self.brain.changes.get(i).cloned() else { return };
                 let gone = c.status == "D";
                 all.push((!gone, "看全文", Hit::WholeFile(i)));
+                all.push((c.known, "复制改动", Hit::CopyDiff(i)));
                 all.push((c.known && !self.brain.generating(), "撤回…", Hit::Revert(i)));
-                (c.path, gone)
+                (c.path, gone, false)
             }
             Hit::Leaf(i) => match self.leaf_path(i) {
-                Some(path) => (path, false),
+                Some((path, dir)) => (path, false, dir),
                 None => return,
             },
             _ => return,
@@ -195,7 +198,7 @@ impl State {
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         let reveal = if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" };
         let short = self.brain.short(&path) != path;
-        all.extend([(true, "写进话里", Do::Quote), (true, "复制路径", Do::Link), (short, "复制相对路径", Do::Short), (here && !gone, reveal, Do::Reveal)].map(|(on, label, what)| (on, label, Hit::Context(what))));
+        all.extend([(true, "写进话里", Do::Quote), (true, "复制路径", Do::Link), (short, "复制相对路径", Do::Short), (here && !gone && !dir, "用默认程序打开", Do::Outside), (here && !gone, reveal, Do::Reveal)].map(|(on, label, what)| (on, label, Hit::Context(what))));
         self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
         if let Some(p) = &mut self.popup {
             p.link = path;
@@ -254,7 +257,7 @@ impl State {
             hit = moved(hit, i);
         }
         // 改动列表也会变
-        if let Hit::WholeFile(at) | Hit::Revert(at) = &mut hit {
+        if let Hit::WholeFile(at) | Hit::Revert(at) | Hit::CopyDiff(at) = &mut hit {
             let Some(i) = self.brain.changes.iter().position(|c| c.path == p.link) else { return Popped::Done };
             *at = i;
         }
@@ -274,6 +277,7 @@ impl State {
             }
             Do::Quote => self.quote_path(&p.link),
             Do::Reveal => self.show_file(p.link),
+            Do::Outside => self.open_outside(&p.link),
             Do::Code(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);
                 self.copy(code);

@@ -491,7 +491,7 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
         let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
-        let mut y = top - self.scrolled(top, bottom, part * 7.0 + Self::keys_height() + row * if far { 10.0 } else { 9.0 } + 30.0 + self.space_height());
+        let mut y = top - self.scrolled(top, bottom, part * 7.0 + Self::keys_height() + row * if far { 11.0 } else { 10.0 } + 30.0 + self.space_height());
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -525,10 +525,10 @@ impl State {
         self.card([x, y, w, row], row, clip, quads);
         let full = self.kept.borrow().full();
         let (now, detail) = if full { ("完整", "显示思考过程；连着的几步都做完了收成一行") } else { ("精简", "不显示思考过程；连着的几步收成一行，还在做时是最后一步") };
-        self.words(now, 14.0, false, x + 14.0, y + 7.0, w * 0.7, clip, look::INK);
-        self.words(detail, 11.5, false, x + 14.0, y + 28.0, w * 0.7, clip, look::FAINT);
         let on = |on: bool| if on { look::TINT } else { look::FILL3 };
-        self.buttons(x + w - 14.0, y + 12.0, &[("完整", on(full), Hit::Full(true)), ("精简", on(!full), Hit::Full(false))], clip, quads);
+        let left = self.buttons(x + w - 14.0, y + 12.0, &[("完整", on(full), Hit::Full(true)), ("精简", on(!full), Hit::Full(false))], clip, quads);
+        self.words(now, 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
+        self.words(detail, 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
         y += row;
 
         self.words("快捷键", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
@@ -562,7 +562,7 @@ impl State {
             let [bg, side, _, accent] = if self.dark { scheme.4 } else { scheme.3 };
             let (sx, sy) = (x + 14.0, ry + 13.0);
             quads.push(Quad::new(sx - 1.0, sy - 1.0, 38.0, 28.0, rgba(look::FILL3, 1.0), 7.0, clip));
-            quads.push(Quad::new(sx, sy, 36.0, 26.0, rgba(side, 1.0), 6.0, [sx, sy, (sx + 13.0).min(clip[2]), clip[3]]));
+            quads.push(Quad::new(sx, sy, 36.0, 26.0, rgba(side, 1.0), 6.0, [sx, sy.max(clip[1]), (sx + 13.0).min(clip[2]), clip[3]]));
             quads.push(Quad::new(sx, sy, 36.0, 26.0, rgba(bg, 1.0), 6.0, [sx + 13.0, sy.max(clip[1]), clip[2], clip[3]]));
             quads.push(Quad::new(sx + 19.0, sy + 9.0, 11.0, 8.0, rgba(accent, 1.0), 4.0, clip));
             self.words(scheme.1, 14.0, false, x + 64.0, ry + 7.0, w - 110.0, clip, look::INK);
@@ -578,7 +578,7 @@ impl State {
         self.words("配置", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
         let host = self.place.as_ref().and_then(|p| p.host.clone());
-        self.card([x, y, w, if host.is_some() { row * 2.0 } else { row }], row, clip, quads);
+        self.card([x, y, w, if host.is_some() { row * 3.0 } else { row * 2.0 }], row, clip, quads);
         if let Some(host) = host {
             let left = self.buttons(x + w - 14.0, y + 12.0, &[("看看缺什么", look::FILL3, Hit::Carry)], clip, quads);
             self.words(&format!("把这台电脑的带到 {host}"), 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
@@ -591,6 +591,18 @@ impl State {
         };
         self.words("从 Claude Code、Codex、Xcode、Hermes 导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
         self.words("记忆、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
+        y += row;
+        let mode = self.kept.borrow().news().to_string();
+        let on = |it: &str| if it == mode { look::TINT } else { look::FILL3 };
+        let all = [("提一句", on(""), Hit::News("")), ("直接导入", on("auto"), Hit::News("auto")), ("不管", on("off"), Hit::News("off"))];
+        let left = self.buttons(x + w - 14.0, y + 12.0, &all, clip, quads);
+        let detail = match mode.as_str() {
+            "auto" => "每次打开看一遍，新的直接导入",
+            "off" => "要的时候自己点上面那行",
+            _ => "每次打开看一遍，有新的写在会话列表下面",
+        };
+        self.words("它们里头有新的时", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
+        self.words(detail, 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
         self.draw_space(x, y + row, w, clip, quads);
     }
 

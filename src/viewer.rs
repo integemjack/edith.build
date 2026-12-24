@@ -56,7 +56,7 @@ pub struct Viewer {
 }
 
 /// 没有目录的名字：结尾是这些才当文件（不然 self.x、v1.a 也成了文件）
-const KNOWN: &str = " rs toml lock md txt json jsonl yaml yml py js jsx ts tsx mjs vue svelte html css scss swift m mm h c cc cpp hpp cs java kt gradle go rb php lua sh zsh bash ps1 bat sql qml cmake xml plist svg csv log ini conf env proto dart zig pdf png jpg jpeg gif webp mp4 mov m4v webm mkv avi mp3 wav m4a aac flac ogg opus docx xlsx pptx ";
+pub const KNOWN: &str = " rs toml lock md txt json jsonl yaml yml py js jsx ts tsx mjs vue svelte html css scss swift m mm h c cc cpp hpp cs java kt gradle go rb php lua sh zsh bash ps1 bat sql qml cmake xml plist svg csv log ini conf env proto dart zig pdf png jpg jpeg gif webp mp4 mov m4v webm mkv avi mp3 wav m4a aac flac ogg opus docx xlsx pptx ";
 const BARE: &str = " Makefile Dockerfile README LICENSE Cargo.lock .gitignore .env ";
 
 /// 「src/main.rs:12」这样的：（路径、第几行）；不像文件的是 None

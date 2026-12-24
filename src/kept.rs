@@ -44,6 +44,9 @@ struct Data {
     cards: Option<f32>,
     /// 改过的快捷键（keys.rs）
     keys: BTreeMap<String, String>,
+    /// 别的工具里有新东西时怎么办（bring.rs）：空的是提一句，auto 直接导入，off 不管；提过的不再提
+    news: String,
+    offered: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -53,13 +56,15 @@ pub struct Kept {
     saved: Data,
     /// 草稿带着的附件，只留到关窗口（传上去的过一阵会清掉）
     files: HashMap<String, Vec<Attachment>>,
+    /// 这次开着看过别的工具的那几台（几个窗口看一次就够）
+    pub looked: BTreeSet<String>,
 }
 
 impl Kept {
     pub fn load(dir: &Path) -> Kept {
         let file = dir.join("state.json");
         let data: Data = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Kept { file, saved: data.clone(), data, files: HashMap::new() }
+        Kept { file, saved: data.clone(), data, ..Kept::default() }
     }
 
     fn put(&mut self, key: &str, text: &str) {
@@ -151,6 +156,24 @@ impl Kept {
             Some(combo) => self.data.keys.insert(id.into(), combo),
             None => self.data.keys.remove(id),
         };
+        self.save();
+    }
+
+    pub fn news(&self) -> &str {
+        &self.data.news
+    }
+
+    pub fn set_news(&mut self, mode: &str) {
+        self.data.news = mode.into();
+        self.save();
+    }
+
+    pub fn offered(&self, id: &str) -> bool {
+        self.data.offered.contains(id)
+    }
+
+    pub fn offer(&mut self, ids: Vec<String>) {
+        self.data.offered.extend(ids);
         self.save();
     }
 

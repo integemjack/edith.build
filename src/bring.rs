@@ -106,6 +106,21 @@ impl Bring {
     }
 }
 
+/// 别的工具里有、这里还没有的：哪几样、写什么；一样也没有的是说自己导入了什么
+pub struct News {
+    host: Option<String>,
+    ids: Vec<String>,
+    label: String,
+}
+
+/// 提过的不算
+fn fresh(found: &Value, offered: impl Fn(&str) -> bool) -> Option<News> {
+    let new: Vec<&Value> = found["items"].as_array()?.iter().filter(|v| v["id"].as_str().is_some_and(|id| !offered(id))).collect();
+    let from = new.first()?["from"].as_str()?;
+    let more = if new.iter().any(|v| v["from"] != from) { "等" } else { "" };
+    Some(News { host: None, label: format!("{from} {more}有 {} 样能导入", new.len()), ids: new.iter().filter_map(|v| v["id"].as_str()).map(str::to_string).collect() })
+}
+
 /// 说错的那行；太旧的不认识这两个选项
 fn why((ok, stdout, stderr): (bool, Vec<u8>, Vec<u8>), whose: &str) -> Result<Vec<u8>, String> {
     if ok {
@@ -250,7 +265,61 @@ impl State {
         }
     }
 
+    /// 连上一台头一回：看看别的工具里有没有新的。等第一屏的都要到了再问，不跟它们抢
+    fn look_news(&mut self) {
+        let mode = self.kept.borrow().news().to_string();
+        if let Some(found) = self.brain.news.take() {
+            let host = self.place.as_ref().and_then(|p| p.host.clone());
+            self.news = fresh(&found, |id| self.kept.borrow().offered(id)).filter(|_| mode != "off").map(|news| News { host, ..news });
+            // 直接导入：没成的也只试这一回
+            if mode == "auto" && !self.brain.waiting && let Some(news) = self.news.take() {
+                self.brain.take_bring(json!(news.ids));
+                self.kept.borrow_mut().offer(news.ids);
+            }
+        }
+        let ready = mode != "off" && self.alone.is_none() && self.brain.manage && self.brain.listed && !self.brain.unset;
+        if let Some(place) = self.place.as_ref().filter(|_| ready) {
+            let host = place.host.clone().unwrap_or_default();
+            if self.kept.borrow_mut().looked.insert(host) {
+                self.brain.look_news();
+            }
+        }
+    }
+
+    /// 说的是开着的这台
+    pub fn has_news(&self) -> bool {
+        self.news.as_ref().zip(self.place.as_ref()).is_some_and(|(news, place)| news.host == place.host)
+    }
+
+    /// 看过了、不要：这几样不再提
+    pub fn skip_news(&mut self) {
+        if let Some(news) = self.news.take() {
+            self.kept.borrow_mut().offer(news.ids);
+        }
+    }
+
+    pub fn set_news(&mut self, mode: &str) {
+        let mut kept = self.kept.borrow_mut();
+        kept.set_news(mode);
+        kept.looked.clear();
+        drop(kept);
+        self.news = None;
+    }
+
+    /// 会话列表下面的一行
+    pub fn draw_news(&mut self, y: f32, quads: &mut Vec<Quad>) {
+        let Some((label, did)) = self.news.as_ref().filter(|_| self.has_news()).map(|news| (news.label.clone(), news.ids.is_empty())) else { return };
+        let r = [8.0, y, crate::SIDEBAR_W - 17.0, 34.0];
+        let (wash, close) = (self.wash(), [r[0] + r[2] - 32.0, y + 3.0, 28.0, 28.0]);
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if self.over(r) && !self.over(close) { look::FILL3 } else { look::FILL2 }), 10.0, NO_CLIP));
+        self.words(&label, 12.5, false, r[0] + 12.0, y + 9.0, r[2] - 46.0, NO_CLIP, look::INK);
+        self.hits.push((r, Hit::Bring));
+        self.small_sign(crate::icon::Icon::Close, if did { "知道了" } else { "不用，别再提这几样" }, close, NO_CLIP, look::DIM);
+        self.hits.push((close, Hit::NoNews));
+    }
+
     pub fn follow_bring(&mut self, o: &Opts) {
+        self.look_news();
         self.carried();
         let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
         let news = (self.brain.bring.take(), self.brain.brought.take());
@@ -260,6 +329,13 @@ impl State {
         }
         if let Some(v) = news.1 {
             let (said, failed) = done(&v, carry);
+            if !looking && self.kept.borrow().news() == "auto" {
+                // 自己导入的：刚打开时闪一下多半看不到，留着，点掉才收
+                let host = self.place.as_ref().and_then(|p| p.host.clone());
+                let label = if failed.is_empty() { said } else { format!("{said}，有的没成") };
+                self.news = Some(News { host, ids: Vec::new(), label });
+                return;
+            }
             self.say(said);
             if looking && failed.is_empty() {
                 self.back_to_list();
@@ -283,6 +359,10 @@ impl State {
 
     pub fn press_bring(&mut self, hit: Hit, o: &Opts) -> bool {
         if matches!(hit, Hit::Bring | Hit::Carry) {
+            // 列出来看过就算提过
+            if hit == Hit::Bring && self.has_news() {
+                self.skip_news();
+            }
             self.look_bring(o, hit == Hit::Carry);
             return true;
         }
@@ -414,6 +494,10 @@ mod tests {
         let one = |id: &str, from: &str, kind: &str, name: &str, project: &str| json!({ "id": id, "from": from, "kind": kind, "name": name, "text": "一\n二", "project": project, "file": "/a/b.md" });
         let found = json!({ "items": [one("1", "Claude Code", "memory", "", ""), one("2", "Claude Code", "memory", "", "/w/站点"), one("3", "Claude Code", "memory", "", ""),
             one("4", "Codex", "mcp", "docs", "")] });
+        let news = |known: &[&str]| fresh(&found, |id| known.contains(&id)).map(|n| (n.label, n.ids.len()));
+        assert_eq!(news(&[]), Some(("Claude Code 等有 4 样能导入".into(), 4)));
+        assert_eq!(news(&["1", "2", "3"]), Some(("Codex 有 1 样能导入".into(), 1)));
+        assert_eq!((news(&["1", "2", "3", "4"]), fresh(&json!({}), |_| false).is_none()), (None, true));
         let mut b = Bring { groups: groups(&found), ..Bring::default() };
         let titles: Vec<_> = b.groups.iter().map(|g| (g.title.as_str(), g.count.as_str())).collect();
         assert_eq!(titles, [("Claude Code 的记忆", "2 条"), ("Claude Code 的记忆 · 只在 站点", "1 条"), ("Codex 的 MCP 服务", "1 个")]);

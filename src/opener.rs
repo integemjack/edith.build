@@ -72,7 +72,49 @@ fn open_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 双击它会跑起来的（脚本、程序、装东西的、指到别处的）
+const RUNS: &str = " command tool terminal sh bash zsh csh fish ps1 psm1 bat cmd com exe scr msi vbs vbe jse wsf wsh hta lnk url reg jar desktop scpt applescript workflow action pkg mpkg dmg app webloc inetloc fileloc appimage run py pyw rb pl ";
+
+/// 照平时的程序打开会不会变成跑它；start 是开头那一截
+fn runs(path: &Path, about: &std::fs::Metadata, start: &[u8]) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let listed = |list: &str| !ext.is_empty() && list.contains(&format!(" {ext} "));
+    // 标着能跑的。移动硬盘上可能个个都标着：认得出是文档、又不是脚本的不算
+    #[cfg(unix)]
+    let marked = std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o111 != 0 && (start.starts_with(b"#!") || !listed(crate::viewer::KNOWN));
+    // Windows 上 .js 双击也是跑
+    #[cfg(not(unix))]
+    let marked = about.is_file() && !start.is_empty() && ext == "js";
+    marked || listed(RUNS)
+}
+
+/// 用平时开它的那个程序打开；会跑起来的，字的用写字的程序开，别的不开
+fn outside(path: &Path) -> Result<(), String> {
+    let real = std::fs::canonicalize(path).map_err(|e| format!("打不开：{e}"))?;
+    let about = std::fs::metadata(&real).map_err(|e| format!("打不开：{e}"))?;
+    if !about.is_file() {
+        return Err("这不是一个文件".into());
+    }
+    let mut start = Vec::new();
+    std::fs::File::open(&real).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 8192), &mut start)).map_err(|e| format!("打不开：{e}"))?;
+    if ![path, &real].iter().any(|p| runs(p, &about, &start)) {
+        crate::open_with_system(&path.to_string_lossy());
+        return Ok(());
+    }
+    if start.contains(&0) || cfg!(all(unix, not(target_os = "macos"))) {
+        return Err("打开它就跑起来了，没有打开".into());
+    }
+    crate::edit_with_system(&path.to_string_lossy());
+    Ok(())
+}
+
 impl State {
+    pub fn open_outside(&mut self, path: &str) {
+        if let Err(why) = outside(Path::new(path)) {
+            self.say(why);
+        }
+    }
+
     pub fn press_open(&mut self, hit: Hit) -> bool {
         if !matches!(hit, Hit::OpenFile) {
             return false;
@@ -159,7 +201,7 @@ mod tests {
     fn opens_media_and_never_programs() {
         assert_eq!(["a/演示.MP4", "b.mp3", "c.pdf", "d.xlsx"].map(kind), [Some("视频"), Some("声音"), Some("PDF"), Some("文档")]);
         assert!(["a.sh", "a.app", "a.command", "a.exe", "a.bat", "a.html", "a.docm", "mp4", "a.mp4.exe", "a.desktop"].iter().all(|p| kind(p).is_none()));
-        // 名字像视频、其实指到脚本的不开
+        // 名字像视频、其实指到脚本的不开；会跑起来的不照平时的开
         let dir = std::env::temp_dir().join(format!("edith-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x.sh"), "echo").unwrap();
@@ -167,6 +209,18 @@ mod tests {
         {
             std::os::unix::fs::symlink(dir.join("x.sh"), dir.join("x.mp4")).unwrap();
             assert!(open_file(&dir.join("x.mp4")).is_err());
+            use std::os::unix::fs::PermissionsExt;
+            let would = |name: &str, text: &[u8], mode: u32| {
+                let file = dir.join(name);
+                std::fs::write(&file, text).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+                runs(&file, &std::fs::metadata(&file).unwrap(), text)
+            };
+            assert_eq!([("a.html", 0o755), ("b.pdf", 0o777), ("c.rs", 0o644), ("README", 0o644), ("d.html", 0o755)].map(|(name, mode)| would(name, if name == "d.html" { b"#!/bin/sh" } else { b"x" }, mode)), [false, false, false, false, true]);
+            assert_eq!([("a.sh", 0o644), ("b.command", 0o644), ("run", 0o755), ("x.odd", 0o755), ("e.py", 0o644)].map(|(name, mode)| would(name, b"x", mode)), [true; 5]);
+            would("tool", b"\xcf\xfa\0\0", 0o755);
+            assert_eq!(outside(&dir.join("tool")), Err("打开它就跑起来了，没有打开".into()));
+            assert_eq!(outside(&dir), Err("这不是一个文件".into()));
         }
         // 一截一截取；断在半路的删掉
         let mut f = Fetch::new("/那边/演:示.mp4", &dir.join("got")).unwrap();
