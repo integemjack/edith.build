@@ -126,6 +126,8 @@ const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
 /// 上下文那条进度条多长
 const BAR: f32 = 72.0;
 /// 输入框里发送、停下多大（圆角正方形）
+/// 粘贴的字超过这么多就当附件
+const LONG: usize = 20_000;
 const KEY: f32 = 30.0;
 /// 输入框里的字从哪开始：左边是附件按钮
 const TEXT_X: f32 = 9.0 + KEY + 7.0;
@@ -1198,14 +1200,15 @@ impl State {
         self.page.as_ref().is_none_or(|p| matches!(p.kind, pages::Kind::Aide))
     }
 
-    /// 粘贴：复制的文件、图片当附件，别的当字
-    fn paste(&mut self) {
+    /// 粘贴：复制的文件、图片当附件，太长的字也是（plain：就要字），别的当字
+    fn paste(&mut self, plain: bool) {
         self.drop_ring();
         let field = self.page.is_some() || self.focus_id().is_some() || self.card_full();
         let single = field && self.field().wide.is_none();
+        let field_only = field && (single || !self.takes_files());
         let files = held().is_none().then(board).and_then(Result::ok);
         if let Some(mut board) = files
-            && (!field || !single && self.takes_files())
+            && !field_only
         {
             if let Ok(files) = board.get().file_list()
                 && !files.is_empty()
@@ -1222,6 +1225,12 @@ impl State {
         }
         let Some(t) = copied() else { return };
         let t = t.replace("\r\n", "\n");
+        // 整段塞进对话的话，以后每一轮都要重新发一遍；当附件，它自己挑着读
+        if !plain && !field_only && t.chars().nth(LONG).is_some() && self.brain.modern() && self.brain.connected() {
+            let combo = if cfg!(target_os = "macos") { "⇧⌘V" } else { "Ctrl+Shift+V" };
+            self.say(format!("太长了，当附件带上（{combo} 贴成文字）"));
+            return self.take_file(|brain| brain.attach_bytes("粘贴的文字.txt", t.into_bytes()));
+        }
         self.field().insert(if single { t.lines().next().unwrap_or("") } else { &t });
     }
 
@@ -3557,6 +3566,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     } else if let Some(s) = text.strip_prefix("\\c") {
                         // 输入法正在组的字
                         self.window_event(el, id, WindowEvent::Ime(Ime::Preedit(s.into(), None)));
+                    } else if let Some(file) = text.strip_prefix("\\v").or(text.strip_prefix("\\V")) {
+                        // 剪贴板里是这个文件里的字，粘贴（\\V：贴成文字）
+                        if let Some(mut held) = held() {
+                            *held = std::fs::read_to_string(file).expect(file);
+                        }
+                        st.paste(text.starts_with("\\V"));
                     } else if text == "\\f" {
                         st.open_find(None);
                     } else if text == "\\g" {
@@ -4114,7 +4129,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::PageUp) => st.chat.scroll_by(-(st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Named(NamedKey::PageDown) => st.chat.scroll_by((st.chat_rect[3] - 200.0).max(100.0)),
                     Key::Character(c) if cmd => match c.to_lowercase().as_str() {
-                        "v" => st.paste(),
+                        "v" => st.paste(shift),
                         "c" => st.copy_picked(),
                         "x" => st.cut_picked(),
                         "a" => {

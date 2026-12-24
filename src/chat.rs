@@ -684,7 +684,9 @@ impl Chat {
             let mut room = ROOM;
             for (n, i) in at.enumerate() {
                 let seg = &mut self.segs[i];
-                if n >= NEAR && room == 0 && seg.st == St::Done && !seg.live {
+                // 重新认过的（St::Fresh）接着用原来的块，也带着字形
+                let heavy = || seg.pieces.iter().any(|p| p.buffer.lines.first().is_some_and(|l| l.layout_opt().is_some()));
+                if n >= NEAR && room == 0 && seg.st != St::Pending && (seg.st == St::Done || heavy()) {
                     seg.pieces.iter_mut().for_each(doc::forget);
                     seg.st = St::Fresh;
                 }

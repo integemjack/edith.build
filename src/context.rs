@@ -263,7 +263,7 @@ impl State {
             Do::All => self.pick_all(false),
             Do::Chat => self.pick_all(true),
             Do::Paste if self.in_terminal() => self.paste_terminal(),
-            Do::Paste => self.paste(),
+            Do::Paste => self.paste(false),
             Do::Link => self.copy(p.link),
             Do::Short => {
                 let path = self.brain.short(&p.link).to_string();

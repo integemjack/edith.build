@@ -719,6 +719,8 @@ struct Draft {
     marks: bool,
     formulas: Vec<Arc<Formula>>,
     lines: Vec<Styled>,
+    /// 数过的行数、字数（见 cut）
+    counted: (usize, usize),
 }
 
 impl<'a> Builder<'a> {
@@ -743,7 +745,13 @@ impl<'a> Builder<'a> {
 
     /// 够长了就在行边界另起一段
     fn cut(&mut self, line: usize) {
-        if self.chars <= self.cap {
+        // 正在接着写的这一块也算上：一段接一段的正文是同一块，只数收了尾的就永远不切
+        let open = self.draft.as_mut().map_or(0, |d| {
+            d.counted.1 += d.lines[d.counted.0..].iter().map(|l| l.0.chars().count() + 1).sum::<usize>();
+            d.counted.0 = d.lines.len();
+            d.counted.1
+        });
+        if self.chars + open <= self.cap {
             return;
         }
         self.finish_piece();
@@ -796,7 +804,7 @@ impl<'a> Builder<'a> {
 
     fn start(&mut self, kind: Kind, gap: f32, quote: u8) -> &mut Draft {
         self.finish_piece();
-        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, sign: None, marks: false, formulas: Vec::new(), lines: Vec::new() })
+        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, sign: None, marks: false, formulas: Vec::new(), lines: Vec::new(), counted: (0, 0) })
     }
 
     /// 接在同样缩进的正文后面；不能接就另起一块
@@ -1083,6 +1091,17 @@ mod tests {
     use super::*;
 
     /// 粗的、标题里的行内代码还是等宽的
+    #[test]
+    fn a_long_answer_is_cut_into_parts() {
+        // 连着的正文是同一块，也要切；切完一个字不少
+        let lines: Vec<Line> = (0..2000).map(|n| Line::Body(format!("第 {n} 行，说一段不长不短的话"))).collect();
+        let mut b = Builder::new(&lines, 2400, Vec::new());
+        b.run(0, Ctx::None);
+        assert!(b.segs.len() > 10 && b.segs.iter().all(|s| s.2 < 2500));
+        let shown: Vec<&str> = b.segs.iter().flat_map(|s| &s.1).flat_map(|p| &p.buffer.lines).map(|l| l.text()).collect();
+        assert_eq!(shown, lines.iter().map(|l| if let Line::Body(t) = l { t.as_str() } else { "" }).collect::<Vec<_>>());
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn bold_code_keeps_its_font() {

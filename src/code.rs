@@ -105,11 +105,16 @@ const RUBY: &str = " and begin break case class def defmodule defp do else elsif
 const SQL: &str = " add all alter and as asc begin between bigint boolean by case cascade check column commit constraint create cross date default delete desc distinct drop else end exists false foreign from full group having if in index inner insert int integer into is join key left like limit not null numeric offset on or order outer over partition primary references replace returning right rollback select serial set table text then timestamp true union unique update using values varchar view when where with ";
 const LUA: &str = " and break case class data deriving do else elseif end false for function goto if import in infixl infixr instance let local module newtype nil not of or qualified repeat return then true type until where while ";
 
+/// 比这还长的一行不上色
+const LONG: usize = 5000;
+
 /// 认一行，给出要上色的几段；认不出的不给（用平常的颜色）
 pub fn line(t: &str, hl: &mut Hl) -> Vec<(Range<usize>, Tok)> {
     let mut out = Vec::new();
     match hl.lang {
         Lang::None => {}
+        // 压成一行的（几万个词）：排版的时间按上了色的词数的平方涨，会卡住窗口
+        _ if t.len() > LONG => {}
         Lang::Diff => {
             let tok = match t.as_bytes().first() {
                 Some(b'+') => Tok::Add,
@@ -385,6 +390,13 @@ mod tests {
     }
 
     /// 什么乱七八糟的都不能崩，段要在字的边界上、按先后不重叠
+    #[test]
+    fn a_huge_line_stays_plain() {
+        let one = "{\"a\": 1}, ";
+        assert!(!line(&one.repeat(10), &mut Hl::new("json")).is_empty());
+        assert!(line(&one.repeat(1000), &mut Hl::new("json")).is_empty());
+    }
+
     #[test]
     fn never_breaks_on_odd_input() {
         let odd = ["'", "\"", "\\", "'\\", "/*", "*/", "`", "$", "${", "${é", "<", "<é", "<!--", "é'x", "'é", "'é'", "@", "1.", "1..", "#", "---", "=", ":", "[]", " = ", "\"\"\"", "'''é", "中文“引号”(", "a::b!=c", "😀'😀\"😀"];
