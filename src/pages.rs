@@ -1651,7 +1651,7 @@ impl State {
         self.hits.push(([0.0, 0.0, w, h], Hit::CloseView));
         over.push(Quad::new(0.0, 0.0, w, h, rgba(look::BG, 1.0), 0.0, NO_CLIP));
         let (top, side) = (56.0, 40.0);
-        self.text.top = true;
+        (self.text.top, self.pictures.top) = (true, true);
         match self.pictures.look(&path, true) {
             Look::Ready(iw, ih) => {
                 let scale = self.scale();
@@ -1690,11 +1690,11 @@ impl State {
         } else {
             "看它在哪"
         };
-        let mut x = w - side.max(crate::frame::right() + 12.0);
+        let mut x = w - 16.0 - crate::frame::right();
         for (label, hit) in [("关闭", Hit::CloseView), (label, Hit::RevealView), ("复制图片", Hit::CopyView)] {
             x = self.corner(x, HEAD_Y, label, hit, look::SOFT, over);
         }
-        self.text.top = false;
+        (self.text.top, self.pictures.top) = (false, false);
     }
 }
 

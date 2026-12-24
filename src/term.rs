@@ -3,7 +3,7 @@
 //! 智能体开在后台的命令（run_in_terminal，跑在 edith-friday 里）也列在这条上：点开接着看它的输出，能按键、能停，走助手那条连接。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::brain::parse_iso;
 use crate::cards::Card;
 use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
@@ -514,6 +515,9 @@ fn tab_name(title: &str) -> &str {
     if name.is_empty() { "终端" } else { name }
 }
 
+/// 标签上的字最宽
+const TAB: f32 = 140.0;
+
 /// 窗口里的终端们
 #[derive(Default)]
 pub struct Terminals {
@@ -527,6 +531,11 @@ pub struct Terminals {
     awaited: Option<Instant>,
     /// 后台命令是助手第几次接上时接的
     hellos: u32,
+    /// 看着第几个标签；标签往左滚了多少
+    nth: Option<usize>,
+    slide: f32,
+    /// 哪段会话的后台命令见过哪些
+    met: (Option<String>, HashSet<String>),
     /// 这一帧画在哪
     pub rect: [f32; 4],
     body: [f32; 4],
@@ -543,9 +552,11 @@ impl Terminals {
 /// 智能体开在后台的一个命令
 pub struct Job {
     pub id: String,
-    command: String,
+    pub command: String,
     pub running: bool,
-    exit: Option<i64>,
+    pub exit: Option<i64>,
+    /// 什么时候开的（Unix 秒；旧的助手不报，是 0）
+    pub started: i64,
 }
 
 impl Terminals {
@@ -572,7 +583,7 @@ impl State {
     pub fn jobs(&self) -> Vec<Job> {
         let Some(id) = self.brain.current() else { return Vec::new() };
         let mine = self.aide.terminals.iter().filter(|t| t["conversationID"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(id)));
-        let job = |t: &Value| Some(Job { id: t["id"].as_str()?.into(), command: t["command"].as_str()?.into(), running: t["running"] == true, exit: t["exitCode"].as_i64() });
+        let job = |t: &Value| Some(Job { id: t["id"].as_str()?.into(), command: t["command"].as_str()?.into(), running: t["running"] == true, exit: t["exitCode"].as_i64(), started: parse_iso(t["startedAt"].as_str().unwrap_or("")) });
         mine.filter_map(job).collect()
     }
 
@@ -605,20 +616,44 @@ impl State {
     /// 点了哪个标签：先是自己的，后面是后台命令
     pub fn pick_terminal(&mut self, i: usize) {
         let mine = self.shells();
-        self.terms.tab = i.checked_sub(mine.len().max(1)).and_then(|i| self.jobs().get(i).map(|j| j.id.clone()));
+        self.terms.tab = i.checked_sub(mine.len()).and_then(|i| self.jobs().get(i).map(|j| j.id.clone()));
         if let Some(at) = mine.get(i) {
             self.terms.all[*at].seen = self.next_seen();
         }
         self.terms.focused = true;
     }
 
-    /// 关掉正看着的自己的这个（里面在跑的也停了）；一个不剩就收起来
-    pub fn close_terminal(&mut self) {
-        if let Some(at) = self.shell_at().filter(|_| self.terms.tab.is_none()) {
-            self.terms.all.remove(at);
+    /// 关掉第几个标签：自己的（里面在跑的也停了），或者停掉、收掉后台命令
+    pub fn shut_tab(&mut self, i: usize) {
+        let mine = self.shells();
+        let Some(&at) = mine.get(i) else {
+            if let Some(id) = self.jobs().get(i - mine.len()).map(|j| j.id.clone()) {
+                self.end_job(&id);
+            }
+            return;
+        };
+        let seen = self.terms.tab.is_none() && self.shell_at() == Some(at);
+        self.terms.all.remove(at);
+        if seen {
+            self.pick_near(i);
         }
-        if self.shell_at().is_none() {
+    }
+
+    /// 看着的没了：看它右边那个，没有就左边的；一个不剩就收起来
+    fn pick_near(&mut self, i: usize) {
+        let (count, focused) = (self.shells().len() + self.jobs().len(), self.terms.focused);
+        self.terms.tab = None;
+        if count == 0 {
             (self.terms.shown, self.terms.focused) = (false, false);
+        } else {
+            self.pick_terminal(i.min(count - 1));
+            self.terms.focused = focused;
+        }
+    }
+
+    pub fn close_terminal(&mut self) {
+        if let Some(i) = self.shell_at().and_then(|at| self.shells().iter().position(|i| *i == at)).filter(|_| self.terms.tab.is_none()) {
+            self.shut_tab(i);
         }
     }
 
@@ -634,8 +669,21 @@ impl State {
 
     /// 停掉（跑完的收掉）看着的这个：还在跑的，网关会告诉开它的会话
     pub fn stop_job(&mut self) {
-        if let Some(id) = &self.terms.tab {
-            self.aide.ask("term.close", json!({ "id": id }), crate::aide::Ask::Do("停掉"));
+        if let Some(id) = self.terms.tab.clone() {
+            self.end_job(&id);
+        }
+    }
+
+    pub fn end_job(&mut self, id: &str) {
+        self.aide.ask("term.close", json!({ "id": id }), crate::aide::Ask::Do("停掉"));
+    }
+
+    /// 到终端那张卡片里看这个后台命令
+    pub fn see_job(&mut self, id: String) {
+        self.terms.tab = Some(id);
+        match self.cards.out.contains(&Card::Term) {
+            true => self.toggle_card(Card::Term),
+            false => self.show_card(Card::Term),
         }
     }
 
@@ -655,6 +703,16 @@ impl State {
         for (id, _) in self.terms.far.extract_if(.., |(id, _)| !shown || !jobs.iter().any(|j| j.id == *id)) {
             self.aide.ask("term.detach", json!({ "id": id }), crate::aide::Ask::Attach(id));
         }
+        // 智能体又开了一个：没在这里打字就看它
+        let here = self.brain.current().map(str::to_string);
+        let moved = self.terms.met.0 != here;
+        if moved {
+            self.terms.met = (here, HashSet::new());
+        }
+        let fresh: Vec<&Job> = jobs.iter().filter(|j| self.terms.met.1.insert(j.id.clone())).collect();
+        if let Some(job) = fresh.last().filter(|j| j.running && !moved && shown && !self.terms.focused) {
+            self.terms.tab = Some(job.id.clone());
+        }
         let Some(id) = self.terms.tab.clone() else { return };
         let found = jobs.iter().find(|j| j.id == id);
         if found.is_none() && self.terms.awaited.is_some_and(|t| t.elapsed().as_secs() < 20) {
@@ -662,9 +720,11 @@ impl State {
         }
         self.terms.awaited = None;
         let Some(job) = found else {
-            // 收掉了、换了会话：回自己的终端，没开过就收起来
+            // 换了会话：回自己的终端，没开过就收起来
             self.terms.tab = None;
-            if self.shell().is_none() {
+            if !moved {
+                self.pick_near(self.terms.nth.unwrap_or(0));
+            } else if self.shell().is_none() {
                 (self.terms.shown, self.terms.focused) = (false, false);
             }
             return;
@@ -773,59 +833,73 @@ impl State {
         }
     }
 
+    /// 标签（同 Friday）：一个终端一个，自己的在前，智能体开的在后；放不下横着滚，「+」总在右边
+    fn draw_tabs(&mut self, r: [f32; 4], right: f32, quads: &mut Vec<Quad>) {
+        let (jobs, shells, y) = (self.jobs(), self.shells(), r[1] + self.bar() / 2.0 - 14.0);
+        let plus = [right - 28.0, y, 28.0, 28.0];
+        self.bar_sign(Icon::Plus, "再开一个终端", plus, look::SOFT, quads);
+        self.hits.push((plus, Hit::NewTerminal));
+        let left = self.bar_left(r);
+        self.text.push(Src::Icon(Icon::Terminal, 16), left + 14.0, y + 6.0, NO_CLIP, look::DIM);
+        let place = self.place.as_ref().map(Place::detail).unwrap_or_default();
+        // 写什么、退了没有；鼠标停上去说全的
+        let mine = shells.iter().map(|i| &self.terms.all[*i].t).map(|t| (tab_name(&t.title).to_string(), t.ended, if t.title.is_empty() { place.clone() } else { format!("{} · {place}", t.title) }));
+        let theirs = jobs.iter().map(|j| (j.command.lines().next().unwrap_or(""), !j.running)).map(|(line, over)| (line.to_string(), over, line.to_string()));
+        let tabs: Vec<(String, bool, String)> = mine.chain(theirs).collect();
+        let on = match &self.terms.tab {
+            Some(id) => jobs.iter().position(|j| j.id == *id).map(|k| k + shells.len()),
+            None => self.shell_at().and_then(|at| shells.iter().position(|i| *i == at)),
+        };
+        let (gone, gw, _) = self.text.label("（已退出）", 12.0, false, None);
+        let faces: Vec<(u64, f32, f32)> = tabs.iter().map(|t| self.text.label(&t.0, 12.0, false, Some(TAB - if t.1 { gw } else { 0.0 }))).collect();
+        let wide: Vec<f32> = faces.iter().zip(&tabs).map(|(f, t)| f.1 + 34.0 + if t.1 { gw } else { 0.0 }).collect();
+        let area = [left + 36.0, plus[0] - 4.0];
+        let ends: Vec<f32> = wide.iter().scan(0.0, |at, w| { *at += w + 2.0; Some(*at) }).collect();
+        let (all, room) = (ends.last().copied().unwrap_or(0.0), area[1] - area[0]);
+        // 换了看的那个：它露出来
+        if self.terms.nth != on
+            && let Some(i) = on
+        {
+            let from = if i > 0 { ends[i - 1] } else { 0.0 };
+            self.terms.slide = self.terms.slide.min(from).max(ends[i] - room);
+        }
+        self.terms.nth = on;
+        self.terms.slide = self.terms.slide.clamp(0.0, (all - room).max(0.0));
+        let clip = [area[0], r[1], area[1], r[1] + self.bar()];
+        for (i, (k, lw, lh)) in faces.into_iter().enumerate() {
+            let x = area[0] + ends[i] - wide[i] - 2.0 - self.terms.slide;
+            let tab = [x, y, wide[i], 28.0];
+            // 露在外面的那一截才点得着
+            let seen = |r: [f32; 4]| [r[0].max(clip[0]), r[1], (r[0] + r[2]).min(clip[2]) - r[0].max(clip[0]), r[3]];
+            if seen(tab)[2] < 8.0 {
+                continue;
+            }
+            let over = self.over(seen(tab));
+            if on == Some(i) || over {
+                quads.push(Quad::fill(tab, if on == Some(i) { look::FILL2 } else { look::FILL1 }, 6.0, clip));
+            }
+            self.hits.push((seen(tab), Hit::TerminalTab(i)));
+            self.picked(seen(tab), on == Some(i));
+            self.text.push(Src::Label(k), x + 9.0, y + (28.0 - lh) / 2.0, clip, if on == Some(i) { look::INK } else { look::DIM });
+            if over {
+                self.explain(&tabs[i].2, seen(tab), NO_CLIP);
+            }
+            if tabs[i].1 {
+                self.text.push(Src::Label(gone), x + 9.0 + lw, y + (28.0 - lh) / 2.0, clip, look::FAINT);
+            }
+            let b = [x + tab[2] - 23.0, y + 4.0, 20.0, 20.0];
+            if (on == Some(i) || over) && seen(b)[2] > 12.0 {
+                let busy = i.checked_sub(shells.len()).is_some_and(|k| jobs[k].running);
+                self.small_sign(Icon::Close, if busy { "停掉这个命令" } else { "关掉这个终端" }, b, clip, look::DIM);
+                self.hits.push((seen(b), Hit::ShutTab(i)));
+            }
+        }
+    }
+
     pub fn draw_terminal(&mut self, r: [f32; 4], right: f32, quads: &mut Vec<Quad>) {
         self.terms.rect = r;
-        let (name, ended) = match self.shell() {
-            Some(t) => (t.title.clone(), t.ended),
-            None => (String::new(), false),
-        };
-        let jobs = self.jobs();
-        let at = self.terms.tab.as_ref().and_then(|id| jobs.iter().position(|j| j.id == *id));
-        let place = self.place.as_ref().map(Place::detail).unwrap_or_default();
-        let name = if ended { format!("终端退了 · {place}") } else if name.is_empty() { format!("终端 · {place}") } else { name };
-        // 只有一个时只写一行名字；多了一个个排成标签：自己的在前，后台命令在后
-        let shells = self.shells();
-        let own = shells.len().max(1);
-        let single = own + jobs.len() == 1;
-        let room = right - self.bar_left(r) - PAD - if single && at.is_none() { 34.0 } else { 62.0 };
-        let each = if single { room } else { (room / (own + jobs.len()) as f32).min(240.0) };
-        let mine = self.shell_at().and_then(|at| shells.iter().position(|i| *i == at)).unwrap_or(0);
-        let names: Vec<String> = shells.iter().map(|i| tab_name(&self.terms.all[*i].t.title).to_string()).collect();
+        self.draw_tabs(r, right, quads);
         let bar = self.bar();
-        let mut tx = self.bar_left(r) + PAD;
-        for i in 0..own + jobs.len() {
-            let on = i == at.map_or(mine, |at| at + own);
-            let numbered = if own > 1 && i < own { format!("{} {}", i + 1, names[i]) } else { "终端".into() };
-            let (label, dot) = match i.checked_sub(own).map(|i| &jobs[i]) {
-                None => (if single { name.as_str() } else { numbered.as_str() }, None),
-                Some(j) if j.running => (j.command.lines().next().unwrap_or(""), Some(look::BLUE)),
-                Some(j) => (j.command.lines().next().unwrap_or(""), Some(if j.exit == Some(0) { look::GREEN } else { look::RED })),
-            };
-            let left = if dot.is_some() { 13.0 } else { 0.0 };
-            let (k, lw, lh) = self.text.label(label, 12.0, false, Some((each - left - 18.0).max(20.0)));
-            let tab = [tx - 8.0, r[1] + bar / 2.0 - 13.0, left + lw + 16.0, 26.0];
-            if !single {
-                if on || self.over(tab) {
-                    quads.push(Quad::fill(tab, if on { look::FILL2 } else { look::FILL1 }, 6.0, NO_CLIP));
-                }
-                self.hits.push((tab, Hit::TerminalTab(i)));
-            }
-            if let Some(color) = dot {
-                quads.push(Quad::new(tx, r[1] + bar / 2.0 - 3.0, 6.0, 6.0, rgba(color, 1.0), 3.0, NO_CLIP));
-            }
-            self.text.push(Src::Label(k), tx + left, r[1] + (bar - lh) / 2.0, NO_CLIP, if on && !single { look::INK } else { look::DIM });
-            tx += tab[2] + 4.0;
-        }
-        let running = at.is_some_and(|i| jobs[i].running);
-        let mut x = right;
-        for (icon, label, hit, on) in [(Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Power, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Power, if running { "停掉" } else { "关掉" }, Hit::StopJob, at.is_some())] {
-            if on {
-                x -= 28.0;
-                let b = [x, r[1] + bar / 2.0 - 14.0, 28.0, 28.0];
-                self.bar_sign(icon, label, b, look::SOFT, quads);
-                self.hits.push((b, hit));
-            }
-        }
         if self.terms.cw == 0.0 {
             self.terms.cw = self.text.mono_in(&"M".repeat(100), FONT, false).1 / 100.0;
         }
@@ -947,9 +1021,13 @@ impl State {
     }
 
     /// 滚轮；不在终端上回 false
-    pub fn wheel_terminal(&mut self, x: f32, y: f32, dy: f32) -> bool {
+    pub fn wheel_terminal(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
         if !self.card_on(Card::Term) || !inside(self.terms.rect, x, y) {
             return false;
+        }
+        if y < self.terms.rect[1] + self.bar() {
+            self.terms.slide -= if dx.abs() > dy.abs() { dx } else { dy };
+            return true;
         }
         let (body, cw) = (self.terms.body, self.terms.cw);
         let Some(t) = self.terminal() else { return true };

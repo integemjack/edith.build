@@ -1075,14 +1075,8 @@ impl State {
 
     // ---------------- 子智能体 ----------------
 
-    /// Agent 树下面选着的那个还在跑：能停、能补一句
-    pub fn running_agent(&self) -> Option<&crate::agents::Agent> {
-        let r = &self.panel.tree;
-        r.s.agents.get(r.sel).filter(|a| self.panel.shown && a.live && !a.main)
-    }
-
     pub fn tell_agent(&mut self) {
-        let Some(id) = self.running_agent().map(|a| a.key.clone()) else { return };
+        let Some(id) = self.running_agent().map(|r| r.id.clone()) else { return };
         let text = self.tell.text.trim().to_string();
         if !text.is_empty() {
             self.brain.tell_agent(&id, &text);

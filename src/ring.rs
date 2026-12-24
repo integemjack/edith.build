@@ -10,6 +10,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::WindowId;
 
 use crate::gfx::{rgba, Quad, NO_CLIP};
+use crate::roster::Look;
 use crate::{inside, look, App, Hit, State};
 
 pub struct Ring {
@@ -44,6 +45,8 @@ pub enum Place {
     /// 文件卡片的单子、看着的文件
     Files,
     File,
+    /// 智能体卡片的列表
+    Agents,
 }
 
 /// 到了这块的头，滚一段再接着走
@@ -76,7 +79,7 @@ fn stops(hits: &[([f32; 4], Hit)], zones: &[Zone]) -> Vec<usize> {
         .filter(|i| {
             let (r, hit) = hits[*i];
             let sliver = r[3] < 12.0 && zones.iter().any(|z| z.hits.contains(i) && (z.up || z.down));
-            let wall = matches!(hit, Hit::Sheet | Hit::Code | Hit::Web(crate::web::Do::Page) | Hit::CloseView | Hit::Minimize | Hit::Maximize | Hit::CloseWindow) || hit == Hit::Keep && r[2] > 200.0;
+            let wall = matches!(hit, Hit::Sheet | Hit::Code | Hit::Web(crate::web::Do::Page) | Hit::Minimize | Hit::Maximize | Hit::CloseWindow) || matches!(hit, Hit::Keep | Hit::CloseView) && r[2] > 200.0;
             !sliver && !wall && spot(hits, *i).is_some()
         })
         .collect();
@@ -100,7 +103,7 @@ impl App {
     /// 在键盘走到的地方点一下
     pub fn press_there(&mut self, el: &ActiveEventLoop, id: WindowId) {
         for st in &mut self.windows {
-            st.clicks.2 = 0; // 连按两下回车不是双击
+            (st.clicks.2, st.files.tapped) = (0, None); // 连按两下回车不是双击
         }
         for state in [ElementState::Pressed, ElementState::Released] {
             self.window_event(el, id, WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button: MouseButton::Left });
@@ -121,7 +124,7 @@ impl State {
         let (mut hits, mut zones) = (self.hits.clone(), self.zones.clone());
         if let Some(at) = self.lanes_at {
             let pn = &self.panel;
-            let lanes: Vec<_> = if pn.panel3d { pn.ov.balls().collect() } else { pn.tl.rows().collect() };
+            let lanes: Vec<_> = if pn.look == Look::Solid { pn.ov.balls().collect() } else { pn.tl.rows().collect() };
             let seen = lanes.into_iter().filter(|l| inside(pn.view_rect, l.0[0] + 1.0, l.0[1] + l.0[3] / 2.0));
             hits.splice(at..at, seen.map(|(r, id)| (r, Hit::Lane(id))));
         }
@@ -283,6 +286,7 @@ impl State {
             Place::Chat => self.chat.scroll_by(by),
             Place::Page => self.page.iter_mut().for_each(|p| p.scroll += by),
             Place::Files | Place::File => self.roll_files(place == Place::Files, |at| at + by),
+            Place::Agents => self.roll_roster(|at| at + by),
         }
         if let Some(r) = &mut self.ring {
             r.at.1 -= by;

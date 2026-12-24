@@ -16,6 +16,8 @@ pub enum Of {
     /// 文件卡片的单子、看着的文件
     Files,
     File,
+    /// 智能体卡片的列表
+    Agents,
 }
 
 /// 从右边往左多宽算在它上面
@@ -120,6 +122,7 @@ impl State {
             Of::Board => self.aide.board.scroll = to,
             Of::Term => self.scroll_terminal(part),
             Of::Files | Of::File => self.roll_files(of == Of::Files, |_| to),
+            Of::Agents => self.roll_roster(|_| to),
         }
     }
 }

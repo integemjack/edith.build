@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::chat::MsgView;
 use crate::doc::{Line, Row, State, Tone};
 use crate::icon::Icon;
+use crate::look;
 use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
 use crate::shapes::{self, Shape};
@@ -591,7 +592,7 @@ pub struct Approval {
     request: Value,
     pub session: String,
     call: String,
-    agent: Option<String>,
+    pub agent: Option<String>,
     pub summary: String,
 }
 
@@ -1160,6 +1161,12 @@ impl Brain {
             main.append(&live.track);
         }
         timeline::assemble(main, &self.agents, self.generating(), self.now())
+    }
+
+    /// 用户说的每一句（什么时候、头一行）：派出去的按它分轮
+    pub fn asked(&self) -> Vec<(i64, String)> {
+        let head = |m: &Msg| m.text().trim_start().lines().next().unwrap_or("").chars().take(60).collect();
+        self.messages().0.iter().filter(|m| m.user && m.at > 0).map(|m| (m.at, head(m))).collect()
     }
 
     fn mark(&mut self, c: Changed) {
@@ -1883,6 +1890,11 @@ impl Brain {
         self.request("agents.send", json!({ "id": id, "text": text }), Req::Tell { text: text.to_string() });
     }
 
+    /// 补的那句它还没看到：不要了
+    pub fn untell_agent(&mut self, id: &str, item: &str) {
+        self.request("agents.dequeue", json!({ "id": id, "item": item }), Req::Other);
+    }
+
     // ---------------- 改名、删除、文件改动、读文件 ----------------
 
     pub fn rename(&mut self, id: &str, title: &str) {
@@ -2421,8 +2433,7 @@ impl Brain {
                 if self.current() == Some(id.as_str()) {
                     let now = self.now();
                     self.agents = r.as_array().into_iter().flatten().map(|a| Rec::new(a, now)).collect();
-                    // 开始的时间只记到秒：一起派出去的按名字排
-                    self.agents.sort_by(|a, b| (a.started / 1000, &a.name).cmp(&(b.started / 1000, &b.name)));
+                    timeline::line_up(&mut self.agents);
                     self.timeline += 1;
                     self.mark(Changed::Live);
                 }
@@ -3778,6 +3789,18 @@ fn opened(lines: &mut Vec<Line>, t: &Tool) {
         lines.push(Line::Detail { text: String::new(), tone: Tone::Mono });
         detail(lines, t.result.trim_matches('\n'), Tone::Mono);
     }
+}
+
+/// 展开的一步一行行是什么、什么颜色（智能体卡片里用）
+pub fn opened_lines(t: &Tool) -> Vec<(String, u32)> {
+    let mut lines = Vec::new();
+    opened(&mut lines, t);
+    let color = |tone| match tone {
+        Tone::Del => look::RED,
+        Tone::Add => look::GREEN,
+        _ => look::SOFT,
+    };
+    lines.into_iter().filter_map(|l| if let Line::Detail { text, tone } = l { Some((text, color(tone))) } else { None }).collect()
 }
 
 fn prefixed(text: &str, mark: &str) -> String {

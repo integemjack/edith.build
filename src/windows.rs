@@ -240,7 +240,7 @@ impl App {
                         let st = &mut self.windows[i];
                         let had = (c == Card::Term).then(|| st.hand_terminals());
                         let files = (c == Card::Files).then(|| st.hand_files());
-                        let solid = st.panel.panel3d;
+                        let (seen, roster) = (st.panel.look, (c == Card::Tree).then(|| std::mem::take(&mut st.roster)));
                         let id = st.brain.current().unwrap_or_default().to_string();
                         st.shut_card(c);
                         st.window.request_redraw();
@@ -249,7 +249,8 @@ impl App {
                             st.take_terminals(had);
                         }
                         if let Some(st) = self.windows.last_mut() {
-                            st.panel.panel3d = solid;
+                            st.panel.look = seen;
+                            st.roster = roster.unwrap_or_default();
                             st.files = files.unwrap_or_default();
                         }
                     }
@@ -281,7 +282,8 @@ impl App {
     fn dock(&mut self, el: &ActiveEventLoop, i: usize, c: Card) {
         let st = &mut self.windows[i];
         let (place, id) = (st.place.clone(), st.brain.current().map(str::to_string).or(st.alone.clone()).unwrap_or_default());
-        let (had, files, solid) = ((c == Card::Term).then(|| st.hand_terminals()), (c == Card::Files).then(|| st.hand_files()), st.panel.panel3d);
+        let (had, files) = ((c == Card::Term).then(|| st.hand_terminals()), (c == Card::Files).then(|| st.hand_files()));
+        let (seen, roster) = (st.panel.look, std::mem::take(&mut st.roster));
         st.closing = true;
         let fits = |s: &State| !s.closing && s.cards.only.is_none() && s.place == place;
         let same = self.windows.iter().position(|s| fits(s) && s.brain.current() == Some(id.as_str()));
@@ -309,7 +311,7 @@ impl App {
             st.take_files(files, &id);
         }
         if c == Card::Tree {
-            st.panel.panel3d = solid;
+            (st.panel.look, st.roster) = (seen, roster);
         }
         st.show_card(c);
         st.come_back();

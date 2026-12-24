@@ -43,6 +43,14 @@ fn failed(t: &Value) -> bool {
     t["paused"] == true && t["trigger"]["kind"] == "once" && matches!(last, Some("failed" | "missed"))
 }
 
+/// 智能体卡片里的第二行：多久一次、现在怎么样（哪段会话不用说，就是这段）
+pub fn note(t: &Value) -> String {
+    let mut here = t.clone();
+    here["targetLabel"] = json!("");
+    let by = if t["createdBy"].as_str().is_some_and(|by| by != "user") { "智能体建的" } else { "" };
+    [&schedule(&t["trigger"]), by, &detail(&here)].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 /// 第二行：现在怎么样、跑过几次、在哪段会话、上次说了什么
 fn detail(t: &Value) -> String {
     let text = |key: &str| t[key].as_str().unwrap_or("");
@@ -96,6 +104,13 @@ impl State {
         };
         self.aide.ask(method, params, Ask::Loops);
         true
+    }
+
+    /// 给打开着的这段会话定的是第几个
+    pub fn loops_here(&self) -> Vec<usize> {
+        let here = self.brain.current().unwrap_or_default();
+        let mine = |t: &Value| t["conversationID"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(here));
+        self.aide.loops.iter().flatten().enumerate().filter(|(_, t)| mine(t)).map(|(i, _)| i).collect()
     }
 
     /// 有几个（画多高要先知道）

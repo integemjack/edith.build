@@ -11,6 +11,7 @@ use winit::window::{Window, WindowAttributes};
 
 use crate::State;
 use crate::brain::Attachment;
+use crate::roster::Look;
 
 /// 最多记几段会话的草稿（旧的先丢）
 const MOST: usize = 100;
@@ -34,6 +35,8 @@ struct Data {
     no_tray: bool,
     /// 对话里连思考也显示，几步都做完了才收成一行（设置 › 通用 › 对话内容 › 完整）
     full: bool,
+    /// 智能体那张卡片上回怎么看的
+    agents: Look,
     /// 会话列表里也列别的目录的
     every_dir: bool,
     /// 会话列表收着
@@ -109,6 +112,15 @@ impl Kept {
 
     pub fn show_full(&mut self, on: bool) {
         self.data.full = on;
+        self.save();
+    }
+
+    pub fn agents(&self) -> Look {
+        self.data.agents
+    }
+
+    pub fn see_agents(&mut self, look: Look) {
+        self.data.agents = look;
         self.save();
     }
 

@@ -67,6 +67,7 @@ mod quiz;
 mod rail;
 mod reader;
 mod ring;
+mod roster;
 mod scene3d;
 mod scripts;
 mod settings;
@@ -111,6 +112,7 @@ use brain::{Attachment, Brain, Changed, Pref};
 use pages::{Page, Side};
 use pictures::Pictures;
 use places::{Place, Places};
+use roster::Look;
 use proto::Conn;
 use scene3d::Scene3d;
 use shaper::Shaper;
@@ -212,7 +214,7 @@ struct Opts {
     typing: Vec<(f32, String)>,
     /// 到第几秒弄坏什么：秒,gpu（显卡设备没了）/ 秒,crash（程序崩掉）（测试用）
     ruin: Vec<(f32, String)>,
-    panel3d: bool,
+    panel: Option<Look>,
 }
 
 impl Opts {
@@ -276,7 +278,7 @@ fn opts() -> Opts {
             "--type" => o.typing.extend(v.split_once(',').and_then(|(t, s)| Some((t.parse().ok()?, s.to_string())))),
             "--ruin" => o.ruin.extend(v.split_once(',').and_then(|(t, s)| Some((t.parse().ok()?, s.to_string())))),
             "--at" => o.at = v.parse().ok(),
-            "--panel" => o.panel3d = v == "3d",
+            "--panel" => o.panel = Some(if v == "3d" { Look::Solid } else if v == "2d" { Look::Flat } else { Look::List }),
             dir if !dir.starts_with('-') => {
                 o.dir = dir.to_string();
                 took = false;
@@ -323,8 +325,8 @@ fn pct(v: &[f64], p: f64) -> f64 {
 
 #[derive(Clone, Copy, PartialEq, Hash)]
 enum Hit {
-    Panel2d,
-    Panel3d,
+    /// 智能体卡片的列表（roster.rs）
+    Agents(roster::Do),
     New,
     Row(usize),
     Stop,
@@ -514,6 +516,7 @@ enum Hit {
     Dictate,
     /// 终端那条上：换到哪个、停掉看着的后台命令
     TerminalTab(usize),
+    ShutTab(usize),
     NewTerminal,
     /// 智能体开的网页（web.rs）
     Web(web::Do),
@@ -713,12 +716,21 @@ struct Panel {
     tl: Timeline2d,
     ov: Overview3d,
     scene: Scene3d,
-    panel3d: bool,
+    look: Look,
+    /// 换过来时要选着谁
+    pick: Option<String>,
     view_rect: [f32; 4],
     shown: bool,
     /// 画的是哪段会话、拼到第几版
     conv: Option<String>,
     version: u64,
+}
+
+impl Panel {
+    /// 换一样看法；at：正看着谁
+    fn see(&mut self, look: Look, at: Option<String>) {
+        (self.look, self.version, self.pick) = (look, u64::MAX, at);
+    }
 }
 
 struct State {
@@ -783,6 +795,7 @@ struct State {
     zones: Vec<ring::Zone>,
     /// 智能体面板的图里的，算在第几个后面
     lanes_at: Option<usize>,
+    roster: roster::Roster,
     stats: Stats,
     frame_no: usize,
     last: Instant,
@@ -2349,7 +2362,8 @@ impl State {
     /// 让 Agent 树和打开着的会话一致
     fn sync_tree(&mut self) {
         let pn = &mut self.panel;
-        if !pn.shown || (pn.version == self.brain.timeline && !self.brain.moving()) {
+        // 列表不用拼这张图
+        if !pn.shown || pn.look == Look::List || (pn.version == self.brain.timeline && !self.brain.moving()) {
             return;
         }
         let s = self.brain.session();
@@ -2366,6 +2380,9 @@ impl State {
         pn.tree.sel = pn.tree.sel.min(s.agents.len() - 1);
         pn.scene.set_statics(&self.gpu.device, &self.gpu.queue, &look::at_night(|| pn.ov.setup(&s)));
         pn.tree.s = s;
+        if let Some(i) = pn.pick.take().and_then(|id| pn.tree.s.agents.iter().position(|a| a.key == id)) {
+            pn.tree.sel = i;
+        }
         if self.brain.moving() {
             // 还在动：一秒画十五次就够看，不用跟着屏幕刷
             self.wake_by(Instant::now() + Duration::from_millis(66));
@@ -2714,7 +2731,7 @@ impl State {
         self.draw_rails(rails, &mut under);
         // 快翻到头了、Agent 树要从头画：把前面的取来
         if self.brain.has_older() {
-            let all = self.panel.shown || self.find.wants_all();
+            let all = self.panel.shown && (self.panel.look != Look::List || !self.brain.agents.is_empty()) || self.find.wants_all();
             if all || self.chat.near_top(list[3] * 2.0) {
                 self.brain.load_older(all);
             }
@@ -2854,49 +2871,43 @@ impl State {
         let right = self.draw_card(Card::Tree, &mut under);
         if let Some(p) = self.card_rect(Card::Tree) {
             let telling = self.running_agent().is_some();
-            let solid = self.panel.panel3d;
             let bar = self.bar();
             let hy = p[1] + bar / 2.0 - 14.0;
-            let mut x = self.bar_left(p) + 8.0;
-            for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !solid), ("3D 总览", Hit::Panel3d, solid)] {
-                let (k, lw, lh) = self.text.label(label, 13.0, on, None);
-                let r = [x, hy, lw + 20.0, 28.0];
-                under.push(Quad::fill(r, if on { look::FILL2 } else { look::BG }, 6.0, NO_CLIP));
-                self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, if on { look::INK } else { look::DIM });
-                self.hits.push((r, hit));
-                self.picked(r, on);
-                x += r[2] + 4.0;
+            let x = self.draw_looks(self.bar_left(p) + 8.0, hy, right, &mut under);
+            let list = self.panel.look == Look::List;
+            let line = if list { self.roster_note() } else { format!("干了 {}", fmt_t(self.panel.tree.s.end)) };
+            let room = right - x - 18.0;
+            if room > 50.0 {
+                self.words(&line, 12.0, false, x + 10.0, hy + 6.5, room, NO_CLIP, look::DIM);
+            }
+            if list {
+                self.draw_roster([p[0] + 1.0, p[1] + bar, p[2] - 2.0, p[3] - bar - if only { 0.0 } else { 6.0 }], &mut under);
             }
             let pn = &mut self.panel;
-            {
-                let s = &pn.tree.s;
-                let busy = s.agents.iter().filter(|a| !a.main && a.state(pn.tree.now) == agents::St::Run).count();
-                let line = format!("干了 {} · {busy} 个在跑", fmt_t(s.end));
-                let room = right - x - 18.0;
-                if room > 60.0 {
-                    let (k, _, lh) = self.text.label(&line, 12.0, false, Some(room));
-                    self.text.push(Src::Label(k), x + 10.0, hy + (28.0 - lh) / 2.0, NO_CLIP, look::DIM);
-                }
-            }
             // 矮得放不下两样时只画图
             let card_h = if p[3] < 340.0 { 14.0 } else { 160.0 + if telling { 40.0 } else { 0.0 } };
-            let view = if only { [0.0, bar, p[2], p[3] - bar - card_h] } else { [p[0] + 1.0, p[1] + bar + 2.0, p[2] - 2.0, p[3] - bar - 2.0 - card_h] };
-            card = (card_h > 20.0).then_some([p[0] + 12.0, p[1] + p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
+            let view = if list { [0.0; 4] } else if only { [0.0, bar, p[2], p[3] - bar - card_h] } else { [p[0] + 1.0, p[1] + bar + 2.0, p[2] - 2.0, p[3] - bar - 2.0 - card_h] };
+            card = (card_h > 20.0 && !list).then_some([p[0] + 12.0, p[1] + p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
             pn.view_rect = view;
-            self.lanes_at = Some(self.hits.len());
-            if !only {
+            self.lanes_at = (!list).then_some(self.hits.len());
+            if !only && !list {
                 under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
             }
             let s = &pn.tree.s;
-            if s.turns.is_empty() && s.agents.len() == 1 {
+            if list {
+            } else if s.turns.is_empty() && s.agents.len() == 1 {
                 card = None;
                 let why = if self.chat.msg_count() == 0 { "发一句话，它干的每一步会画在这里" } else { "这段会话是旧版 EDITH 存的，没记每一步的时间" };
                 let (k, lw, _) = self.text.label(why, 13.0, false, Some(view[2] - 20.0));
                 self.text.push(Src::Label(k), view[0] + (view[2] - lw) / 2.0, view[1] + view[3] * 0.4, NO_CLIP, look::FAINT);
-            } else if pn.panel3d {
+            } else if pn.look == Look::Solid {
                 self.text.top = true; // 名字压在自己的底板上
                 // 光是往上加的，浅色底上看不见：这一块一直是黑的
                 look::at_night(|| {
+                    if card.is_none() && !only {
+                        // 只画图时一直黑到卡片的圆角
+                        under.push(Quad::new(view[0], view[1] + view[3] - 32.0, view[2], card_h + 31.0, rgba(look::BG, 1.0), 15.0, NO_CLIP));
+                    }
                     under.push(Quad::fill(view, look::BG, 0.0, NO_CLIP));
                     let (u, inst) = pn.ov.frame(&pn.tree, view, scale, time, &mut self.text);
                     scene_u = Some((u, inst, view));
@@ -3490,7 +3501,8 @@ impl App {
         scene.set_statics(&gpu.device, &gpu.queue, &look::at_night(|| ov.setup(&tree.s)));
         let mut tl = Timeline2d::new();
         tl.reset(o.width as f32 * 0.34, tree.s.end);
-        let panel = Panel { tree, tl, ov, scene, panel3d: o.panel3d, view_rect: [0.0; 4], shown: o.tree, conv: None, version: u64::MAX };
+        let look = o.panel.unwrap_or(kept.borrow().agents());
+        let panel = Panel { tree, tl, ov, scene, look, pick: None, view_rect: [0.0; 4], shown: o.tree, conv: None, version: u64::MAX };
         // 命令行给了就开那个；没给就接着开上次的
         let place = match (&o.ssh, o.dir.as_str()) {
             _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()),
@@ -3544,6 +3556,7 @@ impl App {
             stepping: None,
             zones: Vec::new(),
             lanes_at: None,
+            roster: Default::default(),
             stats: Stats::default(),
             frame_no: 0,
             last: Instant::now(),
@@ -3962,7 +3975,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_files(mx, my, dy) || st.wheel_terminal(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
+                } else if st.wheel_files(mx, my, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if !st.card_full() && st.on_chat(mx, my) {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
@@ -3971,7 +3984,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 } else if st.card_on(Card::Tree) {
                     let pn = &mut st.panel;
                     if inside(pn.view_rect, mx, my) {
-                        if pn.panel3d {
+                        if pn.look == Look::Solid {
                             pn.ov.dist = (pn.ov.dist * (-dy * 0.0025).exp()).clamp(10.0, 160.0);
                         } else {
                             pn.tl.wheel(&mut pn.tree, -dx, -dy, mx);
@@ -4046,11 +4059,18 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 return;
                             }
                         };
-                        // 中键只有终端里的程序要
+                        // 中键：关终端的标签；终端里的程序也要
                         if !matches!(button, MouseButton::Left | MouseButton::Right) {
-                            if !st.in_sheet() {
-                                st.press_terminal(mx, my, button);
+                            match hit {
+                                Some(Hit::TerminalTab(i)) if button == MouseButton::Middle => st.shut_tab(i),
+                                _ if st.in_sheet() => {}
+                                _ => _ = st.press_terminal(mx, my, button),
                             }
+                            st.window.request_redraw();
+                            return;
+                        }
+                        if button == MouseButton::Left && st.press_twice(mx, my) {
+                            st.window.request_redraw();
                             return;
                         }
                         if hit == Some(Hit::CloseWindow) {
@@ -4111,6 +4131,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             }
                             Some(Hit::Dictate) => st.dictate(),
                             Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
+                            Some(Hit::ShutTab(i)) => st.shut_tab(i),
                             Some(Hit::StopJob) => st.stop_job(),
                             Some(Hit::NewTerminal) => st.open_terminal(),
                             Some(Hit::CloseTerminal) => st.close_terminal(),
@@ -4169,10 +4190,11 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Composer) => st.press_text(Hold::Composer, mx, my),
                             Some(Hit::Tree) => st.toggle_card(Card::Tree),
                             Some(Hit::Card(what)) => st.press_card(what),
+                            Some(Hit::Agents(what)) => st.press_roster(what),
                             Some(Hit::StopAgent) => {
-                                let r = &st.panel.tree;
-                                let id = r.s.agents[r.sel].key.clone();
-                                st.brain.stop_agent(&id);
+                                if let Some(id) = st.running_agent().map(|r| r.id.clone()) {
+                                    st.brain.stop_agent(&id);
+                                }
                             }
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::StopKids) => st.brain.stop_all(),
@@ -4214,17 +4236,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                     let tree_on = st.card_on(Card::Tree);
                                     let pn = &mut st.panel;
                                     let in_view = tree_on && inside(pn.view_rect, mx, my);
-                                    match other {
-                                        Some(Hit::Panel2d) => pn.panel3d = false,
-                                        Some(Hit::Panel3d) => pn.panel3d = true,
-                                        None if in_view => {
-                                            if pn.panel3d {
-                                                pn.ov.drag = Some((mx, my, 0.0, 0.0, 0.0, false, button == MouseButton::Right || shift));
-                                            } else {
-                                                pn.tl.drag = Some((mx, pn.tl.t0, false));
-                                            }
+                                    if other.is_none() && in_view {
+                                        if pn.look == Look::Solid {
+                                            pn.ov.drag = Some((mx, my, 0.0, 0.0, 0.0, false, button == MouseButton::Right || shift));
+                                        } else {
+                                            pn.tl.drag = Some((mx, pn.tl.t0, false));
                                         }
-                                        _ => {}
                                     }
                                 }
                             }

@@ -113,7 +113,7 @@ fn clean(s: &str) -> String {
 }
 
 /// 能滚的一块：往哪翻
-const ROLLS: [(Place, bool, &str); 10] = [
+const ROLLS: [(Place, bool, &str); 12] = [
     (Place::Side, true, "往上翻"),
     (Place::Side, false, "往下翻"),
     (Place::Chat, true, "往上翻"),
@@ -124,6 +124,8 @@ const ROLLS: [(Place, bool, &str); 10] = [
     (Place::Files, false, "往下翻"),
     (Place::File, true, "往上翻"),
     (Place::File, false, "往下翻"),
+    (Place::Agents, true, "往上翻"),
+    (Place::Agents, false, "往下翻"),
 ];
 /// 编号不能撞，撞了整个程序会停：1 窗口、2 主动念的、再是各组、上下翻，别的从 FIRST 起
 const ROLL: u64 = 3 + GROUPS.len() as u64;
@@ -432,7 +434,7 @@ impl State {
                 Place::Chat => 2,
                 Place::Page if self.in_sheet() => 5,
                 Place::Page => 2,
-                Place::Files | Place::File => 4,
+                Place::Files | Place::File | Place::Agents => 4,
             };
             if floor > 0 && group != 5 {
                 continue;

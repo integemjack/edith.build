@@ -109,7 +109,9 @@ pub struct Pictures {
     next: Option<String>,
     /// 这一帧要画的：下面一层的、放大看的
     /// 哪张的第几块、画在哪
-    draws: Vec<((Key, usize), Inst)>,
+    draws: Vec<((Key, usize), bool, Inst)>,
+    /// 接下来的画在上面那层（放大看的），不是和卡片一层
+    pub top: bool,
 }
 
 /// 一帧最多画几张
@@ -168,7 +170,7 @@ impl Pictures {
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let (tx, rx) = channel();
-        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, live: None, watched: false, solving: false, next: None, draws: Vec::new() }
+        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, live: None, watched: false, solving: false, next: None, draws: Vec::new(), top: false }
     }
 
     /// 换了显卡设备：图重新要
@@ -244,7 +246,7 @@ impl Pictures {
         let at = |row: f32| if row == 0.0 { rect[1] } else { (rect[1] + rect[3] * row / h).round() };
         for (i, (_, from)) in bind.iter().enumerate().take(MAX.saturating_sub(self.draws.len())) {
             let (top, bottom) = (at(*from), bind.get(i + 1).map_or(rect[1] + rect[3], |next| at(next.1)));
-            self.draws.push(((key.clone(), i), Inst { rect: [rect[0], top, rect[2], bottom - top], clip, radius, _pad: [0.0; 3] }));
+            self.draws.push(((key.clone(), i), self.top, Inst { rect: [rect[0], top, rect[2], bottom - top], clip, radius, _pad: [0.0; 3] }));
         }
     }
 
@@ -344,12 +346,12 @@ impl Pictures {
             return;
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&[screen[0], screen[1], scale, 0.0]));
-        let all: Vec<Inst> = self.draws.iter().map(|d| d.1).collect();
+        let all: Vec<Inst> = self.draws.iter().map(|d| d.2).collect();
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&all));
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, full: bool) {
-        for (i, ((key, piece), _)) in self.draws.iter().enumerate().filter(|(_, d)| d.0.0.1 == full) {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, top: bool) {
+        for (i, ((key, piece), ..)) in self.draws.iter().enumerate().filter(|(_, d)| d.1 == top) {
             let Some(Entry::Ready { bind, .. }) = self.cache.get(key) else { continue };
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);

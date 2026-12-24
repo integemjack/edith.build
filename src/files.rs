@@ -19,7 +19,7 @@ use crate::text::Src;
 use crate::viewer::Viewer;
 use crate::{Duration, Hit, Hold, Instant, State, brain, inside, look};
 
-const ROW: f32 = 26.0;
+pub const ROW: f32 = 26.0;
 const INDENT: f32 = 14.0;
 /// 左边那张单子：平时多宽、最窄；右边看文件的最窄
 const SIDE: f32 = 220.0;
@@ -97,6 +97,8 @@ pub struct Files {
     looked: Option<Instant>,
     /// 读到了就把这个文件的改动复制走
     copying: Option<String>,
+    /// 刚点的是哪个文件、什么时候、鼠标在哪：马上又点一下是双击
+    pub tapped: Option<(Instant, (f32, f32), String)>,
 }
 
 /// 看着的文件的改动
@@ -379,11 +381,20 @@ impl State {
 
     // ---------------- 点 ----------------
 
+    /// 双击文件：用平时的程序打开。卡片窄的时候点一下就换成看文件了，第二下落在正文上，不能看点着了什么
+    pub fn press_twice(&mut self, x: f32, y: f32) -> bool {
+        let Some((at, from, path)) = self.files.tapped.take() else { return false };
+        let again = at.elapsed() < Duration::from_millis(400) && (from.0 - x).abs() + (from.1 - y).abs() < 5.0;
+        if !again || self.place.as_ref().is_none_or(|p| p.host.is_some()) {
+            return false;
+        }
+        self.open_outside(&path);
+        true
+    }
+
     pub fn press_files(&mut self, hit: Hit) -> bool {
         let row = |st: &State, i: usize| st.files.rows.get(i).filter(|row| !row.path.is_empty()).cloned();
         let change = |st: &State, i: usize| st.brain.changes.get(i).cloned();
-        let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
-        let twice = matches!(hit, Hit::Leaf(_) | Hit::File(_)) && self.clicked(self.mouse.0, self.mouse.1) == 2 && here;
         match hit {
             Hit::Changes => self.toggle_card(Card::Files),
             Hit::Files(what) => self.press_card_file(what),
@@ -396,13 +407,17 @@ impl State {
                         self.brain.look_again(&r.path);
                     }
                 }
-                Some(r) if twice => self.open_outside(&r.path),
-                Some(r) => self.open_file(&r.path, 0, false),
+                Some(r) => {
+                    self.open_file(&r.path, 0, false);
+                    self.files.tapped = Some((Instant::now(), self.mouse, r.path));
+                }
                 None => {}
             },
             Hit::File(i) => match change(self, i) {
-                Some(c) if twice && c.status != "D" => self.open_outside(&c.path),
-                Some(c) => self.open_file(&c.path, 0, true),
+                Some(c) => {
+                    self.open_file(&c.path, 0, true);
+                    self.files.tapped = (c.status != "D").then(|| (Instant::now(), self.mouse, c.path));
+                }
                 None => {}
             },
             Hit::WholeFile(i) => {
@@ -560,11 +575,16 @@ impl State {
         let at = at.clamp(0.0, most);
         let from = self.hits.len();
         self.zones.push(Zone { hits: from..from, top: r[1], bottom: r[1] + r[3], up: at > 0.5, down: at < most - 0.5, place });
-        self.rail(if place == Place::File { Of::File } else { Of::Files }, [r[1], r[1] + r[3], r[0] + r[2]], r[3], total, at);
+        let of = match place {
+            Place::File => Of::File,
+            Place::Agents => Of::Agents,
+            _ => Of::Files,
+        };
+        self.rail(of, [r[1], r[1] + r[3], r[0] + r[2]], r[3], total, at);
         at
     }
 
-    fn end_zone(&mut self, place: Place) {
+    pub fn end_zone(&mut self, place: Place) {
         let n = self.hits.len();
         self.zones.iter_mut().filter(|z| z.place == place).for_each(|z| z.hits.end = n);
     }
