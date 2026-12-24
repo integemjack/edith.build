@@ -834,19 +834,17 @@ impl Chat {
                 if let Kind::Picture(path) = &p.kind {
                     add(p.x, p.y - doc::PIC_H - 6.0, doc::PIC_W, doc::PIC_H, Target::Picture(path.clone()));
                 }
-                if let Some(key) = &p.action {
-                    add(p.x, p.y, p.line_w + 12.0, p.h, Target::Toggle(key.clone()));
-                }
-                if p.links.is_empty() {
-                    continue;
-                }
-                for r in p.buffer.layout_runs() {
+                // 展开的那行里也有链接（提到的会话）：先认链接
+                for r in p.buffer.layout_runs().filter(|_| !p.links.is_empty()) {
                     for g in r.glyphs.chunk_by(|a, b| a.metadata & META_LINK == b.metadata & META_LINK) {
                         if let Some(url) = (g[0].metadata & META_LINK).checked_sub(1).and_then(|n| p.links.get(n)) {
                             let end = &g[g.len() - 1];
                             add(p.x + g[0].x, p.y + r.line_top, end.x + end.w - g[0].x, r.line_height, Target::Link(url.clone()));
                         }
                     }
+                }
+                if let Some(key) = &p.action {
+                    add(p.x, p.y, p.line_w + 12.0, p.h, Target::Toggle(key.clone()));
                 }
             }
         }
@@ -1201,6 +1199,16 @@ mod tests {
         // 滚出去的不算
         chat.shown = vec![(0, 10.0, -900.0)];
         assert!(chat.areas().is_empty());
+        // 能展开的那行里提到了会话：点名字过去，点别处展开
+        let line = |text: &str| Line::Head { key: "t2".into(), text: text.into(), open: false, sign: Default::default() };
+        chat.update_message(0, MsgView { id: "h1".into(), user: false, lines: vec![line("开会话「小的」（1a2b3c4d） · 完成"), Line::Plain("问问会话「乙」（00000000）".into())] }, false);
+        chat.layout_sync(0, &mut fs, 700.0);
+        chat.shown = vec![(0, 10.0, 20.0)];
+        let areas = chat.areas();
+        assert_eq!(areas.iter().map(|a| a.1.clone()).collect::<Vec<_>>(), [Target::Link("session:1a2b3c4d".into()), Target::Toggle("t2".into()), Target::Link("session:00000000".into())]);
+        let ([x, y, w, h], row) = (areas[0].0, areas[1].0);
+        assert_eq!(chat.target(x + w / 2.0, y + h / 2.0).as_ref(), Some(&areas[0].1));
+        assert_eq!(chat.target(row[0] + row[2] - 4.0, y + h / 2.0).as_ref(), Some(&areas[1].1));
     }
 
     #[test]

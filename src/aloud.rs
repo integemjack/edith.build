@@ -46,7 +46,7 @@ pub fn joined(blocks: &[Block]) -> String {
 impl State {
     /// 念第几条；正在念它就停
     pub fn read_aloud(&mut self, mi: usize) {
-        let Some((id, text)) = self.brain.messages().0.get(mi).map(|m| (m.id.clone(), answer(m))) else { return };
+        let Some((id, text)) = self.brain.messages().0.get(mi).map(|m| (m.id.clone(), crate::kin::mentions(&answer(m)).0)) else { return };
         if self.reading.take().is_some_and(|r| r.msg == id) {
             return;
         }

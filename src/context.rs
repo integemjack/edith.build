@@ -209,6 +209,7 @@ impl State {
             items.push(("复制", Hit::Context(Do::Heard)));
         }
         let link = match self.chat.target(x, y) {
+            Some(Target::Link(url)) if url.starts_with(crate::kin::GOTO) => String::new(),
             Some(Target::Link(url)) => {
                 items.push((if url.contains("://") && !url.starts_with("file:") { "复制链接" } else { "复制路径" }, Hit::Context(Do::Link)));
                 url

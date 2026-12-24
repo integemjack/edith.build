@@ -3,6 +3,57 @@
 use crate::brain::Summary;
 use std::collections::{BTreeSet, HashMap};
 
+/// 对话里写着的一段会话「会话「甲」（1a2b3c4d）」：s 从「会话「」开始；给人看的（不带编号）、编号、一共几个字节
+pub fn mention(s: &str) -> Option<(&str, &str, usize)> {
+    const SHUT: &str = "」（";
+    let line = s.strip_prefix("会话「")?.split('\n').next()?;
+    let start = s.len() - s.strip_prefix("会话「")?.len();
+    // 名字里的「」要成对：前面提到的没带编号时，别连后面那段一起当成名字
+    let mut deep = 0;
+    let last = line.char_indices().find(|(_, c)| {
+        deep += (*c == '「') as i32 - (*c == '」') as i32;
+        deep < 0
+    });
+    let last = last.map_or(line.len(), |(at, _)| at);
+    line.match_indices(SHUT).take_while(|(at, _)| *at <= last).find_map(|(at, _)| {
+        let id = line[at + SHUT.len()..].split('）').next().filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let end = start + at + SHUT.len() + id.len();
+        s[end..].starts_with('）').then(|| (&s[..start + at + '」'.len_utf8()], id, end + '）'.len_utf8()))
+    })
+}
+
+/// 「会话」两个字后面的才算链接：「子会话「甲」」不从词中间断开
+pub const WORD: &str = "会话";
+
+/// 去掉那些编号的字；提到的会话的「名字」在第几个字节到第几个、编号
+pub fn mentions(s: &str) -> (String, Vec<(std::ops::Range<usize>, &str)>) {
+    let (mut out, mut found, mut rest) = (String::with_capacity(s.len()), Vec::new(), s);
+    while let Some(at) = rest.find("会话「") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (name, id, len) = mention(rest).unwrap_or(("会话「", "", "会话「".len()));
+        let start = out.len();
+        out.push_str(name);
+        if !id.is_empty() {
+            found.push((start + WORD.len()..out.len(), id));
+        }
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    (out, found)
+}
+
+/// 写进话里的样子（名字太长的截短，同大脑 between.rs 的 name）
+pub fn written(id: &str, title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = title.chars().take(24).collect();
+    let name = if title.is_empty() { "没标题".into() } else if cut.len() < title.len() { format!("{}…", cut.trim_end()) } else { cut };
+    format!("会话「{name}」（{}）", id.get(..8).unwrap_or(id).to_lowercase())
+}
+
+/// 对话里点了它：链接前面这几个字加编号
+pub const GOTO: &str = "session:";
+
 /// 每一层往右多少
 pub const STEP: f32 = 14.0;
 
@@ -96,6 +147,25 @@ pub fn tree(all: &[Summary], shut: &BTreeSet<String>, now: Option<&str>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_sessions_in_a_text() {
+        for name in ["会话「甲（一）」", "会话「问问会话「小的」」", "会话「没写完的「引…」"] {
+            assert_eq!(mention(&format!("{name}（1a2b3c4d）说")), Some((name, "1a2b3c4d", name.len() + "（1a2b3c4d）".len())), "{name}");
+        }
+        for no in ["会话「甲」", "会话「甲」（1a2b3c4）", "会话「甲」（1a2b3c4z）", "会话「甲」（1a2b3c4d", "会话「甲\n乙」（1a2b3c4d）", "会话甲（1a2b3c4d）"] {
+            assert_eq!(mention(no), None, "{no}");
+        }
+        let (text, found) = mentions("问会话「甲」（1a2b3c4d）和会话「乙」，还有会话「丙」（00000000）。");
+        assert_eq!(text, "问会话「甲」和会话「乙」，还有会话「丙」。");
+        assert_eq!(found.iter().map(|(at, id)| (&text[at.clone()], *id)).collect::<Vec<_>>(), [("「甲」", "1a2b3c4d"), ("「丙」", "00000000")]);
+        // 写进去的自己认得出；太长的、换行的名字收拾一下
+        let id = "1A2B3C4D-0000-4000-8000-000000000000";
+        assert_eq!(written(id, "甲\n乙"), "会话「甲 乙」（1a2b3c4d）");
+        assert_eq!(written(id, ""), "会话「没标题」（1a2b3c4d）");
+        let long = written(id, &"长".repeat(40));
+        assert_eq!((long.chars().filter(|c| *c == '长').count(), mention(&long).map(|m| m.2)), (24, Some(long.len())));
+    }
 
     /// id、上一层、什么时候动过；开的先后照 id
     fn some(rows: &[(&str, &str, i64)]) -> Vec<Summary> {

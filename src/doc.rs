@@ -403,6 +403,14 @@ fn parse(src: &str, mark: Mark, out: &mut Inline, depth: usize) {
                 if text.is_empty() { emit(url, inner, out) } else { parse(text, inner, out, depth + 1) }
                 len
             }),
+            // 提到的一段会话：不写编号，点了过去
+            '会' if mark.link == 0 => crate::kin::mention(rest).map(|(name, id, len)| {
+                emit(&src[plain..i], mark, out);
+                out.links.push(format!("{}{id}", crate::kin::GOTO));
+                emit(crate::kin::WORD, mark, out);
+                emit(&name[crate::kin::WORD.len()..], Mark { link: out.links.len(), ..mark }, out);
+                len
+            }),
             '<' if mark.link == 0 && (rest.starts_with("<http://") || rest.starts_with("<https://")) => rest.find('>').map(|end| {
                 emit(&src[plain..i], mark, out);
                 out.links.push(rest[1..end].to_string());
@@ -816,6 +824,17 @@ impl<'a> Builder<'a> {
         self.draft.as_mut().unwrap()
     }
 
+    /// 原样的一行，提到的会话能点
+    fn plain(d: &mut Draft, src: &str, base: &Attrs<'static>) {
+        let (text, found) = crate::kin::mentions(src);
+        let mut attrs = AttrsList::new(base);
+        for (at, id) in found {
+            d.links.push(format!("{}{id}", crate::kin::GOTO));
+            attrs.add_span(at, &base.clone().color(rgb(look::ACCENT)).metadata(d.links.len().min(META_LINK)));
+        }
+        d.lines.push((text, attrs, None));
+    }
+
     fn push(d: &mut Draft, src: &str, base: &Attrs<'static>) {
         let (line, marks) = styled(src, base, &mut d.links, &mut d.formulas);
         d.lines.push(line);
@@ -827,7 +846,7 @@ impl<'a> Builder<'a> {
         match &lines[i] {
             Line::Plain(t) => {
                 let base = sans(FONT, LINE, look::INK);
-                self.flow(0.0, 0).lines.push((t.clone(), AttrsList::new(&base), None));
+                Self::plain(self.flow(0.0, 0), t, &base);
                 Ctx::None
             }
             Line::Head { key, text, open, sign } => {
@@ -836,12 +855,12 @@ impl<'a> Builder<'a> {
                 let d = self.start(Kind::Flow { indent: SIGN + 6.0 }, 0.0, 0);
                 d.sign = Some(*sign);
                 d.action = Some(key.clone());
-                d.lines.push((shown, AttrsList::new(&base), None));
+                Self::plain(d, &shown, &base);
                 Ctx::None
             }
             Line::Note(t) => {
                 let base = sans(SMALL, SMALL_LINE, look::DIM);
-                self.start(Kind::Flow { indent: 0.0 }, 0.0, 0).lines.push((t.clone(), AttrsList::new(&base), None));
+                Self::plain(self.start(Kind::Flow { indent: 0.0 }, 0.0, 0), t, &base);
                 Ctx::None
             }
             Line::File(path) => {
@@ -1194,6 +1213,9 @@ mod tests {
         assert_eq!(p.text, "看 文档 和 https://x.y/z。还有 (https://q.w/e)");
         assert_eq!(inline("![图](a.png)").text, "图");
         assert_eq!(inline("数组[0](不是").text, "数组[0](不是");
+        // 提到的会话能点，不写编号；写成代码的原样
+        let p = inline("**会话「甲」（1a2b3c4d）**做完了，`会话「乙」（1a2b3c4d）`");
+        assert_eq!((p.text.as_str(), p.links.len(), p.links[0].as_str()), ("会话「甲」做完了，会话「乙」（1a2b3c4d）", 1, "session:1a2b3c4d"));
     }
 
     fn build(src: &str) -> Vec<Piece> {

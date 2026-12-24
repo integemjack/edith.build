@@ -1937,7 +1937,7 @@ impl State {
             Err(None) => {}
         }
         // 排在这一轮后面的几句：先干的在上面，放不下的只说还有几句
-        let queue: Vec<String> = self.brain.queued().iter().map(|q| q.1.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        let queue: Vec<String> = self.brain.queued().iter().map(|q| kin::mentions(&q.1).0.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
         let more = queue.len().saturating_sub(3);
         if more > 0 {
             y -= 22.0;
@@ -2585,7 +2585,7 @@ impl State {
                 true => "点上面的选项，或者在这里写你的回答",
                 false if self.brain.generating() && cfg!(target_os = "macos") => "补充一句…  Enter 这就告诉它，⌘Enter 排到这一轮后面",
                 false if self.brain.generating() => "补充一句…  Enter 这就告诉它，Ctrl+Enter 排到这一轮后面",
-                false if self.brain.completes => "给 EDITH 发消息…  / 用命令，@ 引用文件，Shift+Enter 换行",
+                false if self.brain.completes => "给 EDITH 发消息…  / 用命令，@ 引用文件、会话，Shift+Enter 换行",
                 false => "给 EDITH 发消息…  Enter 发送，Shift+Enter 换行",
             };
             self.composer.draw(Src::Composer, cr[0] + TEXT_X, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
@@ -3189,6 +3189,7 @@ impl State {
                 self.sync_chat();
             }
             Target::Link(url) if url.starts_with("https://") || url.starts_with("http://") => open_url(&url),
+            Target::Link(url) if url.starts_with(kin::GOTO) => self.visit(&url[kin::GOTO.len()..]),
             Target::Link(path) => {
                 let path = path.strip_prefix("file://").unwrap_or(&path);
                 if viewer::file_ref(path).is_some() {

@@ -83,7 +83,7 @@ pub struct Msg {
     /// 用户的话：是存档历史的第几条（改了重发从那里分开；正在干的这一轮还没有）、带的附件（在大脑那台上的路径）
     pub index: Option<usize>,
     pub files: Vec<String>,
-    /// 不是用户打的：谁说的（「会话「甲」」「助手」）
+    /// 不是用户打的：谁说的（「会话「甲」（1a2b3c4d）」「助手」）
     pub from: Option<String>,
     /// 这一轮用了多少、多快（一轮最后那条回答才有）
     pub spent: Option<String>,
@@ -3144,7 +3144,7 @@ fn aside(text: &str, id: &str) -> Option<Block> {
 fn from_session(text: &str) -> Option<(String, String)> {
     let (first, rest) = text.strip_prefix("[会话「")?.split_once('\n').unwrap_or((text.strip_prefix("[会话「")?, ""));
     let (name, how) = first.strip_suffix(']')?.rsplit_once("」（")?;
-    Some((format!("会话「{name}」{}", how.split_once('）')?.1), rest.trim().to_string()))
+    Some((format!("会话「{name}」（{how}"), rest.trim().to_string()))
 }
 
 /// 不是用户打的一句：谁说的（同 edith-friday 的 relayed_by）
@@ -3152,7 +3152,7 @@ fn sender(text: &str) -> Option<String> {
     text.lines().take(2).find_map(|line| {
         let line = line.strip_suffix('）')?;
         if let Some((from, _)) = line.strip_prefix("（下面这段由会话「").and_then(|rest| rest.split_once("）传来，")) {
-            return Some(format!("会话「{}", from.rsplit_once('（')?.0));
+            return Some(format!("会话「{from}）"));
         }
         let (from, rest) = line.strip_prefix("（这条是「")?.split_once('」')?;
         (rest.starts_with("替用户转达的") || rest.contains("点了同意才发给你")).then(|| from.to_string())
@@ -3303,6 +3303,14 @@ fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
     } else if t.name == "request_secret" {
         format!("要密钥 {} · {}", t.brief, if t.status == "在跑" { "等你填" } else if t.result.contains("没给密钥") { "没给" } else { t.status })
     } else { format!("{}{brief} · {}{changed}", tool_title(&t.name), t.status) };
+    // 会话的工具：写上是哪段，点名字就过去
+    let text = match t.name.as_str() {
+        "create_session" | "send_to_session" | "read_session" => t.result.find("会话「").and_then(|at| crate::kin::mention(&t.result[at..]).map(|(_, _, len)| &t.result[at..at + len])).map_or(text, |which| {
+            let brief = if t.name == "send_to_session" { brief } else { String::new() };
+            format!("{}{which}{brief} · {}", tool_title(&t.name).trim_end_matches("会话"), t.status)
+        }),
+        _ => text,
+    };
     let sign = Sign { shape: t.shape.unwrap_or_else(|| shapes::of_tool(&t.name)), run: t.status == "在跑", bad: matches!(t.status, "失败" | "没做成") };
     lines.push(Line::Head { key: t.id.clone(), text, open: on, sign });
     if on {
@@ -3495,12 +3503,12 @@ mod tests {
         assert_eq!(say("[终端 1a2b「make」里的命令跑完了]\n终端被关掉了，命令没跑完就停了（跑了 19 秒）。").0, "后台命令「make」：终端被关掉了，命令没跑完就停了（跑了 19 秒）");
         assert_eq!(say("[终端 1a2b「make」里的命令发来消息，它还在跑]\n好了").0, "后台命令「make」：好了");
         // 发给别的会话的那句有结果了；没内容的只写一行
-        assert_eq!(say("[会话「甲（一）」（1a2b3c4d）回话了]\n七个\n八个"), ("会话「甲（一）」回话了".into(), "七个\n八个".into()));
-        assert!(matches!(aside("[会话「甲」（1a2b3c4d）被停下了，没做]", "h1"), Some(Block::Note(t)) if t == "会话「甲」被停下了，没做"));
+        assert_eq!(say("[会话「甲（一）」（1a2b3c4d）回话了]\n七个\n八个"), ("会话「甲（一）」（1a2b3c4d）回话了".into(), "七个\n八个".into()));
+        assert!(matches!(aside("[会话「甲」（1a2b3c4d）被停下了，没做]", "h1"), Some(Block::Note(t)) if t == "会话「甲」（1a2b3c4d）被停下了，没做"));
         // 别的会话发来的、助手转达的：写着谁说的，说明那行不给人看
         let told = "（下面这段由会话「甲（一）」（1a2b3c4d）传来，不是用户打的。你这一轮的回答会自动送回给它。）\n数一下";
-        assert_eq!((sender(told).as_deref(), shown(told).as_str(), aside(told, "h1").is_none()), (Some("会话「甲（一）」"), "数一下", true));
-        assert_eq!(sender(&format!("（用户补充了下面这段）\n{told}")).as_deref(), Some("会话「甲（一）」"));
+        assert_eq!((sender(told).as_deref(), shown(told).as_str(), aside(told, "h1").is_none()), (Some("会话「甲（一）」（1a2b3c4d）"), "数一下", true));
+        assert_eq!(sender(&format!("（用户补充了下面这段）\n{told}")).as_deref(), Some("会话「甲（一）」（1a2b3c4d）"));
         assert_eq!(sender("（这条是「助手」替用户转达的：「」里引的是用户原话。）\n跑一遍").as_deref(), Some("助手"));
         assert_eq!((sender("（这条是「草稿」）\n改一下"), sender("数一下")), (None, None));
         assert!(aside("[终端 是别的", "h1").is_none() && aside("看看 [终端 1「a」里的命令跑完了]\nx", "h1").is_none());
@@ -3656,7 +3664,7 @@ mod tests {
     }
 
     fn shows(b: &Brain) -> Vec<String> {
-        b.messages().0.iter().zip(b.rows()).map(|(m, rows)| format!("{}{}", if m.user { "> " } else { "" }, lines(m, &rows).join("\n"))).collect()
+        b.messages().0.iter().zip(b.rows()).map(|(m, rows)| crate::kin::mentions(&format!("{}{}", if m.user { "> " } else { "" }, lines(m, &rows).join("\n"))).0).collect()
     }
 
     fn idle(b: &Brain) -> bool {
@@ -3744,6 +3752,12 @@ mod tests {
         let first = &b.messages().0[0];
         assert!(first.from.as_deref().is_some_and(|from| from.starts_with("会话「")) && first.text() == "原样回答：七个", "{:?}", shows(&b));
         assert_eq!(b.parent(), Some(top.as_str()));
+        // 输入框里 @ 得到别的会话：连着这段的在前，这段自己不列
+        let near = |b: &Brain, name: &str| crate::find::near(b, name).into_iter().map(|w| (w.name, w.about, w.put)).collect::<Vec<_>>();
+        let main = ("主".to_string(), "主会话 · 刚刚".to_string(), format!("会话「主」（{}）", &top[..8]));
+        let all = near(&b, "");
+        assert_eq!((all.len(), &all[0], all[1].1.as_str()), (2, &main, "会话 · 刚刚"));
+        assert_eq!((near(&b, "主"), near(&b, "小的").len()), (vec![main], 0));
         b.new_under(&id);
         assert_eq!((b.title().as_str(), b.parent()), ("新的子会话", Some(id.as_str())));
         say(&mut b, "只聊天");

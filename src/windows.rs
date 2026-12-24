@@ -31,6 +31,8 @@ pub enum Want {
     Alone(String, Option<PhysicalPosition<f64>>),
     /// 已经单独开着的：叫到前面来
     Front(String),
+    /// 单独一段的窗口里点了别的会话：在完整的窗口里打开，没有就也单独开
+    Visit(String),
     /// 这张卡片在新窗口中打开；开着的叫到前面来
     Card(Card),
     /// 再开一个完整的
@@ -216,6 +218,20 @@ impl App {
                     }
                 }
                 Some(Want::Front(id)) => drop(self.front(i, &id)),
+                Some(Want::Visit(id)) if !self.front(i, &id) => {
+                    let place = &self.windows[i].place;
+                    match self.windows.iter().position(|s| s.alone.is_none() && !s.closing && s.place == *place) {
+                        Some(at) => {
+                            let st = &mut self.windows[at];
+                            if let Some(row) = st.brain.summaries.iter().position(|s| s.id == id) {
+                                st.open_row(row);
+                            }
+                            st.come_back();
+                        }
+                        None => self.open_window(el, Some(i), Some(id), None, None),
+                    }
+                }
+                Some(Want::Visit(_)) => {}
                 Some(Want::Card(c)) => match self.popped(i, c) {
                     Some(at) => self.windows[at].come_back(),
                     None => {

@@ -1434,6 +1434,18 @@ impl State {
         }
     }
 
+    /// 对话里点了提到的一段会话（编号前八位）：打开它。单独一段的窗口里：到完整的窗口里打开
+    pub fn visit(&mut self, id: &str) {
+        let Some(i) = self.brain.summaries.iter().position(|s| s.id.to_lowercase().starts_with(id)) else {
+            return self.say("这段会话不在了，或者在别的目录里".into());
+        };
+        if self.alone.is_some() {
+            self.want = Some(crate::windows::Want::Visit(self.brain.summaries[i].id.clone()));
+        } else {
+            self.open_row(i);
+        }
+    }
+
     pub fn every_dir(&self) -> bool {
         self.kept.borrow().every_dir() && self.brain.others.as_ref().is_some_and(|o| !o.is_empty())
     }

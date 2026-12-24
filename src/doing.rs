@@ -93,7 +93,7 @@ impl State {
         if let Some(at) = until {
             self.wake_by(at);
         }
-        Some((shape, words, secs))
+        Some((shape, crate::kin::mentions(&words).0, secs))
     }
 
     fn team_says(&self) -> String {

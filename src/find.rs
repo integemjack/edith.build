@@ -1,4 +1,4 @@
-//! 边打边找的两样：输入框里打「/」（命令、技能）和「@」（工作目录里的文件；助手那页是会话）时弹的单子；在打开着的对话里查找的那一条。
+//! 边打边找的两样：输入框里打「/」（命令、技能）和「@」（会话、工作目录里的文件；助手那页是会话）时弹的单子；在打开着的对话里查找的那一条。
 
 use winit::keyboard::NamedKey;
 
@@ -14,10 +14,10 @@ const ROW: f32 = 32.0;
 const MOST_ROWS: f32 = 8.0;
 
 /// 单子里的一行：名字、说明、选了填什么（空的就填名字）
-struct Word {
-    name: String,
-    about: String,
-    put: String,
+pub struct Word {
+    pub name: String,
+    pub about: String,
+    pub put: String,
 }
 
 /// 弹着的单子
@@ -69,6 +69,21 @@ fn token(before: &str) -> Option<(char, usize, String)> {
     // 邮箱那样的不算
     let mail = before[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
     (!mail && !name.contains(char::is_whitespace)).then(|| ('@', at, name.to_string()))
+}
+
+/// 名字里有这几个字的会话（这一段除外）；没打字时是最近的、连着这段的
+pub fn near(b: &crate::brain::Brain, name: &str) -> Vec<Word> {
+    let (name, now) = (name.to_lowercase(), b.current());
+    let above = b.parent();
+    let kin = |s: &crate::brain::Summary| s.parent.as_deref() == now && now.is_some() || above == Some(s.id.as_str());
+    let mut all: Vec<_> = b.summaries.iter().filter(|s| Some(s.id.as_str()) != now && s.title.to_lowercase().contains(&name)).collect();
+    all.sort_by_key(|s| !kin(s));
+    let word = |s: &crate::brain::Summary| {
+        let of = if above == Some(s.id.as_str()) { "主会话" } else if kin(s) { "子会话" } else { "会话" };
+        let state = if b.busy(&s.id) { "在干".into() } else { crate::brain::ago(s.updated, b.now() / 1000) };
+        Word { name: s.title.clone(), about: format!("{of} · {state}"), put: crate::kin::written(&s.id, &s.title) }
+    };
+    all.into_iter().take(if name.is_empty() { 3 } else { 5 }).map(word).collect()
 }
 
 /// 查找
@@ -136,7 +151,11 @@ impl State {
             Some((_, _, name)) if aide => self.aide.board.named(name).into_iter().map(|(name, about, put)| Word { name, about, put }).collect(),
             Some((_, _, name)) => {
                 self.brain.find_files(name);
-                self.brain.named.iter().map(|path| Word { name: path.clone(), about: String::new(), put: String::new() }).collect()
+                let mut list: Vec<Word> = self.brain.named.iter().map(|path| Word { name: path.clone(), about: String::new(), put: String::new() }).collect();
+                // 打的是英文多半在找文件：会话排在头几个文件后面
+                let at = if !name.is_empty() && name.is_ascii() { list.len().min(4) } else { 0 };
+                list.splice(at..at, near(&self.brain, name));
+                list
             }
             None => Vec::new(),
         };
@@ -169,7 +188,8 @@ impl State {
     /// 选了第 i 个，填进输入框。deeper：是文件夹就接着往里找
     pub fn take_word(&mut self, i: usize, deeper: bool) {
         let (Some((_, start, _)), Some(word)) = (self.words.token.clone(), self.words.list.get(i)) else { return };
-        let text = match if word.put.is_empty() { &word.name } else { &word.put } {
+        let text = match &word.name {
+            _ if !word.put.is_empty() => format!("{} ", word.put),
             dir if deeper && dir.ends_with('/') => format!("@{dir}"),
             path if path.contains(char::is_whitespace) => format!("\"{path}\" "),
             name => format!("{name} "),

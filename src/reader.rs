@@ -296,6 +296,10 @@ impl State {
                     let own = match hit {
                         Hit::Said(m) => said.get(&m).map_or(String::new(), |t| match t {
                             Target::Toggle(_) => written.clone(),
+                            Target::Link(url) if url.starts_with(crate::kin::GOTO) => {
+                                let id = &url[crate::kin::GOTO.len()..];
+                                self.brain.summaries.iter().find(|s| s.id.starts_with(id)).map_or("打开会话".into(), |s| format!("打开会话「{}」", s.title))
+                            }
                             Target::Link(url) => url.clone(),
                             Target::CopyCode(..) => "复制代码".into(),
                             Target::Picture(path) => format!("图 {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
