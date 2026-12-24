@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position};
@@ -205,6 +206,28 @@ impl State {
             self.composer.set(&text);
         }
         self.brain.files = self.kept.borrow_mut().files.remove(&key).unwrap_or_default();
+    }
+
+    /// 写着的和记着的不一样：过两秒存一次，程序崩了、断电了也只丢最后一点
+    pub fn keep_soon(&mut self) {
+        let text = self.editing.as_ref().map_or(self.composer.text.as_str(), |e| &e.1);
+        let text = if text.trim().is_empty() { "" } else { text };
+        if self.kept.borrow().draft(&self.draft_key()) == text {
+            self.keep_at = None;
+            return;
+        }
+        match self.keep_at {
+            Some(at) if at <= Instant::now() => {
+                self.keep_at = None;
+                self.keep(false);
+            }
+            Some(at) => self.wake_by(at),
+            None => {
+                let at = Instant::now() + Duration::from_secs(2);
+                self.keep_at = Some(at);
+                self.wake_by(at);
+            }
+        }
     }
 
     /// 离开窗口、要退了：存一次（whole：窗口的样子也记）

@@ -190,6 +190,11 @@ impl Shapes {
         }
     }
 
+    /// 换了显卡设备：样子接着原来的
+    pub fn renew(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, soft: bool) {
+        *self = Shapes { poses: std::mem::take(&mut self.poses), t0: self.t0, frame: self.frame, soft, ..Shapes::new(device, format) };
+    }
+
     fn make(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shapes"),

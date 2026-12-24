@@ -164,6 +164,12 @@ impl Pictures {
         Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, live: None, watched: false, solving: false, next: None, draws: Vec::new() }
     }
 
+    /// 换了显卡设备：图重新要
+    pub fn renew(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let (wake, raw) = (self.wake.clone(), self.raw.take());
+        *self = Pictures { raw, ..Pictures::new(device, format, move || wake()) };
+    }
+
     /// 换了大脑：图都不是那边的了
     pub fn clear(&mut self) {
         self.cache.clear();

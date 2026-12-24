@@ -23,6 +23,7 @@ mod chat;
 mod code;
 mod composer;
 mod context;
+mod crash;
 #[cfg(target_os = "linux")]
 mod desktop_theme;
 mod dictate;
@@ -198,13 +199,15 @@ struct Opts {
     drop: Vec<(f32, PathBuf)>,
     /// 到第几秒打什么字：秒,字（测试用，当输入法交来的）
     typing: Vec<(f32, String)>,
+    /// 到第几秒弄坏什么：秒,gpu（显卡设备没了）/ 秒,crash（程序崩掉）（测试用）
+    ruin: Vec<(f32, String)>,
     panel3d: bool,
 }
 
 impl Opts {
     /// 测试用的点击、打字还有没做的：得一直画着等到点。做完就照平时的，有事才画（量得准，漏了重画也看得出来）
     fn steps_left(&self) -> bool {
-        !(self.click.is_empty() && self.roll.is_empty() && self.drag.is_empty() && self.drop.is_empty() && self.typing.is_empty())
+        !(self.click.is_empty() && self.roll.is_empty() && self.drag.is_empty() && self.drop.is_empty() && self.typing.is_empty() && self.ruin.is_empty())
     }
 }
 
@@ -260,6 +263,7 @@ fn opts() -> Opts {
             "--send" => o.send = Some(v),
             "--attach" => o.attach.push(v.into()),
             "--type" => o.typing.extend(v.split_once(',').and_then(|(t, s)| Some((t.parse().ok()?, s.to_string())))),
+            "--ruin" => o.ruin.extend(v.split_once(',').and_then(|(t, s)| Some((t.parse().ok()?, s.to_string())))),
             "--at" => o.at = v.parse().ok(),
             "--panel" => o.panel3d = v == "3d",
             dir if !dir.starts_with('-') => {
@@ -803,6 +807,8 @@ struct State {
     toast: Option<(String, Instant)>,
     /// 到这时候醒来重画一次
     wake_at: Option<Instant>,
+    /// 什么时候存一次草稿（kept.rs）
+    keep_at: Option<Instant>,
     /// 立体图标（shapes.rs）；在干什么那一条（doing.rs）
     shapes: shapes::Shapes,
     strip: doing::Strip,
@@ -2272,6 +2278,10 @@ impl State {
         self.last = t_frame;
         let tp = Instant::now();
         self.poll(o, proxy);
+        self.keep_soon();
+        if !self.regain() {
+            return true;
+        }
         self.dbg_poll_ms = tp.elapsed().as_secs_f64() * 1000.0;
         if let Some(b) = o.bench.clone() {
             self.bench_step(&b, o);
@@ -2767,7 +2777,13 @@ impl State {
         let frame = match self.gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            // 画面连着的那头没了（设备没了也是这么说）：过一会儿从头来
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation => {
+                self.gpu.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.wake_by(Instant::now() + Duration::from_millis(200));
+                return true;
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 let (fw, fh) = (self.gpu.config.width, self.gpu.config.height);
                 self.gpu.resize(fw, fh);
                 return true;
@@ -3192,7 +3208,11 @@ impl App {
         window.set_visible(true);
         frame::seat(&window);
         window.set_ime_allowed(true);
-        let gpu = pollster::block_on(Gpu::new(window.clone(), el.owned_display_handle()));
+        let p = post.clone();
+        let wake = Arc::new(move || {
+            let _ = p.send_event(UserEvent::Wake);
+        });
+        let gpu = Gpu::new(&window, el.owned_display_handle(), wake).unwrap_or_else(|e| crash::no_picture(&e));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
         let mut shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
@@ -3319,6 +3339,7 @@ impl App {
             held: None,
             toast: None,
             wake_at: None,
+            keep_at: None,
             shapes,
             strip: Default::default(),
             spin_at: None,
@@ -3363,6 +3384,9 @@ impl App {
         }
         st.connect(&o, &post);
         if from.is_none() {
+            if let Some(log) = crash::last(&st.places.dir()) {
+                st.say(format!("上次是出错退出的，写了一半的话还在。记录：{}", log.display()));
+            }
             let p = Post { win: 0, ..post.clone() };
             update::watch(st.places.dir().join("packages"), move |ready| {
                 let _ = p.send_event(UserEvent::Update(ready));
@@ -3512,6 +3536,12 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         self.window_event(el, id, WindowEvent::MouseInput { device_id, state, button });
                     }
                     return;
+                }
+                if let Some(i) = self.o.ruin.iter().position(|c| t >= c.0) {
+                    match self.o.ruin.remove(i).1.as_str() {
+                        "gpu" => st.gpu.device.destroy(),
+                        what => panic!("测试：{what}"),
+                    }
                 }
                 if let Some(i) = self.o.typing.iter().position(|c| t >= c.0) {
                     // 「\\n」当回车按
@@ -4210,6 +4240,7 @@ fn main() {
     let o = opts();
     // 又点开了一次（没说要开哪）：叫前面那个出来
     let dir = Places::load(o.config.as_deref()).dir();
+    crash::note(dir.clone());
     let alone = o.dir.is_empty() && o.ssh.is_none() && (!cfg!(target_os = "macos") || std::env::var("EDITH_ONE").is_ok());
     if alone && tray::called(&dir) {
         return;

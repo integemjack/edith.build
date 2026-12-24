@@ -2,6 +2,7 @@
 //! 坐标一律用逻辑像素，乘缩放比交给着色器。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
@@ -19,12 +20,31 @@ pub struct Gpu {
     pub soft: bool,
     /// 窗口能透（frame::glass 摆好了后面那层）
     pub clear: bool,
+    /// 显卡设备没了（驱动更新、崩了重来）：上面的东西全作废，要重来一遍（regain）
+    pub lost: Arc<AtomicBool>,
+    display: winit::event_loop::OwnedDisplayHandle,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Gpu {
-    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Gpu {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
-        let surface = instance.create_surface(window.clone()).expect("create surface");
+    /// wake：设备没了时叫醒窗口
+    pub fn new(window: &Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Gpu, String> {
+        let gpu = pollster::block_on(Gpu::open(window, display, wake, None))?;
+        gpu.surface.configure(&gpu.device, &gpu.config);
+        Ok(gpu)
+    }
+
+    /// 从头再来一遍
+    pub fn regain(&mut self, window: &Arc<Window>) -> Result<(), String> {
+        let new = pollster::block_on(Gpu::open(window, self.display.clone(), self.wake.clone(), Some(self.clear)))?;
+        drop(std::mem::replace(self, new)); // 旧的先放手：一个窗口只能有一份画面
+        self.surface.configure(&self.device, &self.config);
+        Ok(())
+    }
+
+    async fn open(window: &Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, wake: Arc<dyn Fn() + Send + Sync>, clear: Option<bool>) -> Result<Gpu, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone())));
+        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
@@ -32,17 +52,35 @@ impl Gpu {
                 ..Default::default()
             })
             .await
-            .expect("no adapter");
+            .map_err(|e| e.to_string())?;
         let info = adapter.get_info();
         let (adapter_name, soft) = (info.name, info.device_type == wgpu::DeviceType::Cpu);
-        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("no device");
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.map_err(|e| e.to_string())?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let (flag, call) = (lost.clone(), wake.clone());
+        device.set_device_lost_callback(move |why, said| {
+            if !flag.swap(true, Ordering::Relaxed) {
+                eprintln!("显卡设备没了（{why:?}）：{said}");
+                call();
+            }
+        });
+        // 缺省是崩掉。显存不够也从头来；别的说几次，少画一笔比没了强
+        let (flag, call, said) = (lost.clone(), wake.clone(), AtomicUsize::new(0));
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if said.fetch_add(1, Ordering::Relaxed) < 5 {
+                eprintln!("画面出错：{e}");
+            }
+            if matches!(e, wgpu::Error::OutOfMemory { .. }) && !flag.swap(true, Ordering::Relaxed) {
+                call();
+            }
+        }));
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
         let can_capture = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let size = window.inner_size();
         // 画的都是预乘过的，PostMultiplied 在 Metal 上也按预乘的合
         let glass = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied].into_iter().find(|m| crate::frame::GLASS && caps.alpha_modes.contains(m));
-        let clear = glass.is_some() && crate::frame::glass(&window);
+        let clear = clear.unwrap_or_else(|| glass.is_some() && crate::frame::glass(window));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if can_capture { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             format,
@@ -54,14 +92,19 @@ impl Gpu {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&device, &config);
-        Gpu { instance, device, queue, surface, config, can_capture, adapter_name, soft, clear }
+        Ok(Gpu { instance, device, queue, surface, config, can_capture, adapter_name, soft, clear, lost, display, wake })
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
         self.config.width = w.max(1);
         self.config.height = h.max(1);
         self.surface.configure(&self.device, &self.config);
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        self.lost.store(true, Ordering::Relaxed); // 自己放手的，不用说
     }
 }
 

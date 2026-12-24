@@ -95,15 +95,26 @@ impl TextSys {
         let t = std::time::Instant::now();
         let mut fs = crate::fonts::load();
         eprintln!("字体库：{} 个字体，{:.0} ms", fs.db().len(), t.elapsed().as_secs_f64() * 1000.0);
-        let cache = Cache::new(device);
-        let viewport = Viewport::new(device, &cache);
-        let mut atlas = TextAtlas::new(device, queue, &cache, format);
-        let renderers = [0; 4].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
+        let (viewport, atlas, renderers) = Self::gear(device, queue, format);
         let blank = Buffer::new(&mut fs, Metrics::new(16.0, 16.0));
         let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None };
         text.warmed = Some(warm(&text.fs));
         text.widen(device, queue, fine);
         text
+    }
+
+    fn gear(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> (Viewport, TextAtlas, [TextRenderer; 4]) {
+        let cache = Cache::new(device);
+        let viewport = Viewport::new(device, &cache);
+        let mut atlas = TextAtlas::new(device, queue, &cache, format);
+        let renderers = [0; 4].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
+        (viewport, atlas, renderers)
+    }
+
+    /// 换了显卡设备：字体、排好的都留着
+    pub fn renew(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, fine: bool) {
+        (self.viewport, self.atlas, self.renderers) = Self::gear(device, queue, format);
+        self.widen(device, queue, fine);
     }
 
     /// 字形图集从 256 见方起，不够就翻倍、把有的字全描一遍，滚着滚着卡一下（表情更贵，一个一两毫秒）。趁还空着放个大的占住，
