@@ -16,6 +16,7 @@ mod aloud;
 mod ask;
 mod board;
 mod brain;
+mod bundle;
 mod bring;
 mod calm;
 mod cards;
@@ -328,7 +329,7 @@ enum Hit {
     /// 输入框里的发送：会话的、助手那页的
     Send,
     AideSay,
-    /// 撤回排着的第几句
+    /// 撤回没轮到的第几句
     Unqueue(usize),
     Answer(&'static str),
     Connect,
@@ -484,6 +485,7 @@ enum Hit {
     /// 改第几个 MCP 服务
     EditServer(usize),
     AddPlugin,
+    PickPlugin,
     UpdatePlugin(usize),
     SwitchPlugin(usize),
     RemovePlugin(usize),
@@ -1021,7 +1023,8 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
         let (mut cur, mut w) = (String::new(), 0.0);
         for c in line.chars() {
             let cw = wide(c);
-            if w + cw > width && !cur.is_empty() {
+            // 空格留在行尾：不让下一行空一格开头
+            if w + cw > width && !cur.is_empty() && c != ' ' {
                 // 英文单词不劈开：连同前半截挪到下一行（太长的一串照劈）
                 let whole = |c: char| c.is_ascii() && c != ' ';
                 let ends = |c: char| "，。、；：？！）」』》”…".contains(c);
@@ -1337,7 +1340,10 @@ impl State {
         // 没发成的放回输入框；已经又写了别的就接在前面
         if let Some(text) = self.brain.returned.take() {
             let now = std::mem::take(&mut self.composer.text);
-            self.composer.set(&if now.is_empty() { text } else { format!("{text}\n{now}") });
+            self.composer.set(&if now.is_empty() { text } else { format!("{text}\n\n{now}") });
+        }
+        for (id, text) in std::mem::take(&mut self.brain.unsaid) {
+            self.kept.borrow_mut().add(&id, &text);
         }
         if self.brain.listed && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
             self.picked = true;
@@ -2007,19 +2013,29 @@ impl State {
             Err(Some(at)) => self.wake_by(at),
             Err(None) => {}
         }
-        // 排在这一轮后面的几句：先干的在上面，放不下的只说还有几句
-        let queue: Vec<String> = self.brain.queued().iter().map(|q| kin::mentions(&q.1).0.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        // 还没轮到的几句：先轮到的在上面，放不下的只说还有几句
+        let row = |w: &brain::Waiting| {
+            let (said, files) = brain::split_files(&w.text);
+            let said = kin::mentions(said).0.split_whitespace().collect::<Vec<_>>().join(" ");
+            let files: String = files.iter().map(|f| format!("  ·  {}", places::leaf(f))).collect();
+            (said + &files, w.adding, !w.item.is_empty())
+        };
+        let queue: Vec<(String, bool, bool)> = self.brain.waiting().iter().map(row).collect();
         let more = queue.len().saturating_sub(3);
         if more > 0 {
             y -= 22.0;
             self.words(&format!("后面还排着 {more} 句"), 12.0, false, cr[0] + 16.0, y, 200.0, NO_CLIP, look::DIM);
         }
-        for (i, text) in queue.iter().enumerate().take(3).rev() {
+        for (i, (text, adding, sure)) in queue.iter().enumerate().take(3).rev() {
             y -= 34.0;
             quads.push(Quad::new(cr[0], y, cr[2], 30.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
-            let lw = self.words("排着", 11.5, false, cr[0] + 14.0, y + 7.0, 40.0, NO_CLIP, look::DIM);
+            let (label, about) = if *adding { ("补充", "做完手头这一步就给它看") } else { ("排着", "这一轮做完再做") };
+            let lw = self.words(label, 11.5, false, cr[0] + 14.0, y + 7.0, 40.0, NO_CLIP, look::DIM);
+            self.explain(about, [cr[0], y, cr[2] - 70.0, 30.0], NO_CLIP);
             self.words(text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - 110.0, NO_CLIP, look::SOFT);
-            self.button(cr[0] + cr[2] - 34.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Unqueue(i), quads);
+            if *sure {
+                self.button(cr[0] + cr[2] - 34.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Unqueue(i), quads);
+            }
         }
         y
     }
@@ -3590,7 +3606,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                 }
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
-                Some(UserEvent::Picked(dir)) if st.picked_store(&dir) => {}
+                Some(UserEvent::Picked(dir)) if st.picked_store(&dir) || st.picked_plugin(&dir) => {}
                 Some(UserEvent::Picked(dir)) => st.choose_place(local(&dir), &o, &post),
                 _ => {}
             }

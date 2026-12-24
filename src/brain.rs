@@ -48,8 +48,18 @@ pub struct Summary {
     /// 派出去的还没交回
     pub team: bool,
     pub pinned: bool,
-    /// 排在这一轮后面的：（轮，话）
-    pub queue: Vec<(String, String)>,
+    /// 收下了还没轮到的，先轮到的在前
+    pub waiting: Vec<Waiting>,
+}
+
+/// 没轮到的一句
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    /// 撤回时认的；空的是刚交过去、还没从列表里拿到
+    pub item: String,
+    pub text: String,
+    /// 做完手头这一步就给它看；不是的排在这一轮后面
+    pub adding: bool,
 }
 
 pub enum Block {
@@ -370,7 +380,7 @@ const FILES: &str = "\n\n（附件，在这台机器上：";
 const LOOP_REPLY: &str = "\n\n［/loop 的回复］\n";
 
 /// 话尾巴上的附件清单（同 Friday 的写法）：（话、路径）
-fn split_files(text: &str) -> (&str, Vec<String>) {
+pub fn split_files(text: &str) -> (&str, Vec<String>) {
     match text.rsplit_once(FILES).and_then(|(said, list)| Some((said, list.strip_suffix('）')?))) {
         Some((said, list)) => (said, list.split('、').map(str::to_string).collect()),
         None => (text, Vec::new()),
@@ -656,8 +666,10 @@ enum Req {
     Sense { say: Say },
     /// 发之前先问这段会话选的权限模式、模型（还没报来就发，会当成什么都没选）
     Ready { id: String, say: Say },
-    /// 撤回排着的一句
-    Unqueue { say: Say },
+    /// 撤回没轮到的一句
+    Unqueue { text: String },
+    /// 停下打开着的这段：没轮到的话还回来
+    Stop,
     Models,
     Prefs { id: String },
     Forks { id: String },
@@ -789,6 +801,8 @@ pub struct Brain {
     mixed: Vec<(String, String)>,
     /// 没发出去的话：还给输入框
     pub returned: Option<String>,
+    /// 停下时别的会话没轮到的话：（会话，话），放进那段的草稿
+    pub unsaid: Vec<(String, String)>,
     /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
     pub models: Vec<Model>,
     pub default_model: String,
@@ -905,6 +919,7 @@ impl Brain {
             refused: None,
             mixed: Vec::new(),
             returned: None,
+            unsaid: Vec::new(),
             models: Vec::new(),
             default_model: String::new(),
             modern: false,
@@ -1455,10 +1470,14 @@ impl Brain {
         Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect(), later: false, at: Instant::now() })
     }
 
-    /// 打开着的会话排着的几句
-    pub fn queued(&self) -> &[(String, String)] {
+    /// 打开着的会话还没轮到的几句
+    pub fn waiting(&self) -> &[Waiting] {
         let id = self.current().unwrap_or("");
-        self.summaries.iter().find(|s| s.id == id).map_or(&[], |s| &s.queue)
+        self.summaries.iter().find(|s| s.id == id).map_or(&[], |s| &s.waiting)
+    }
+
+    fn waiting_of(&mut self, id: &str) -> Option<&mut Vec<Waiting>> {
+        self.summaries.iter_mut().find(|s| s.id == id).map(|s| &mut s.waiting)
     }
 
     /// 发出去了、那边还没应的几句，先说的在前
@@ -1481,13 +1500,11 @@ impl Brain {
         Ok(says.into_iter().map(|s| s.text.as_str()).collect())
     }
 
-    /// 撤回排着的一句：真拿掉了，话才还回输入框
+    /// 撤回没轮到的一句：真拿掉了，话才还回输入框
     pub fn unqueue(&mut self, i: usize) {
-        let Some((turn, text)) = self.queued().get(i).cloned() else { return };
+        let Some(word) = self.waiting().get(i).cloned().filter(|w| !w.item.is_empty()) else { return };
         let Some(id) = self.current().map(str::to_string) else { return };
-        let (text, files) = split_files(&text);
-        let say = Say { text: text.into(), files, later: false, at: Instant::now() };
-        self.request("sessions.dequeue", json!({ "id": id, "turn": turn }), Req::Unqueue { say });
+        self.request("sessions.dequeue", json!({ "id": id, "turn": word.item }), Req::Unqueue { text: word.text });
     }
 
     /// 这段删掉了（这里删的，或者这个程序别的窗口里删的）
@@ -1895,7 +1912,7 @@ impl Brain {
         if self.moving() {
             let id = self.current().unwrap().to_string();
             (self.stopping, self.halting) = (Some(id.clone()), false);
-            self.request("sessions.stop", json!({ "id": id }), Req::Other);
+            self.request("sessions.stop", json!({ "id": id }), Req::Stop);
         }
     }
 
@@ -1903,7 +1920,7 @@ impl Brain {
     pub fn stop_all(&mut self) {
         if let Some(id) = self.current().map(str::to_string) {
             (self.stopping, self.halting) = (Some(id.clone()), true);
-            self.request("sessions.stop", json!({ "id": id, "kids": true }), Req::Other);
+            self.request("sessions.stop", json!({ "id": id, "kids": true }), Req::Stop);
         }
     }
 
@@ -2664,25 +2681,38 @@ impl Brain {
                     self.read.push((path, Ok(all)));
                 }
             }
-            Req::Sense { .. } => {
+            Req::Sense { say } => {
                 let kept: Vec<&str> = r["secrets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
                 if !kept.is_empty() {
                     self.kept = Some(kept.join("、"));
                 }
-                self.hint = match r["disposition"].as_str() {
-                    Some("interjected") => "已补充给它，做完手头这一步就看到".into(),
-                    _ => String::new(),
-                };
-                if r["disposition"] == "queued" {
-                    self.list(); // 排着的画在输入框上面，从列表里拿
+                self.hint.clear();
+                let adding = r["disposition"] == "interjected";
+                if adding || r["disposition"] == "queued" {
+                    // 没轮到的画在输入框上面，从列表里拿；拿到之前先立着
+                    let word = Waiting { item: String::new(), text: with_files(&say.text, &say.files), adding };
+                    if let Some(all) = r["session"].as_str().and_then(|id| self.waiting_of(id)) {
+                        let at = if adding { all.iter().take_while(|w| w.adding).count() } else { all.len() };
+                        all.insert(at, word);
+                    }
+                    self.list();
                 }
             }
-            Req::Unqueue { say } => {
+            Req::Unqueue { text } => {
                 match r["removed"] == true {
-                    true => self.give_back(say),
-                    false => self.hint = "来不及了，它已经在干这句".into(),
+                    true => self.take_back(&[&text]),
+                    false => self.hint = "来不及了，它已经看到这句".into(),
                 }
                 self.list();
+            }
+            Req::Stop => {
+                for (id, words) in r["unsaid"].as_object().into_iter().flatten() {
+                    let words: Vec<&str> = words.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    match self.current() == Some(id) {
+                        true => self.take_back(&words),
+                        false => self.unsaid.push((id.clone(), words.join("\n\n"))),
+                    }
+                }
             }
             Req::Other => {}
         }
@@ -2702,6 +2732,15 @@ impl Brain {
     fn give_back(&mut self, say: Say) {
         self.returned = Some(say.text);
         self.hold_files(say.files);
+    }
+
+    /// 没轮到的几句拿回来了：接在一起还给输入框，附件接在已经挂着的后面
+    fn take_back(&mut self, words: &[&str]) {
+        let (texts, files): (Vec<&str>, Vec<Vec<String>>) = words.iter().map(|w| split_files(w)).unzip();
+        self.returned = Some(texts.join("\n\n"));
+        let had = std::mem::take(&mut self.files);
+        self.hold_files(files.concat());
+        self.files.extend(had);
     }
 
     /// 已经在那边的文件挂上（改一条重发时原来带的）
@@ -2791,6 +2830,10 @@ impl Brain {
                 let mut live = Live::new(turn);
                 live.step(kind, data, at);
                 self.live.insert(session.to_string(), live);
+                // 轮到了；来不及塞进上一轮的几句并在这一轮里
+                if let Some(all) = self.waiting_of(session) {
+                    all.retain(|w| !w.adding && w.item != turn);
+                }
                 self.list();
             }
             "done" => {
@@ -2894,8 +2937,9 @@ impl Brain {
                 if !live.whole {
                     live.tail.push(p.clone());
                 }
-                if kind == "input" && here {
-                    self.hint.clear();
+                // 补充的一句它看到了
+                if kind == "input" && let Some(all) = self.waiting_of(session) && let Some(i) = all.iter().position(|w| w.adding && data["text"] == w.text.as_str()) {
+                    all.remove(i);
                 }
                 if here {
                     self.mark(Changed::Live);
@@ -3307,7 +3351,10 @@ fn summary(s: &Value) -> Summary {
         working: s["working"] == true,
         team: s["team"].as_u64().is_some_and(|n| n > 0),
         pinned: s["pinned"] == true,
-        queue: s["queue"].as_array().into_iter().flatten().map(|q| (text(&q["turn"]), text(&q["text"]))).collect(),
+        waiting: [("adding", true), ("queue", false)]
+            .into_iter()
+            .flat_map(|(key, adding)| s[key].as_array().into_iter().flatten().map(move |w| Waiting { item: text(&w["turn"]), text: text(&w["text"]), adding }))
+            .collect(),
     }
 }
 
@@ -4365,20 +4412,47 @@ mod tests {
         until(&mut [&mut a], "问了", |c| c[0].questioned().is_some());
         for text in ["只聊天第二句", "只聊天第三句"] {
             a.send(text.into(), true);
-            until(&mut [&mut a], "排上", |c| c[0].queued().last().is_some_and(|q| q.1 == text));
+            until(&mut [&mut a], "排上", |c| c[0].waiting().last().is_some_and(|w| w.text == text && !w.item.is_empty()));
         }
         assert!(a.questioned().is_some(), "排队的不打断正在问的");
         a.unqueue(1);
-        until(&mut [&mut a], "撤回", |c| c[0].queued().len() == 1 && c[0].returned.is_some());
+        until(&mut [&mut a], "撤回", |c| c[0].waiting().len() == 1 && c[0].returned.is_some());
         assert_eq!(a.returned.take().as_deref(), Some("只聊天第三句"));
         a.reply_question(vec!["甲".into()]);
-        until(&mut [&mut a], "排着的做完", |c| idle(c[0]) && c[0].queued().is_empty() && shows(c[0]).len() == 4);
+        until(&mut [&mut a], "排着的做完", |c| idle(c[0]) && c[0].waiting().is_empty() && shows(c[0]).len() == 4);
         assert!(shows(&a)[2].contains("只聊天第二句"), "{:?}", shows(&a));
         // 用了多少：收着的和重新打开从存档读的一样
         let usage = a.conv.as_ref().unwrap().usage.clone().expect("没有用量");
         assert!(usage.used() > 0 && usage.limit > usage.used() && usage.parts.iter().any(|p| p.0 == "系统提示" && p.1 > 0), "{usage:?}");
         same_after_reopen(&mut a);
         assert_eq!(a.conv.as_ref().unwrap().usage, Some(usage));
+        // 停下：没轮到的还给叫停的这边（附件也是），另一个窗口看着它们没了；别的会话的进那段的草稿
+        let mut b = w.client();
+        let id = a.current().unwrap().to_string();
+        b.open(&id);
+        a.send(r#"调用工具 run_shell 参数 {"command":"sleep 20"}"#.into(), false);
+        until(&mut [&mut a, &mut b], "在干", |c| c.iter().all(|c| c.generating()));
+        a.hold_files(vec!["/tmp/甲.txt".into()]);
+        for (text, later) in [("后面的", true), ("补一句", false)] {
+            a.send(text.into(), later);
+        }
+        let words = |c: &Brain| c.waiting().iter().map(|w| (split_files(&w.text).0.to_string(), w.adding, !w.item.is_empty())).collect::<Vec<_>>();
+        let want = [("补一句".to_string(), true, true), ("后面的".to_string(), false, true)];
+        until(&mut [&mut a, &mut b], "两边都看得到", |c| c.iter().all(|c| words(c) == want));
+        a.hold_files(vec!["/tmp/乙.txt".into()]);
+        a.stop();
+        until(&mut [&mut a, &mut b], "停下", |c| c.iter().all(|c| idle(c) && c.waiting().is_empty()) && c[0].returned.is_some());
+        assert_eq!((a.returned.take().as_deref(), &b.returned), (Some("补一句\n\n后面的"), &None));
+        assert_eq!(a.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["甲.txt", "乙.txt"]);
+        a.files.clear();
+        a.send(r#"调用工具 run_shell 参数 {"command":"sleep 20"}"#.into(), false);
+        until(&mut [&mut a], "又在干", |c| c[0].generating());
+        a.send("换走了".into(), true);
+        until(&mut [&mut a], "排上", |c| words(c[0]).len() == 1);
+        a.stop();
+        a.new_conversation();
+        until(&mut [&mut a], "进草稿", |c| !c[0].unsaid.is_empty());
+        assert_eq!((a.unsaid.pop(), &a.returned), (Some((id, "换走了".to_string())), &None));
     }
 
     #[test]
@@ -4568,10 +4642,10 @@ mod tests {
         a.send(r#"调用工具 write_file 参数 {"path":"i.txt","content":"x"}"#.into(), false);
         until(&mut [&mut a], "问", |c| c[0].asking().is_some());
         a.send("顺便只聊天".into(), false);
-        until(&mut [&mut a], "补充", |c| !c[0].hint.is_empty());
+        until(&mut [&mut a], "补充", |c| c[0].waiting().iter().any(|w| w.adding && w.text == "顺便只聊天"));
         a.answer("allow");
         until(&mut [&mut a], "做完", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m == "> 顺便只聊天"));
-        assert!(a.hint.is_empty());
+        assert!(a.waiting().is_empty());
         same_after_reopen(&mut a);
         a.new_conversation();
         a.send("派活测试".into(), false);

@@ -191,7 +191,7 @@ mod tests {
                 working: false,
                 team: false,
                 pinned: id.ends_with('!'),
-                queue: Vec::new(),
+                waiting: Vec::new(),
             })
             .collect();
         all.sort_by_key(|s| std::cmp::Reverse(s.updated));

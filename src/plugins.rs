@@ -1,9 +1,11 @@
 //! 设置 › 工具 里的插件和钩子：都存在大脑那台、由 edith-friday 管（和 Friday 是同一份），走助手那条连接。
-//! 插件从 GitHub 装，先列出里面有什么、会跑哪些命令，点了才装；项目带的钩子信任了才跑。
+//! 插件从 GitHub、这台电脑上的文件夹装，先列出里面有什么、会跑哪些命令，点了才装；项目带的钩子信任了才跑。
 
+use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
+use crate::bundle;
 use crate::composer::Composer;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
@@ -142,13 +144,32 @@ impl State {
         let (method, params, what) = match &p.kind {
             Kind::Plugin { found: Some(v) } if v["unchanged"] == true => return self.back_to_list(),
             Kind::Plugin { found: Some(v) } => ("plugins.install", json!({ "token": v["token"] }), Ask::PluginInstall),
-            Kind::Plugin { found: None } if !text.is_empty() => ("plugins.inspectGithub", json!({ "url": text }), Ask::PluginLook),
+            Kind::Plugin { found: None } if !text.is_empty() => match bundle::local(&text) {
+                None => ("plugins.inspectGithub", json!({ "url": text }), Ask::PluginLook),
+                Some(path) => match bundle::read(&path) {
+                    Err(e) => return self.brain.page_error = e,
+                    Ok((name, bytes)) => {
+                        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        ("plugins.inspectData", json!({ "name": name, "path": path, "data": data }), Ask::PluginLook)
+                    }
+                },
+            },
             Kind::Hooks => ("hooks.saveGlobal", self.hooks_at(json!({ "text": text })), Ask::HooksSave),
             _ => return,
         };
         self.brain.page_error.clear();
         self.aide.busy = true;
         self.aide.ask(method, params, what);
+    }
+
+    /// 选好了文件夹：填上，马上看里面有什么
+    pub fn picked_plugin(&mut self, dir: &str) -> bool {
+        let ours = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Plugin { found: None }));
+        if ours {
+            self.field().set(dir);
+            self.save_plugin();
+        }
+        ours
     }
 
     /// 装到一半不装了
@@ -162,9 +183,14 @@ impl State {
         let nth = |st: &State, i: usize| st.aide.plugins.as_ref().and_then(|l| l.get(i)).map(|p| (p["name"].clone(), p["enabled"] != false, p["sourceLabel"].as_str().unwrap_or("").to_string()));
         match hit {
             Hit::AddPlugin => self.plugin_page(""),
+            Hit::PickPlugin => self.browse(&self.proxy),
             Hit::UpdatePlugin(i) => {
-                if let Some((name, _, url)) = nth(self, i) {
-                    self.plugin_page(&url);
+                if let Some((name, _, from)) = nth(self, i) {
+                    self.plugin_page(&from);
+                    if bundle::local(&from).is_some() {
+                        self.save_plugin();
+                        return true;
+                    }
                     self.aide.busy = true;
                     self.aide.ask("plugins.update", json!({ "name": name }), Ask::PluginLook);
                 }
@@ -251,7 +277,8 @@ impl State {
             if shown(y) {
                 let off = p["enabled"] == false;
                 let mut all = vec![(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPlugin(i)), ("删掉…", look::FILL3, Hit::RemovePlugin(i))];
-                if p["source"]["type"] == "github" {
+                // 从文件夹装的：再读一遍那个文件夹
+                if p["source"]["type"] == "github" || p["sourceLabel"].as_str().and_then(bundle::local).is_some() {
                     all.insert(0, ("更新", look::FILL3, Hit::UpdatePlugin(i)));
                 }
                 let name = p["contents"]["title"].as_str().filter(|t| !t.is_empty()).or(p["name"].as_str()).unwrap_or("").to_string();
@@ -324,11 +351,13 @@ impl State {
         };
         let busy = self.aide.busy;
         let Some(v) = found else {
-            let (x, w, y) = self.draw_head(area, 640.0, "从 GitHub 装", "插件，或者带 SKILL.md 的技能文件夹都行；先看看里面有什么，点了才装", quads);
-            self.draw_field(0, [x, y, w, 36.0], "如 https://github.com/主人/仓库，或者点进那个技能的文件夹再复制地址", NO_CLIP, quads);
-            let label = if busy { "正在下载…" } else { "看看有什么" };
-            let r = self.button(x, y + 50.0, label, look::TINT, look::INK, Hit::SavePage, quads);
-            self.button(x + r[2] + 8.0, y + 50.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
+            let (x, w, y) = self.draw_head(area, 640.0, "加插件或技能", "Claude Code 的插件、带 SKILL.md 的技能文件夹都行；先看看里面有什么，点了才装", quads);
+            self.draw_field(0, [x, y, w, 36.0], "GitHub 地址，或者这台电脑上的文件夹", NO_CLIP, quads);
+            let label = if busy { "正在看…" } else { "看看有什么" };
+            let mut at = x;
+            for (label, bg, fg, hit) in [(label, look::TINT, look::INK, Hit::SavePage), ("选文件夹…", look::FILL2, look::INK, Hit::PickPlugin), ("取消", look::FILL2, look::SOFT, Hit::BackToList)] {
+                at += self.button(at, y + 50.0, label, bg, fg, hit, quads)[2] + 8.0;
+            }
             self.draw_page_error(x, y + 88.0, w);
             return;
         };
@@ -376,6 +405,7 @@ mod tests {
     fn folds_at_words() {
         assert_eq!(wrap("creating pull requests", 10.0, 124.0), ["creating pull ", "requests"]);
         assert_eq!(wrap("看看 https://github.com/x", 10.0, 80.0), ["看看 https://", "github.com/x"]);
+        assert_eq!(wrap("用 ant apply", 10.0, 35.0), ["用 ant ", "apply"]);
         assert_eq!(wrap("一二三四五", 10.0, 30.0), ["一二三", "四五"]);
         assert_eq!(wrap("一二三四）。五", 10.0, 40.0), ["一二三", "四）。五"]);
     }

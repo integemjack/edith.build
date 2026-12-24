@@ -737,7 +737,7 @@ impl State {
         self.words("技能", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         let mut ways = vec![("写一个", look::TINT, Hit::NewDef(Made::Skill))];
         if self.aide.plugins.is_some() {
-            ways.push(("从 GitHub 装", look::FILL2, Hit::AddPlugin));
+            ways.push(("从别处装", look::FILL2, Hit::AddPlugin));
         }
         self.buttons(x + w, ry + 8.0, &ways, clip, quads);
         ry += part;

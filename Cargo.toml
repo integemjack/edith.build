@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 encoding_rs = "0.8"
+flate2 = "1"
 alacritty_terminal = "0.26"
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 base64 = "0.23"

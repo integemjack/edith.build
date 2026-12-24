@@ -74,6 +74,14 @@ impl Kept {
         self.data.drafts.drain(..extra);
     }
 
+    /// 还给这段的话接在草稿前面
+    pub fn add(&mut self, key: &str, text: &str) {
+        let had = self.draft(key);
+        let all = if had.is_empty() { text.to_string() } else { format!("{text}\n\n{had}") };
+        self.put(key, &all);
+        self.save();
+    }
+
     fn draft(&self, key: &str) -> &str {
         self.data.drafts.iter().find(|d| d.0 == key).map_or("", |d| &d.1)
     }

@@ -329,7 +329,7 @@ impl State {
                         }
                     }
                     // 一行里的开关、小图标：说清是哪一行的
-                    let row = if on.is_some() || (r[2] < 220.0 && matches!(group, 2 | 5) && self.page.is_some()) { beside(r, group) } else { None };
+                    let row = if on.is_some() || matches!(hit, Hit::Unqueue(_)) || (r[2] < 220.0 && matches!(group, 2 | 5) && self.page.is_some()) { beside(r, group) } else { None };
                     match row {
                         Some(row) if own.is_empty() => n.set_label(row),
                         Some(row) => {
