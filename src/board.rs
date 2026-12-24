@@ -89,7 +89,8 @@ impl Board {
                 Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), team: e["team"].as_u64().is_some_and(|n| n > 0), tool: text(e, "tool"), line: line.join(" · ") }
             })
             .collect();
-        self.fresh |= before.len() != self.rows.len() || self.rows.iter().any(|r| before.iter().all(|b| b.id != r.id));
+        let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<HashSet<_>>();
+        self.fresh |= ids(&before) != ids(&self.rows);
         let now = self.busy();
         // 刚开的头一轮还没名字：它每动一下重新列一遍，存档里有名字了就换上
         let named = |r: &Row| r.title != UNNAMED || !r.busy() || before.iter().any(|b| b.id == r.id && b.line == r.line);

@@ -106,20 +106,10 @@ impl Kin {
 pub fn tree(all: &[Summary], shut: &BTreeSet<String>, now: Option<&str>) -> Vec<Kin> {
     // 自己置顶的单独放在上面；上一层删掉了的自己算一家
     let places: HashMap<&str, usize> = all.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
-    let up = |i: usize| all[i].parent.as_ref().filter(|_| !all[i].pinned).and_then(|id| places.get(id.as_str()).copied());
+    let up: Vec<Option<usize>> = all.iter().map(|s| s.parent.as_deref().filter(|_| !s.pinned).and_then(|id| places.get(id).copied())).collect();
     // 坏了的存档会互相指着：转不出去的也自己算一家
-    let loops = |i: usize| {
-        let mut at = up(i);
-        for _ in 0..all.len() {
-            match at {
-                None => return false,
-                Some(x) if x == i => break,
-                Some(x) => at = up(x),
-            }
-        }
-        at.is_some()
-    };
-    let ups: Vec<Option<usize>> = (0..all.len()).map(|i| up(i).filter(|_| !loops(i))).collect();
+    let loops = |i: usize| std::iter::successors(up[i], |x| up[*x]).take(all.len()).any(|x| x == i);
+    let ups: Vec<Option<usize>> = (0..all.len()).map(|i| up[i].filter(|_| !loops(i))).collect();
     let mut kids: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
     for (i, up) in ups.iter().enumerate() {
         if let Some(up) = up {
@@ -228,5 +218,6 @@ mod tests {
         assert_eq!(drawn(&some(&[("a", "", 90), ("b!", "a", 10), ("c!", "", 5), ("d", "c!", 1)]), &[], None), "b! c!1 >d a");
         // 坏了的存档互相指着：不会转不出来，也不会找不到
         assert_eq!(drawn(&some(&[("a", "b", 1), ("b", "a", 2), ("c", "", 3)]), &[], None), "c b a");
+        assert_eq!(drawn(&some(&[("a", "b", 1), ("b", "a", 2), ("x", "a", 3)]), &[], None), "a1 >x b");
     }
 }

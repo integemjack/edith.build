@@ -1059,7 +1059,7 @@ impl Brain {
     /// 打开着的会话下面有几段子会话在干
     pub fn kids_busy(&self) -> usize {
         let Some(now) = self.current() else { return 0 };
-        self.summaries.iter().filter(|s| s.parent.is_some() && self.busy(&s.id) && self.below(&s.id, now)).count()
+        self.summaries.iter().filter(|s| s.parent.is_some() && (s.working || self.live.contains_key(&s.id)) && self.below(&s.id, now)).count()
     }
 
     /// kid 在 top 下面（隔几层也算）
