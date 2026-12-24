@@ -95,13 +95,20 @@ fn about(found: &Value) -> &'static str {
     }
 }
 
-/// 会话那行，加上跟着去的
-fn conversation(found: &Value) -> String {
+/// 会话那行，加上跟着去的。below：它下面有子会话
+fn conversation(found: &Value, below: bool) -> String {
     let (branches, attached) = (found["branches"].as_u64().unwrap_or(0), count(found, "attached"));
     // 换支的那句已经说了
     let branches = if branches > 0 && found["state"] != "moved" { format!("；改之前的 {branches} 支") } else { String::new() };
     let attached = if attached > 0 { format!("；提到的附件 {attached} 个") } else { String::new() };
-    format!("{}{branches}{attached}", about(found))
+    let kids = |key: &str| found["kids"][key].as_u64().unwrap_or(0);
+    let kids = match (kids("all"), kids("fresh")) {
+        _ if found["kids"].is_null() && below => "；子会话不跟着（两边的 edith 都更新了才带得了）".into(),
+        (_, 0) => String::new(),
+        (all, fresh) if all == fresh => format!("；连它的 {all} 段子会话"),
+        (_, fresh) => format!("；子会话有 {fresh} 段要带"),
+    };
+    format!("{}{kids}{branches}{attached}", about(found))
 }
 
 /// 项目文件那行；能不能带
@@ -158,8 +165,8 @@ fn said(done: &Value) -> String {
         "apart" => "会话（另存成一段）",
         _ => "会话",
     };
-    let n = done["written"].as_u64().unwrap_or(0);
-    let all: Vec<String> = [talk.to_string(), if n > 0 { format!("{n} 个文件") } else { String::new() }].into_iter().filter(|s| !s.is_empty()).collect();
+    let some = |key: &str, unit: &str| done[key].as_u64().filter(|n| *n > 0).map_or(String::new(), |n| format!("{n} {unit}"));
+    let all: Vec<String> = [talk.to_string(), some("kids", "段子会话"), some("written", "个文件")].into_iter().filter(|s| !s.is_empty()).collect();
     if all.is_empty() { "那边都有了".into() } else { format!("带过去了：{}", all.join("、")) }
 }
 
@@ -316,6 +323,8 @@ impl State {
         let Some(g) = self.giving() else { return };
         let (title, to, working, found, done) = (g.title.clone(), g.to.clone(), g.working(), g.found.clone().unwrap_or_default(), g.done.clone());
         let (with, newer, taking) = (g.files, g.newer, g.taking);
+        let id = g.id.clone();
+        let below = self.brain.summaries.iter().any(|s| s.parent.as_ref() == Some(&id));
         let (x, w, mut y) = self.draw_head(area, 600.0, &format!("带走「{title}」"), "拷一份到那边接着聊，这边的还在；里面写着的路径换成那边的", quads);
         let (about_files, can) = files(&found);
         let later = if can || found["left"] == "" { count(&found, "newer") } else { 0 };
@@ -349,7 +358,7 @@ impl State {
             self.draw_page_error(x, y + 64.0, w);
             return;
         }
-        let talk = conversation(&found);
+        let talk = conversation(&found, below);
         self.draw_row(x, y, w, "会话", ("", look::DIM), (&talk, look::FAINT), false, true, &[], NO_CLIP, quads);
         y += ROW;
         self.draw_row(x, y, w, "项目文件", ("", look::DIM), (&about_files, look::FAINT), false, true, &[], NO_CLIP, quads);
@@ -366,7 +375,7 @@ impl State {
             y += ROW;
         }
         y += 20.0;
-        let none = ["same", "less"].contains(&found["state"].as_str().unwrap_or("")) && found["branches"].as_u64().unwrap_or(0) == 0 && picked(&found, with, newer).iter().all(|id| id.starts_with("changes:"));
+        let none = ["same", "less"].contains(&found["state"].as_str().unwrap_or("")) && found["branches"].as_u64().unwrap_or(0) == 0 && found["kids"]["fresh"].as_u64().unwrap_or(0) == 0 && picked(&found, with, newer).iter().all(|id| id.starts_with("changes:"));
         if none {
             let r = self.button(x, y, "去那边接着聊", look::TINT, look::INK, Hit::Give(Do::Follow), quads);
             self.button(x + r[2] + 8.0, y, "好", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
@@ -422,8 +431,12 @@ mod tests {
         assert_eq!(missed(&json!({ "missed": { "mode": "full", "engine": "GLM" } })).unwrap(), "「完全」权限没带，那边照它默认的来；那边没有 GLM，用它默认的模型");
         assert_eq!(said(&json!({ "state": "less", "written": 0 })), "那边都有了");
         assert_eq!(said(&json!({ "state": "same", "written": 0, "branches": 1 })), "带过去了：改之前的几支");
-        assert_eq!(conversation(&json!({ "state": "new", "branches": 2, "count": { "attached": 1 } })), "那边还没有，放一份过去；改之前的 2 支；提到的附件 1 个");
-        assert!(!conversation(&json!({ "state": "moved", "branches": 1 })).contains('；'));
+        assert_eq!(conversation(&json!({ "state": "new", "branches": 2, "count": { "attached": 1 } }), true), "那边还没有，放一份过去；子会话不跟着（两边的 edith 都更新了才带得了）；改之前的 2 支；提到的附件 1 个");
+        let kids = |state: &str, all: u64, fresh: u64| conversation(&json!({ "state": state, "kids": { "all": all, "fresh": fresh } }), true);
+        assert_eq!(kids("new", 3, 3), "那边还没有，放一份过去；连它的 3 段子会话");
+        assert_eq!((kids("same", 3, 2), kids("same", 3, 0)), ("那边已经一样了；子会话有 2 段要带".into(), "那边已经一样了".into()));
+        assert_eq!(said(&json!({ "state": "same", "written": 0, "kids": 2 })), "带过去了：2 段子会话");
+        assert!(!conversation(&json!({ "state": "moved", "branches": 1 }), false).contains('；'));
         assert_eq!(said(&json!({ "state": "apart", "written": 0 })), "带过去了：会话（另存成一段）");
     }
 

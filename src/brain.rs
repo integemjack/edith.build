@@ -476,6 +476,12 @@ impl Live {
         Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new() }
     }
 
+    /// 整轮都是别的会话派来的（用户自己没说话）
+    fn sent(&self) -> bool {
+        let mut said = self.msgs.iter().filter(|m| m.user).peekable();
+        said.peek().is_some() && said.all(|m| m.from.as_deref().is_some_and(|from| from.starts_with("会话「")))
+    }
+
     /// 这一轮里的一件事
     fn step(&mut self, kind: &str, data: &Value, at: i64) {
         let text = data["text"].as_str().unwrap_or("");
@@ -1046,9 +1052,18 @@ impl Brain {
     /// 打开着的会话下面有几段子会话在干
     pub fn kids_busy(&self) -> usize {
         let Some(now) = self.current() else { return 0 };
+        self.summaries.iter().filter(|s| s.parent.is_some() && self.busy(&s.id) && self.below(&s.id, now)).count()
+    }
+
+    /// kid 在 top 下面（隔几层也算）
+    fn below(&self, kid: &str, top: &str) -> bool {
         let up = |id: &str| self.summaries.iter().find(|s| s.id == id)?.parent.as_deref();
-        let below = |id: &str| std::iter::successors(up(id), |id| up(id)).take(8).any(|id| id == now);
-        self.summaries.iter().filter(|s| s.parent.is_some() && self.busy(&s.id) && below(&s.id)).count()
+        std::iter::successors(up(kid), |id| up(id)).take(8).any(|id| id == top)
+    }
+
+    /// 这段派出去的（子智能体、下面的会话）还没回来
+    fn awaits(&self, id: &str) -> bool {
+        self.summaries.iter().any(|s| s.id == id && s.team) || self.live.iter().any(|(kid, live)| live.sent() && self.below(kid, id))
     }
 
     /// 打开着的会话还有东西在动（主智能体或者后台的子智能体）
@@ -2711,8 +2726,10 @@ impl Brain {
             "done" => {
                 let live = self.live.remove(session);
                 self.list();
-                self.alert = true;
-                if !here || self.away {
+                // 别的会话派来的：回答自己送回去，那边做完了再说。派出去的还没回来：等它们回来再开的那一轮
+                let sent = live.as_ref().is_some_and(Live::sent);
+                self.alert |= !sent && (data["error"].is_string() || !self.awaits(session));
+                if !sent && (!here || self.away) {
                     self.unseen.insert(session.to_string());
                 }
                 if !here {
@@ -3699,6 +3716,24 @@ mod tests {
         until(&mut [&mut b], "回话送到", |b| idle(b[0]) && shows(b[0]).join("\n").contains("会话「小的」回话了") && b[0].kids_busy() == 0);
         let (id, parent, born) = kid(&b).unwrap();
         assert_eq!((parent.as_deref(), born, b.parent()), (Some(top.as_str()), true, None));
+        // 它做完了不用另外标：看主会话就行
+        assert!(!b.unseen.contains(&id) && std::mem::take(&mut b.alert));
+        // 交出去、等它回来、收到回话：只在都完了时提醒一次
+        b.choose(Pref::Mode, "full");
+        // 标题会写进交给子会话的那句里：假模型别照着它做
+        b.rename(&top, "主");
+        until(&mut [&mut b], "改名", |b| idle(b[0]) && b[0].title() == "主");
+        let nap = json!({ "message": r#"调用工具 run_shell 参数 {"command":"sleep 1.5"}"#, "title": "久的" });
+        b.send(format!("调用工具 create_session 参数 {nap}"), false);
+        let (t, mut rang, mut waited) = (Instant::now(), 0, false);
+        while !(idle(&b) && b.kids_busy() == 0 && shows(&b).join("\n").contains("会话「久的」回话了")) {
+            assert!(t.elapsed() < Duration::from_secs(12), "{}", shows(&b).join("\n"));
+            std::thread::sleep(Duration::from_millis(2));
+            b.poll();
+            rang += std::mem::take(&mut b.alert) as usize;
+            waited |= idle(&b) && b.kids_busy() == 1;
+        }
+        assert_eq!((rang, waited), (1, true));
         // 重新打开还是这些（存档里送回来的接在上一条下面，不另起一条）
         let live = stored(&b).join("\n");
         b.open(&top);
@@ -3717,8 +3752,10 @@ mod tests {
         assert_eq!(b.parent(), Some(id.as_str()));
         // 中间那段删掉：下面的还在
         b.remove(&id);
-        until(&mut [&mut b], "删掉", |b| b[0].summaries.len() == 2);
-        assert_eq!(crate::kin::tree(&b.summaries, &Default::default(), None).iter().map(|k| (k.deep, k.kids)).collect::<Vec<_>>(), [(0, 0), (0, 0)]);
+        until(&mut [&mut b], "删掉", |b| b[0].summaries.len() == 3);
+        let mut left: Vec<_> = crate::kin::tree(&b.summaries, &Default::default(), None).iter().map(|k| (k.deep, k.kids)).collect();
+        left.sort();
+        assert_eq!(left, [(0, 0), (0, 1), (1, 0)]);
     }
 
     #[test]
