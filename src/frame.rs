@@ -64,7 +64,33 @@ pub fn seat(window: &Window) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// 「任务栏重建了」（改放大比例、资源管理器重开时）不给 winit：它拿着窗口的锁去问任务栏，途中又来一条消息
+/// 就自己等自己，程序卡死。它那段只管从任务栏上藏起来的窗口，我们用不着
+#[cfg(windows)]
+pub fn seat(window: &Window) {
+    use std::ffi::c_void;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    type Proc = unsafe extern "system" fn(*mut c_void, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterWindowMessageW(name: *const u16) -> u32;
+        fn DefWindowProcW(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
+    }
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(window: *mut c_void, handle: Proc, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
+    }
+    unsafe extern "system" fn handle(window: *mut c_void, message: u32, w: usize, l: isize, _id: usize, rebuilt: usize) -> isize {
+        if message as usize == rebuilt { unsafe { DefWindowProcW(window, message, w, l) } } else { unsafe { DefSubclassProc(window, message, w, l) } }
+    }
+    let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+    // 再叫一次也只有一份
+    unsafe { SetWindowSubclass(h.hwnd.get() as *mut c_void, handle, 1, RegisterWindowMessageW(name.as_ptr()) as usize) };
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn seat(_: &Window) {}
 
 /// 侧边栏微微透出窗口后面的东西：系统的毛玻璃垫在画布下面（「减少透明度」开着时系统自己换成不透的）。

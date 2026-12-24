@@ -71,6 +71,11 @@ start(size=None)
 do("press:看看排版的样子", "sleep:2000")
 shot("深色，自己定大小")
 print("自己定的", at())
+# 任务栏重建了：以前会自己等自己，卡死
+for _ in range(5):
+    do("taskbar", "sleep:500")
+time.sleep(5)
+do("rect")
 # 微软拼音打字：正写着的跟着光标，空格选上
 do("press:新对话", "sleep:800")
 x, y, w, h = at()

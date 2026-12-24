@@ -5,6 +5,7 @@
 #   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  wheel:x,y,格数    屏幕上的点
 #   key:^k             SendKeys 的写法；vk:nihao 一个个真按下去（输入法收得到），空格也行
 #   lang:0804          换成这种语言的输入法
+#   taskbar            说「任务栏重建了」（资源管理器重开、改放大比例时系统会说）
 #   rect               窗口在哪、每英寸多少点；place:x,y,w,h 挪过去
 #   screen:w,h         改屏幕多大；scale:n 放大到推荐的往上第几档（1 是 125%，2 是 150%）。单独用，pid 给 0 也行
 #   shot:文件          整个屏幕
@@ -23,6 +24,7 @@ public static class U {
   [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint k, uint t);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayoutW(string id, uint f);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessageW(string n);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -113,6 +115,7 @@ foreach ($step in $args) {
         [U]::keybd_event([byte]$c, $scan, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40; [U]::keybd_event([byte]$c, $scan, 2, [IntPtr]::Zero); Start-Sleep -Milliseconds 80
       }
     }
+    'taskbar' { [void][U]::PostMessageW($handle, [U]::RegisterWindowMessageW('TaskbarCreated'), [IntPtr]::Zero, [IntPtr]::Zero) }
     'lang' { $l = [U]::LoadKeyboardLayoutW("0000$what", 1); "输入法 $what：$l"; [void][U]::PostMessageW($handle, 0x50, [IntPtr]::Zero, $l) }
     'rect' { $r = $win.Current.BoundingRectangle; $dpi = [U]::GetDpiForWindow($handle); $as = [U]::GetAwarenessFromDpiAwarenessContext([U]::GetWindowDpiAwarenessContext($handle)); '{0:0},{1:0},{2:0},{3:0} {4} dpi={5}/{6}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name, $dpi, $as }
     'place' { $x, $y, $w, $h = [int[]]($what -split ','); [void][U]::MoveWindow($handle, $x, $y, $w, $h, $true) }

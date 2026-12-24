@@ -125,7 +125,9 @@ def stacks():
         return print("没有调试器：", os.listdir(kits) if os.path.exists(kits) else kits)
     symbols = "srv*C:\\symbols*https://msdl.microsoft.com/download/symbols;" + os.path.dirname(APP)
     out = subprocess.run([cdb, "-pv", "-p", str(app.pid), "-y", symbols, "-c", "~0 kn 80; !locks; ~*k 12; qd"], capture_output=True, timeout=300)
-    print(out.stdout.decode("utf-8", "replace")[-24000:], flush=True)
+    said = out.stdout.decode("utf-8", "replace")
+    # 前面一大截是装了哪些模块
+    print(said[said.find("Child-SP") :][:30000], flush=True)
 
 
 def forget():
