@@ -38,6 +38,10 @@ pub struct Usage {
     seen: HashMap<Key, Value>,
     /// 输入框下面写着的模型是哪家
     shown: Option<Key>,
+    /// 写着的是替谁顶着的：那个叫什么、是哪家（它恢复了要换回来，接着问）、歇到几点
+    stands: Option<(String, Key, i64)>,
+    /// 查到它恢复了
+    back: bool,
     /// 上回看时是哪家、那段在不在干活
     was: (Option<Key>, bool),
     /// 鼠标停在哪个模型上：哪家、模型名、服务的地址
@@ -89,9 +93,14 @@ impl Usage {
         out
     }
 
+    pub fn stands(&mut self, chosen: Option<&Model>) {
+        self.stands = chosen.and_then(|m| Some((m.title.clone(), key(m)?, m.standin.as_ref()?.1)));
+    }
+
     pub fn told(&mut self, k: Key, v: Option<&Value>) {
         self.asking.remove(&k);
         let Some(mut v) = v.cloned() else { return };
+        self.back |= self.stands.as_ref().is_some_and(|s| s.1 == k) && ran_out(&v, now()).is_none() && v["report"].is_object();
         // 这一次没查成、要登录：上次查到的还算数
         if v["report"].is_null() && (v["error"].is_string() || v["consoleLogin"].is_string()) && let Some(old) = self.seen.get(&k) {
             v["report"] = old["report"].clone();
@@ -191,12 +200,17 @@ impl State {
         let mine = usage.shown.clone();
         let (was, was_busy) = std::mem::replace(&mut usage.was, (mine.clone(), busy));
         let again = usage.again.take();
+        if std::mem::take(&mut usage.back) {
+            self.brain.look_models();
+        }
         let mut due = usage.due(again.into_iter(), FRESH);
         if was != mine {
             due.extend(usage.due(mine.into_iter(), FRESH));
         } else if busy || was_busy {
             due.extend(usage.due(mine.into_iter(), if busy { BUSY } else { NOW }));
         }
+        let rested = usage.stands.as_ref().map(|s| s.1.clone());
+        due.extend(usage.due(rested.into_iter(), if busy { BUSY } else { FRESH_WARNING }));
         if let Some((k, ..)) = usage.over.clone() {
             due.extend(usage.due(std::iter::once(k), NOW));
         }
@@ -280,13 +294,16 @@ impl State {
         let all = bars(&v, at);
         // 画成条的不再写一遍
         let mut below: Vec<(String, bool)> = line(&v, at).filter(|_| all.is_empty() || ran_out(&v, at).is_some()).into_iter().collect();
+        if let Some((chosen, _, until)) = &self.aide.usage.stands {
+            below.push((format!("{chosen} 额度用完了，先用着这个，{} 再用回它", clock(*until)), false));
+        }
         let fetched = time(&v["report"]["fetchedAt"]).map(|t| format!("{} 查的", clock(t)));
         let more = if v["consoleLogin"] == "expired" { "。密钥里存上阿里云的 ALIBABA_CLOUD_ACCESS_KEY_ID、ALIBABA_CLOUD_ACCESS_KEY_SECRET 就自动续上" } else { "" };
         match (asking, trouble(&v)) {
             (true, _) => below.push(("正在查…".into(), false)),
             (false, why) => below.extend(why.map(|t| t + more).into_iter().chain(fetched).map(|t| (t, false))),
         }
-        if below.is_empty() && all.is_empty() {
+        if below.iter().all(|l| l.0.contains("先用着这个")) && all.is_empty() {
             below.push(("这家查不到余额和用量".into(), false));
         }
         let room = WIDE - 28.0;
@@ -330,6 +347,11 @@ impl State {
     /// 过了重置的时间，外框自己变
     pub fn wake_for_reset(&mut self, m: &Model) {
         let at = now();
+        // 顶着的到点了，写回原来那个
+        let standins = self.brain.models.iter().filter_map(|m| m.standin.as_ref()).map(|s| s.1);
+        if let Some(until) = standins.filter(|t| *t > at).min() {
+            self.wake_by(Instant::now() + Duration::from_secs((until - at) as u64 + 1));
+        }
         let Some(v) = self.aide.usage.get(m) else { return };
         let resets = v["report"]["windows"].as_array().into_iter().flatten().map(|w| &w["resetAt"]).chain([&v["observed"]["resumeAt"]]);
         if let Some(next) = resets.filter_map(time).filter(|t| *t > at).min() {
@@ -339,7 +361,7 @@ impl State {
 }
 
 /// 今天的只写几点
-fn clock(t: i64) -> String {
+pub fn clock(t: i64) -> String {
     when::clock(t, when::today()).trim_start_matches("今天 ").to_string()
 }
 

@@ -358,6 +358,7 @@ enum Hit {
     StopAgent,
     /// 连下面的子会话都停下
     StopKids,
+    RetryNow,
     /// 设置 › 通用 › 对话内容：完整 / 精简
     Full(bool),
     Composer,
@@ -402,6 +403,10 @@ enum Hit {
     /// 登录这个模型那家的控制台、不等了
     Console(usize),
     LeaveConsole,
+    /// 额度用完时：换一个能用的（真）、等恢复
+    Fallback(bool),
+    /// 可不可以自动换到第几个模型
+    Auto(usize),
     /// 弹窗里（ask.rs）：做（连下面的子会话）、不做
     Sure(bool),
     Unsure,
@@ -1758,7 +1763,13 @@ impl State {
             Pref::Opened => self.aide.state["config"]["sessionEngineID"].as_str().unwrap_or(""),
             _ => self.brain.conv.as_ref().map_or("", |c| c.prefs.engine.as_str()),
         });
-        let model = model.cloned().unwrap_or_default();
+        let chosen = model.cloned().unwrap_or_default();
+        // 额度用完了、换了一个顶着：写顶着的那个（同 Friday），停上去说是替谁
+        let model = self.brain.acting(&chosen).clone();
+        let stands = (model.id != chosen.id).then(|| chosen.clone());
+        let named = if stands.is_some() { self.brain.model_name(&model) } else { name.to_string() };
+        let name = named.as_str();
+        self.aide.usage.stands(stands.as_ref());
         let meter = self.aide.usage.meter(&model);
         // 用完了：名字后面写什么时候恢复
         let note = meter.as_ref().filter(|m| !m.note.is_empty()).map(|m| self.text.label(&m.note, 12.5, false, None));
@@ -4100,6 +4111,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             }
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::StopKids) => st.brain.stop_all(),
+                            Some(Hit::RetryNow) => st.brain.retry_now(),
                             Some(Hit::Send) => {
                                 let text = st.composer.text.clone();
                                 if st.composer.preedit.is_none() {

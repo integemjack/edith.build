@@ -251,6 +251,12 @@ impl State {
             let near = texts.iter().filter(|t| t.2 == group && t.1[0] < r[0] && (t.1[1] + t.1[3] / 2.0 - mid).abs() < 20.0);
             near.min_by(|a, b| a.1[1].total_cmp(&b.1[1])).map(|t| clean(&t.0))
         };
+        // 整行也能按的：那几个字算在那一行里，拿它最上面那句
+        let around = |words: &[Vec<_>], i: usize, r: [f32; 4]| {
+            let holds = |o: [f32; 4]| o[2] > r[2] * 2.0 && inside(o, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            let row = (0..i).rev().find(|&j| holds(stops[j].0))?;
+            words[row].iter().min().map(|w: &(_, _, String)| clean(&w.2))
+        };
         // ---- 能按的 ----
         let mut at = None;
         let (ring, field) = (self.ring_at(), self.focus_id().map(Hit::Field).or(self.writing().then_some(Hit::Composer)));
@@ -267,6 +273,7 @@ impl State {
             let mut known = self.names.iter().rev().filter(|n| (n.sheet || floor == 0) && inside(r, n.r[0] + n.r[2] / 2.0, n.r[1] + n.r[3] / 2.0) && n.r[2] * n.r[3] > r[2] * r[3] * 0.4);
             let chosen = match hit {
                 Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
+                Hit::Fallback(switch) => Some(switch == (self.brain.fallback == "switch")),
                 _ => known.clone().find_map(|n| n.picked),
             };
             let name = known.find(|n| n.picked.is_none());
@@ -329,7 +336,7 @@ impl State {
                         }
                     }
                     // 一行里的开关、小图标：说清是哪一行的
-                    let row = if on.is_some() || matches!(hit, Hit::Unqueue(_)) || (r[2] < 220.0 && matches!(group, 2 | 5) && self.page.is_some()) { beside(r, group) } else { None };
+                    let row = if on.is_some() || matches!(hit, Hit::Unqueue(_)) || (r[2] < 220.0 && matches!(group, 2 | 5) && self.page.is_some()) { beside(r, group).or_else(|| around(&words, i, r)) } else { None };
                     match row {
                         Some(row) if own.is_empty() => n.set_label(row),
                         Some(row) => {

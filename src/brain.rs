@@ -230,6 +230,10 @@ pub struct Model {
     /// 密钥叫什么（问额度用）
     pub secret: String,
     pub fixed: bool,
+    /// 额度用完时可不可以自动换到它
+    pub auto: bool,
+    /// 它额度用完了：这会儿是谁顶着、到什么时候（秒）
+    pub standin: Option<(String, i64)>,
 }
 
 #[derive(Clone)]
@@ -484,11 +488,13 @@ struct Live {
     seen: u64,
     /// 前面的还没补上时来的事件：补的时候接在后面
     tail: Vec<Value>,
+    /// 在等额度恢复：什么时候再试（秒）
+    resting: Option<i64>,
 }
 
 impl Live {
     fn new(turn: &str) -> Live {
-        Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new() }
+        Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new(), resting: None }
     }
 
     /// 整轮都是别的会话派来的（用户自己没说话）。没人说话、是派出去的交回来带起的：None，照上一轮
@@ -501,6 +507,7 @@ impl Live {
     /// 这一轮里的一件事
     fn step(&mut self, kind: &str, data: &Value, at: i64) {
         let text = data["text"].as_str().unwrap_or("");
+        self.resting = data["quota"]["resumeAt"].as_str().filter(|_| kind == "notice" && data["agent"].is_null()).map(parse_iso);
         match kind {
             "turn.started" => {
                 let said = first(&self.turn, text, at);
@@ -764,6 +771,8 @@ pub struct Brain {
     pub own: Option<String>,
     /// 哪些事停下来交给用户：键、名字、停不停（空的：还没报，或者那台旧了不会）
     pub stops: Vec<(String, String, bool)>,
+    /// 额度用完时：switch 换一个能用的、wait 等恢复（旧的 edith 只会等，是空的）
+    pub fallback: String,
     /// 刚另开出来的那段：打开它
     pub parted: Option<String>,
     /// 刚改了它：别的窗口也重新问
@@ -898,6 +907,7 @@ impl Brain {
             halting: false,
             own: None,
             stops: Vec::new(),
+            fallback: String::new(),
             parted: None,
             eased: false,
             def: None,
@@ -1020,7 +1030,7 @@ impl Brain {
 
     /// 在跑的这段会话这会儿在干什么
     pub fn shape(&self, id: &str) -> Option<Shape> {
-        self.live.get(id).map(|live| live.track.shape())
+        self.live.get(id).map(|live| if live.resting.is_some() { Shape::Wait } else { live.track.shape() })
     }
 
     /// 打开着的会话里等着批准的第一件
@@ -1239,6 +1249,12 @@ impl Brain {
     pub fn model_of(&self, engine: &str) -> Option<&Model> {
         let find = |id: &str| self.models.iter().find(|m| m.id == id);
         find(engine).or_else(|| find(&self.default_model)).or(self.models.first())
+    }
+
+    /// 选的是它，这会儿实际用哪个：额度用完了是顶着的那个
+    pub fn acting<'a>(&'a self, m: &'a Model) -> &'a Model {
+        let standin = m.standin.as_ref().filter(|s| s.1 > self.now() / 1000);
+        standin.and_then(|s| self.models.iter().find(|o| o.id == s.0)).unwrap_or(m)
     }
 
     pub fn choose(&mut self, pref: Pref, value: &str) {
@@ -1612,6 +1628,28 @@ impl Brain {
 
     pub fn default_model(&mut self, id: &str) {
         self.ask_models("models.default", json!({ "id": id }), Req::SetModel);
+    }
+
+    /// 额度用完时换一个（switch）还是等（wait）
+    pub fn set_fallback(&mut self, mode: &str) {
+        self.ask_models("models.fallback", json!({ "mode": mode }), Req::SetModel);
+    }
+
+    /// 可不可以自动换到这个
+    pub fn let_auto(&mut self, id: &str, on: bool) {
+        self.ask_models("models.fallback", json!({ "id": id, "auto": on }), Req::SetModel);
+    }
+
+    /// 打开着的这段在等额度恢复：什么时候再试
+    pub fn resting(&self) -> Option<i64> {
+        self.live.get(self.current()?)?.resting
+    }
+
+    /// 等额度的现在就再试
+    pub fn retry_now(&mut self) {
+        if let Some(id) = self.current().map(str::to_string) {
+            self.request("sessions.retry", json!({ "id": id }), Req::Other);
+        }
     }
 
     /// 问这个接口有哪些模型
@@ -2354,6 +2392,7 @@ impl Brain {
                 // 老的 edith 没配模型就起不来，所以空的也是新的
                 self.modern = true;
                 self.manage = all.iter().all(|m| m["fixed"].is_boolean());
+                self.fallback = text(&r["fallback"]);
                 self.offer_loop();
                 self.unset = all.is_empty();
                 let model = |m: &Value| Model {
@@ -2367,6 +2406,8 @@ impl Brain {
                     key: m["key"] == true,
                     secret: text(&m["secret"]),
                     fixed: m["fixed"] != false,
+                    auto: m["auto"] != false,
+                    standin: m["standin"]["until"].as_str().map(|until| (text(&m["standin"]["id"]), parse_iso(until))),
                 };
                 self.models = all.iter().map(model).collect();
                 self.reask();
@@ -2904,6 +2945,8 @@ impl Brain {
                     }
                 }
             }
+            // 哪家额度用完了、恢复了：选的那个这会儿由谁顶着跟着变
+            "usage" if data["observed"] == true => self.look_models(),
             "usage" | "approval" | "question" => {}
             "agent.event" => {
                 if here && let Some(agent) = self.agents.iter_mut().find(|a| data["agent"] == a.id.as_str()) {
@@ -3007,9 +3050,13 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
         }
         // 动作进度、子智能体的说明不单列
         "notice" if d["call"].is_null() && d["agent"].is_null() => {
-            // 一次次重试只留最近的一条
-            let again = |t: &str| t.contains("秒后重试（第");
-            if again(&s("text")) && matches!(m.blocks.last(), Some(Block::Note(t)) if again(t)) {
+            // 一次次重试、等额度只留最近的一条
+            let again = |t: &str| {
+                let waits = ["额度用完了，", "余额不足或欠费，", "现在再试一次"].iter().any(|w| t.starts_with(w));
+                if t.contains("秒后重试（第") { 1 } else { waits as i32 * 2 }
+            };
+            let now = again(&s("text"));
+            if now > 0 && matches!(m.blocks.last(), Some(Block::Note(t)) if again(t) == now) {
                 m.blocks.pop();
             }
             m.blocks.push(Block::Note(s("text")));
@@ -4034,6 +4081,46 @@ mod tests {
         b.open(&id);
         until(&mut [b], "重新打开", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
         assert_eq!(live, stored(b));
+    }
+
+    /// 额度用完：换一个接着做；设成等的写着在等、等到几点，叫现在再试、半路打开都行
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn swaps_or_waits_when_a_model_runs_out() {
+        let mut w = World::new("ran-out");
+        w.fresh = true;
+        let engine = |id: &str, host: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", w.port), "model": name, "apiKeySecret": "none" });
+        let engines = [engine("main", "127.0.0.1", "used-up"), engine("other", "localhost", "spare")];
+        std::fs::write(w.root.join("home/config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "模型列表", |b| b[0].models.len() == 2);
+        assert_eq!((b.fallback.as_str(), b.models[1].auto), ("switch", true));
+        say(&mut b, "只聊天");
+        assert!(shows(&b).last().unwrap().contains("换成 spare 接着做"), "{:?}", shows(&b));
+        // 不许换到它，也就没得换；设成等的也一样写着等到几点
+        b.let_auto("other", false);
+        until(&mut [&mut b], "不自动换上", |b| !b[0].models[1].auto);
+        assert!(b.send("只聊天".into(), false));
+        until(&mut [&mut b], "在等额度", |b| b[0].resting().is_some());
+        let at = b.resting().unwrap();
+        assert!((3500..3700).contains(&(at - b.now() / 1000)) && b.shape(b.current().unwrap()) == Some(Shape::Wait), "{at}");
+        let id = b.current().unwrap().to_string();
+        // 又叫了一次还是没有：只留一行
+        b.retry_now();
+        let said = |b: &Brain| shows(b).last().unwrap().clone();
+        std::thread::sleep(Duration::from_millis(1500));
+        until(&mut [&mut b], "又在等", |b| b[0].resting().is_some());
+        assert_eq!((said(&b).matches("额度用完了，").count(), said(&b).contains("现在再试一次")), (1, false), "{}", said(&b));
+        // 半路打开的也认得在等；那边充了值，这边叫现在再试
+        let mut late = w.client();
+        late.open(&id);
+        until(&mut [&mut late], "半路打开的也在等", |b| b[0].resting().is_some());
+        std::fs::write(w.root.join("requests.jsonl.charged"), "").unwrap();
+        late.retry_now();
+        until(&mut [&mut late, &mut b], "做完", |b| idle(b[0]) && idle(b[1]));
+        assert!(b.resting().is_none() && !said(&b).is_empty());
+        b.set_fallback("wait");
+        until(&mut [&mut b, &mut late], "两边都知道", |b| b.iter().all(|b| b.fallback == "wait"));
     }
 
     /// 目录挪走了：在新地方打开，给出原来的几段，点一下接过来

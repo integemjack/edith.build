@@ -14,7 +14,7 @@ use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
-use crate::settings::TELL;
+use crate::settings::{ROW, TELL};
 use crate::shapes::Shape;
 use crate::icon::Icon;
 use crate::kin::{self, Kin};
@@ -612,6 +612,12 @@ impl State {
                 }
             }
             Hit::LeaveConsole => self.leave_console(),
+            Hit::Fallback(switch) => self.brain.set_fallback(if switch { "switch" } else { "wait" }),
+            Hit::Auto(i) => {
+                if let Some(m) = self.brain.models.get(i).cloned() {
+                    self.brain.let_auto(&m.id, !m.auto);
+                }
+            }
             Hit::RemoveModel(i) => {
                 if let Some(id) = model(self, i) {
                     self.brain.remove_model(&id);
@@ -1056,9 +1062,20 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let models = self.brain.models.clone();
         let row = 52.0;
-        let scroll = self.scrolled(top, bottom, models.len() as f32 * row + self.local_height());
-        self.card([x, top - scroll, w, models.len() as f32 * row], row, clip, quads);
-        self.draw_local(x, top - scroll + models.len() as f32 * row, w, clip, quads);
+        // 旧的 edith 只会等；就一个模型没得换
+        let (switch, high) = (self.brain.fallback == "switch", models.len() as f32 * row);
+        let rest = if self.brain.fallback.is_empty() || models.len() < 2 { 0.0 } else { 14.0 + ROW };
+        let scroll = self.scrolled(top, bottom, high + rest + self.local_height());
+        self.card([x, top - scroll, w, high], row, clip, quads);
+        if rest > 0.0 {
+            let ry = top - scroll + high + 14.0;
+            let say = if switch { "先换同一档的，包月的先、按量的后；恢复了用回来" } else { "停下等着，恢复了自己接着做" };
+            let pick = |on: bool| if on { look::TINT } else { look::FILL3 };
+            let all = [("换一个接着做", pick(switch), Hit::Fallback(true)), ("等恢复", pick(!switch), Hit::Fallback(false))];
+            self.card([x, ry, w, ROW], ROW, clip, quads);
+            self.draw_row(x, ry, w, "额度用完时", ("", look::DIM), (say, look::FAINT), false, true, &all, clip, quads);
+        }
+        self.draw_local(x, top - scroll + high + rest, w, clip, quads);
         let (x, w) = (x + 14.0, w - 28.0);
         for (i, m) in models.iter().enumerate() {
             let ry = top + i as f32 * row - scroll;
@@ -1076,7 +1093,9 @@ impl State {
             let default = m.id == self.brain.default_model;
             let (right, by) = (x + w, ry + 10.0);
             let mut all = Vec::new();
-            if over && (!m.fixed || m.url.starts_with("power://")) {
+            // 鼠标放上去才有的：键盘在走就都摆出来，读屏软件那边没画也能按
+            let near = over || self.ring.is_some();
+            if !m.fixed || m.url.starts_with("power://") {
                 if !default {
                     all.push(("设为默认", look::FILL3, Hit::DefaultModel(i)));
                 }
@@ -1084,6 +1103,17 @@ impl State {
                 if !m.fixed {
                     all.push(("删掉…", look::FILL3, Hit::RemoveModel(i)));
                 }
+            }
+            // Claude Code 的活是它自己的智能体干的，不会换到它
+            let swaps = switch && rest > 0.0 && m.url != "power://claudecode";
+            if swaps {
+                all.push((if m.auto { "别换到它" } else { "可以换到它" }, look::FILL3, Hit::Auto(i)));
+            }
+            if !near {
+                if self.heard() {
+                    self.unseen(right, by, &all, clip);
+                }
+                all.clear();
             }
             // 要登录才看得到还剩多少的：同一家的摆在头一个上
             if over || !models[..i].iter().any(|o| crate::usage::same(o, m)) {
@@ -1106,6 +1136,9 @@ impl State {
                 detail.push_str(" · 不在这里改");
             } else if !m.key {
                 detail.push_str(" · 没有密钥");
+            }
+            if swaps && !m.auto {
+                detail.push_str(" · 不自动换上");
             }
             let (said, warn) = self.aide.usage.says(m);
             if !said.is_empty() {

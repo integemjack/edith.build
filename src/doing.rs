@@ -72,6 +72,8 @@ impl State {
             (Shape::Wait, "等你确认".into())
         } else if let Some(q) = self.brain.questioned() {
             if q.secret.is_some() { (Shape::Key, "等你填密钥".into()) } else { (Shape::Wait, "在问你".into()) }
+        } else if let Some(at) = self.brain.resting() {
+            (Shape::Wait, format!("等额度，{} 再试", crate::usage::clock(at)))
         } else if let Some(t) = tools().find(|t| t.status == "在跑") {
             let shape = of_tool(&t.name);
             (shape, if shape == Shape::Team && self.brain.agents.iter().any(|a| a.running()) { team() } else { WORKING.into() })
@@ -149,6 +151,9 @@ impl State {
         // 自己闲着、只有子会话在干：下面没有停下的按钮，在这里一次都停
         if !self.at_aide() && !self.brain.moving() && self.brain.kids_busy() > 0 && !self.brain.stopping() {
             self.buttons(at + lw + 84.0, y - 2.0, &[("都停下", look::FILL2, Hit::StopKids)], clip, quads);
+        } else if !self.at_aide() && self.brain.resting().is_some() && !self.brain.stopping() {
+            let gone = self.text.label(&agents::fmt_t(secs), 12.0, false, None).1;
+            self.button_in(at + lw + 10.0 + gone + 12.0, y - 2.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);
         }
     }
 
