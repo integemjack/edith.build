@@ -3162,7 +3162,7 @@ impl State {
     }
 
     /// 松开：没拖动的点击在这里算
-    fn release(&mut self) {
+    fn release(&mut self, o: &Opts) {
         self.release_terminal();
         self.release_web();
         self.release_row();
@@ -3189,7 +3189,7 @@ impl State {
                 self.sync_chat();
             }
             Target::Link(url) if url.starts_with("https://") || url.starts_with("http://") => open_url(&url),
-            Target::Link(url) if url.starts_with(kin::GOTO) => self.visit(&url[kin::GOTO.len()..]),
+            Target::Link(url) if url.starts_with(kin::GOTO) => self.visit(&url[kin::GOTO.len()..], o),
             Target::Link(path) => {
                 let path = path.strip_prefix("file://").unwrap_or(&path);
                 if viewer::file_ref(path).is_some() {
@@ -4000,7 +4000,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                     ElementState::Released => {
                         st.grab = None;
-                        st.release();
+                        st.release(&o);
                         {
                             let pn = &mut st.panel;
                             if let Some(d) = pn.tl.drag.take()

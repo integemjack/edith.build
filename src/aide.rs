@@ -964,6 +964,9 @@ impl State {
         if !self.aide.shown {
             return;
         }
+        if std::mem::take(&mut self.aide.board.fresh) {
+            self.touch_aide();
+        }
         let changed = std::mem::take(&mut self.aide.changed);
         if changed == Changed::No {
             return;
@@ -971,15 +974,21 @@ impl State {
         if changed == Changed::Reset {
             self.chat.clear();
         }
+        let view = |st: &State, m: &Msg| {
+            let mut view = brain::view(m, &[], &st.open);
+            st.aide.board.linked(&mut view.lines);
+            view
+        };
         let msgs: Vec<(Msg, bool)> = self.aide.entries.iter().filter_map(|e| Some((e.msg()?, e.streaming))).collect();
         let older = self.chat.msg_ids().first().and_then(|id| msgs.iter().position(|m| m.0.id == *id)).unwrap_or(0);
         if older > 0 {
-            self.chat.prepend_messages(msgs[..older].iter().map(|m| brain::view(&m.0, &[], &self.open)).collect());
+            let older = msgs[..older].iter().map(|m| view(self, &m.0)).collect();
+            self.chat.prepend_messages(older);
         }
         let same = self.chat.msg_ids().iter().zip(&msgs).take_while(|(a, m)| **a == m.0.id).count();
         self.chat.truncate_messages(same);
         for (i, (m, writing)) in msgs.iter().enumerate() {
-            let view = brain::view(m, &[], &self.open);
+            let view = view(self, m);
             if i >= same {
                 self.chat.push_message(view, *writing);
             } else {
@@ -1194,6 +1203,10 @@ impl State {
             } else if e.data["approvalEventID"].is_string() {
                 text.push(e.text.clone());
                 all.splice(0..0, [("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))]);
+                // 光看这几行定不了的：去那边看它在干什么
+                if let Some(i) = a.board.at_row(e.data["conversationID"].as_str().unwrap_or("")) {
+                    all.push(("去会话里看".into(), look::FILL3, Hit::BoardOpen(i)));
+                }
             } else if card.is_object() {
                 let none = Picks::default();
                 let picks = if card["id"].as_str() == Some(&a.picks.card) { &a.picks } else { &none };

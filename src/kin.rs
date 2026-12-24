@@ -22,15 +22,32 @@ pub fn mention(s: &str) -> Option<(&str, &str, usize)> {
     })
 }
 
+/// 状态板上有的短号换成的样子「[#3f2a](session:编号)」（board.rs 的 linked）：写着什么、编号、一共几个字节
+fn tagged(s: &str) -> Option<(&str, &str, usize)> {
+    let (name, rest) = s.strip_prefix('[')?.split_once("](session:")?;
+    let (id, _) = rest.split_once(')')?;
+    (name.starts_with('#') && !name.contains([' ', '['])).then_some((name, id, name.len() + id.len() + "[](session:)".len()))
+}
+
 /// 「会话」两个字后面的才算链接：「子会话「甲」」不从词中间断开
 pub const WORD: &str = "会话";
 
 /// 去掉那些编号的字；提到的会话的「名字」在第几个字节到第几个、编号
 pub fn mentions(s: &str) -> (String, Vec<(std::ops::Range<usize>, &str)>) {
     let (mut out, mut found, mut rest) = (String::with_capacity(s.len()), Vec::new(), s);
-    while let Some(at) = rest.find("会话「") {
+    while let Some(at) = [rest.find("会话「"), rest.find("[#")].into_iter().flatten().min() {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
+        if rest.starts_with('[') {
+            let (name, id, len) = tagged(rest).unwrap_or(("[", "", 1));
+            let start = out.len();
+            out.push_str(name);
+            if !id.is_empty() {
+                found.push((start..out.len(), id));
+            }
+            rest = &rest[len..];
+            continue;
+        }
         let (name, id, len) = mention(rest).unwrap_or(("会话「", "", "会话「".len()));
         let start = out.len();
         out.push_str(name);
@@ -159,6 +176,8 @@ mod tests {
         let (text, found) = mentions("问会话「甲」（1a2b3c4d）和会话「乙」，还有会话「丙」（00000000）。");
         assert_eq!(text, "问会话「甲」和会话「乙」，还有会话「丙」。");
         assert_eq!(found.iter().map(|(at, id)| (&text[at.clone()], *id)).collect::<Vec<_>>(), [("「甲」", "1a2b3c4d"), ("「丙」", "00000000")]);
+        let (text, found) = mentions("[#1] 跑单测 [#3f2a](session:3f2a1111-2222) 做完了");
+        assert_eq!((text.as_str(), found.len(), &text[found[0].0.clone()], found[0].1), ("[#1] 跑单测 #3f2a 做完了", 1, "#3f2a", "3f2a1111-2222"));
         // 写进去的自己认得出；太长的、换行的名字收拾一下
         let id = "1A2B3C4D-0000-4000-8000-000000000000";
         assert_eq!(written(id, "甲\n乙"), "会话「甲 乙」（1a2b3c4d）");

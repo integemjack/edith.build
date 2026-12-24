@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::composer::Go;
+use crate::doc::Line;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::shapes::{Shape, of_tool};
 use crate::{Hit, Opts, State, inside, look};
@@ -63,6 +64,8 @@ pub struct Board {
     pub scroll: f32,
     /// 上回画在哪（没画是空的）
     at: [f32; 4],
+    /// 列着的会话变了：写着的短号重新认一遍
+    pub fresh: bool,
     /// 有一段开始忙、忙完了：左边列着别的目录的话要重新列一遍
     pub moved: bool,
     /// 连上之后忙完的，还没又忙起来
@@ -86,6 +89,7 @@ impl Board {
                 Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), team: e["team"].as_u64().is_some_and(|n| n > 0), tool: text(e, "tool"), line: line.join(" · ") }
             })
             .collect();
+        self.fresh |= before.len() != self.rows.len() || self.rows.iter().any(|r| before.iter().all(|b| b.id != r.id));
         let now = self.busy();
         // 刚开的头一轮还没名字：它每动一下重新列一遍，存档里有名字了就换上
         let named = |r: &Row| r.title != UNNAMED || !r.busy() || before.iter().any(|b| b.id == r.id && b.line == r.line);
@@ -124,9 +128,57 @@ impl Board {
     /// 「#3f2a 再跑一遍」是直接发给哪段的；对不上、对上两段的都不算
     fn told(&self, text: &str) -> Option<&Row> {
         let (id, _) = text.trim_start().strip_prefix('#')?.split_once(char::is_whitespace)?;
-        let id = id.to_lowercase();
+        self.seek(id)
+    }
+
+    /// 编号开头几位（短号也行）是哪段；没有、对上两段的都不算
+    pub fn seek(&self, id: &str) -> Option<&Row> {
+        let id = id.replace('-', "").to_lowercase();
         let mut all = self.rows.iter().filter(|r| id.len() > 2 && r.id.replace('-', "").starts_with(&id));
         all.next().filter(|_| all.next().is_none())
+    }
+
+    /// 话里写着的短号（#3f2a）换成能点的链接：单子上没有的、写在代码里的、网址里的不换
+    pub fn linked(&self, lines: &mut [Line]) {
+        let mut fenced = false;
+        for line in lines {
+            let text = match line {
+                Line::Body(t) => {
+                    let fence = t.trim_start().starts_with("```") || t.trim_start().starts_with("~~~");
+                    fenced ^= fence;
+                    if fenced || fence {
+                        continue;
+                    }
+                    t
+                }
+                Line::Plain(t) | Line::Note(t) | Line::Head { text: t, .. } => t,
+                _ => continue,
+            };
+            if text.contains('#') {
+                *text = self.link(text);
+            }
+        }
+    }
+
+    fn link(&self, text: &str) -> String {
+        let (mut out, mut from, mut code) = (String::with_capacity(text.len()), 0, false);
+        for (at, c) in text.char_indices() {
+            code ^= c == '`';
+            if c != '#' || code || at < from || text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || "/[&_#".contains(c)) {
+                continue;
+            }
+            let id = &text[at + 1..];
+            let id = &id[..id.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(id.len())];
+            let end = at + 1 + id.len();
+            if text[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if let Some(row) = self.seek(id).filter(|_| id.len() > 3) {
+                out += &format!("{}[#{id}]({}{})", &text[from..at], crate::kin::GOTO, row.id);
+                from = end;
+            }
+        }
+        out + &text[from..]
     }
 
     /// 滚轮在它上面
@@ -181,19 +233,8 @@ impl State {
             Hit::Board => self.aide.board.open = Some(self.aide.board.at[2] == 0.0),
             Hit::BoardIdle => self.aide.board.idle ^= true,
             Hit::BoardOpen(i) => {
-                let Some(row) = self.aide.board.rows.get(i).cloned() else { return true };
-                if self.brain.summaries.iter().any(|s| s.id == row.id) {
-                    (self.page, self.back) = (None, None);
-                    if self.elsewhere.contains(&row.id) {
-                        self.want = Some(crate::windows::Want::Front(row.id));
-                    } else if self.brain.current() != Some(row.id.as_str()) {
-                        self.open(&row.id);
-                    }
-                } else if row.dir.is_empty() {
-                    self.say("不知道它在哪个目录".into());
-                } else {
-                    // 别的目录里的：换过去再打开
-                    self.go_dir(row.dir, Some(row.id), o);
+                if let Some(id) = self.aide.board.rows.get(i).map(|r| r.id.clone()) {
+                    self.visit(&id, o);
                 }
             }
             Hit::BoardTell(to) => {
@@ -208,6 +249,26 @@ impl State {
             _ => return false,
         }
         true
+    }
+
+    /// 点了一段会话（编号，开头几位也行）：打开它。单独一段的窗口里：到完整的窗口里打开
+    pub fn visit(&mut self, id: &str, o: &Opts) {
+        let found = self.brain.summaries.iter().position(|s| s.id.to_lowercase().starts_with(id));
+        let row = self.aide.board.seek(id).cloned();
+        match (found, row) {
+            (Some(i), _) if self.alone.is_some() => self.want = Some(crate::windows::Want::Visit(self.brain.summaries[i].id.clone())),
+            (Some(i), _) => self.open_row(i),
+            (_, Some(row)) if row.dir.is_empty() => self.say("不知道它在哪个目录".into()),
+            // 别的目录里的：换过去再打开
+            (_, Some(row)) => self.go_dir(row.dir, Some(row.id), o),
+            _ => self.say("这段会话不在了，或者在别的目录里".into()),
+        }
+    }
+
+    /// 编号（开头几位）是哪段：标题
+    pub fn title_of(&self, id: &str) -> Option<String> {
+        let here = self.brain.summaries.iter().find(|s| s.id.to_lowercase().starts_with(id)).map(|s| s.title.clone());
+        here.or_else(|| self.aide.board.seek(id).map(|r| r.title.clone()))
     }
 
     /// 标题那行放不放开关
@@ -284,6 +345,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// 话里写着的短号：单子上有的能点，代码、网址、颜色、对上两段的原样
+    #[test]
+    fn short_ids_become_links() {
+        let one = |id: &str| json!({ "conversationID": id, "shortID": "", "title": "甲", "status": "idle" });
+        let mut b = Board::default();
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222"), one("5D0C1111-2222"), one("5D0C2222-2222")] }] }));
+        assert!(std::mem::take(&mut b.fresh));
+        let link = |t: &str| {
+            let mut lines = [Line::Plain(t.into())];
+            b.linked(&mut lines);
+            let [Line::Plain(t)] = lines else { panic!() };
+            t
+        };
+        assert_eq!(link("#3f2a 跑单测，（#3F2A）#3f2a1。"), "[#3f2a](session:3f2a1111-2222) 跑单测，（[#3F2A](session:3f2a1111-2222)）[#3f2a1](session:3f2a1111-2222)。");
+        for same in ["#3f2", "#3f2ab", "#3f2az", "`#3f2a`", "https://a.b/#3f2a", "[#3f2a](x)", "#5d0c", "#beef", "a#3f2a", "没有"] {
+            assert_eq!(link(same), same);
+        }
+        assert_eq!(crate::kin::mentions(&link("`a` 说 #3f2a 好了")).0, "`a` 说 #3f2a 好了");
+        // 代码块里的不换，出了代码块接着换
+        let mut lines = ["```", "#3f2a", "```", "#3f2a"].map(|t| Line::Body(t.into()));
+        b.linked(&mut lines);
+        assert_eq!(lines.map(|l| matches!(l, Line::Body(t) if t.contains(crate::kin::GOTO))), [false, false, false, true]);
+        // 单子没变就不用重新认；多一段要
+        b.set(&json!({ "machines": [{ "entries": [one("5D0C1111-2222"), one("3F2A1111-2222"), one("5D0C2222-2222")] }] }));
+        assert!(!b.fresh);
+        b.set(&json!({ "machines": [{ "entries": [one("5D0C1111-2222"), one("3F2A1111-2222"), one("BEEF2222-2222")] }] }));
+        assert!(b.fresh);
+    }
 
     #[test]
     fn reads_the_board() {
