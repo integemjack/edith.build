@@ -127,6 +127,8 @@ const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
 /// 上下文那条进度条多长
 const BAR: f32 = 72.0;
+/// 名字后面那个 ▾ 占的
+const ARROW: f32 = 13.0;
 /// 输入框里发送、停下多大（圆角正方形）
 /// 粘贴的字超过这么多就当附件
 const LONG: usize = 20_000;
@@ -353,6 +355,8 @@ enum Hit {
     StopAgent,
     /// 连下面的子会话都停下
     StopKids,
+    /// 设置 › 通用 › 对话内容：完整 / 精简
+    Full(bool),
     Composer,
     /// 输入框下面那排：加附件、弹出哪个菜单、菜单里的第几项
     Attach,
@@ -831,6 +835,8 @@ struct State {
     /// 立体图标（shapes.rs）；在干什么那一条（doing.rs）
     shapes: shapes::Shapes,
     strip: doing::Strip,
+    /// 对话里标着在等你的几步（brain 的 asks）
+    asks: Vec<(String, &'static str)>,
     /// 立体图标在动：什么时候再画一遍、这一遍不用重摆；上一帧各层从哪开始、3D 总览在哪
     spin_at: Option<Instant>,
     spinning: bool,
@@ -1380,6 +1386,11 @@ impl State {
         if self.aide.shown {
             return; // 画着的是助手的，回来时再补
         }
+        let asks = self.brain.asks();
+        if asks != self.asks {
+            self.asks.clone_from(&asks);
+            self.brain.changed = self.brain.changed.max(Changed::Live);
+        }
         let changed = std::mem::take(&mut self.brain.changed);
         if changed == Changed::No {
             return;
@@ -1387,6 +1398,7 @@ impl State {
         if changed == Changed::Reset {
             self.chat.clear();
         }
+        let how = brain::How { open: &self.open, full: self.kept.borrow().full(), asks };
         let t = Instant::now();
         let live = self.brain.generating();
         let (msgs, from) = self.brain.messages();
@@ -1394,7 +1406,7 @@ impl State {
         // 前面补上的一批：画着的不动
         let older = self.chat.msg_ids().first().and_then(|id| msgs.iter().position(|m| m.id == *id)).unwrap_or(0);
         if older > 0 {
-            self.chat.prepend_messages((0..older).map(|i| brain::view(msgs[i], &rows[i], &self.open)).collect());
+            self.chat.prepend_messages((0..older).map(|i| brain::view(msgs[i], &rows[i], false, &how)).collect());
         }
         let same = self.chat.msg_ids().iter().zip(&msgs).take_while(|(a, m)| **a == m.id).count();
         self.chat.truncate_messages(same);
@@ -1403,7 +1415,7 @@ impl State {
             if i < same && i < from && changed <= Changed::Older && i + 1 < msgs.len() && rows[i].is_empty() {
                 continue;
             }
-            let view = brain::view(m, &rows[i], &self.open).thinking(writing);
+            let view = brain::view(m, &rows[i], writing, &how);
             if i >= same {
                 self.chat.push_message(view, writing);
             } else {
@@ -1628,9 +1640,18 @@ impl State {
 
     /// 输入框下面那排：上下文用了多少，用哪个模型
     fn draw_options(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
-        if !self.brain.connected() || !self.brain.modern() {
+        if !self.brain.modern() {
             return;
         }
+        // 断了正在重连：照样写着，只是点不了
+        let from = self.hits.len();
+        self.draw_options_row(cr, quads);
+        if !self.brain.connected() {
+            self.hits.truncate(from);
+        }
+    }
+
+    fn draw_options_row(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
         let y = cr[1] + cr[3] + 5.0;
         let under = |st: &State, r: [f32; 4], hit: Hit, quads: &mut Vec<Quad>| {
             let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p && p != Pref::Plus);
@@ -1652,6 +1673,13 @@ impl State {
             let (list, at) = st.choices(pref);
             list.get(at).map(|c| c.1.clone())
         };
+        // 选模型的（同 Friday：窄的时候只压名字，▾ 一直在）；右边开着卡片时地方不够，进度条先让，只留百分比
+        let engine = if self.brain.models.is_empty() { "加一个模型".into() } else { name(self, Pref::Engine).unwrap_or_default() };
+        let whole = self.text.label(&engine, 12.5, false, None).1;
+        let thinking = self.brain.model().is_some_and(|m| !m.levels.is_empty()).then(|| format!("思考 {} ▾", name(self, Pref::Thinking).unwrap_or("默认".into())));
+        let think = thinking.as_ref().map_or(0.0, |t| self.text.label(t, 12.5, false, Some(120.0)).1 + 16.0);
+        let mut right = cr[0] + cr[2] - 6.0;
+        let edge = right - think - whole.min(110.0) - ARROW - 24.0;
         // 权限、模式收在加号里；不是平常那样的写出来，免得忘了开着「完全」
         for pref in [Pref::Mode, Pref::Team] {
             let (list, at) = self.choices(pref);
@@ -1662,29 +1690,37 @@ impl State {
         let usage = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| (u.part(), u.percent(), u.compact.unwrap_or(u.limit) as f32 / u.limit as f32));
         if let Some((part, percent, full)) = usage {
             let (k, lw, lh) = self.text.label(&percent, 12.5, false, None);
-            let r = [x, y, BAR + lw + 24.0, 26.0];
+            let bar = if x + BAR + lw + 24.0 > edge { 0.0 } else { BAR + 8.0 };
+            let r = [x, y, bar + lw + 16.0, 26.0];
             under(self, r, Hit::Menu(Pref::Context), quads);
             // 快到自动压短的地方了变橙
             let color = if part > full * 0.85 { look::AMBER } else { look::ACCENT };
-            for (w, color) in [(BAR, look::FILL3), ((BAR * part).max(5.0), color)] {
+            for (w, color) in [(BAR, look::FILL3), ((BAR * part).max(5.0), color)].into_iter().filter(|_| bar > 0.0) {
                 quads.push(Quad::new(x + 8.0, y + 10.5, w, 5.0, rgba(color, 1.0), 2.5, NO_CLIP));
             }
-            self.text.push(Src::Label(k), x + BAR + 16.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+            self.text.push(Src::Label(k), x + bar + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, if bar == 0.0 && part > full * 0.85 { color } else { look::DIM });
             self.explain(&format!("上下文用了 {percent}"), r, NO_CLIP);
             self.hits.push((r, Hit::Menu(Pref::Context)));
             x += r[2] + 2.0;
         }
-        let mut right = cr[0] + cr[2] - 6.0;
-        if self.brain.model().is_some_and(|m| !m.levels.is_empty()) {
-            let label = format!("思考 {} ▾", name(self, Pref::Thinking).unwrap_or("默认".into()));
+        if let Some(label) = thinking {
             right -= item(self, quads, right, &label, look::DIM, Hit::Menu(Pref::Thinking), true, 120.0);
         }
         if self.brain.models.is_empty() {
-            item(self, quads, right, "加一个模型", look::DIM, Hit::Models, true, 200.0);
+            item(self, quads, right, &engine, look::DIM, Hit::Models, true, 200.0);
             return;
         }
-        let label = format!("{} ▾", name(self, Pref::Engine).unwrap_or_default());
-        item(self, quads, right, &label, look::DIM, Hit::Menu(Pref::Engine), true, (right - x - 24.0).clamp(40.0, 260.0));
+        let (k, lw, lh) = self.text.label(&engine, 12.5, false, Some((right - x - ARROW - 24.0).clamp(24.0, 244.0)));
+        let (arrow, _, ah) = self.text.label("▾", 12.5, false, None);
+        let wide = lw + ARROW + 16.0;
+        let r = [right - wide, y, wide, 26.0];
+        under(self, r, Hit::Menu(Pref::Engine), quads);
+        self.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+        self.text.push(Src::Label(arrow), r[0] + 8.0 + lw + ARROW - 10.0, y + (26.0 - ah) / 2.0, NO_CLIP, look::DIM);
+        if lw + 1.0 < whole {
+            self.explain(&engine, r, NO_CLIP);
+        }
+        self.hits.push((r, Hit::Menu(Pref::Engine)));
     }
 
     /// 弹着的菜单（画在上面那层）
@@ -2472,8 +2508,7 @@ impl State {
             cr[1]
         } else {
             let y = self.draw_attached(cr, &mut under);
-            let y = self.draw_above([cr[0], y, cr[2], cr[3]], &mut under);
-            self.draw_doing(cr[0], y, cr[2], &mut under)
+            self.draw_above([cr[0], y, cr[2], cr[3]], &mut under)
         };
         let area = [cx, HEADER_H, cw, h - HEADER_H];
         let list = if self.at_aide() { self.aide_list(area) } else { [cx, HEADER_H, cw, above - 6.0 - HEADER_H] };
@@ -2482,6 +2517,7 @@ impl State {
         while let Some(d) = self.shaper.try_recv() {
             self.chat.apply(d);
         }
+        self.chat.mouse = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.mouse } else { (-1.0, -1.0) };
         let t_layout = Instant::now();
         self.refind();
         self.chat.stats.sync_shaped = 0;
@@ -2515,18 +2551,18 @@ impl State {
         } else if picking {
             if self.aide.shown {
                 self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
-                self.put_signs(list);
                 self.chat_zone(self.hits.len());
+                self.draw_doing(list, &mut under);
                 self.draw_pictures(list, &mut under);
             }
             self.draw_page(area, &mut under);
         } else {
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
-            self.put_signs(list);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
             self.draw_message_actions(list);
             self.chat_zone(from);
+            self.draw_doing(list, &mut under);
             self.draw_pictures(list, &mut under);
         }
         self.draw_rails(rails, &mut under);
@@ -2889,9 +2925,10 @@ impl State {
                 println!("输入框：{:?}　组字：{:?}", self.composer.text, self.composer.preedit);
                 if std::env::var("EDITH_DUMP").is_ok() {
                     let (rows, (msgs, _)) = (self.brain.rows(), self.brain.messages());
+                    let how = brain::How { open: &self.open, full: self.kept.borrow().full(), asks: self.brain.asks() };
                     for (m, r) in msgs.iter().zip(&rows) {
                         println!("--- {} 用户={}", m.id, m.user);
-                        for l in brain::view(m, r, &self.open).lines {
+                        for l in brain::view(m, r, false, &how).lines {
                             println!("{}", format!("{l:?}").chars().take(160).collect::<String>());
                         }
                     }
@@ -3219,18 +3256,6 @@ impl State {
         }
     }
 
-    /// 工具、思考那行：正在干的，左边有图标；干完了就没了
-    fn put_signs(&mut self, list: [f32; 4]) {
-        let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
-        for (key, sign, r) in &self.chat.signs {
-            if sign.run {
-                self.shapes.put(key, *sign, *r, clip, 1.0);
-            } else {
-                self.shapes.leave(key, sign.shape, *r, clip);
-            }
-        }
-    }
-
     /// 最晚到这时候重画一次
     pub fn wake_by(&mut self, at: Instant) {
         self.wake_at = Some(self.wake_at.map_or(at, |t| t.min(at)));
@@ -3414,6 +3439,7 @@ impl App {
             keep_at: None,
             shapes,
             strip: Default::default(),
+            asks: Vec::new(),
             spin_at: None,
             spinning: false,
             laid: None,
@@ -4007,6 +4033,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Bottom) => st.chat.at_bottom = true,
                             Some(Hit::Zoom(step)) => st.zoom_by(step),
                             Some(Hit::Tray) => st.kept.borrow_mut().switch_tray(),
+                            Some(Hit::Full(on)) => {
+                                st.kept.borrow_mut().show_full(on);
+                                st.brain.changed = st.brain.changed.max(Changed::All);
+                            }
                             Some(hit @ (Hit::SetKey(_) | Hit::ResetKey(_))) => st.press_key(hit),
                             Some(Hit::CloseFind) => st.close_find(),
                             other => {

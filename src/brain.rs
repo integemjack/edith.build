@@ -11,10 +11,11 @@ use base64::prelude::*;
 use serde_json::{json, Value};
 
 use crate::chat::MsgView;
-use crate::doc::{Line, Tone};
+use crate::doc::{Line, Row, State, Tone};
+use crate::icon::Icon;
 use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
-use crate::shapes::{self, Shape, Sign};
+use crate::shapes::{self, Shape};
 use crate::timeline::{self, Rec, Track};
 
 /// 对话要怎么重画
@@ -69,8 +70,8 @@ pub struct Tool {
     pub lines: Option<(u64, u64)>,
     pub arguments: Value,
     pub result: String,
-    /// 前面放哪个立体图标（没说照名字认）
-    pub shape: Option<Shape>,
+    /// 前面放哪个图标（没说照名字认）
+    pub icon: Option<Icon>,
 }
 
 pub struct Msg {
@@ -1011,6 +1012,13 @@ impl Brain {
     pub fn questioned(&self) -> Option<&Question> {
         let id = self.current()?;
         self.questions.iter().find(|q| q.session == id)
+    }
+
+    /// 打开着的会话里哪几步在等你：调用的编号、等你做什么
+    pub fn asks(&self) -> Vec<(String, &'static str)> {
+        let Some(id) = self.current() else { return Vec::new() };
+        let nods = self.approvals.iter().filter(|a| a.session == id && a.agent.is_none()).map(|a| (a.call.clone(), "待确认"));
+        nods.chain(self.questions.iter().filter(|q| q.session == id).map(|q| (q.call.clone(), if q.secret.is_some() { "等你填" } else { "等你回答" }))).collect()
     }
 
     /// 要显示的消息：存档的 + 正在干的；第二个数是从第几条起是正在干的
@@ -2785,6 +2793,9 @@ impl Brain {
                         first.index = data["start"].as_u64().map(|at| at as usize);
                     }
                     let steps = live.track.stored();
+                    for t in live.msgs.iter_mut().flat_map(|m| &mut m.blocks).filter_map(|b| if let Block::Tool(t) = b { Some(t) } else { None }).filter(|t| t.status == "在跑") {
+                        t.status = "没做完";
+                    }
                     let reply = reply_of(&mut live);
                     reply.steps = steps;
                     if let Some(end) = end {
@@ -2924,7 +2935,7 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
 
 fn tool(id: String, name: String, arguments: &Value, status: &'static str) -> Block {
     let arguments = parsed(arguments);
-    Block::Tool(Box::new(Tool { id, name, brief: brief(&arguments), status, lines: None, arguments, result: String::new(), shape: None }))
+    Block::Tool(Box::new(Tool { id, name, brief: brief(&arguments), status, lines: None, arguments, result: String::new(), icon: None }))
 }
 
 /// 参数有的是写成字的 JSON
@@ -2984,6 +2995,10 @@ fn result_status(text: &str) -> Option<&'static str> {
     if text.starts_with("用户没批准") {
         return Some("没批准");
     }
+    // 你点了停下：不算它没成
+    if text.lines().any(|l| l.starts_with("（用户停下了")) || text.ends_with("：停下了，没有等它") {
+        return Some("停掉了");
+    }
     if text.starts_with("错误：EDITH 中途退出了") {
         return Some("没做完");
     }
@@ -3009,10 +3024,9 @@ fn asked(t: &Tool) -> String {
     let more = t.arguments["questions"].as_array().map_or(0, Vec::len);
     let more = if more > 1 { format!("（{more} 题）") } else { String::new() };
     match () {
-        _ if !answers.is_empty() => format!("问你 {}{more} → {}", t.brief, answers.join("；")),
-        _ if t.result.contains("跳过了") => format!("问你 {}{more} → 跳过了", t.brief),
-        _ if t.status == "在跑" => format!("问你 {}{more} · 等你回答", t.brief),
-        _ => format!("问你 {}{more} · {}", t.brief, t.status),
+        _ if !answers.is_empty() => format!("{}{more} → {}", t.brief, answers.join("；")),
+        _ if t.result.contains("跳过了") => format!("{}{more} → 跳过了", t.brief),
+        _ => format!("{}{more}", t.brief),
     }
 }
 
@@ -3171,8 +3185,8 @@ fn aside(text: &str, id: &str) -> Option<Block> {
     if result.is_empty() {
         return note(name);
     }
-    let shape = Some(if name.starts_with("后台命令") { Shape::Run } else if name.starts_with("会话") { Shape::Team } else { Shape::Read });
-    Some(Block::Tool(Box::new(Tool { id: id.to_string(), name, status: "点开看", result, shape, ..Default::default() })))
+    let icon = Some(if name.starts_with("后台命令") { Icon::Terminal } else if name.starts_with("会话") { Icon::Chat } else { Icon::File });
+    Some(Block::Tool(Box::new(Tool { id: id.to_string(), name, status: "点开看", result, icon, ..Default::default() })))
 }
 
 /// 发给别的会话的那句有结果了：「[会话「甲」（1a2b3c4d）回话了]」和回的话
@@ -3262,57 +3276,153 @@ fn summary(s: &Value) -> Summary {
     }
 }
 
-/// 一条消息 → 要画的行：正文按 Markdown，思考、工具收成一行，点开的（open 里有它的键）把内容接在下面
-pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgView {
+/// 对话怎么画：哪些点开了、思考显示不显示（设置 › 通用 › 对话内容）、哪几步在等你（调用编号、等你做什么）
+pub struct How<'a> {
+    pub open: &'a HashSet<String>,
+    pub full: bool,
+    pub asks: Vec<(String, &'static str)>,
+}
+
+/// 连着的几步收成一行（和 Friday 的 quietRuns 一样）：每一行收着第几块到第几块的哪几步。
+/// 精简时在跑的也收、中间的思考不隔开；完整时这一轮写完了才收。要你答的、派出去的、画出来的图不收
+pub fn runs(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> Vec<Vec<usize>> {
+    if writing && how.full {
+        return Vec::new();
+    }
+    let folds = |n: usize, t: &Tool| {
+        let settled = matches!(t.status, "完成" | "失败" | "没批准" | "没做完" | "停掉了" | "用了工具") || t.status == "在跑" && !how.asks.iter().any(|a| a.0 == t.id);
+        settled && !matches!(shapes::of_tool(&t.name), Shape::Team | Shape::Wait | Shape::Key | Shape::Image) && t.name != "read_session" && !agents.iter().any(|a| a.0 == n)
+    };
+    let mut runs = vec![Vec::new()];
+    for (n, b) in m.blocks.iter().enumerate() {
+        match b {
+            Block::Text(t) if t.trim().is_empty() => {}
+            Block::Think(_) if !how.full => {}
+            Block::Tool(t) if folds(n, t) => runs.last_mut().unwrap().push(n),
+            _ => runs.push(Vec::new()),
+        }
+    }
+    runs.retain(|r| r.len() > 1);
+    runs
+}
+
+/// 收着的这几步的键（点开、收起认它）：跟着第一步，后面再接上几步也不变
+pub fn run_key(m: &Msg, run: &[usize]) -> String {
+    step(m, run[0]).map_or(String::new(), |t| format!("{}…", t.id))
+}
+
+fn step(m: &Msg, n: usize) -> Option<&Tool> {
+    if let Block::Tool(t) = &m.blocks[n] { Some(t) } else { None }
+}
+
+/// 收着的这几步那行：还在做的写最后一步（前面还有几步），做完了的写做了哪几样、几步
+fn folded(m: &Msg, run: &[usize], live: bool, how: &How) -> Row {
+    let steps: Vec<&Tool> = run.iter().filter_map(|n| step(m, *n)).collect();
+    let changed = steps.iter().filter_map(|t| t.lines).reduce(|a, b| (a.0 + b.0, a.1 + b.1));
+    let key = run_key(m, run);
+    let open = how.open.contains(&key);
+    if live && let Some(last) = steps.last() {
+        return Row { key, open, lines: changed, count: format!("+{}", steps.len() - 1), ..row(last, how) };
+    }
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for t in &steps {
+        let name = tool_title(&t.name);
+        match kinds.iter_mut().find(|k| k.0 == name) {
+            Some(k) => k.1 += 1,
+            None => kinds.push((name, 1)),
+        }
+    }
+    let text = kinds.iter().map(|(name, n)| if *n > 1 { format!("{name} ×{n}") } else { name.clone() }).collect::<Vec<_>>().join(" · ");
+    let bad = steps.iter().any(|t| matches!(t.status, "失败" | "没批准"));
+    let cut = steps.iter().any(|t| matches!(t.status, "没做完" | "停掉了"));
+    let (icon, state) = if bad { (Icon::Close, State::Fail) } else if cut { (Icon::Stop, State::Quiet) } else { (Icon::Check, State::Quiet) };
+    Row { key, icon, text, lines: changed, state, count: format!("{} 步", steps.len()), open, ..Row::default() }
+}
+
+/// 收着的这几步里每一步那行写的（查找用）
+pub fn hidden(m: &Msg, run: &[usize]) -> impl Iterator<Item = String> {
+    run.iter().filter_map(|n| step(m, *n)).map(|t| says(t)).map(|(title, text)| format!("{title}  {text}"))
+}
+
+/// 一条消息 → 要画的行：正文按 Markdown；工具、思考一样一行，连着的几步收成一行；点开的（open 里有它的键）把内容接在下面
+pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgView {
     let mut lines: Vec<Line> = Vec::new();
+    let runs = runs(m, agents, writing, how);
+    // 最后露着的是第几块：还在写的这条，它后面没有别的就是正在做的
+    let last = m.blocks.iter().rposition(|b| match b {
+        Block::Text(t) => !t.trim().is_empty(),
+        Block::Think(_) => how.full,
+        _ => true,
+    });
     let gap = |lines: &mut Vec<Line>| {
         if lines.last().is_some_and(|l| !matches!(l, Line::Body(t) if t.is_empty())) {
             lines.push(Line::Body(String::new()));
         }
     };
     for (n, b) in m.blocks.iter().enumerate() {
+        let run = runs.iter().find(|r| r.contains(&n));
+        if let Some(run) = run {
+            if n == run[0] {
+                if matches!(lines.last(), Some(Line::Body(_))) {
+                    gap(&mut lines);
+                }
+                lines.push(Line::Row(Box::new(folded(m, run, writing && run.last().copied() == last, how))));
+            }
+            if !how.open.contains(&run_key(m, run)) {
+                continue;
+            }
+        }
         match b {
             Block::Text(t) if m.user => {
                 if let Some(from) = &m.from {
-                    lines.push(Line::Note(if from.starts_with("会话") { format!("{from}发来的") } else { format!("{from}转达的") }));
+                    lines.push(Line::Note(from.clone()));
                 }
-                lines.extend(t.split('\n').map(|l| Line::Plain(l.trim_end_matches('\r').to_string())));
+                lines.extend(t.lines().map(|l| Line::Plain(l.to_string())));
             }
             Block::Text(t) => {
                 let t = t.trim_matches('\n');
-                if t.is_empty() {
+                if t.trim().is_empty() {
                     continue;
                 }
                 gap(&mut lines);
                 let mut fenced = false;
-                lines.extend(t.split('\n').map(|l| {
+                lines.extend(t.lines().map(|l| {
                     fenced ^= l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
                     picture(l).filter(|_| !fenced).unwrap_or_else(|| Line::Body(l.to_string()))
                 }));
             }
+            Block::Think(_) if !how.full => {}
             Block::Think(t) => {
                 let key = format!("{}#{n}", m.id);
-                let on = open.contains(&key);
+                let (open, now) = (how.open.contains(&key), writing && last == Some(n));
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
                 }
-                lines.push(Line::Head { key, text: format!("思考 · {} 字", t.chars().count()), open: on, sign: Sign::default() });
-                if on {
+                // 收着的时候旁边是最新的一行
+                let newest = t.lines().rev().map(str::trim).find(|l| !l.is_empty()).filter(|_| now && !open).unwrap_or("");
+                let (title, state) = if now { ("思考中…", State::Thinking) } else { ("思考过程", State::Quiet) };
+                lines.push(Line::Row(Box::new(Row { key, icon: Icon::Brain, title: title.into(), text: newest.into(), state, open, ..Row::default() })));
+                if open {
                     detail(&mut lines, t, Tone::Plain);
                 }
             }
+            // 派出去了的写在它自己那行上（和 Friday 一样一个一行），派的那步不再写一遍
+            Block::Tool(t) if t.name == "delegate_task" && t.status == "完成" && agents.iter().any(|a| t.result.contains(a.1.name.trim_start_matches("子智能体"))) => {}
             Block::Tool(t) => {
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
                 }
-                row(&mut lines, t, open);
+                put(&mut lines, t, run.is_some(), how);
                 let told = |path: &str| m.blocks.iter().any(|b| matches!(b, Block::Text(t) if t.lines().any(|l| picture(l).is_some_and(|p| matches!(p, Line::Picture { path: own, .. } if own == path)))));
                 lines.extend(drawn(t).filter(|p| !told(p)).map(|p| Line::Picture { path: p.to_string(), alt: String::new() }));
             }
             Block::Note(t) => lines.push(Line::Note(t.lines().next().unwrap_or("").to_string())),
         }
         for (_, t) in agents.iter().filter(|a| a.0 == n) {
-            row(&mut lines, t, open);
+            if matches!(lines.last(), Some(Line::Body(_))) {
+                gap(&mut lines);
+            }
+            put(&mut lines, t, false, how);
         }
     }
     while lines.last().is_some_and(|l| matches!(l, Line::Body(t) if t.trim().is_empty())) && lines.len() > 1 {
@@ -3322,34 +3432,78 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
     MsgView { id: m.id.clone(), user: m.user, lines }
 }
 
+
 /// 画出来的图（结果里「文件：…」那几行）：不用等它在回答里贴，就画在那行下面
 fn drawn(t: &Tool) -> impl Iterator<Item = &str> {
     let lines = if t.name.ends_with("generate_image") { t.result.as_str() } else { "" };
     lines.lines().filter_map(|l| l.strip_prefix("文件：")).map(str::trim).filter(|p| is_image(p))
 }
 
-/// 一次工具调用、一个子智能体的那行，展开着就接上里面的
-fn row(lines: &mut Vec<Line>, t: &Tool, open: &HashSet<String>) {
-    let on = open.contains(&t.id);
-    let brief = if t.brief.is_empty() { String::new() } else { format!(" {}", t.brief) };
-    let changed = t.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default();
-    let text = if t.name == "ask_user" {
-        asked(t)
-    } else if t.name == "request_secret" {
-        format!("要密钥 {} · {}", t.brief, if t.status == "在跑" { "等你填" } else if t.result.contains("没给密钥") { "没给" } else { t.status })
-    } else { format!("{}{brief} · {}{changed}", tool_title(&t.name), t.status) };
-    // 会话的工具：写上是哪段，点名字就过去
-    let text = match t.name.as_str() {
-        "create_session" | "send_to_session" | "read_session" => t.result.find("会话「").and_then(|at| crate::kin::mention(&t.result[at..]).map(|(_, _, len)| &t.result[at..at + len])).map_or(text, |which| {
-            let brief = if t.name == "send_to_session" { brief } else { String::new() };
-            format!("{}{which}{brief} · {}", tool_title(&t.name).trim_end_matches("会话"), t.status)
-        }),
-        _ => text,
+/// 一次工具调用、一个子智能体的那行写什么：名字、说明
+fn says(t: &Tool) -> (String, String) {
+    let title = tool_title(&t.name);
+    match t.name.as_str() {
+        "ask_user" => ("问你".into(), asked(t)),
+        "request_secret" => ("要密钥".into(), format!("{}{}", t.brief, if t.result.contains("没给密钥") { " · 没给" } else { "" })),
+        // 会话的工具：写上是哪段，点名字就过去
+        "create_session" | "send_to_session" | "read_session" => match t.result.find("会话「").and_then(|at| crate::kin::mention(&t.result[at..]).map(|(_, _, len)| &t.result[at..at + len])) {
+            Some(which) => (title.trim_end_matches("会话").into(), format!("{which}{}", if t.name == "send_to_session" { format!(" {}", t.brief) } else { String::new() })),
+            None => (title, t.brief.clone()),
+        },
+        _ => (title, t.brief.clone()),
+    }
+}
+
+/// 那行怎么画
+fn row(t: &Tool, how: &How) -> Row {
+    let (title, text) = says(t);
+    let asks = how.asks.iter().find(|a| a.0 == t.id).map(|a| a.1);
+    let state = match t.status {
+        _ if asks.is_some() => State::Asks(asks.unwrap()),
+        "在跑" => State::Going,
+        "等着" => State::Queued,
+        "等你确认" => State::Asks("待确认"),
+        // 你没给密钥：说明里写着「没给」，不算它没成
+        "失败" if t.result.starts_with("用户没给密钥") => State::Quiet,
+        "失败" | "没做成" => State::Fail,
+        "没批准" => State::Denied,
+        "没做完" | "停掉了" => State::Stopped,
+        "交回了" => State::Done,
+        _ => State::Quiet,
     };
-    let sign = Sign { shape: t.shape.unwrap_or_else(|| shapes::of_tool(&t.name)), run: t.status == "在跑", bad: matches!(t.status, "失败" | "没做成") };
-    lines.push(Line::Head { key: t.id.clone(), text, open: on, sign });
-    if on {
+    Row { key: t.id.clone(), icon: t.icon.unwrap_or_else(|| icon_of(&t.name)), title, text, lines: t.lines, state, open: how.open.contains(&t.id), ..Row::default() }
+}
+
+/// 放一行，点开着就接上里面的
+fn put(lines: &mut Vec<Line>, t: &Tool, joined: bool, how: &How) {
+    let row = Row { joined, ..row(t, how) };
+    let open = row.open;
+    lines.push(Line::Row(Box::new(row)));
+    if open {
         opened(lines, t);
+    }
+}
+
+/// 这个工具前面放哪个图标
+pub fn icon_of(name: &str) -> Icon {
+    match shapes::of_tool(name) {
+        Shape::Read => Icon::File,
+        Shape::Write => Icon::Pencil,
+        Shape::Run => Icon::Terminal,
+        Shape::Search => Icon::Search,
+        Shape::Web => Icon::Globe,
+        Shape::Team => if name.ends_with("session") { Icon::Chat } else { Icon::Robot },
+        Shape::Wait => Icon::Chat,
+        Shape::Hear => Icon::Speaker,
+        Shape::Image => Icon::Image,
+        Shape::Memory | Shape::Think => Icon::Brain,
+        Shape::Folder => Icon::Folder,
+        Shape::Clock => Icon::Clock,
+        Shape::Key => Icon::Key,
+        Shape::Done => Icon::Check,
+        Shape::Fail => Icon::Close,
+        Shape::Text => Icon::Chat,
+        Shape::Tool => Icon::Puzzle,
     }
 }
 
@@ -3497,9 +3651,10 @@ mod tests {
         let text = |l: Line| match l {
             Line::Picture { path, .. } => path,
             Line::Body(t) | Line::Plain(t) | Line::Note(t) | Line::File(t) => t,
-            Line::Head { text, .. } | Line::Detail { text, .. } => text,
+            Line::Detail { text, .. } => text,
+            Line::Row(r) => format!("{}{}{}", r.says(), r.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default(), if r.count.is_empty() { String::new() } else { format!(" · {}", r.count) }),
         };
-        view(m, agents, &HashSet::new()).lines.into_iter().map(text).collect()
+        view(m, agents, false, &How { open: &HashSet::new(), full: true, asks: Vec::new() }).lines.into_iter().map(text).collect()
     }
 
     use std::path::{Path, PathBuf};
@@ -3582,6 +3737,73 @@ mod tests {
     }
 
     #[test]
+    fn steps_you_stopped_are_not_failures() {
+        assert_eq!(result_status("命令没有正常结束（用户停下了）\n1\n2"), None);
+        assert_eq!(result_status("（用户停下了）\n1\n2"), Some("停掉了"));
+        assert_eq!(result_status("（用户停下了，没有执行）"), Some("停掉了"));
+        assert_eq!(result_status("MCP 服务「库」：停下了，没有等它"), Some("停掉了"));
+        assert_eq!(result_status("退出码 1\n停下"), None);
+    }
+
+    /// 和 Friday 一样：连着的几步收成一行，还在做的写最后一步；完整时思考也列着、写完了才收
+    #[test]
+    fn steps_fold_into_one_row_like_friday() {
+        let tool = |id: &str, name: &str, brief: &str, status| Block::Tool(Box::new(Tool { id: id.into(), name: name.into(), brief: brief.into(), status, ..Tool::default() }));
+        let mut m = Msg::new("m".into(), false, vec![
+            Block::Think("先看看\n哪几个文件".into()),
+            tool("a", "read_file", "a.rs", "完成"),
+            Block::Think("再看".into()),
+            tool("b", "read_file", "b.rs", "完成"),
+            tool("c", "run_shell", "ls", "在跑"),
+        ]);
+        let none = HashSet::new();
+        let draw = |m: &Msg, agents: &[(usize, Tool)], writing: bool, full: bool, open: &HashSet<String>, asks: &[&str]| -> Vec<Row> {
+            let how = How { open, full, asks: asks.iter().map(|a| (a.to_string(), "待确认")).collect() };
+            view(m, agents, writing, &how).lines.into_iter().filter_map(|l| if let Line::Row(r) = l { Some(*r) } else { None }).collect()
+        };
+        let says = |rows: Vec<Row>| rows.iter().map(|r| format!("{} {}", r.says(), r.count).trim().to_string()).collect::<Vec<_>>();
+        // 还在做：最后一步，前面还有几步
+        let live = draw(&m, &[], true, false, &none, &[]);
+        assert_eq!((live.len(), live[0].title.as_str(), live[0].state, live[0].count.as_str(), live[0].key.as_str()), (1, "跑命令", State::Going, "+2", "a…"));
+        // 等你点头的那步自己一行，前面的照样收
+        assert_eq!(says(draw(&m, &[], true, false, &none, &["c"])), ["读文件 ×2 2 步", "跑命令  ls · 待确认"]);
+        // 完整：一步一行，正在想的写最新一行
+        assert_eq!(says(draw(&m, &[], true, true, &none, &[])), ["思考过程", "读文件  a.rs", "思考过程", "读文件  b.rs", "跑命令  ls · 在跑"]);
+        m.blocks.push(Block::Think("跑完了\n\n该改了 \n".into()));
+        let rows = draw(&m, &[], true, true, &none, &[]);
+        assert_eq!((rows[5].title.as_str(), rows[5].text.as_str(), rows[5].state), ("思考中…", "该改了", State::Thinking));
+        m.blocks.pop();
+        // 做完了：做了哪几样、几步；有没成的标红，改了几行加起来
+        for (n, status, lines) in [(1, "完成", Some((2, 1))), (4, "失败", Some((1, 0)))] {
+            let Block::Tool(t) = &mut m.blocks[n] else { unreachable!() };
+            (t.status, t.lines) = (status, lines);
+        }
+        m.blocks.push(Block::Text("好了".into()));
+        let done = draw(&m, &[], true, false, &none, &[]);
+        assert_eq!((says(done.clone()), done[0].state, done[0].lines), (vec!["读文件 ×2 · 跑命令 · 失败 3 步".to_string()], State::Fail, Some((3, 1))));
+        assert_eq!(says(draw(&m, &[], false, true, &none, &[])), ["思考过程", "读文件  a.rs", "思考过程", "读文件 · 跑命令 · 失败 2 步"]);
+        // 点开：那行还在上面，下面一步一行连着；里面的再点开接着参数
+        let open = HashSet::from(["a…".to_string(), "b".to_string()]);
+        let rows = draw(&m, &[], false, false, &open, &[]);
+        assert_eq!(rows.iter().map(|r| (r.open, r.joined)).collect::<Vec<_>>(), [(true, false), (false, true), (true, true), (false, true)]);
+        // 停下的不标红
+        let Block::Tool(t) = &mut m.blocks[4] else { unreachable!() };
+        t.status = "停掉了";
+        let cut = draw(&m, &[], false, false, &none, &[]);
+        assert_eq!((cut.len(), cut[0].icon, cut[0].state), (1, Icon::Stop, State::Quiet));
+        let Block::Tool(t) = &mut m.blocks[4] else { unreachable!() };
+        t.status = "失败";
+        // 派出去的隔开前后；派它的那步并在它那行里
+        let sent = || Tool { id: "agent:1".into(), name: "子智能体「甲」".into(), status: "交回了", ..Tool::default() };
+        assert_eq!(says(draw(&m, &[(3, sent())], false, false, &none, &[])), ["读文件  a.rs", "读文件  b.rs", "子智能体「甲」 · 完成", "跑命令  ls · 失败"]);
+        m.blocks.insert(4, tool("s", "delegate_task", "查一查", "完成"));
+        assert_eq!(says(draw(&m, &[(4, sent())], false, false, &none, &[]))[1..], ["派子智能体  查一查", "子智能体「甲」 · 完成", "跑命令  ls · 失败"]);
+        let Block::Tool(t) = &mut m.blocks[4] else { unreachable!() };
+        t.result = "已在后台派出子 Agent「甲」（id：1）".into();
+        assert_eq!(says(draw(&m, &[(4, sent())], false, false, &none, &[]))[1..], ["子智能体「甲」 · 完成", "跑命令  ls · 失败"]);
+    }
+
+    #[test]
     fn history_groups_a_turn_and_hides_notes_for_the_model() {
         let items = [
             json!({ "role": "user", "content": "（能力「x」（command）在你工作时补充了下面这段：）\n看看\n\n（发出时间：2026年12月22日 周二 15:00）" }),
@@ -3593,7 +3815,7 @@ mod tests {
             json!({ "role": "user", "content": "/loop 1h 看看\n\n［/loop 的回复］\n建好了" }),
         ];
         let got: Vec<_> = history(&items, 0).iter().map(|m| (m.user, lines(m, &[]))).collect();
-        let want = vec!["思考 · 2 字", "读文件 a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
+        let want = vec!["思考过程", "读文件  a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
         assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()]), (true, vec!["/loop 1h 看看".to_string()]), (false, vec!["建好了".to_string()])]);
     }
 
@@ -4017,8 +4239,8 @@ mod tests {
         let draw = |answer: &str| {
             let t = Tool { id: "t".into(), name: "friday__generate_image".into(), status: "完成", result: "生成 1 张。\n/m/猫 1.png\n文件：/m/猫 1.png".into(), ..Tool::default() };
             let m = Msg::new("m".into(), false, vec![Block::Tool(Box::new(t)), Block::Text(answer.into())]);
-            let v = view(&m, &[], &HashSet::new());
-            assert!(matches!(&v.lines[0], Line::Head { text, .. } if text == "画图 · 完成"));
+            let v = view(&m, &[], false, &How { open: &HashSet::new(), full: false, asks: Vec::new() });
+            assert!(matches!(&v.lines[0], Line::Row(r) if r.says() == "画图"));
             v.lines.iter().filter(|l| matches!(l, Line::Picture { path, .. } if path == "/m/猫 1.png")).count()
         };
         assert_eq!((draw("好了"), draw("好了\n![猫](/m/猫%201.png)")), (1, 1));
@@ -4029,9 +4251,9 @@ mod tests {
             assert_eq!(picture(other), None, "{other}");
         }
         let mut t = Tool { name: "ask_user".into(), brief: "哪种".into(), status: "在跑", ..Tool::default() };
-        assert_eq!(asked(&t), "问你 哪种 · 等你回答");
+        assert_eq!(asked(&t), "哪种");
         (t.status, t.result) = ("完成", "用户的回答：\n1. 哪种 → 卡片\n2. 平台 → Mac、Win\n照这个接着做，不用再确认。".into());
-        assert_eq!(asked(&t), "问你 哪种 → 卡片；Mac、Win");
+        assert_eq!(asked(&t), "哪种 → 卡片；Mac、Win");
     }
 
     #[test]
@@ -4075,12 +4297,12 @@ mod tests {
         assert_eq!((q.secret.as_deref(), q.asks[0].text.as_str()), (Some("DEMO_KEY"), "发请求用"));
         a.reply_secret("");
         until(&mut [&mut a, &mut b], "没给", |c| idle(c[0]) && c[1].questions.is_empty());
-        assert!(shows(&a).iter().any(|m| m.contains("要密钥 DEMO_KEY · 没给")), "{:?}", shows(&a));
+        assert!(shows(&a).iter().any(|m| m.contains("要密钥  DEMO_KEY · 没给")), "{:?}", shows(&a));
         a.send(ask.into(), false);
         until(&mut [&mut a], "又要", |c| c[0].questioned().is_some());
         a.reply_secret("demo-value-0123456789");
         until(&mut [&mut a], "存好", |c| idle(c[0]));
-        assert!(shows(&a).iter().any(|m| m.contains("要密钥 DEMO_KEY · 完成")), "{:?}", shows(&a));
+        assert!(shows(&a).iter().any(|m| m.contains("要密钥  DEMO_KEY\n\n结果：密钥 DEMO_KEY 已经存好")), "{:?}", shows(&a));
         assert!(!shows(&a).concat().contains("demo-value"));
         a.save_secret("other", "1");
         until(&mut [&mut a], "列出来", |c| c[0].saved && c[0].secrets.as_ref().is_some_and(|s| s.len() == 2));
@@ -4319,7 +4541,7 @@ mod tests {
         a.new_conversation();
         a.send("派活测试".into(), false);
         until(&mut [&mut a], "交回", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m.contains("验收通过")));
-        assert!(shows(&a).iter().any(|m| m.contains("子智能体「小助手」 1 步") || m.contains("子智能体「小助手」 0 步")), "{:?}", shows(&a));
+        assert!(shows(&a).iter().any(|m| m.contains("子智能体「小助手」  1 步") || m.contains("子智能体「小助手」  0 步")), "{:?}", shows(&a));
         // 时间线：边干边攒的、大脑重启后从存档读的，是同一张图
         let picture = |b: &Brain| {
             let s = b.session();
@@ -4342,9 +4564,9 @@ mod tests {
         for b in [&a, &b] {
             assert!(!shows(b).iter().any(|m| m.contains("交回结果")), "交回的原文不该出现：{:?}", shows(b));
         }
-        // 对话里子智能体那行也还在，接在派它的那次调用后面
-        let row = |b: &Brain| shows(b).iter().flat_map(|m| m.lines()).skip_while(|l| !l.starts_with("派子智能体")).nth(1).unwrap_or("").to_string();
-        assert!(row(&b).starts_with("子智能体「小助手」") && row(&b).ends_with("交回了"), "{:?}", shows(&b));
+        // 对话里子智能体那行也还在；派它的那步并在里面，不另写
+        let row = |b: &Brain| shows(b).iter().flat_map(|m| m.lines()).find(|l| l.starts_with("子智能体「小助手」")).unwrap_or("").to_string();
+        assert!(row(&b).ends_with(" · 完成") && !shows(&b).iter().any(|m| m.contains("派子智能体")), "{:?}", shows(&b));
         assert_eq!(row(&a), row(&b));
         assert_eq!(live.1[0], again.1[0]);
     }

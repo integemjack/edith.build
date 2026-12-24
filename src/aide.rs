@@ -16,6 +16,7 @@ use crate::chat::{self, Chat};
 use crate::composer::Composer;
 use crate::dictate::Wave;
 use crate::gfx::{rgba, Quad, NO_CLIP};
+use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
@@ -57,18 +58,19 @@ impl Entry {
         self.data["question"].is_object() && state(&self.data["question"]) == "pending"
     }
 
-    /// 前面放哪个立体图标
-    fn shape(&self) -> Shape {
+    /// 那行前面放哪个图标
+    fn icon(&self) -> Icon {
         match self.kind.as_str() {
-            "tool" => shapes::of_tool(self.data["name"].as_str().unwrap_or("")),
+            "tool" => brain::icon_of(self.data["name"].as_str().unwrap_or("")),
             // 会话的回执：现在怎么样了；闲着的看这一轮怎么结束的
             "receipt" => match (self.data["status"].as_str(), self.data["brief"]["status"].as_str()) {
-                (Some("approval" | "question"), _) | (_, Some("question")) => Shape::Wait,
-                (Some("quota"), _) | (_, Some("quota")) => Shape::Clock,
-                (Some("error"), _) | (_, Some("error" | "stopped")) => Shape::Fail,
-                _ => Shape::Done,
+                (Some("approval" | "question"), _) | (_, Some("question")) => Icon::Chat,
+                (Some("quota"), _) | (_, Some("quota")) => Icon::Clock,
+                (Some("error"), _) | (_, Some("error")) => Icon::Close,
+                (_, Some("stopped")) => Icon::Stop,
+                _ => Icon::Check,
             },
-            _ => Shape::Read,
+            _ => Icon::File,
         }
     }
 
@@ -98,8 +100,10 @@ impl Entry {
                 if result.trim().is_empty() {
                     vec![Block::Note(head)]
                 } else {
+                    // 工具写的是「转达 · 本机 #17f2 · …」：第一段是做了什么
+                    let (name, brief) = if tool { head.split_once(" · ").unwrap_or((&head, "")) } else { ("", &*head) };
                     let status = if tool { "用了工具" } else { "点开看" };
-                    vec![Block::Tool(Box::new(Tool { id: self.id.clone(), name: head, status, result, shape: Some(self.shape()), ..Default::default() }))]
+                    vec![Block::Tool(Box::new(Tool { id: self.id.clone(), name: name.into(), brief: brief.into(), status, result, icon: Some(self.icon()), ..Default::default() }))]
                 }
             }
         };
@@ -342,12 +346,10 @@ impl Aide {
         self.state["enabled"] == true
     }
 
-    /// 正在用的工具：编号、对着什么、哪一类
-    pub fn using(&self) -> Option<(String, String, Shape)> {
+    /// 正在用的工具：编号、哪一类
+    pub fn using(&self) -> Option<(String, Shape)> {
         let s = |k: &str| self.state["doing"][k].as_str().unwrap_or("");
-        let name = s("name");
-        let words = format!("{} {}", brain::tool_title(name), s("brief"));
-        (!name.is_empty()).then(|| (s("id").to_string(), words.trim_end().to_string(), shapes::of_tool(name)))
+        (!s("name").is_empty()).then(|| (s("id").to_string(), shapes::of_tool(s("name"))))
     }
 
     /// 正在写回答
@@ -974,21 +976,32 @@ impl State {
         if changed == Changed::Reset {
             self.chat.clear();
         }
-        let view = |st: &State, m: &Msg| {
-            let mut view = brain::view(m, &[], &st.open);
+        let view = |st: &State, m: &Msg, writing: bool| {
+            let mut view = brain::view(m, &[], writing, &brain::How { open: &st.open, full: false, asks: Vec::new() });
             st.aide.board.linked(&mut view.lines);
             view
         };
-        let msgs: Vec<(Msg, bool)> = self.aide.entries.iter().filter_map(|e| Some((e.msg()?, e.streaming))).collect();
+        let mut msgs: Vec<(Msg, bool)> = Vec::new();
+        let mut using = false;
+        for e in &self.aide.entries {
+            let Some(m) = e.msg() else { continue };
+            // 连着用的几个工具算一条：收成一行
+            match msgs.last_mut().filter(|_| using && e.kind == "tool") {
+                Some((last, _)) => last.blocks.extend(m.blocks),
+                None => msgs.push((m, e.streaming)),
+            }
+            using = e.kind == "tool";
+        }
+        let going = self.aide.reacting();
         let older = self.chat.msg_ids().first().and_then(|id| msgs.iter().position(|m| m.0.id == *id)).unwrap_or(0);
         if older > 0 {
-            let older = msgs[..older].iter().map(|m| view(self, &m.0)).collect();
+            let older = msgs[..older].iter().map(|m| view(self, &m.0, false)).collect();
             self.chat.prepend_messages(older);
         }
         let same = self.chat.msg_ids().iter().zip(&msgs).take_while(|(a, m)| **a == m.0.id).count();
         self.chat.truncate_messages(same);
         for (i, (m, writing)) in msgs.iter().enumerate() {
-            let view = view(self, m);
+            let view = view(self, m, going && i + 1 == msgs.len());
             if i >= same {
                 self.chat.push_message(view, *writing);
             } else {
@@ -1173,7 +1186,7 @@ impl State {
         let mut r = self.aide_field(area);
         r[1] -= self.files_h(r[2], true);
         let top = area[1] + 44.0;
-        [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - self.doing_h() - 8.0 - top).max(0.0)]
+        [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
     }
 
     /// 输入框上面那张卡片：在说话的样子、要你点头的（说着话也看得见）。几行字、几个按钮
@@ -1330,7 +1343,7 @@ impl State {
             return;
         }
 
-        let mut top = self.draw_chosen(r, true, quads);
+        let top = self.draw_chosen(r, true, quads);
         if let Some((mut lines, mut buttons)) = self.aide_card(r[2]) {
             self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
             let more = lines.len() > 8;
@@ -1356,9 +1369,7 @@ impl State {
             for ((label, bg, hit), [bx, by]) in buttons.into_iter().zip(at) {
                 self.button(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, quads);
             }
-            top = y;
         }
-        self.draw_doing(x, top, r[2], quads);
         quads.push(Quad::fill(r, look::FILL1, 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));
@@ -1551,7 +1562,7 @@ for line in sys.stdin:
         // 不用说的那条不画；回执收成一行
         let shown: Vec<Msg> = a.entries.iter().filter_map(Entry::msg).collect();
         assert_eq!(shown.iter().map(|m| (m.id.as_str(), m.user)).collect::<Vec<_>>(), [("1", true), ("2", false), ("4", false)]);
-        assert!(matches!(&shown[2].blocks[0], Block::Tool(t) if t.name == "等确认｜甲" && t.result == "删掉 a.txt"));
+        assert!(matches!(&shown[2].blocks[0], Block::Tool(t) if t.brief == "等确认｜甲" && t.result == "删掉 a.txt"));
         // 要你点头的：批了就不问了
         assert_eq!(a.waiting().map(|e| e.id.as_str()), Some("4"));
         a.tell("转达", "assistant.resolveApproval", json!({ "eventID": "E1", "approved": true }));

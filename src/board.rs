@@ -152,7 +152,13 @@ impl Board {
                     }
                     t
                 }
-                Line::Plain(t) | Line::Note(t) | Line::Head { text: t, .. } => t,
+                Line::Plain(t) | Line::Note(t) => t,
+                Line::Row(row) => {
+                    for t in [&mut row.title, &mut row.text].into_iter().filter(|t| t.contains('#')) {
+                        *t = self.link(t);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if text.contains('#') {

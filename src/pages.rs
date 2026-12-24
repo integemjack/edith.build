@@ -1640,7 +1640,7 @@ impl State {
             let (i, x) = (k.at, 18.0 + k.inset());
             let s = self.brain.summaries[i].clone();
             let sel = self.brain.current() == Some(s.id.as_str());
-            let r = [x - 10.0, y + 2.0, SIDEBAR_W - 7.0 - x, ROW_H - 4.0];
+            let r = [x - 10.0, y + 2.0, SIDEBAR_W + 1.0 - x, ROW_H - 4.0];
             self.kin_lines(k, y, list, quads);
             let over = self.over(r) && self.mouse.1 > top && self.mouse.1 < bottom;
             let renaming = self.side.rename.as_ref().is_some_and(|x| x.0 == s.id);

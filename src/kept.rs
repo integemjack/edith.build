@@ -32,6 +32,8 @@ struct Data {
     maximized: bool,
     /// 不要菜单栏的图标
     no_tray: bool,
+    /// 对话里连思考也显示，几步都做完了才收成一行（设置 › 通用 › 对话内容 › 完整）
+    full: bool,
     /// 会话列表里也列别的目录的
     every_dir: bool,
     /// 会话列表收着
@@ -82,6 +84,15 @@ impl Kept {
 
     pub fn switch_tray(&mut self) {
         self.data.no_tray ^= true;
+        self.save();
+    }
+
+    pub fn full(&self) -> bool {
+        self.data.full
+    }
+
+    pub fn show_full(&mut self, on: bool) {
+        self.data.full = on;
         self.save();
     }
 

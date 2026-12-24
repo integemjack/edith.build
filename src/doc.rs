@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
+use crate::icon::Icon;
 use crate::look;
-use crate::shapes::{Shape, Sign};
 use crate::math::{self, Formula, Placed};
 use crate::code::{self, Hl, Tok};
-use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
+use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
 
 pub const FONT: f32 = 15.0;
 pub const LINE: f32 = 24.0;
@@ -49,8 +49,8 @@ pub enum Line {
     Body(String),
     /// 用户说的，原样
     Plain(String),
-    /// 能展开的一行（工具、思考）：点了切换 key
-    Head { key: String, text: String, open: bool, sign: Sign },
+    /// 能展开的一行（工具、思考、收起来的几步）
+    Row(Box<Row>),
     /// 展开的内容
     Detail { text: String, tone: Tone },
     Note(String),
@@ -60,10 +60,79 @@ pub enum Line {
     Picture { path: String, alt: String },
 }
 
-/// 工具、思考那行前面的立体图标多大
-pub const SIGN: f32 = 20.0;
-/// 展开的内容往里缩多少：对齐 ▸ 后面的字
-const FOLD: f32 = 16.0;
+/// 一次操作的那行，和 Friday 的一个样：图标、加粗的名字、说明（放不下的省略），右边是改了几行、怎么样了、几步、›
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    /// 点了切换它
+    pub key: String,
+    pub icon: Icon,
+    pub title: String,
+    pub text: String,
+    pub lines: Option<(u64, u64)>,
+    pub state: State,
+    /// 收起来的几步：「3 步」，还在做的是「+2」
+    pub count: String,
+    pub open: bool,
+    /// 几步收在一起、点开了的：和上面那行连成一块
+    pub joined: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum State {
+    /// 做完了、没什么要说的
+    #[default]
+    Quiet,
+    Going,
+    /// 正在想：图标换成立体的环
+    Thinking,
+    Queued,
+    /// 等你：点头、回答、填密钥
+    Asks(&'static str),
+    Done,
+    Fail,
+    Denied,
+    Stopped,
+}
+
+impl Row {
+    /// 名字和说明写成一行
+    pub fn words(&self) -> String {
+        [&self.title, &self.text].map(String::as_str).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ")
+    }
+
+    /// 念出来的（读屏软件）
+    pub fn says(&self) -> String {
+        let state = match self.state {
+            State::Quiet | State::Thinking => "",
+            State::Going => " · 在跑",
+            State::Queued => " · 排队中",
+            State::Asks(what) => return format!("{} · {what}", self.words()),
+            State::Done => " · 完成",
+            State::Fail => " · 失败",
+            State::Denied => " · 没批准",
+            State::Stopped => " · 已停止",
+        };
+        self.words() + state
+    }
+
+    /// 右边那些占多宽
+    fn tail(&self) -> f32 {
+        let state = match self.state {
+            State::Quiet | State::Thinking => 0.0,
+            State::Asks(what) => measure(what, 12.0, false) + 8.0,
+            State::Denied => 44.0,
+            _ => 24.0,
+        };
+        let changed = self.lines.map_or(0.0, |(a, r)| [a, r].into_iter().filter(|n| *n > 0).map(|n| measure(&n.to_string(), 11.0, false) + 20.0).sum::<f32>() + 8.0);
+        let count = if self.count.is_empty() { 0.0 } else { measure(&self.count, 11.5, false) + 10.0 };
+        ROW_PAD + 14.0 + 8.0 + state + changed + count
+    }
+}
+
+/// 那行的字从哪开始（前面是图标）、离边多远、字上下留多少
+pub const ROW_TEXT: f32 = 34.0;
+pub const ROW_PAD: f32 = 10.0;
+pub const ROW_V: f32 = 5.0;
 
 /// 附件那行的键（Piece::action）
 pub const FILE: &str = "file:";
@@ -138,6 +207,10 @@ pub enum Kind {
     Math { indent: f32 },
     /// 图（路径），下面接着名字那行
     Picture(String),
+    /// 一次操作的那行
+    Row(Box<Row>),
+    /// 那行点开了，下面的内容
+    Detail,
 }
 
 /// 图在对话里占多大（不等读到就定好，读到了不会把下面的顶开）
@@ -156,8 +229,6 @@ pub struct Piece {
     pub links: Vec<String>,
     /// 点了切换展开
     pub action: Option<String>,
-    /// 前面放的立体图标
-    pub sign: Option<Sign>,
     /// 有行内代码、删除线、链接：画的时候要按字形找
     pub marks: bool,
     formulas: Vec<Arc<Formula>>,
@@ -183,15 +254,19 @@ impl Piece {
                 (q + x, cw + 1.0)
             }
             Kind::Rule => (q, w - q),
+            Kind::Row(row) => (ROW_TEXT, w - ROW_TEXT - row.tail()),
+            Kind::Detail => (ROW_TEXT, w - ROW_TEXT - ROW_PAD),
         };
         (x, pw.max(40.0))
     }
 
-    fn pads(&self) -> (f32, f32) {
+    pub fn pads(&self) -> (f32, f32) {
         match &self.kind {
             Kind::Code { first, last, .. } => (if *first { CODE_HEAD } else { 0.0 }, if *last { CODE_FOOT } else { 0.0 }),
             Kind::Cell { .. } => (CELL_GAP, CELL_GAP),
             Kind::Picture(_) => (PIC_H + 10.0, 2.0),
+            Kind::Row(_) => (ROW_V, ROW_V),
+            Kind::Detail => (2.0, 8.0),
             _ => (0.0, 0.0),
         }
     }
@@ -202,7 +277,17 @@ impl Piece {
         match &self.kind {
             Kind::Code { indent, .. } => (q + indent, w - q - indent),
             Kind::Cell { table, .. } => (q, table.total(w - q)),
+            Kind::Row(_) => (0.0, w),
             _ => (self.x, self.w),
+        }
+    }
+
+    /// 在一张卡片里吗（点开的那行、收在一起的几步、里面的内容）；接着上面那块的是 Some(true)
+    pub fn carded(&self) -> Option<bool> {
+        match &self.kind {
+            Kind::Detail => Some(true),
+            Kind::Row(row) => (row.open || row.joined).then_some(row.joined),
+            _ => None,
         }
     }
 
@@ -285,7 +370,8 @@ pub fn estimate(pieces: &[Piece], w: f32) -> f32 {
         let mut h = 0.0;
         for l in &p.buffer.lines {
             let m = l.attrs_list().defaults().metrics_opt.map(Metrics::from).unwrap_or(Metrics::new(FONT, LINE));
-            h += (measure(l.text(), m.font_size, false) / pw).ceil().max(1.0) * m.line_height;
+            let rows = if matches!(p.kind, Kind::Row(_)) { 1.0 } else { (measure(l.text(), m.font_size, false) / pw).ceil().max(1.0) };
+            h += rows * m.line_height;
         }
         let (top, bottom) = p.pads();
         if p.new_row {
@@ -725,7 +811,6 @@ struct Draft {
     quote: u8,
     links: Vec<String>,
     action: Option<String>,
-    sign: Option<Sign>,
     marks: bool,
     formulas: Vec<Arc<Formula>>,
     lines: Vec<Styled>,
@@ -777,7 +862,10 @@ impl<'a> Builder<'a> {
             b.lines.clear();
             b
         });
-        buffer.set_wrap(Wrap::WordOrGlyph);
+        // 一次操作的那行只有一行，放不下的省略
+        let one = matches!(d.kind, Kind::Row(_));
+        buffer.set_wrap(if one { Wrap::None } else { Wrap::WordOrGlyph });
+        buffer.set_ellipsize(if one { Ellipsize::End(EllipsizeHeightLimit::Lines(1)) } else { Ellipsize::None });
         let n = d.lines.len();
         for (i, (text, attrs, align)) in d.lines.into_iter().enumerate() {
             self.chars += text.chars().count() + 1;
@@ -800,7 +888,6 @@ impl<'a> Builder<'a> {
             quote: d.quote,
             links: d.links,
             action: d.action,
-            sign: d.sign,
             marks: d.marks,
             formulas: d.formulas,
             maths: Vec::new(),
@@ -814,7 +901,7 @@ impl<'a> Builder<'a> {
 
     fn start(&mut self, kind: Kind, gap: f32, quote: u8) -> &mut Draft {
         self.finish_piece();
-        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, sign: None, marks: false, formulas: Vec::new(), lines: Vec::new(), counted: (0, 0) })
+        self.draft.insert(Draft { kind, new_row: true, gap, quote, links: Vec::new(), action: None, marks: false, formulas: Vec::new(), lines: Vec::new(), counted: (0, 0) })
     }
 
     /// 接在同样缩进的正文后面；不能接就另起一块
@@ -828,11 +915,20 @@ impl<'a> Builder<'a> {
 
     /// 原样的一行，提到的会话能点
     fn plain(d: &mut Draft, src: &str, base: &Attrs<'static>) {
+        Self::titled(d, src, base, (0, base));
+    }
+
+    /// 前面 strong 个字节是另一种样子的
+    fn titled(d: &mut Draft, src: &str, base: &Attrs<'static>, (strong, bold): (usize, &Attrs<'static>)) {
         let (text, found) = crate::kin::mentions(src);
         let mut attrs = AttrsList::new(base);
+        if strong > 0 {
+            attrs.add_span(0..strong, bold);
+        }
         for (at, id) in found {
             d.links.push(format!("{}{id}", crate::kin::GOTO));
-            attrs.add_span(at, &base.clone().color(rgb(look::ACCENT)).metadata(d.links.len().min(META_LINK)));
+            let own = if at.start < strong { bold } else { base };
+            attrs.add_span(at, &own.clone().color(rgb(look::ACCENT)).metadata(d.links.len().min(META_LINK)));
         }
         d.lines.push((text, attrs, None));
     }
@@ -851,13 +947,13 @@ impl<'a> Builder<'a> {
                 Self::plain(self.flow(0.0, 0), t, &base);
                 Ctx::None
             }
-            Line::Head { key, text, open, sign } => {
-                let base = sans(SMALL, SMALL_LINE, if sign.shape == Shape::Think { look::DIM } else { look::HEAD });
-                let shown = format!("{} {text}", if *open { "▾" } else { "▸" });
-                let d = self.start(Kind::Flow { indent: 0.0 }, 0.0, 0);
-                d.sign = Some(*sign);
-                d.action = Some(key.clone());
-                Self::plain(d, &shown, &base);
+            Line::Row(row) => {
+                let base = sans(SMALL, 18.0, look::DIM);
+                let d = self.start(Kind::Row(row.clone()), if row.joined { 0.0 } else { 2.0 }, 0);
+                d.action = Some(row.key.clone());
+                // 名字加粗、深一点
+                let name = crate::kin::mentions(&row.title).0.len();
+                Self::titled(d, &row.words(), &base, (name, &sans(SMALL, 18.0, look::SOFT).weight(Weight::SEMIBOLD)));
                 Ctx::None
             }
             Line::Note(t) => {
@@ -887,7 +983,10 @@ impl<'a> Builder<'a> {
                     Tone::Add => mono(12.0, 18.0, look::GREEN),
                     Tone::Del => mono(12.0, 18.0, look::RED),
                 };
-                self.flow(FOLD, 0).lines.push((text.clone(), AttrsList::new(&base), None));
+                if !matches!(self.draft, Some(Draft { kind: Kind::Detail, .. })) {
+                    self.start(Kind::Detail, 0.0, 0);
+                }
+                self.draft.as_mut().unwrap().lines.push((text.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
             Line::Body(t) => self.markdown(i, t.trim_end_matches('\r'), ctx),

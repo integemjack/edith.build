@@ -15,6 +15,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 use crate::chat::Target;
+use crate::doc::{Kind, State as Now};
 use crate::ring::Place;
 use crate::text::Src;
 use crate::windows::Post;
@@ -199,7 +200,15 @@ impl State {
                 }
                 Src::Piece(i, k) => {
                     let Some(p) = self.chat.segs.get(i).and_then(|s| s.pieces.get(k)) else { continue };
-                    (p.text(), p.line_w, p.h, (self.chat.segs[i].key, k + 1))
+                    let text = match &p.kind {
+                        // 右边写着字的（等你确认、没批准）自己会念
+                        Kind::Row(row) => {
+                            let says = if matches!(row.state, Now::Asks(_) | Now::Denied) { row.words() } else { row.says() };
+                            format!("{} {}", if row.open { '▾' } else { '▸' }, crate::kin::mentions(&says).0)
+                        }
+                        _ => p.text(),
+                    };
+                    (text, p.line_w, p.h, (self.chat.segs[i].key, k + 1))
                 }
                 _ => continue,
             };

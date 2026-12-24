@@ -491,7 +491,7 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
         let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
-        let mut y = top - self.scrolled(top, bottom, part * 6.0 + Self::keys_height() + row * if far { 9.0 } else { 8.0 } + 30.0 + self.space_height());
+        let mut y = top - self.scrolled(top, bottom, part * 7.0 + Self::keys_height() + row * if far { 10.0 } else { 9.0 } + 30.0 + self.space_height());
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
@@ -518,6 +518,17 @@ impl State {
         self.words(&format!("界面大小 {}%", (self.zoom * 100.0).round()), 14.0, false, x + 14.0, y + 7.0, w * 0.6, clip, look::INK);
         self.words(keys, 11.5, false, x + 14.0, y + 28.0, w * 0.6, clip, look::FAINT);
         self.buttons(x + w - 14.0, y + 12.0, &[("原样", look::FILL3, Hit::Zoom(0)), ("小一点", look::FILL3, Hit::Zoom(-1)), ("大一点", look::FILL3, Hit::Zoom(1))], clip, quads);
+        y += row;
+
+        self.words("对话内容", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+        y += part;
+        self.card([x, y, w, row], row, clip, quads);
+        let full = self.kept.borrow().full();
+        let (now, detail) = if full { ("完整", "显示思考过程；连着的几步都做完了收成一行") } else { ("精简", "不显示思考过程；连着的几步收成一行，还在做时是最后一步") };
+        self.words(now, 14.0, false, x + 14.0, y + 7.0, w * 0.7, clip, look::INK);
+        self.words(detail, 11.5, false, x + 14.0, y + 28.0, w * 0.7, clip, look::FAINT);
+        let on = |on: bool| if on { look::TINT } else { look::FILL3 };
+        self.buttons(x + w - 14.0, y + 12.0, &[("完整", on(full), Hit::Full(true)), ("精简", on(!full), Hit::Full(false))], clip, quads);
         y += row;
 
         self.words("快捷键", 13.0, true, x, y + 14.0, w, clip, look::SOFT);

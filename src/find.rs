@@ -1,7 +1,10 @@
 //! 边打边找的两样：输入框里打「/」（命令、技能）和「@」（会话、工作目录里的文件；助手那页是会话）时弹的单子；在打开着的对话里查找的那一条。
 
+use std::collections::HashSet;
+
 use winit::keyboard::NamedKey;
 
+use crate::brain::{self, Changed};
 use crate::composer::Composer;
 use crate::gfx::{rgba, rim, Quad, NO_CLIP};
 use crate::look;
@@ -94,11 +97,13 @@ pub struct Find {
     pub typing: bool,
     /// 已经按哪几个字找过
     asked: String,
+    /// 为了找它摊开的几处（对话里收成一行的几步）
+    unfolded: HashSet<String>,
 }
 
 impl Find {
     pub fn new(fs: &mut glyphon::FontSystem) -> Find {
-        Find { field: Composer::new(fs, 13.0), open: false, typing: false, asked: String::new() }
+        Find { field: Composer::new(fs, 13.0), open: false, typing: false, asked: String::new(), unfolded: HashSet::new() }
     }
 
     pub fn wants_all(&self) -> bool {
@@ -251,8 +256,31 @@ impl State {
     pub fn close_find(&mut self) {
         (self.find.open, self.find.typing) = (false, false);
         self.find.asked.clear();
+        self.find.unfolded.clear(); // 摊开的不收回去：正看着呢
         self.chat.find("");
         self.find_code("");
+    }
+
+    /// 收成一行的几步里有要找的，先摊开；换了词、里面又没有的收回去
+    fn unfold(&mut self, what: &str) {
+        let how = brain::How { open: &self.open, full: self.kept.borrow().full(), asks: self.brain.asks() };
+        let (rows, live) = (self.brain.rows(), self.brain.generating());
+        let (msgs, _) = self.brain.messages();
+        let mut want = HashSet::new();
+        for (i, m) in msgs.iter().enumerate() {
+            let runs = brain::runs(m, &rows[i], live && i + 1 == msgs.len(), &how);
+            want.extend(runs.iter().filter(|r| brain::hidden(m, r).any(|t| !places(&t, what).is_empty())).map(|r| brain::run_key(m, r)));
+        }
+        let back: Vec<String> = self.find.unfolded.extract_if(|k| !want.contains(k)).collect();
+        let more: Vec<String> = want.into_iter().filter(|k| !self.open.contains(k)).collect();
+        if back.is_empty() && more.is_empty() {
+            return;
+        }
+        self.open.retain(|k| !back.contains(k));
+        self.open.extend(more.iter().cloned());
+        self.find.unfolded.extend(more);
+        self.brain.changed = self.brain.changed.max(Changed::All);
+        self.sync_chat();
     }
 
     /// 对话变了、要找的变了：重新找
@@ -269,8 +297,12 @@ impl State {
             }
         } else if self.chat.edited || what != self.find.asked {
             let t = std::time::Instant::now();
-            self.find.asked = what.to_string();
-            self.chat.find(what);
+            let what = what.to_string();
+            if what != self.find.asked && !self.aide.shown {
+                self.unfold(&what);
+            }
+            self.chat.find(&what);
+            self.find.asked = what;
             if std::env::var("EDITH_DEBUGCHAT").is_ok() {
                 eprintln!("查找 {:.1} ms，{} 处", t.elapsed().as_secs_f64() * 1000.0, self.chat.found.len());
             }

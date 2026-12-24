@@ -118,6 +118,11 @@ pub fn rgba(hex: u32, a: f32) -> [f32; 4] {
     [f((hex >> 16) & 255), f((hex >> 8) & 255), f(hex & 255), a]
 }
 
+/// 铺在底上的淡淡一层颜色：混色按线性光算，深色底上同样的比例会亮得多，收着点
+pub fn tint(hex: u32, a: f32) -> [f32; 4] {
+    rgba(hex, if crate::look::dark() { a * 0.3 } else { a })
+}
+
 /// 微透的底：系统按编码后的颜色合成，这里写的是线性的，先折回去，叠出来才是这个颜色
 pub fn sheer(hex: u32, a: f32) -> [f32; 4] {
     let [r, g, b, _] = rgba(hex, 1.0);

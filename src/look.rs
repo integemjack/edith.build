@@ -82,7 +82,7 @@ pub fn at_night<T>(draw: impl FnOnce() -> T) -> T {
 }
 
 /// 现在穿的是深色的
-fn dark() -> bool {
+pub fn dark() -> bool {
     hex(BG) >> 8 & 255 < 128
 }
 

@@ -197,12 +197,7 @@ impl Rec {
             lines: None,
             arguments: serde_json::json!({ "task": self.task }),
             result: self.reply.clone(),
-            // 在干的：它这会儿在干什么
-            shape: Some(match self.state.as_str() {
-                "waiting" => Shape::Clock,
-                "running" => self.track.shape(),
-                _ => Shape::Team,
-            }),
+            icon: Some(crate::icon::Icon::Robot),
         }
     }
 

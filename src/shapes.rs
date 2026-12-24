@@ -71,8 +71,8 @@ pub fn of_tool(name: &str) -> Shape {
 
 /// 变过去要多久（动起来、停下来也是）（秒）。和着色器里的一样
 const TURN: f32 = 0.6;
-/// 多不透明写这个：停下来的时候淡出去（着色器里算）
-const FADING: f32 = -1.0;
+/// 转的圈写在形状那格里的编号（着色器里也是）
+const SPINNER: f32 = 99.0;
 /// 列表里停着的：换过一次，这么久以后才再换（秒）
 const REST: f32 = 1.4;
 
@@ -255,13 +255,6 @@ impl Shapes {
         self.place(key, sign, r, clip, solid, false);
     }
 
-    /// 干完了：刚才在动的停下来、淡出去，早就停了的不画
-    pub fn leave(&mut self, key: &str, shape: Shape, r: [f32; 4], clip: [f32; 4]) {
-        if self.poses.get(key).is_some_and(|p| p.to.1 || self.now < p.turned + TURN) {
-            self.place(key, Sign { shape, run: false, bad: false }, r, clip, FADING, false);
-        }
-    }
-
     /// 放一个停着的：换了形状才动那一下。一列好多个、一直有人在干的地方用
     pub fn keep(&mut self, key: &str, shape: Shape, r: [f32; 4], clip: [f32; 4]) {
         self.place(key, Sign { shape, run: false, bad: false }, r, clip, 1.0, true);
@@ -314,6 +307,14 @@ impl Shapes {
         });
     }
 
+    /// 在跑的那行右边转的圈（平的，和立体的环不是一回事）
+    pub fn spinner(&mut self, r: [f32; 4], clip: [f32; 4], color: u32) {
+        let c = crate::look::hex(color);
+        let rgb = [16, 8, 0].map(|s| (c >> s & 255) as f32 / 255.0);
+        self.running |= !self.soft && !self.calm;
+        self.all.push(Inst { rect: r, clip, shape: [SPINNER, 0.0, 0.0, 0.0], look: [0.0, 1.0, 0.0, 0.0], speed: [rgb[0], rgb[1], rgb[2], 0.0] });
+    }
+
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, screen: [f32; 2], scale: f32) {
         let frame = self.frame;
         self.poses.retain(|_, p| p.seen == frame);
@@ -333,10 +334,6 @@ impl Shapes {
         self.now = self.t0.elapsed().as_secs_f32();
         let [w, h, scale] = self.drawn;
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[w, h, scale, self.now]));
-    }
-
-    pub fn calm(&self) -> bool {
-        self.calm
     }
 
     /// 还有在动的
@@ -475,6 +472,12 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
 
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
   if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
+  if (o.shape.x > 98.0) { // 平的圈：一头淡一头浓，顺时针转
+    let off = abs(length(o.uv) - 0.74) - 0.13;
+    let a = 1.0 - fract(atan2(o.uv.y, o.uv.x) / TAU + u.time * 1.1);
+    let on = (1.0 - smoothstep(-o.px * 0.5, o.px * 0.5, off)) * mix(0.08, 0.95, 1.0 - a);
+    return vec4<f32>(pow(o.speed.xyz, vec3<f32>(2.2)) * on, on);
+  }
   let dt = max(u.time - o.shape.z, 0.0);
   let x = clamp(dt / 0.6, 0.0, 1.0);
   let ease = x * x * (3.0 - 2.0 * x);
@@ -524,7 +527,7 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
   let shine = smoothstep(0.80, 0.97, dot(bounce, lamp));
   let edge = pow(1.0 - clamp(s.z, 0.0, 1.0), 3.0);
   c = c * (0.34 + 0.95 * soft * soft) + c * edge * 0.55 + (c * 0.5 + vec3<f32>(0.28)) * shine;
-  let alpha = cover * select(o.look.y, 1.0 - ease * (1.0 - lb), o.look.y < 0.0);
+  let alpha = cover * o.look.y;
   return vec4<f32>(min(c, vec3<f32>(1.0)) * alpha, alpha);
 }
 "#;
