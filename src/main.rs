@@ -2029,8 +2029,15 @@ impl State {
                     x = if left { x + b[2] } else { b[0] };
                     continue;
                 }
-                if left && !shown {
-                    continue; // 只有用量那句
+                // 这一轮用了多少：收进 ⓘ，指着才说
+                if left && hit.is_none() {
+                    let b = [x, y, 25.0, 21.0];
+                    if shown {
+                        self.small_sign(icon::Icon::Info, &label, b, clip, look::DIM);
+                    } else {
+                        self.name(&label, b, None);
+                    }
+                    continue;
                 }
                 let room = if left { list[0] + list[2] - x - 16.0 } else { r[2] };
                 let (k, lw, lh) = self.text.label(&label, 11.5, false, Some(room.max(40.0)));
@@ -3414,6 +3421,7 @@ impl State {
             }
             Target::Toggle(key) => {
                 if !self.open.remove(&key) {
+                    self.chat.opened = Some(key.clone());
                     self.open.insert(key);
                 }
                 // 点的那行留在原处，内容往下撑开

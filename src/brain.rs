@@ -67,6 +67,8 @@ pub enum Block {
     Think(String),
     Tool(Box<Tool>),
     Note(String),
+    /// 居中的一行；true 是两边带线的（哪一天）
+    Middle(String, bool),
 }
 
 /// 一次工具调用
@@ -94,7 +96,7 @@ pub struct Msg {
     /// 用户的话：是存档历史的第几条（改了重发从那里分开；正在干的这一轮还没有）、带的附件（在大脑那台上的路径）
     pub index: Option<usize>,
     pub files: Vec<String>,
-    /// 不是用户打的：谁说的（「会话「甲」（1a2b3c4d）」「助手」）
+    /// 写在气泡上面：不是用户打的是谁说的（「会话「甲」（1a2b3c4d）」「助手」）、「工作中补充」
     pub from: Option<String>,
     /// 这一轮用了多少、多快（一轮最后那条回答才有）
     pub spent: Option<String>,
@@ -523,7 +525,7 @@ impl Live {
                 let id = format!("{}-{}", self.turn, self.msgs.len() + 1);
                 match aside(text, &id) {
                     Some(note) => reply_of(self).blocks.push(note),
-                    None => self.msgs.push(Msg { from: sender(text), ..Msg::said(id, &shown(text)) }),
+                    None => self.msgs.push(Msg { from: sender(text).or(Some(ADDED.into())), ..Msg::said(id, &shown(text)) }),
                 }
             }
             // 是整轮的合计：只写在最后那条下面
@@ -575,7 +577,9 @@ impl Conv {
 }
 
 /// 一轮出错停下时写在最后的那行的开头
-const FAILED: &str = "出错：";
+pub const FAILED: &str = "出错：";
+/// 它干着活时用户又说的一句
+const ADDED: &str = "工作中补充";
 
 /// 要发的一句：话、附件（大脑那台上的路径）
 #[derive(Clone)]
@@ -2978,7 +2982,7 @@ impl Brain {
                 if let Some(mut live) = live.filter(|l| l.turn == turn && conv.loaded) {
                     let end = match data["error"].as_str() {
                         Some(e) => Some(format!("{FAILED}{e}")),
-                        None if data["stopped"] == true => Some("已停下".into()),
+                        None if data["stopped"] == true => Some("已停止".into()),
                         None => None,
                     };
                     live.track.end(at);
@@ -3117,7 +3121,8 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
             }
         }
         // 动作进度、子智能体的说明不单列
-        "notice" if d["call"].is_null() && d["agent"].is_null() => {
+        // 「收到 1 段补充」写在补充的那句上了
+        "notice" if d["call"].is_null() && d["agent"].is_null() && !s("text").ends_with("段补充，接着做时一起考虑") => {
             // 一次次重试、等额度只留最近的一条
             let again = |t: &str| {
                 let waits = ["额度用完了，", "余额不足或欠费，", "现在再试一次"].iter().any(|w| t.starts_with(w));
@@ -3268,7 +3273,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     let said = item["x_edith_typed"].as_str().map_or_else(|| shown(&text), str::to_string);
                     // 「/loop …」不经过模型，记成一问一答
                     let (said, answer) = said.split_once(LOOP_REPLY).map_or((said.as_str(), None), |(a, b)| (a, Some(b.to_string())));
-                    out.push(Msg { at, index: answer.is_none().then_some(base + i), from: sender(&text), ..Msg::said(format!("h{}", base + i), said) });
+                    out.push(Msg { at, index: answer.is_none().then_some(base + i), from: sender(&text).or_else(|| text.lines().next().is_some_and(|first| first.contains("补充了下面这段")).then(|| ADDED.into())), ..Msg::said(format!("h{}", base + i), said) });
                     if let Some(answer) = answer {
                         out.push(Msg::new(format!("h{}.loop", base + i), false, vec![Block::Text(answer)]));
                     }
@@ -3329,7 +3334,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                 }
                 Some("end") => reply(&mut out, base + i).blocks.push(Block::Note(match step["error"].as_str() {
                     Some(error) => format!("{FAILED}{error}"),
-                    None => "已停下".into(),
+                    None => "已停止".into(),
                 })),
                 _ => {}
             }
@@ -3576,9 +3581,10 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
         match b {
             Block::Text(t) if m.user => {
                 if let Some(from) = &m.from {
-                    lines.push(Line::Note(from.clone()));
+                    lines.push(Line::Cap(from.clone()));
                 }
-                lines.extend(t.lines().map(|l| Line::Plain(l.to_string())));
+                lines.extend(m.files.iter().map(|f| Line::File(f.clone())));
+                lines.extend(t.lines().map(|l| Line::Body(l.to_string())));
             }
             Block::Text(t) => {
                 let t = t.trim_matches('\n');
@@ -3617,6 +3623,18 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 let told = |path: &str| m.blocks.iter().any(|b| matches!(b, Block::Text(t) if t.lines().any(|l| picture(l).is_some_and(|p| matches!(p, Line::Picture { path: own, .. } if own == path)))));
                 lines.extend(drawn(t).filter(|p| !told(p)).map(|p| Line::Picture { path: p.to_string(), alt: String::new() }));
             }
+            Block::Middle(t, rule) => lines.push(Line::Middle(t.clone(), *rule)),
+            // 出错只写一句，服务端返回的整段话点开看
+            Block::Note(t) if t.starts_with(FAILED) => {
+                let why = &t[FAILED.len()..];
+                let brief = why.lines().next().unwrap_or("").split("（最初的错误：").next().unwrap_or("");
+                let key = format!("{}#{n}", m.id);
+                let open = how.open.contains(&key);
+                lines.push(Line::Row(Box::new(Row { key, icon: Icon::Warn, text: brief.into(), state: State::Fail, open, ..Row::default() })));
+                if open {
+                    detail(&mut lines, why, Tone::Plain);
+                }
+            }
             Block::Note(t) => lines.push(Line::Note(t.lines().next().unwrap_or("").to_string())),
         }
         for (_, t) in agents.iter().filter(|a| a.0 == n) {
@@ -3629,7 +3647,6 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
     while lines.last().is_some_and(|l| matches!(l, Line::Body(t) if t.trim().is_empty())) && lines.len() > 1 {
         lines.pop();
     }
-    lines.extend(m.files.iter().map(|f| Line::File(f.clone())));
     MsgView { id: m.id.clone(), user: m.user, lines }
 }
 
@@ -3865,7 +3882,7 @@ mod tests {
     fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
         let text = |l: Line| match l {
             Line::Picture { path, .. } => path,
-            Line::Body(t) | Line::Plain(t) | Line::Note(t) | Line::File(t) => t,
+            Line::Body(t) | Line::Note(t) | Line::Cap(t) | Line::Middle(t, _) | Line::File(t) => t,
             Line::Detail { text, .. } => text,
             Line::Row(r) => format!("{}{}{}", r.says(), r.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default(), if r.count.is_empty() { String::new() } else { format!(" · {}", r.count) }),
         };
@@ -4031,7 +4048,7 @@ mod tests {
         ];
         let got: Vec<_> = history(&items, 0).iter().map(|m| (m.user, lines(m, &[]))).collect();
         let want = vec!["思考过程", "读文件  a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
-        assert_eq!(got, vec![(true, vec!["看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()]), (true, vec!["/loop 1h 看看".to_string()]), (false, vec!["建好了".to_string()])]);
+        assert_eq!(got, vec![(true, vec![ADDED.to_string(), "看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()]), (true, vec!["/loop 1h 看看".to_string()]), (false, vec!["建好了".to_string()])]);
     }
 
     #[test]
@@ -4149,9 +4166,9 @@ mod tests {
         until(&mut [b], "做完", |b| idle(b[0]) && shows(b[0]).len() >= had + 2);
     }
 
-    /// 去掉存档里没有的：「收到补充」这类说明（重新打开就看不到了）
+    /// 不比空行
     fn stored(b: &Brain) -> Vec<String> {
-        shows(b).iter().map(|m| m.lines().filter(|l| !l.is_empty() && !l.starts_with("收到 1 段补充")).collect::<Vec<_>>().join("\n")).collect()
+        shows(b).iter().map(|m| m.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")).collect()
     }
 
     /// 边收边拼的和重新打开从存档读的一样
@@ -4697,7 +4714,7 @@ mod tests {
         a.stop();
         until(&mut [&mut a, &mut b], "停下", |c| idle(c[0]) && c[0].approvals.is_empty() && c[1].approvals.is_empty());
         assert!(!file("3.txt").exists());
-        assert!(shows(&a).last().unwrap().contains("已停下"), "{:?}", shows(&a));
+        assert!(shows(&a).last().unwrap().contains("已停止"), "{:?}", shows(&a));
     }
 
     #[test]
@@ -4877,7 +4894,7 @@ mod tests {
         a.send("顺便只聊天".into(), false);
         until(&mut [&mut a], "补充", |c| c[0].waiting().iter().any(|w| w.adding && w.text == "顺便只聊天"));
         a.answer("allow");
-        until(&mut [&mut a], "做完", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m == "> 顺便只聊天"));
+        until(&mut [&mut a], "做完", |c| idle(c[0]) && shows(c[0]).iter().any(|m| m == "> 工作中补充\n顺便只聊天"));
         assert!(a.waiting().is_empty());
         same_after_reopen(&mut a);
         a.new_conversation();

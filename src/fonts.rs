@@ -178,7 +178,7 @@ mod tests {
         let ids: Vec<_> = db.faces().filter(|face| gone.iter().any(|name| *name != "DejaVu Sans" && named(face, name))).map(|face| face.id).collect();
         ids.into_iter().for_each(|id| db.remove_face(id));
         let Some(han) = search(&db, Script::Han, None) else { return eprintln!("这台没有别的中文字体，不测") };
-        let latin = db.faces().find(|face| face.weight == Weight::NORMAL && !named(face, han) && covers(&db, face, &['中', 'a']) == 1).map(|face| face.families[0].0.clone());
+        let latin = db.faces().find(|face| face.weight == Weight::NORMAL && !named(face, han) && covers(&db, face, &['a']) == 1 && covers(&db, face, &['中', '文', '的', '字']) == 0).map(|face| face.families[0].0.clone());
         db.set_sans_serif_family(latin.unwrap_or_else(|| han.into()));
         let (mut fs, found, mono) = build(locale, db);
         assert_eq!(found.han, Some(han));
@@ -191,7 +191,8 @@ mod tests {
                 let glyphs: Vec<_> = b.layout_runs().flat_map(|run| run.glyphs.to_vec()).collect();
                 assert_eq!(glyphs.len(), 4);
                 for glyph in glyphs {
-                    assert!(glyph.glyph_id != 0 && named(fs.db().face(glyph.font_id).unwrap(), han), "{family:?} {weight:?}");
+                    let face = fs.db().face(glyph.font_id).unwrap();
+                    assert!(glyph.glyph_id != 0 && named(face, han), "{family:?} {weight:?}：要 {han}，用了 {:?}", face.families);
                 }
             }
         }

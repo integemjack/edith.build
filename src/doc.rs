@@ -47,13 +47,15 @@ pub enum Tone {
 pub enum Line {
     /// Markdown
     Body(String),
-    /// 用户说的，原样
-    Plain(String),
     /// 能展开的一行（工具、思考、收起来的几步）
     Row(Box<Row>),
     /// 展开的内容
     Detail { text: String, tone: Tone },
     Note(String),
+    /// 气泡上面靠右的一行：谁说的、什么时候
+    Cap(String),
+    /// 居中的一行；true 是两边带线的（哪一天）
+    Middle(String, bool),
     /// 用户的话带的附件（路径）
     File(String),
     /// 回答里单独一行的图（大脑那台上的路径、说明）
@@ -134,6 +136,10 @@ pub const ROW_TEXT: f32 = 34.0;
 pub const ROW_PAD: f32 = 10.0;
 pub const ROW_V: f32 = 5.0;
 
+/// 气泡里的字离边多远；上面那行标注离气泡里的字多远
+pub const BUBBLE_PAD: [f32; 2] = [14.0, 9.0];
+const CAP_GAP: f32 = BUBBLE_PAD[1] + 3.0;
+
 /// 附件那行的键（Piece::action）
 pub const FILE: &str = "file:";
 
@@ -211,6 +217,10 @@ pub enum Kind {
     Row(Box<Row>),
     /// 那行点开了，下面的内容
     Detail,
+    /// 气泡上面的标注
+    Cap,
+    /// 居中的一行，两边带不带线
+    Middle(bool),
 }
 
 /// 图在对话里占多大（不等读到就定好，读到了不会把下面的顶开）
@@ -253,7 +263,7 @@ impl Piece {
                 let (x, cw) = table.columns(w - q).get(*col).copied().unwrap_or((0.0, 40.0));
                 (q + x, cw + 1.0)
             }
-            Kind::Rule => (q, w - q),
+            Kind::Rule | Kind::Cap | Kind::Middle(_) => (q, w - q),
             Kind::Row(row) => (ROW_TEXT, w - ROW_TEXT - row.tail()),
             Kind::Detail => (ROW_TEXT, w - ROW_TEXT - ROW_PAD),
         };
@@ -267,6 +277,7 @@ impl Piece {
             Kind::Picture(_) => (PIC_H + 10.0, 2.0),
             Kind::Row(_) => (ROW_V, ROW_V),
             Kind::Detail => (2.0, 8.0),
+            Kind::Cap => (0.0, CAP_GAP),
             _ => (0.0, 0.0),
         }
     }
@@ -289,6 +300,11 @@ impl Piece {
             Kind::Row(row) => (row.open || row.joined).then_some(row.joined),
             _ => None,
         }
+    }
+
+    /// 占满整行宽的（代码、表格、横线、能展开的行）：气泡里有它就不缩
+    pub fn wide(&self) -> bool {
+        matches!(self.kind, Kind::Code { .. } | Kind::Cell { .. } | Kind::Rule)
     }
 
     pub fn starts_row(&self) -> bool {
@@ -357,7 +373,13 @@ pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
         (p.x, p.w, p.h, p.line_w) = (x, pw, h, mw);
         p.y = y + top;
         row_h = row_h.max(top + h + bottom);
-        right = right.max(x + mw);
+        if !matches!(p.kind, Kind::Cap) {
+            right = right.max(if p.wide() { w } else { x + mw });
+        }
+    }
+    // 气泡上面那行：和气泡的右边对齐
+    if let Some(cap) = pieces.first_mut().filter(|p| matches!(p.kind, Kind::Cap)) {
+        cap.x = right + BUBBLE_PAD[0] - cap.line_w;
     }
     (y + row_h, right)
 }
@@ -942,13 +964,8 @@ impl<'a> Builder<'a> {
     fn line(&mut self, i: usize, ctx: Ctx) -> Ctx {
         let lines = self.lines;
         match &lines[i] {
-            Line::Plain(t) => {
-                let base = sans(FONT, LINE, look::INK);
-                Self::plain(self.flow(0.0, 0), t, &base);
-                Ctx::None
-            }
             Line::Row(row) => {
-                let base = sans(SMALL, 18.0, look::DIM);
+                let base = sans(SMALL, 18.0, if row.icon == Icon::Warn { look::RED } else { look::DIM });
                 let d = self.start(Kind::Row(row.clone()), if row.joined { 0.0 } else { 2.0 }, 0);
                 d.action = Some(row.key.clone());
                 // 名字加粗、深一点
@@ -959,6 +976,16 @@ impl<'a> Builder<'a> {
             Line::Note(t) => {
                 let base = sans(SMALL, SMALL_LINE, look::DIM);
                 Self::plain(self.start(Kind::Flow { indent: 0.0 }, 0.0, 0), t, &base);
+                Ctx::None
+            }
+            Line::Cap(t) => {
+                let base = sans(12.0, 18.0, look::DIM);
+                Self::plain(self.start(Kind::Cap, 0.0, 0), t, &base);
+                Ctx::None
+            }
+            Line::Middle(t, rule) => {
+                let base = sans(12.0, 18.0, look::DIM);
+                self.start(Kind::Middle(*rule), 0.0, 0).lines.push((t.clone(), AttrsList::new(&base), Some(Align::Center)));
                 Ctx::None
             }
             Line::File(path) => {

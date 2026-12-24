@@ -24,6 +24,7 @@ use crate::shapes::{self, Shape, Sign};
 use crate::text::Src;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
+use crate::when;
 use crate::{keys_w, look, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 
 /// 一次要多少条
@@ -41,12 +42,15 @@ struct Entry {
     text: String,
     data: Value,
     streaming: bool,
+    /// 从哪说的（微信、通话……空的、desktop 是在这里打的）；它的回答是半路被打断的
+    source: String,
+    interrupted: bool,
 }
 
 impl Entry {
     fn new(v: &Value) -> Entry {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-        Entry { id: s("id"), at: s("at"), kind: s("kind"), text: s("text"), data: v["data"].clone(), streaming: v["streaming"] == true }
+        Entry { id: s("id"), at: s("at"), kind: s("kind"), text: s("text"), data: v["data"].clone(), streaming: v["streaming"] == true, source: s("source"), interrupted: v["interrupted"] == true }
     }
 
     /// 要你点头的：没有结局的审批、没回答的问题
@@ -56,6 +60,10 @@ impl Entry {
             return matches!(state(&self.data["approval"]).as_str(), "" | "resolving" | "failed");
         }
         self.data["question"].is_object() && state(&self.data["question"]) == "pending"
+    }
+
+    fn time(&self) -> String {
+        when::hour(brain::parse_iso(&self.at))
     }
 
     /// 那行前面放哪个图标
@@ -85,15 +93,21 @@ impl Entry {
             "user" => {
                 let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(self.text.clone())]);
                 m.files = files.iter().map(|f| f.to_string()).collect();
+                let from = if ["", "desktop"].contains(&&*self.source) { String::new() } else { format!("来自 {} · ", place(&self.source)) };
+                m.from = Some(format!("{from}{}{}", if self.data["spoken"] == true { "语音 · " } else { "" }, self.time()));
                 return Some(m);
             }
             // 在想：输入框上面那条说着（doing.rs）
             "assistant" if self.text.is_empty() && self.streaming => return None,
             "assistant" => vec![Block::Text(self.text.clone())],
+            "notice" => vec![Block::Middle(self.text.trim().to_string(), false)],
             // 一行能说完的画一行，长的收着
             _ => {
                 let mut lines = self.text.lines().filter(|l| !l.trim().is_empty());
-                let head = lines.next().unwrap_or("").to_string();
+                let mut head = lines.next().unwrap_or("").to_string();
+                if self.kind == "receipt" {
+                    head = format!("{head} · {}", self.time());
+                }
                 let rest = lines.collect::<Vec<_>>().join("\n");
                 let tool = self.kind == "tool";
                 let result = if tool { [self.data["arguments"].to_string(), self.data["result"].as_str().unwrap_or("").to_string()].join("\n") } else { rest };
@@ -107,15 +121,49 @@ impl Entry {
                 }
             }
         };
-        let settled = [&self.data["approval"]["text"], &self.data["question"]["answer"], &self.data["error"]];
+        let settled = [&self.data["approval"]["text"], &self.data["question"]["answer"]];
         blocks.extend(settled.iter().filter_map(|v| v.as_str()).filter(|t| !t.is_empty()).map(|t| Block::Note(t.to_string())));
         // 念给你听的（发成语音了，正文里没有）
         blocks.extend(self.data["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(|v| Block::Note(format!("语音：{v}"))));
+        if self.kind == "assistant" && !self.streaming {
+            let lost: Vec<(&String, &Value)> = self.data["delivery"].as_object().into_iter().flatten().filter(|(_, how)| how["ok"] == false).collect();
+            let there = !["", "desktop", "voice", "notice"].contains(&&*self.source) && !lost.iter().any(|(to, _)| **to == self.source);
+            let how = [self.interrupted.then(|| "被打断".to_string()), there.then(|| format!("已回复到 {}", place(&self.source)))];
+            let how = how.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            blocks.extend((!how.is_empty()).then_some(Block::Note(how)));
+            let mut fail = |what: String| blocks.push(Block::Note(format!("{}{what}", brain::FAILED)));
+            self.data["error"].as_str().filter(|e| !e.is_empty()).into_iter().for_each(|e| fail(e.to_string()));
+            for (to, how) in lost {
+                fail(format!("没发到 {}：{}", place(to), how["error"].as_str().unwrap_or("")));
+            }
+        }
         // 发给你的文件：图直接画出来，点了放大；别的点名字打开
         let mut m = Msg::new(self.id.clone(), false, blocks);
         m.files = files.iter().map(|f| f.to_string()).collect();
         Some(m)
     }
+}
+
+/// 从哪说的、发到哪，写给人看（同 Friday 的 sourceLabel）
+fn place(source: &str) -> String {
+    if let Some(on) = source.strip_prefix("call:") {
+        return format!("{} 通话", place(on));
+    }
+    if let Some(on) = source.strip_prefix("p2ptext:") {
+        return format!("{} P2P 文字", place(on));
+    }
+    match source {
+        "" | "desktop" => "桌面端",
+        "voice" => "语音",
+        "weixin" => "微信",
+        "telegram" => "Telegram",
+        "wecom" => "企业微信",
+        "feishu" => "飞书",
+        "dingtalk" => "钉钉",
+        _ if source.starts_with("schat") => "SChat",
+        _ => source,
+    }
+    .to_string()
 }
 
 /// 正在答的卡片：前几题答了什么、这一题（多选的）勾了哪几个
@@ -991,9 +1039,16 @@ impl State {
             view
         };
         let mut msgs: Vec<(Msg, bool)> = Vec::new();
-        let mut using = false;
+        let (mut using, mut day, today) = (false, None, when::today());
         for e in &self.aide.entries {
             let Some(m) = e.msg() else { continue };
+            // 换了一天隔开；最上面那天的等前面的都来了再写（不然补上来的在它上面）
+            let on = when::date(brain::parse_iso(&e.at));
+            if day.map_or(!self.aide.older, |day| day != on) {
+                msgs.push((Msg::new(format!("day:{}", e.id), false, vec![Block::Middle(when::named(on, today), true)]), false));
+                using = false;
+            }
+            day = Some(on);
             // 连着用的几个工具算一条：收成一行
             match msgs.last_mut().filter(|_| using && e.kind == "tool") {
                 Some((last, _)) => last.blocks.extend(m.blocks),
@@ -1577,7 +1632,7 @@ for line in sys.stdin:
         // 不用说的那条不画；回执收成一行
         let shown: Vec<Msg> = a.entries.iter().filter_map(Entry::msg).collect();
         assert_eq!(shown.iter().map(|m| (m.id.as_str(), m.user)).collect::<Vec<_>>(), [("1", true), ("2", false), ("4", false)]);
-        assert!(matches!(&shown[2].blocks[0], Block::Tool(t) if t.brief == "等确认｜甲" && t.result == "删掉 a.txt"));
+        assert!(matches!(&shown[2].blocks[0], Block::Tool(t) if t.brief.starts_with("等确认｜甲 · ") && t.result == "删掉 a.txt"));
         // 要你点头的：批了就不问了
         assert_eq!(a.waiting().map(|e| e.id.as_str()), Some("4"));
         a.tell("转达", "assistant.resolveApproval", json!({ "eventID": "E1", "approved": true }));

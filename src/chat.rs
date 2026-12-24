@@ -21,10 +21,9 @@ use crate::icon::Icon;
 use crate::shaper::{Done, Job, Shaper};
 use crate::text::{Src, TextSys};
 
-pub use crate::doc::{FONT, LINE};
+pub use crate::doc::{BUBBLE_PAD, FONT, LINE};
 const SEG_CAP: usize = 2400; // 一段最多多少字（只在行边界切，代码块、表格里也切）
 const MSG_GAP: f32 = 22.0;
-const BUBBLE_PAD: [f32; 2] = [14.0, 9.0];
 const MAX_TEXT_W: f32 = 720.0;
 const VISIBLE: u64 = 1 << 40;
 
@@ -158,6 +157,8 @@ pub struct Chat {
     here: Option<(u64, Spot)>,
     /// 要滚到现在这一处
     reveal: bool,
+    /// 刚点开的那行（键）：里面的落到屏外就往上让一让
+    pub opened: Option<String>,
 }
 
 impl Chat {
@@ -190,6 +191,7 @@ impl Chat {
             found: Vec::new(),
             here: None,
             reveal: false,
+            opened: None,
         }
     }
 
@@ -535,6 +537,7 @@ impl Chat {
         if self.reveal {
             self.go_reveal(fs, shaper, prio);
         }
+        self.go_opened(fs, shaper, prio, bottom - top);
         if !self.at_bottom {
             let mut y = top - self.off;
             let mut i = self.anchor.min(n - 1);
@@ -659,6 +662,25 @@ impl Chat {
         self.scroll_by(y - self.view_h * 0.33);
     }
 
+    /// 刚点开的那行：下面撑开的落到屏外了就往上让，那行自己不出去
+    fn go_opened(&mut self, fs: &mut FontSystem, shaper: &Shaper, prio: u64, room: f32) {
+        let Some(key) = &self.opened else { return };
+        let near = self.anchor..(self.anchor + 40).min(self.segs.len());
+        let Some((i, k)) = near.clone().find_map(|i| Some((i, self.segs[i].pieces.iter().position(|p| p.action.as_ref() == Some(key))?))) else { return self.opened = None };
+        if !self.ensure(i, fs, shaper, prio) {
+            return;
+        }
+        self.opened = None;
+        let seg = &self.segs[i];
+        let last = seg.pieces[k + 1..].iter().take_while(|p| p.carded() == Some(true)).last().unwrap_or(&seg.pieces[k]);
+        let y = (near.start..i).map(|i| self.h(i)).sum::<f32>() - self.off + Self::pads(seg).0;
+        let over = y + last.y + last.h + 14.0 - room;
+        let give = over.min(y + seg.pieces[k].y - 12.0);
+        if give > 0.0 {
+            self.scroll_by(give);
+        }
+    }
+
     /// 看得见的前后几段先排着（低优先级）；滚走了的预排不要了
     pub fn prefetch(&mut self, placed: &[(usize, f32)], fs: &mut FontSystem, shaper: &Shaper) {
         let Some(first) = placed.first().map(|p| p.0) else { return };
@@ -716,12 +738,18 @@ impl Chat {
             let body_y = y + pt;
             let ready = seg.st == St::Done;
             let body_h = self.body_h(seg);
-            let max_w = if ready { seg.max_line_w } else { self.text_w(seg) * 0.9 };
+            // 切成几段的：几段一样宽
+            let max_w = if seg.user && !(seg.first && seg.last) { self.text_w(seg) } else if ready { seg.max_line_w } else { self.text_w(seg) * 0.9 };
             let (tx, frame) = if seg.user {
                 let bw = max_w + BUBBLE_PAD[0] * 2.0;
                 let bx = x0 + tw - bw;
-                let by = if seg.first { body_y - BUBBLE_PAD[1] } else { body_y };
-                let bh = body_h + if seg.first { BUBBLE_PAD[1] } else { 0.0 } + pb;
+                // 上面那行标注在气泡外面；只有它（光发了附件）的不画气泡
+                let cap = match &seg.pieces[..] {
+                    [cap, rest @ ..] if ready && matches!(cap.kind, Kind::Cap) => rest.first().map_or(body_h + BUBBLE_PAD[1] + pb, |p| p.y - p.pads().0),
+                    _ => 0.0,
+                };
+                let by = if seg.first { body_y - BUBBLE_PAD[1] } else { body_y } + cap;
+                let bh = body_h + if seg.first { BUBBLE_PAD[1] } else { 0.0 } + pb - cap;
                 quads.push(Quad::new(bx, by, bw, bh, rgba(look::FILL2, 1.0), if seg.first && seg.last { 16.0 } else { 6.0 }, clip));
                 (bx + BUBBLE_PAD[0], [bx, by, bw, bh])
             } else {
@@ -1127,6 +1155,12 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
                 let by = y + row + 6.0;
                 quads.push(Quad::new(tx + px, by, pw, if *header { 1.5 } else { 1.0 }, if *header { rgba(look::FILL3, 1.0) } else { line }, 0.0, clip));
             }
+            Kind::Middle(true) => {
+                let side = (pw - p.line_w) / 2.0 - 12.0;
+                for at in [x, x + pw - side] {
+                    quads.push(Quad::new(at, y + p.h / 2.0, side, 1.0, line, 0.0, clip));
+                }
+            }
             Kind::Rule => {
                 quads.push(Quad::new(tx + px, y + p.h / 2.0, pw, 1.0, rgba(look::FILL3, 1.0), 0.0, clip));
                 continue;
@@ -1143,7 +1177,7 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
                     continue;
                 }
                 if p.marks {
-                    marks(&r, x, ry, clip, quads);
+                    marks(&r, x, ry, if seg.user { look::FILL3 } else { look::FILL2 }, clip, quads);
                 }
                 for s in spots.iter().filter(|s| s.line == r.line_i) {
                     let color = tint(look::AMBER, if here == Some(*s) { 0.55 } else { 0.22 });
@@ -1166,7 +1200,7 @@ fn draw_seg(i: usize, seg: &Seg, tx: f32, ty: f32, w: f32, clip: [f32; 4], sel: 
 }
 
 /// 行内代码的底、删除线、链接的下划线：连着的同一种字形画一条
-fn marks(r: &cosmic_text::LayoutRun, x: f32, y: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+fn marks(r: &cosmic_text::LayoutRun, x: f32, y: f32, code: u32, clip: [f32; 4], quads: &mut Vec<Quad>) {
     let mut i = 0;
     while i < r.glyphs.len() {
         let meta = r.glyphs[i].metadata;
@@ -1177,7 +1211,7 @@ fn marks(r: &cosmic_text::LayoutRun, x: f32, y: f32, clip: [f32; 4], quads: &mut
         if meta != 0 {
             let (a, b) = (r.glyphs[i].x, r.glyphs[end - 1].x + r.glyphs[end - 1].w);
             if meta & META_CODE != 0 {
-                quads.push(Quad::new(x + a - 2.0, y + 3.0, b - a + 4.0, r.line_height - 6.0, rgba(look::FILL2, 1.0), 4.0, clip));
+                quads.push(Quad::new(x + a - 2.0, y + 3.0, b - a + 4.0, r.line_height - 6.0, rgba(code, 1.0), 4.0, clip));
             }
             if meta & META_STRIKE != 0 {
                 quads.push(Quad::new(x + a, y + r.line_height * 0.52, b - a, 1.0, rgba(look::DIM, 1.0), 0.0, clip));
@@ -1301,7 +1335,7 @@ mod tests {
         assert!(chat.areas().is_empty());
         // 能展开的那行里提到了会话：点名字过去，点别处展开
         let line = |text: &str| Line::Row(Box::new(doc::Row { key: "t2".into(), text: text.into(), ..Default::default() }));
-        chat.update_message(0, MsgView { id: "h1".into(), user: false, lines: vec![line("开会话「小的」（1a2b3c4d） · 完成"), Line::Plain("问问会话「乙」（00000000）".into())] }, false);
+        chat.update_message(0, MsgView { id: "h1".into(), user: false, lines: vec![line("开会话「小的」（1a2b3c4d） · 完成"), Line::Body("问问会话「乙」（00000000）".into())] }, false);
         chat.layout_sync(0, &mut fs, 700.0);
         chat.shown = vec![(0, 10.0, 20.0)];
         let areas = chat.areas();

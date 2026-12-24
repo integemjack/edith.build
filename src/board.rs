@@ -157,7 +157,7 @@ impl Board {
                     }
                     t
                 }
-                Line::Plain(t) | Line::Note(t) => t,
+                Line::Note(t) | Line::Middle(t, false) => t,
                 Line::Row(row) => {
                     for t in [&mut row.title, &mut row.text].into_iter().filter(|t| t.contains('#')) {
                         *t = self.link(t);
@@ -364,9 +364,9 @@ mod tests {
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222"), one("5D0C1111-2222"), one("5D0C2222-2222")] }] }));
         assert!(std::mem::take(&mut b.fresh));
         let link = |t: &str| {
-            let mut lines = [Line::Plain(t.into())];
+            let mut lines = [Line::Note(t.into())];
             b.linked(&mut lines);
-            let [Line::Plain(t)] = lines else { panic!() };
+            let [Line::Note(t)] = lines else { panic!() };
             t
         };
         assert_eq!(link("#3f2a 跑单测，（#3F2A）#3f2a1。"), "[#3f2a](session:3f2a1111-2222) 跑单测，（[#3F2A](session:3f2a1111-2222)）[#3f2a1](session:3f2a1111-2222)。");
