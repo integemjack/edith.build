@@ -9,6 +9,7 @@ name: build
 
 on:
   push:
+    branches-ignore: [look] # 只开窗口看样子的，见 look.yml
   workflow_dispatch:
 
 permissions:

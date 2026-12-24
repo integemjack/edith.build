@@ -1,0 +1,87 @@
+﻿# 在 Windows 上照人的样子操作一个窗口。用法：powershell -File tools/win.ps1 <pid> 一串动作
+#   tree               读屏软件看得到的：种类、名字、值、在哪
+#   press:名字         按（名字开头对上就行；没有能按的就点它中间）
+#   set:名字=字        往输入框里填
+#   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  wheel:x,y,格数    屏幕上的点
+#   key:^k             SendKeys 的写法
+#   rect               窗口在哪；place:x,y,w,h 挪过去
+#   shot:文件          整个屏幕
+#   sleep:毫秒
+param([int]$Id)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class U {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+}
+'@
+[void][U]::SetProcessDPIAware()
+$A = [System.Windows.Automation.AutomationElement]
+$S = [System.Windows.Automation.TreeScope]
+$mine = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $Id)
+$tops = $A::RootElement.FindAll($S::Children, $mine)
+if ($tops.Count -eq 0) { Write-Output "没有窗口"; exit 1 }
+$win = $tops[0]
+$handle = [IntPtr]$win.Current.NativeWindowHandle
+$all = { $win.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition) }
+function Find([string]$name) {
+  foreach ($e in (& $all)) { if ($e.Current.Name -and $e.Current.Name.StartsWith($name)) { return $e } }
+  Write-Output "没有「$name」" | Out-Host; return $null
+}
+function Mouse([uint32[]]$flags, [int]$x, [int]$y) {
+  [void][U]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 80
+  foreach ($f in $flags) { [U]::mouse_event($f, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40 }
+}
+[void][U]::SetForegroundWindow($handle)
+foreach ($step in $args) {
+  $do, $what = $step -split ':', 2
+  switch ($do) {
+    'tree' {
+      foreach ($e in (& $all)) {
+        $c = $e.Current; $value = ''; $p = $null
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $value = '=' + $p.Current.Value }
+        $r = $c.BoundingRectangle
+        if ($c.Name -or $value) { '{0} 「{1}」{2} {3:0},{4:0} {5:0}x{6:0}' -f $c.ControlType.ProgrammaticName.Split('.')[1], $c.Name, $value, $r.X, $r.Y, $r.Width, $r.Height }
+      }
+    }
+    'press' {
+      $e = Find $what; $p = $null
+      if ($e) {
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke() }
+        elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle() }
+        else { $r = $e.Current.BoundingRectangle; Mouse @(2, 4) ($r.X + $r.Width / 2) ($r.Y + $r.Height / 2) }
+      }
+    }
+    'set' {
+      $name, $text = $what -split '=', 2
+      $e = Find $name; $p = $null
+      if ($e) { if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $p.SetValue($text) } else { "「$name」填不了字" } }
+    }
+    'move' { $x, $y = $what -split ','; Mouse @() $x $y }
+    'click' { $x, $y = $what -split ','; Mouse @(2, 4) $x $y }
+    'double' { $x, $y = $what -split ','; Mouse @(2, 4, 2, 4) $x $y }
+    'right' { $x, $y = $what -split ','; Mouse @(8, 16) $x $y }
+    'drag' {
+      $x, $y, $tx, $ty = [int[]]($what -split ','); Mouse @(2) $x $y
+      1..10 | ForEach-Object { [void][U]::SetCursorPos($x + ($tx - $x) * $_ / 10, $y + ($ty - $y) * $_ / 10); Start-Sleep -Milliseconds 30 }
+      Mouse @(4) $tx $ty
+    }
+    'wheel' { $x, $y, $n = [int[]]($what -split ','); [void][U]::SetCursorPos($x, $y); [U]::mouse_event(0x800, 0, 0, $n * 120, [IntPtr]::Zero) }
+    'key' { [System.Windows.Forms.SendKeys]::SendWait($what) }
+    'rect' { $r = $win.Current.BoundingRectangle; '{0:0},{1:0},{2:0},{3:0} {4}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name }
+    'place' { $x, $y, $w, $h = [int[]]($what -split ','); [void][U]::MoveWindow($handle, $x, $y, $w, $h, $true) }
+    'shot' {
+      $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+      $m = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+      $g = [System.Drawing.Graphics]::FromImage($m); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $m.Save($what); $g.Dispose(); $m.Dispose()
+    }
+    'sleep' { Start-Sleep -Milliseconds ([int]$what) }
+    default { "不认识 $step" }
+  }
+}

@@ -1,0 +1,65 @@
+# 在真的 Windows 上把窗口开起来走一遍（tools/win_look.py），截图放在这一轮的附件里。推到 look 分支时跑，不打包。
+name: look
+
+on:
+  push:
+    branches: [look]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: look
+  cancel-in-progress: true
+
+jobs:
+  look:
+    name: ${{ matrix.key }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { key: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    env:
+      TARGET: ${{ matrix.target }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust target
+        shell: bash
+        run: rustup target add "$TARGET"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: look-${{ matrix.key }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_number }}
+          restore-keys: |
+            look-${{ matrix.key }}-
+            cargo-${{ matrix.key }}-
+      - name: Build
+        shell: bash
+        run: cargo build --locked --release --target "$TARGET"
+      - name: EDITH
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -D brain
+          cd brain && 7z x -y *.zip > /dev/null && find . -name edith.exe -exec cp {} . \; ; ls
+      - name: Look
+        shell: bash
+        run: |
+          mkdir -p shots
+          python tools/win_look.py "target/$TARGET/release/edith-desktop.exe" brain/edith.exe shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.key }}
+          path: |
+            shots/*.png
+            shots/*.txt
