@@ -755,6 +755,8 @@ pub struct Brain {
     clock: Option<(i64, Instant)>,
     /// 忙时补充的话已经交给它、还没塞进去
     pub hint: String,
+    /// 没发成的原因：左下角那行放不下，弹出来说
+    pub refused: Option<String>,
     /// 没发出去的话：还给输入框
     pub returned: Option<String>,
     /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
@@ -866,6 +868,7 @@ impl Brain {
             timeline: 0,
             clock: None,
             hint: String::new(),
+            refused: None,
             returned: None,
             models: Vec::new(),
             default_model: String::new(),
@@ -2063,8 +2066,11 @@ impl Brain {
                 }
                 return;
             }
-            Err((code, msg)) => {
-                self.status = format!("出错（{code}）：{msg}");
+            Err((_, msg)) => {
+                self.status = format!("出错：{msg}");
+                if matches!(req, Req::Create { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
+                    self.refused = Some(msg);
+                }
                 match req {
                     Req::List => self.listing = false,
                     Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),

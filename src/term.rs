@@ -148,14 +148,13 @@ fn shell_for(place: &Place) -> (Option<Shell>, Option<std::path::PathBuf>) {
     match &place.host {
         Some(host) => {
             let ssh = std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into());
-            let there = format!("cd {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
+            let there = format!("cd {} 2>/dev/null || echo 工作目录找不到了，现在在家目录; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
             let args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &there];
             (Some(Shell::new(ssh, args.map(str::to_string).to_vec())), None)
         }
         None => {
             let given = std::env::var("EDITH_SHELL").ok().map(|s| Shell::new(s, Vec::new()));
-            let dir = std::path::PathBuf::from(&place.dir);
-            (given, dir.is_dir().then_some(dir))
+            (given, Some(place.dir.clone().into()))
         }
     }
 }
@@ -164,6 +163,10 @@ impl Terminal {
     pub fn open(place: &Place, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Terminal> {
         let size = Size { cols: 80, rows: 12 };
         let ears = Ears { said: Default::default(), wake: Arc::new(wake), back: Default::default() };
+        // 不说的话会开到这个程序自己的启动目录里去
+        if place.host.is_none() && !std::path::Path::new(&place.dir).is_dir() {
+            return Err(std::io::Error::other(format!("工作目录找不到了：{}", place.dir)));
+        }
         let (shell, working_directory) = shell_for(place);
         let mut env = HashMap::from([("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "EDITH")].map(|(k, v)| (k.to_string(), v.to_string())));
         // 从访达打开的没有语言设置：shell 会把汉字当一个个字节
@@ -1089,6 +1092,12 @@ mod tests {
     fn names_a_tab_by_its_directory() {
         let names = ["wang@mac:/a b/work", "wang@mac: ~", "npm run dev", "vim: a@b.txt", ""].map(tab_name);
         assert_eq!(names, ["work", "~", "npm run dev", "vim: a@b.txt", "终端"]);
+    }
+
+    #[test]
+    fn no_shell_where_the_directory_is_gone() {
+        let place = Place { host: None, dir: std::env::temp_dir().join("edith-没有这个").to_string_lossy().into_owned() };
+        assert!(Terminal::open(&place, || {}).is_err_and(|e| e.to_string().contains("找不到了")));
     }
 
     #[cfg(unix)]

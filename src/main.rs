@@ -1300,6 +1300,9 @@ impl State {
             self.open(&id);
             self.say("另开了一段，原来那段还在".into());
         }
+        if let Some(why) = self.brain.refused.take() {
+            self.say(why);
+        }
         // 没发成的放回输入框；已经又写了别的就接在前面
         if let Some(text) = self.brain.returned.take() {
             let now = std::mem::take(&mut self.composer.text);
