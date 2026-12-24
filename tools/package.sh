@@ -3,6 +3,7 @@
 # 出 dist/EDITH-<标签>-<平台>：macOS 是 .zip（自动更新用）和 .dmg，Linux 是 .tar.gz。包里带一份 edith（大脑），头一次打开不用联网装。
 # 环境变量：
 #   CODE_SIGN_IDENTITY   macOS 的签名身份（Developer ID Application: …）；没有就临时签名，只能自己用
+#   GLIBC                Linux 上用 zig 编、最低要的 glibc（如 2.28）；没有就照本机的编
 #   EDITH_BRAIN=<程序> EDITH_BRAIN_TAG=<标签>   带这一份 edith；没给就下最新发布的（核对 SHA-256）
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -12,16 +13,26 @@ TARGET="${2:-$(rustc -vV | sed -n 's/^host: //p')}"
 case "$TARGET" in
   aarch64-apple-darwin) KEY=macos-arm64 ;;
   x86_64-apple-darwin) KEY=macos-x64 ;;
-  aarch64-unknown-linux-gnu) KEY=linux-arm64 ;;
   x86_64-unknown-linux-gnu) KEY=linux-x64 ;;
+  aarch64-unknown-linux-gnu) KEY=linux-arm64 ;;
+  i686-unknown-linux-gnu) KEY=linux-x86 ;;
+  armv7-unknown-linux-gnueabihf) KEY=linux-armv7 ;;
+  riscv64gc-unknown-linux-gnu) KEY=linux-riscv64 ;;
+  loongarch64-unknown-linux-gnu) KEY=linux-loong64 ;;
   *) echo "不会打 ${TARGET} 的包" >&2; exit 1 ;;
 esac
 NAME="EDITH-${TAG}-${KEY}"
 WORK="dist/work-${KEY}"
 rm -rf "$WORK" && mkdir -p "$WORK"
 
-EDITH_DESKTOP_TAG="$TAG" cargo build --locked --release --target "$TARGET"
+BUILD=build; [ -z "${GLIBC:-}" ] || BUILD=zigbuild
+EDITH_DESKTOP_TAG="$TAG" cargo $BUILD --locked --release --target "$TARGET${GLIBC:+.$GLIBC}"
 PROGRAM="target/${TARGET}/release/edith-desktop"
+# 这台机器跑得了的，跑一下看是不是这一版（自动更新换上之前也这么看）
+HOST="$(rustc -vV | sed -n 's/^host: //p')"
+if [ "$TARGET" = "$HOST" ] || [[ "$TARGET $HOST" == *-apple-darwin\ *-apple-darwin ]]; then
+  [ "$("$PROGRAM" --version)" = "$TAG" ] || { echo "编出来的跑不起来，或者不是 $TAG" >&2; exit 1; }
+fi
 
 # 要带的大脑
 if [ -n "${EDITH_BRAIN:-}" ]; then

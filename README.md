@@ -2,6 +2,18 @@
 
 Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https://github.com/integemjack/edith)：本机起 `edith --stdio attach 目录`，远程前面加一段 `ssh 主机`。没装 edith 的机器会自动装。
 
+![会话和设置](docs/window.png)
+
+## 装
+
+到 [Releases](https://github.com/integemjack/edith.build/releases/latest) 下自己平台的。包里带着 EDITH，有新版本自己更新。
+
+- **macOS**（12 起）：打开 .dmg，拖到「应用程序」
+- **Windows**：解开 .zip，跑 `edith-desktop.exe`
+- **Linux**：解开 .tar.gz，跑 `./install.sh`，应用菜单里就有
+
+## 自己编
+
 ```bash
 cargo run --release -- ~/code/shop          # 开一个目录
 cargo run --release -- root@host:/srv/shop  # 开远程的
@@ -29,4 +41,8 @@ tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package
 
 `--config 目录`、`--home 目录` 换成隔离的配置和 `EDITH_HOME`；`--shot 图.png --quit-after 秒` 截图后退出；`--click x,y,秒`、`--right x,y,秒`（右键）、`--type "秒,字"`、`--drag`、`--roll` 模拟操作；`--bench scroll|scrollslow|jump|resize|stream` 量帧耗时。环境变量 `EDITH_OPEN`、`EDITH_SSH`、`EDITH_MIC` 换掉打开程序、ssh、麦克风，`EDITH_NO_CLIPBOARD=1` 不碰剪贴板（复制的只在这个程序里能粘）。
 
-每一步做了什么、怎么试的、没试什么：`docs/FINDINGS-*.md`。
+每一步做了什么、怎么试的、没试什么：`docs/FINDINGS-*.md`。里面提到的截图只在开发的机器上。
+
+## 许可
+
+MIT 或 Apache-2.0，随你选。

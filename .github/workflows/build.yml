@@ -1,5 +1,8 @@
 # 每次推送编、测各平台；main 上的打包发布，装着的客户端会自己更新到它。
-# 版本号 v<Cargo.toml 前两位>.<第几次跑>。macOS 要签名公证（没配证书就不发布）：
+# 版本号 v<Cargo.toml 前两位>.<第几次跑>。
+# Linux 用 zig 编：只要 glibc ≥ 2.28（loong64 是 2.36），X11、Wayland、Vulkan 运行时才找，不用装别的。
+# 运行器上跑得了的（test）先过测试；别的架构只编。
+# macOS 签名公证要配好这几样；没配就临时签名照样发，发布说明里写着怎么打开：
 #   secrets：MACOS_CERTIFICATE_P12（base64）、MACOS_CERTIFICATE_PASSWORD、NOTARY_KEY_ID、NOTARY_ISSUER_ID、NOTARY_KEY_P8
 #   vars：CODE_SIGN_IDENTITY（Developer ID Application: …）
 name: build
@@ -24,12 +27,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { key: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
-          - { key: macos-x64, os: macos-15, target: x86_64-apple-darwin }
-          - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
-          - { key: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { key: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { key: macos-arm64, os: macos-15, target: aarch64-apple-darwin, test: true }
+          - { key: macos-x64, os: macos-15, target: x86_64-apple-darwin, test: true }
+          - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc, test: true }
+          - { key: windows-x86, os: windows-2022, target: i686-pc-windows-msvc, test: true }
+          - { key: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc, test: true }
+          - { key: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, glibc: "2.28", test: true }
+          - { key: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, glibc: "2.28", test: true }
+          - { key: linux-x86, os: ubuntu-22.04, target: i686-unknown-linux-gnu, glibc: "2.28" }
+          - { key: linux-armv7, os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf, glibc: "2.28" }
+          - { key: linux-riscv64, os: ubuntu-22.04, target: riscv64gc-unknown-linux-gnu, glibc: "2.28" }
+          - { key: linux-loong64, os: ubuntu-22.04, target: loongarch64-unknown-linux-gnu, glibc: "2.36" }
     env:
+      TARGET: ${{ matrix.target }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
@@ -41,9 +51,22 @@ jobs:
           base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
           echo "tag=v${base}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
+      # rust-toolchain.toml 定版本，rustup 第一次用时自动装；目标平台的标准库另加
       - name: Rust target
         shell: bash
-        run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+        run: rustup target add "$TARGET"
+
+      - name: Zig
+        if: matrix.glibc
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: cargo-zigbuild
+        if: matrix.glibc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
 
       - uses: actions/cache@v4
         with:
@@ -51,12 +74,13 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: cargo-${{ matrix.key }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ matrix.key }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-${{ matrix.key }}-
 
       - name: Test
+        if: matrix.test
         shell: bash
-        run: cargo test --locked --release
+        run: cargo test --locked --release --no-fail-fast --target "$TARGET"
 
       - name: Signing certificate (macOS)
         id: signing
@@ -67,7 +91,7 @@ jobs:
           CODE_SIGN_IDENTITY: ${{ vars.CODE_SIGN_IDENTITY }}
         run: |
           if [ -z "$MACOS_CERTIFICATE_P12" ] || [ -z "$CODE_SIGN_IDENTITY" ]; then
-            echo "::error::没有配置 Developer ID 证书，macOS 包不签名公证就不发布"; exit 1
+            echo "::warning::没有配置 Developer ID 证书：临时签名，没公证"; exit 0
           fi
           CERT="$RUNNER_TEMP/cert.p12"; KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"; PASSWORD="$(uuidgen)"
           printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT"
@@ -83,21 +107,23 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         env:
-          CODE_SIGN_IDENTITY: ${{ github.ref == 'refs/heads/main' && vars.CODE_SIGN_IDENTITY || '' }}
-          NOTARIZE: ${{ github.ref == 'refs/heads/main' && 'tools/notarize.sh' || '' }}
+          CODE_SIGN_IDENTITY: ${{ steps.signing.outputs.keychain && vars.CODE_SIGN_IDENTITY || '' }}
+          NOTARIZE: ${{ steps.signing.outputs.keychain && 'tools/notarize.sh' || '' }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
           NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-        run: tools/package.sh ${{ steps.version.outputs.tag }} ${{ matrix.target }}
+        run: tools/package.sh "${{ steps.version.outputs.tag }}" "$TARGET"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
-        run: tools/package.sh ${{ steps.version.outputs.tag }} ${{ matrix.target }}
+        env:
+          GLIBC: ${{ matrix.glibc }}
+        run: tools/package.sh "${{ steps.version.outputs.tag }}" "$TARGET"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: tools/package.ps1 ${{ steps.version.outputs.tag }}
+        run: tools/package.ps1 "${{ steps.version.outputs.tag }}" $env:TARGET
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,15 +151,17 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ vars.CODE_SIGN_IDENTITY }}
         run: |
           base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
           tag="v${base}.${{ github.run_number }}"
           (cd dist && sha256sum * > SHA256SUMS)
+          [ -n "$SIGNED" ] || unsigned="。没有公证：第一次打不开时，到「系统设置 › 隐私与安全性」点「仍要打开」"
           notes="$(git log -1 --format=%s)
 
-          - macOS（12 起）：.dmg 拖到「应用程序」；.zip 是自动更新用的
-          - Windows x64：解开就能用
-          - Linux（glibc ≥ 2.35）：解开跑 ./install.sh，应用菜单里就有"
+          - macOS（12 起）arm64、x64：.dmg 拖到「应用程序」；.zip 是自动更新用的${unsigned:-}
+          - Windows x64、x86、arm64：解开就能用
+          - Linux x64、arm64、x86、armv7、riscv64（glibc ≥ 2.28）、loong64（glibc ≥ 2.36）：解开跑 ./install.sh，应用菜单里就有"
           gh release create "$tag" dist/* --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "EDITH 桌面端 ${tag}" --notes "$notes"
           # 只留最新的一个 Release（标签留着）
           gh release list --repo "${{ github.repository }}" --limit 100 --json tagName -q '.[].tagName' \

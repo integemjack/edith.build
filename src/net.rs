@@ -188,7 +188,8 @@ pub fn platform(system: &str, machine: &str) -> Option<String> {
 
 /// 这台机器的
 pub fn here() -> Option<String> {
-    platform(std::env::consts::OS, std::env::consts::ARCH)
+    // 32 位 ARM 只编 armv7 的，Rust 只说是 arm
+    platform(std::env::consts::OS, if cfg!(target_arch = "arm") { "armv7" } else { std::env::consts::ARCH })
 }
 
 /// 改 EDITH_SSH 的测试一条一条来：同时跑会连到别的测试的假 ssh 上
