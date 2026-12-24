@@ -1,4 +1,4 @@
-// 渲染 3D 图标：Friday 的波浪环做成立体的——半透明发光的环、中间一颗深色玻璃球。光线追踪（反光、折射都是算的）。底是透明的，纯色的底板由 make_icon.py 垫。
+// 渲染 3D 图标：Friday 的波浪环做成立体的——半透明发光的环，中间是空的。光线追踪（反光、折射都是算的）。底是透明的，纯色的底板由 make_icon.py 垫。
 // 用法：icon3d <出.png> [边长 1024] [每点几束光 1500]。make_icon.py 叫它，再缩成各处要的尺寸。
 import Foundation
 import ImageIO
@@ -33,16 +33,10 @@ static float ring(float3 p) {
     float2 c = float2(length(q.xy) - (0.385 + r), q.z - 0.014 * sin(7 * (t - 1.48)));
     return (length(c * float2(1, 1.12)) - r) * 0.72;
 }
-static float orb(float3 p) { return length(p - RING) - 0.325; }
-static float map(float3 p, thread int &id) {
-    float a = ring(p), b = orb(p);
-    id = a < b ? 0 : 1;
-    return min(a, b);
-}
-static float3 normal(float3 p, int id) {
+static float3 normal(float3 p) {
     float2 e = float2(0.0007, 0); float3 g;
     for (int i = 0; i < 3; i++) { float3 d = i == 0 ? e.xyy : i == 1 ? e.yxy : e.yyx;
-        g[i] = id == 0 ? ring(p + d) - ring(p - d) : orb(p + d) - orb(p - d); }
+        g[i] = ring(p + d) - ring(p - d); }
     return normalize(g);
 }
 
@@ -77,35 +71,29 @@ static float fresnel(float c, float n) { float f = (n - 1) / (n + 1); f *= f; re
 static float4 shoot(float3 o, float3 d, thread Rng &r) {
     float3 light = 0, left = 1; float seen = 0;
     for (int bounce = 0; bounce < 14; bounce++) {
-        float t = 0; int id = 0; bool hit = false;
-        for (int i = 0; i < 160 && t < 9; i++) { float h = map(o + d * t, id); if (h < 0.0004) { hit = true; break; } t += h; }
+        float t = 0; bool hit = false;
+        for (int i = 0; i < 160 && t < 9; i++) { float h = ring(o + d * t); if (h < 0.0004) { hit = true; break; } t += h; }
         if (!hit) { if (bounce == 0) return 0; light += left * sky(d); break; }
         seen = 1;
-        float3 p = o + d * t, n = normal(p, id);
+        float3 p = o + d * t, n = normal(p);
         float c = max(0.0, -dot(d, n));
-        if (id == 0) {
-            // 环：表面一层清漆，里面是有颜色、自己发光的浑玻璃
-            if (rnd(r) < fresnel(c, 1.45)) { d = reflect(d, n); o = p + n * 0.002; continue; }
-            d = normalize(refract(d, n, 1 / 1.45)); o = p - n * 0.003;
-            bool out = false;
-            for (int k = 0; k < 40 && !out; k++) {
-                float far = 0; for (int i = 0; i < 60; i++) { float h = -ring(o + d * far); if (h < 0.0004) break; far += max(h, 0.0004); }
-                float fly = -log(max(1e-6, 1 - rnd(r))) / 9.0, step = min(far, fly);  // 9：多浑
-                float3 tint = hue(o + d * step * 0.5);
-                light += left * tint * step * 3.0;                                        // 自己发的光
-                left *= exp(-(1.06 - pow(tint, float3(0.5))) * step * 14.0);
-                o += d * step;
-                if (fly < far) { d = ball(r); continue; }
-                float3 m = normal(o, 0); float3 through = refract(d, -m, 1.45);
-                if (dot(through, through) < 0.5 || rnd(r) < fresnel(abs(dot(d, m)), 1.45)) { d = reflect(d, -m); o -= m * 0.003; continue; }
-                d = normalize(through); o += m * 0.003; out = true;
-            }
-            if (!out) break;
-        } else {
-            // 球：近黑的紫玻璃，光亮
-            if (rnd(r) < fresnel(c, 1.6)) { d = reflect(d, n); o = p + n * 0.002; continue; }
-            left *= lin(0x3B3568) * 0.8; d = normalize(n + ball(r) * 0.999); o = p + n * 0.002;
+        // 环：表面一层清漆，里面是有颜色、自己发光的浑玻璃
+        if (rnd(r) < fresnel(c, 1.45)) { d = reflect(d, n); o = p + n * 0.002; continue; }
+        d = normalize(refract(d, n, 1 / 1.45)); o = p - n * 0.003;
+        bool out = false;
+        for (int k = 0; k < 40 && !out; k++) {
+            float far = 0; for (int i = 0; i < 60; i++) { float h = -ring(o + d * far); if (h < 0.0004) break; far += max(h, 0.0004); }
+            float fly = -log(max(1e-6, 1 - rnd(r))) / 9.0, step = min(far, fly);  // 9：多浑
+            float3 tint = hue(o + d * step * 0.5);
+            light += left * tint * step * 3.0;                                        // 自己发的光
+            left *= exp(-(1.06 - pow(tint, float3(0.5))) * step * 14.0);
+            o += d * step;
+            if (fly < far) { d = ball(r); continue; }
+            float3 m = normal(o); float3 through = refract(d, -m, 1.45);
+            if (dot(through, through) < 0.5 || rnd(r) < fresnel(abs(dot(d, m)), 1.45)) { d = reflect(d, -m); o -= m * 0.003; continue; }
+            d = normalize(through); o += m * 0.003; out = true;
         }
+        if (!out) break;
         float keep = min(1.0, max(left.x, max(left.y, left.z)) * 1.2 + 0.1);
         if (bounce > 3) { if (rnd(r) > keep) break; left /= keep; }
     }

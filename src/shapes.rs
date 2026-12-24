@@ -1,5 +1,5 @@
-//! 立体图标：在想、读、写、跑命令……各是一个 3D 形体，着色器里现算（距离场 + 光照），不是图片。
-//! 换状态时形体自己变过去：前一个熔成一滴、转一圈，长成下一个。
+//! 立体图标：从头到尾只有一个形体——Friday 图标那个波浪环，着色器里现算（距离场 + 光照），不是图片。
+//! 在想、读、写、跑命令……各是它的一个姿势（粗细、起伏、压扁、后仰、歪着）；换状态就是从一个姿势连着变到另一个。
 //! 只有它们在动时不重摆界面：上一帧摆好的留着，换个时间再画一遍（main.rs 的 spin）。
 
 use std::collections::HashMap;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 
-/// 次序和着色器里的 shape() 对着
+/// 次序和着色器里的 pose() 对着
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u32)]
 pub enum Shape {
@@ -69,9 +69,8 @@ pub fn of_tool(name: &str) -> Shape {
     }
 }
 
-/// 变过去要多久、动起来和停下来各要多久（秒）。和着色器里的一样
-const TURN: f32 = 0.55;
-const EASE: f32 = 0.4;
+/// 变过去要多久（动起来、停下来也是）（秒）。和着色器里的一样
+const TURN: f32 = 0.6;
 /// 列表里停着的：换过一次，这么久以后才再换（秒）
 const REST: f32 = 1.4;
 
@@ -80,22 +79,51 @@ const REST: f32 = 1.4;
 struct Inst {
     rect: [f32; 4],
     clip: [f32; 4],
-    /// 从哪个、变到哪个、什么时候开始变、什么时候动起来 / 停下来的
+    /// 从哪个姿势、到哪个、什么时候开始变的、（之前在动 1）+（现在在动 2）
     shape: [f32; 4],
-    /// 在动吗、没成吗、多不透明、动了多久（停下来那一刻的；在动的是从什么时候动起来的）
+    /// 没成吗、多不透明、开始变那一刻自转到哪、翻到哪
     look: [f32; 4],
+    /// 之前和现在：自转多快、翻多快
+    speed: [f32; 4],
 }
 
 /// 一个地方的图标现在到哪了
 struct Pose {
-    from: Shape,
-    to: Shape,
+    from: (Shape, bool),
+    to: (Shape, bool),
     turned: f32,
-    run: bool,
-    flipped: f32,
-    ran: f32,
+    /// 开始变那一刻转到哪了
+    spin: f32,
+    flip: f32,
     /// 上一次画是第几帧
     seen: u64,
+}
+
+/// 一秒转多少（弧度）：环自己转、整个左右翻。停着的不转
+fn speed((shape, run): (Shape, bool)) -> [f32; 2] {
+    if !run {
+        return [0.0, 0.0];
+    }
+    match shape {
+        Shape::Think => [0.9, 0.0],
+        Shape::Run => [2.6, 0.0],
+        Shape::Web => [0.5, 2.2],
+        Shape::Team => [1.8, 0.0],
+        Shape::Tool => [0.4, 1.2],
+        Shape::Text => [1.5, 0.0],
+        Shape::Clock => [-2.6, 0.0],
+        Shape::Wait | Shape::Key => [0.0, 0.0],
+        _ => [0.4, 0.0],
+    }
+}
+
+/// 现在转到哪了（和着色器里的 turned() 一样）
+fn turned(p: &Pose, now: f32) -> (f32, f32) {
+    let dt = (now - p.turned).max(0.0);
+    let ([a, x], [b, y]) = (speed(p.from), speed(p.to));
+    let slip = 0.2 * (1.0 - (-dt / 0.2).exp());
+    let flip = if y == 0.0 { 0.0 } else { p.flip + y * dt + (x - y) * slip };
+    ((p.spin + b * dt + (a - b) * slip) % std::f32::consts::TAU, (flip + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI)
 }
 
 pub struct Shapes {
@@ -147,7 +175,7 @@ impl Shapes {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&layout)], ..Default::default() });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shapes"),
             layout: Some(&pl),
@@ -210,6 +238,10 @@ impl Shapes {
         if self.calm {
             self.poses.clear();
         }
+        // 没有在动的：时间从头数，开几天也不会因为数太大而一顿一顿
+        if self.poses.is_empty() {
+            self.t0 = Instant::now();
+        }
         self.frame += 1;
         self.now = self.t0.elapsed().as_secs_f32();
         self.all.clear();
@@ -231,41 +263,45 @@ impl Shapes {
             return;
         }
         let now = self.now;
+        let run = sign.run && !self.soft && !self.calm;
+        let want = (sign.shape, run);
         // 头一次看见的：就是这样，不用变；停着的不用记
+        let fresh = Pose { from: want, to: want, turned: -9.0, spin: 0.0, flip: 0.0, seen: 0 };
         if !self.poses.contains_key(key) && (sign.run || keep) && !self.calm {
-            let quiet = self.soft || keep;
-            self.poses.insert(key.into(), Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: !quiet, flipped: if quiet { -9.0 } else { now }, ran: now, seen: 0 });
+            // 从停着的样子动起来
+            let from = Pose { from: (sign.shape, false), turned: now, ..fresh };
+            self.poses.insert(key.into(), from);
         }
-        let still = Pose { from: sign.shape, to: sign.shape, turned: -9.0, run: false, flipped: -9.0, ran: 0.0, seen: 0 };
         let pose = match self.poses.get_mut(key) {
             Some(p) => {
                 p.seen = self.frame;
-                let run = sign.run && !self.soft;
                 // 变到一半不改主意：变完了再去下一个，不会跳
                 let ready = p.turned + if keep { REST } else { TURN };
-                if p.to != sign.shape && now >= ready {
-                    (p.from, p.to, p.turned) = (p.to, sign.shape, now);
+                if p.to != want && now >= ready {
+                    (p.spin, p.flip) = turned(p, now);
+                    (p.from, p.to, p.turned) = (p.to, want, now);
                 }
-                if p.to != sign.shape && keep {
+                if p.to != want && keep {
                     self.again = Some(self.again.map_or(ready, |at| at.min(ready)));
                 } else {
-                    self.next = self.next || p.to != sign.shape;
-                }
-                if p.run != run {
-                    (p.run, p.flipped, p.ran) = (run, now, if run { now } else { now - p.ran });
+                    self.next = self.next || p.to != want;
                 }
                 &*p
             }
-            None => &still,
+            None => &fresh,
         };
-        self.running |= pose.run;
-        self.busy_until = self.busy_until.max(pose.turned + TURN).max(pose.flipped + EASE);
+        self.running |= pose.to.1;
+        if pose.from != pose.to {
+            self.busy_until = self.busy_until.max(pose.turned + TURN);
+        }
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let ([a, x], [b, y]) = (speed(pose.from), speed(pose.to));
         self.all.push(Inst {
             rect: r,
             clip,
-            shape: [pose.from as u32 as f32, pose.to as u32 as f32, pose.turned, pose.flipped],
-            look: [flag(pose.run), flag(sign.bad), solid, pose.ran],
+            shape: [pose.from.0 as u32 as f32, pose.to.0 as u32 as f32, pose.turned, flag(pose.from.1) + 2.0 * flag(pose.to.1)],
+            look: [flag(sign.bad), solid, pose.spin, pose.flip],
+            speed: [a, x, b, y],
         });
     }
 
@@ -328,7 +364,7 @@ impl Shapes {
 const WGSL: &str = r#"
 struct U { screen: vec2<f32>, scale: f32, time: f32 };
 @group(0) @binding(0) var<uniform> u: U;
-struct I { @location(0) rect: vec4<f32>, @location(1) clip: vec4<f32>, @location(2) shape: vec4<f32>, @location(3) look: vec4<f32> };
+struct I { @location(0) rect: vec4<f32>, @location(1) clip: vec4<f32>, @location(2) shape: vec4<f32>, @location(3) look: vec4<f32>, @location(4) speed: vec4<f32> };
 struct O {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -337,6 +373,7 @@ struct O {
   @location(3) @interpolate(flat) shape: vec4<f32>,
   @location(4) @interpolate(flat) look: vec4<f32>,
   @location(5) @interpolate(flat) px: f32,
+  @location(6) @interpolate(flat) speed: vec4<f32>,
 };
 @vertex fn vs(@builtin(vertex_index) vi: u32, i: I) -> O {
   let c = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
@@ -344,205 +381,116 @@ struct O {
   var o: O;
   o.pos = vec4<f32>(p.x / u.screen.x * 2.0 - 1.0, 1.0 - p.y / u.screen.y * 2.0, 0.0, 1.0);
   o.uv = vec2<f32>(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0) * 1.08;
-  o.p = p; o.clip = i.clip; o.shape = i.shape; o.look = i.look;
+  o.p = p; o.clip = i.clip; o.shape = i.shape; o.look = i.look; o.speed = i.speed;
   o.px = 2.16 / (i.rect.z * u.scale); // 一个像素在形体那边多大
   return o;
 }
 
 const TAU = 6.2831853;
 fn turn(p: vec2<f32>, a: f32) -> vec2<f32> { let c = cos(a); let s = sin(a); return vec2<f32>(c * p.x + s * p.y, c * p.y - s * p.x); }
-fn ball(p: vec3<f32>, r: f32) -> f32 { return length(p) - r; }
-fn rod(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
-  let d = b - a; let q = p - a;
-  return length(q - d * clamp(dot(q, d) / dot(d, d), 0.0, 1.0)) - r;
-}
-fn slab(p: vec3<f32>, h: vec3<f32>, r: f32) -> f32 { let q = abs(p) - h + vec3<f32>(r); return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0) - r; }
-fn hoop(p: vec3<f32>, r: f32, w: f32) -> f32 { return length(vec2<f32>(length(p.xy) - r, p.z)) - w; }
-fn melt(a: f32, b: f32, k: f32) -> f32 { let h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
 
-// 一类一个形体，大约装在半径 1 的球里。t：在动时才走的时间
-fn shape(k: u32, p: vec3<f32>, t: f32) -> f32 {
+// 环的一个姿势。ring：离中心多远、多粗、外沿 7 瓣和 3 瓣起伏多大；more：4 瓣、2 瓣、马鞍形的翘、花瓣往前收；
+// size：横竖压多扁、挪到哪；wave：一边鼓出来的包、花瓣各跳各的、往后仰、歪
+struct Body { ring: vec4<f32>, more: vec4<f32>, size: vec4<f32>, wave: vec4<f32> };
+
+// 每种状态是同一个环的一个姿势。l：动得多厉害（停着是 0）
+fn pose(k: u32, l: f32) -> Body {
+  let t = u.time;
+  var b = Body(vec4<f32>(0.38, 0.235, 0.035, 0.010), vec4<f32>(0.0), vec4<f32>(1.0, 1.0, 0.0, 0.0), vec4<f32>(0.0));
   switch k {
-    case 0u: { // 在想：波浪环转着，中间的球一呼一吸
-      let a = atan2(p.y, p.x) - t * 0.9;
-      let w = 0.78 * cos(7.0 * a) + 0.22 * cos(3.0 * a + 0.6);
-      let r = 0.25 + 0.045 * w;
-      return min((length(vec2<f32>(length(p.xy) - 0.36 - r, p.z)) - r) * 0.8, ball(p, 0.27 + 0.035 * sin(t * 2.6)));
+    case 0u: { let o = 0.028 * l * sin(t * 2.6); b.ring.x += o; b.ring.y -= 0.6 * o; } // 在想：慢慢转，一呼一吸
+    case 1u: { // 读：压成扁扁一条，一行行扫过去
+      b.ring = vec4<f32>(0.42, 0.20, 0.010, 0.0); b.size = vec4<f32>(0.98, 0.52, 0.13 * l * sin(t * 2.4), 0.0);
     }
-    case 1u: { // 读：摊开的书，一页翻过去
-      let q = vec3<f32>(abs(p.x), p.y, p.z);
-      let c = vec3<f32>(turn(q.xz, 0.42), q.y);
-      let cover = slab(vec3<f32>(c.x - 0.44, c.z, c.y + 0.12), vec3<f32>(0.44, 0.60, 0.10), 0.06);
-      let f = fract(t * 0.55);
-      let g = turn(p.xz, 0.42 + (3.14159 - 0.84) * smoothstep(0.15, 0.85, f));
-      let page = slab(vec3<f32>(g.x - 0.40, p.y, g.y), vec3<f32>(0.38, 0.52, 0.035), 0.03);
-      return min(cover, page);
+    case 2u: { // 写：斜着，一头重，像笔尖一样划
+      b.ring = vec4<f32>(0.36, 0.20, 0.012, 0.0); b.more.y = 0.03;
+      b.size = vec4<f32>(1.10, 0.62, 0.13 * l * sin(t * 7.0), 0.06 * l * sin(t * 14.0)); b.wave = vec4<f32>(0.0, 0.0, 0.10, 0.75);
     }
-    case 2u: { // 写：一支笔，划来划去
-      var q = p; q.x = q.x - 0.10 * sin(t * 7.0); q.y = q.y - 0.05 * sin(t * 14.0);
-      let s = vec3<f32>(turn(q.xy, -0.72), q.z);
-      let tip = clamp((s.y + 0.95) / 0.45, 0.0, 1.0);
-      let body = max(length(s.xz) - 0.05 - 0.19 * tip, abs(s.y) - 0.92);
-      let band = max(abs(length(s.xz) - 0.22) - 0.05, abs(s.y - 0.55) - 0.07);
-      return min(body * 0.8 - 0.02, band);
+    case 3u: { b.ring = vec4<f32>(0.34, 0.225, 0.090, 0.0); } // 跑命令：瓣长出来像齿轮，转得快
+    case 4u: { // 找：撑大、变细，像镜框一样绕小圈
+      b.ring = vec4<f32>(0.62, 0.115, 0.006, 0.0); b.size = vec4<f32>(1.0, 1.0, 0.11 * l * cos(t * 3.0), 0.11 * l * sin(t * 3.0));
     }
-    case 3u: { // 跑命令：> 和一闪一闪的光标
-      let a = 0.5 + 0.5 * cos(t * 5.0);
-      let arrow = min(rod(p, vec3<f32>(-0.68, 0.52, 0.0), vec3<f32>(-0.10, 0.02, 0.0), 0.17), rod(p, vec3<f32>(-0.68, -0.48, 0.0), vec3<f32>(-0.10, 0.02, 0.0), 0.17));
-      return min(arrow, rod(p, vec3<f32>(0.18, -0.50, 0.0), vec3<f32>(0.18 + 0.50 * a + 0.02, -0.50, 0.0), 0.15));
+    case 5u: { b.ring = vec4<f32>(0.46, 0.185, 0.018, 0.0); } // 网页：左右翻着转，像地球
+    case 6u: { b.ring.z = 0.018; b.wave.y = 0.030 + 0.030 * l; } // 写回答：波纹沿着环走
+    case 7u: { b.ring = vec4<f32>(0.30, 0.235, 0.0, 0.110); } // 派出去：鼓成三个头
+    case 8u: { // 等你：圆圆的，跳一跳，落地压扁一点
+      let up = abs(sin(t * 3.2)); let land = l * (1.0 - smoothstep(0.0, 0.35, up));
+      b.ring = vec4<f32>(0.40, 0.21, 0.0, 0.0);
+      b.size = vec4<f32>(1.0 + 0.07 * land, 1.0 - 0.14 * land, 0.0, 0.13 * l * up - 0.05 * l);
     }
-    case 4u: { // 找：放大镜，绕小圈
-      let q = p - 0.10 * vec3<f32>(cos(t * 3.0) - 1.0, sin(t * 3.0), 0.0);
-      let c = q - vec3<f32>(-0.16, 0.16, 0.0);
-      return melt(hoop(c, 0.46, 0.13), rod(c, vec3<f32>(0.40, -0.40, 0.0), vec3<f32>(0.80, -0.80, 0.0), 0.15), 0.12);
+    case 9u: { b.ring = vec4<f32>(0.34, 0.215, 0.025, 0.0); b.wave.y = 0.02 + 0.075 * l; } // 听、说：花瓣各跳各的
+    case 10u: { b.ring = vec4<f32>(0.05, 0.415, 0.040, 0.0); } // 做完：收拢，中间合上
+    case 11u: { // 没成：瘪了，塌下去
+      b.ring = vec4<f32>(0.42, 0.145, 0.045, 0.050); b.more = vec4<f32>(0.0, 0.03, 0.18, 0.0);
+      b.size = vec4<f32>(1.02, 0.66, 0.0, -0.16); b.wave.w = -0.28;
     }
-    case 5u: { // 网页：转着的地球仪
-      let q = vec3<f32>(turn(p.xz, t * 1.3 + 0.35), p.y);
-      let g = vec3<f32>(q.x, q.z, q.y);
-      let rings = min(min(hoop(g, 0.78, 0.085), hoop(g.zyx, 0.78, 0.085)), hoop(g.xzy, 0.78, 0.085));
-      return min(rings, ball(p, 0.40));
-    }
-    case 6u: { // 在写回答：几行字往外长
-      var d = 9.0;
-      for (var i = 0; i < 3; i++) {
-        let y = 0.48 - 0.48 * f32(i);
-        let full = select(0.70, 0.18, i == 2);
-        let l = mix(full, -0.45 + (full + 0.45) * (0.5 + 0.5 * sin(t * 3.0 - f32(i) * 1.1)), clamp(t, 0.0, 1.0));
-        d = min(d, rod(p, vec3<f32>(-0.68, y, 0.0), vec3<f32>(l, y, 0.0), 0.155));
-      }
-      return d;
-    }
-    case 7u: { // 派子智能体：三个绕着一个
-      var d = ball(p, 0.26);
-      for (var i = 0; i < 3; i++) {
-        let a = t * 1.7 + 1.5708 + f32(i) * TAU / 3.0;
-        d = melt(d, ball(p - 0.66 * vec3<f32>(cos(a), sin(a), 0.35 * sin(a * 2.0)), 0.25), 0.22);
-      }
-      return d;
-    }
-    case 8u: { // 等你：感叹号，跳一跳
-      let q = p - vec3<f32>(0.0, 0.10 * abs(sin(t * 3.2)), 0.0);
-      let w = 0.15 + 0.09 * clamp((q.y + 0.1) / 0.8, 0.0, 1.0);
-      return min(rod(q, vec3<f32>(0.0, 0.66, 0.0), vec3<f32>(0.0, -0.08, 0.0), w) * 0.9, ball(q - vec3<f32>(0.0, -0.66, 0.0), 0.21));
-    }
-    case 9u: { // 在听、在说：音柱
-      var d = 9.0;
-      for (var i = 0; i < 5; i++) {
-        let f = f32(i) - 2.0;
-        let h = 0.56 - 0.19 * abs(f) + clamp(t, 0.0, 1.0) * 0.22 * sin(t * 6.0 + f * 1.9);
-        d = min(d, rod(p, vec3<f32>(f * 0.36, -h, 0.0), vec3<f32>(f * 0.36, h, 0.0), 0.13));
-      }
-      return d;
-    }
-    case 10u: { return min(rod(p, vec3<f32>(-0.66, 0.00, 0.0), vec3<f32>(-0.18, -0.48, 0.0), 0.19), rod(p, vec3<f32>(-0.18, -0.48, 0.0), vec3<f32>(0.68, 0.48, 0.0), 0.19)); }
-    case 11u: { return min(rod(p, vec3<f32>(-0.52, -0.52, 0.0), vec3<f32>(0.52, 0.52, 0.0), 0.19), rod(p, vec3<f32>(-0.52, 0.52, 0.0), vec3<f32>(0.52, -0.52, 0.0), 0.19)); }
-    case 12u: { // 画图：画框、山、太阳升起来
-      let frame = max(slab(p, vec3<f32>(0.90, 0.74, 0.14), 0.12), -slab(p, vec3<f32>(0.70, 0.54, 0.5), 0.06));
-      let hill = min(rod(p, vec3<f32>(-0.62, -0.50, 0.0), vec3<f32>(-0.10, 0.02, 0.0), 0.13), rod(p, vec3<f32>(-0.10, 0.02, 0.0), vec3<f32>(0.45, -0.52, 0.0), 0.13));
-      return min(min(frame, hill), ball(p - vec3<f32>(0.34, 0.20 + 0.08 * sin(t * 2.0), 0.0), 0.17));
-    }
-    case 14u: { // 记忆：三层叠着，轮着浮起来
-      var d = 9.0;
-      for (var i = 0; i < 3; i++) {
-        let q = p - vec3<f32>(0.0, 0.50 - 0.50 * f32(i) + 0.05 * sin(t * 3.0 + f32(i) * 1.3), 0.0);
-        let e = vec2<f32>(length(q.xz) - 0.56, abs(q.y) - 0.09);
-        d = min(d, min(max(e.x, e.y), 0.0) + length(max(e, vec2<f32>(0.0))) - 0.08);
-      }
-      return d;
-    }
-    case 15u: { // 列目录：文件夹，盖子一开一合
-      let back = min(slab(p - vec3<f32>(0.0, -0.04, -0.10), vec3<f32>(0.84, 0.58, 0.09), 0.08), slab(p - vec3<f32>(-0.42, 0.52, -0.10), vec3<f32>(0.40, 0.18, 0.09), 0.08));
-      let q = p - vec3<f32>(0.0, -0.60, 0.06);
-      let c = turn(q.yz, -0.22 - 0.16 * sin(t * 2.4));
-      return min(back, slab(vec3<f32>(q.x, c.x - 0.46, c.y), vec3<f32>(0.84, 0.46, 0.08), 0.07));
-    }
-    case 16u: { // 时间：表，针在走
-      let face = min(hoop(p, 0.72, 0.13), ball(p, 0.13));
-      let a = 1.5708 - t * 2.2; let b = 0.15 - t * 0.18;
-      return min(face, min(rod(p, vec3<f32>(0.0), 0.50 * vec3<f32>(cos(a), sin(a), 0.0), 0.085), rod(p, vec3<f32>(0.0), 0.34 * vec3<f32>(cos(b), sin(b), 0.0), 0.095)));
-    }
-    case 17u: { // 密钥
-      let q = vec3<f32>(turn(p.xy, 0.70), p.z);
-      let stem = rod(q, vec3<f32>(-0.12, 0.0, 0.0), vec3<f32>(0.84, 0.0, 0.0), 0.12);
-      let teeth = min(rod(q, vec3<f32>(0.46, 0.0, 0.0), vec3<f32>(0.46, -0.30, 0.0), 0.10), rod(q, vec3<f32>(0.80, 0.0, 0.0), vec3<f32>(0.80, -0.26, 0.0), 0.10));
-      return min(hoop(q - vec3<f32>(-0.48, 0.0, 0.0), 0.31, 0.13), min(stem, teeth));
-    }
-    default: { // 别的工具：一块方的，转着
-      let q = vec3<f32>(turn(p.xz, t * 1.4 + 0.65), p.y);
-      return slab(vec3<f32>(q.x, q.z, q.y), vec3<f32>(0.56), 0.15);
-    }
+    case 12u: { b.ring = vec4<f32>(0.34, 0.225, 0.075, 0.0); b.more.w = 0.45 + 0.45 * l * sin(t * 2.0); } // 画图：花瓣一开一合
+    case 14u: { b.ring = vec4<f32>(0.44, 0.17, 0.012, 0.0); b.more.z = 0.24 + 0.16 * l * sin(t * 2.4); } // 记忆：像片薄饼一样起伏
+    case 15u: { b.ring.z = 0.012; b.wave.z = 0.72 + 0.36 * l * sin(t * 2.4); } // 列目录：往后仰，一开一合
+    case 16u: { b.ring = vec4<f32>(0.44, 0.150, 0.0, 0.0); b.wave.x = 0.105; } // 时间：一个鼓包沿着环走，像表针
+    case 17u: { b.ring = vec4<f32>(0.33, 0.20, 0.0, 0.0); b.more.y = 0.100; b.size.y = 0.80; b.wave.w = 0.6 + 0.6 * l * sin(t * 2.6); } // 密钥：长长的，来回拧
+    default: { b.ring = vec4<f32>(0.33, 0.235, 0.0, 0.0); b.more.x = 0.075; } // 别的工具：四个角
   }
+  return b;
+}
+fn blend(a: Body, b: Body, m: f32) -> Body {
+  return Body(mix(a.ring, b.ring, vec4<f32>(m)), mix(a.more, b.more, vec4<f32>(m)), mix(a.size, b.size, vec4<f32>(m)), mix(a.wave, b.wave, vec4<f32>(m)));
+}
+
+// 环自己的坐标：挪开、后仰、歪、压扁
+fn local(p: vec3<f32>, b: Body) -> vec3<f32> {
+  let y = turn(vec2<f32>(p.y - b.size.w, p.z), b.wave.z);
+  return vec3<f32>(turn(vec2<f32>(p.x - b.size.z, y.x), b.wave.w) / b.size.xy, y.y);
+}
+fn scene(p: vec3<f32>, b: Body, spin: f32) -> f32 {
+  let q = local(p, b); let far = length(q.xy); let on = atan2(q.y, q.x); let a = on - spin;
+  let petal = cos(7.0 * a);
+  let r = max(b.ring.y + b.ring.z * petal + b.ring.w * cos(3.0 * a + 0.6) + b.more.x * cos(4.0 * a) + b.more.y * cos(2.0 * on)
+    + b.wave.x * (pow(0.5 + 0.5 * cos(a - 1.5708), 4.0) * 1.6 - 0.4) + b.wave.y * petal * sin(u.time * 6.0 + 2.0 * a), 0.03);
+  let z = q.z - b.more.z * sin(2.0 * a) * far - b.more.w * (far - 0.55);
+  return (length(vec2<f32>(far - b.ring.x - r, z)) - r) * 0.62 * min(b.size.x, b.size.y);
 }
 
 fn rgb(h: u32) -> vec3<f32> { return pow(vec3<f32>(f32((h >> 16u) & 255u), f32((h >> 8u) & 255u), f32(h & 255u)) / 255.0, vec3<f32>(2.2)); }
-// 上下两种颜色；在想的用一整圈（和图标一样）
-fn pair(k: u32) -> vec2<u32> {
-  switch k {
-    case 1u: { return vec2<u32>(0x5CB8FFu, 0x3B6BFFu); }
-    case 2u: { return vec2<u32>(0xFFB545u, 0xFF6A3Du); }
-    case 3u: { return vec2<u32>(0x3FE0A0u, 0x12A5A0u); }
-    case 4u: { return vec2<u32>(0x46D5F5u, 0x3478FFu); }
-    case 5u: { return vec2<u32>(0x49C8FFu, 0x5B5BFFu); }
-    case 6u: { return vec2<u32>(0xA87BFFu, 0x4C8DFFu); }
-    case 7u: { return vec2<u32>(0xB06CFFu, 0xFF4FA0u); }
-    case 8u: { return vec2<u32>(0xFFC83Du, 0xFF8A1Eu); }
-    case 9u: { return vec2<u32>(0xFF5FA8u, 0x8C5BFFu); }
-    case 10u: { return vec2<u32>(0x55E08Au, 0x17B26Au); }
-    case 11u: { return vec2<u32>(0xFF7A70u, 0xE0343Cu); }
-    case 12u: { return vec2<u32>(0xFF8AC2u, 0xFF9A3Du); }
-    case 14u: { return vec2<u32>(0x7FE0C8u, 0x7A6CFFu); }
-    case 15u: { return vec2<u32>(0x7CC4FFu, 0x4A86F0u); }
-    case 16u: { return vec2<u32>(0x9AA8FFu, 0x5C6BE8u); }
-    case 17u: { return vec2<u32>(0xFFD45Cu, 0xE79A1Fu); }
-    default: { return vec2<u32>(0x8FA2FFu, 0x7450F0u); }
-  }
-}
-fn tint(k: u32, p: vec3<f32>, t: f32) -> vec3<f32> {
-  if (k == 0u) {
-    if (length(p) < 0.345) { return rgb(0x3A3192u); }
-    let a = fract((atan2(p.y, p.x) - t * 0.25) / TAU + 1.0) * 4.0;
-    var c = array<vec3<f32>, 5>(rgb(0x7A5CFFu), rgb(0x22CFB4u), rgb(0xFF3F9Eu), rgb(0x2391FFu), rgb(0x7A5CFFu));
-    let i = u32(a);
-    return mix(c[i], c[i + 1u], smoothstep(0.0, 1.0, fract(a)));
-  }
-  let c = pair(k);
-  return mix(rgb(c.y), rgb(c.x), clamp(0.5 + 0.5 * p.y - 0.25 * p.x, 0.0, 1.0));
-}
-
-struct Now { a: u32, b: u32, m: f32, w: f32, t: f32, rest: f32 };
-fn scene(p: vec3<f32>, n: Now) -> f32 {
-  var d = shape(n.b, p, n.t);
-  // 停下来：从停的那个样子收回到平时的样子
-  if (n.rest > 0.0) { d = mix(d, shape(n.b, p, 0.0), n.rest); }
-  if (n.m >= 1.0) { return d; }
-  // 中间熔成一滴：细的形体不会断开、消失
-  return mix(mix(shape(n.a, p, n.t), d, n.m), ball(p, 0.60), 0.82 * n.w) * 0.8;
+// 图标的颜色：沿一圈紫、绿、粉、蓝。只有等你、没成的往黄、红偏，好一眼认出来
+fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
+  let q = local(p, b);
+  let a = fract((atan2(q.y, q.x) - spin * 0.5) / TAU + 1.0) * 4.0;
+  var c = array<vec3<f32>, 5>(rgb(0x7A5CFFu), rgb(0x22CFB4u), rgb(0xFF3F9Eu), rgb(0x2391FFu), rgb(0x7A5CFFu));
+  let i = u32(a);
+  let own = mix(c[i], c[i + 1u], smoothstep(0.0, 1.0, fract(a)));
+  let warm = mix(rgb(0xFF8A1Eu), rgb(0xFFC83Du), clamp(0.5 + 0.5 * p.y, 0.0, 1.0));
+  let red = mix(rgb(0xD8323Au), rgb(0xFF7A70u), clamp(0.5 + 0.5 * p.y, 0.0, 1.0));
+  return mix(mix(own, warm, 0.85 * wait), red, 0.92 * bad);
 }
 
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
   if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
-  let x = clamp((u.time - o.shape.z) / 0.55, 0.0, 1.0);
-  let e = clamp((u.time - o.shape.w) / 0.4, 0.0, 1.0);
-  let ease = e * e * (3.0 - 2.0 * e);
-  let live = select(1.0 - ease, ease, o.look.x > 0.5);  // 动得多厉害
-  var n: Now;
-  n.a = u32(o.shape.x); n.b = u32(o.shape.y);
-  n.m = x * x * (3.0 - 2.0 * x);
-  n.w = 4.0 * n.m * (1.0 - n.m);
-  n.t = 0.0; n.rest = 0.0;
-  if (o.look.x > 0.5) { n.t = u.time - o.look.w; } else if (e < 1.0) { n.t = o.look.w; n.rest = ease; }
-  let sway = live * sin(u.time * 1.5);
-  let yaw = -0.42 + 0.34 * sway + n.m * TAU * step(x, 0.9999);
+  let dt = max(u.time - o.shape.z, 0.0);
+  let x = clamp(dt / 0.6, 0.0, 1.0);
+  let ease = x * x * (3.0 - 2.0 * x);
+  // 稍微过头一点再弹回来
+  let m = ease + 0.35 * ease * (1.0 - x);
+  let ka = u32(o.shape.x); let kb = u32(o.shape.y); let runs = u32(o.shape.w);
+  let la = f32(runs & 1u); let lb = f32(runs >> 1u);
+  let live = mix(la, lb, ease);
+  let b = blend(pose(ka, la), pose(kb, lb), m);
+  // 转到哪了：从开始变那一刻接着转，快慢慢慢换过去（和 shapes.rs 的 turned() 一样）
+  let slip = 0.2 * (1.0 - exp(-dt / 0.2));
+  let spin = o.look.z + o.speed.z * dt + (o.speed.x - o.speed.z) * slip;
+  var flip = o.look.w + o.speed.w * dt + (o.speed.y - o.speed.w) * slip;
+  if (o.speed.w == 0.0) { flip = mix(flip, 0.0, ease); }
+  let yaw = -0.36 + 0.26 * live * sin(u.time * 1.5) + flip + select(0.0, 0.55 * sin(3.14159 * ease), ka != kb);
   let pitch = 0.34 + 0.10 * live * cos(u.time * 1.1);
 
   // 正着看过去的一束光，形体自己歪着
   var ro = vec3<f32>(o.uv, 1.5); var rd = vec3<f32>(0.0, 0.0, -1.0);
   ro = vec3<f32>(ro.x, turn(ro.yz, -pitch)); rd = vec3<f32>(rd.x, turn(rd.yz, -pitch));
-  let a = turn(ro.xz, yaw); ro = vec3<f32>(a.x, ro.y, a.y);
-  let b = turn(rd.xz, yaw); rd = vec3<f32>(b.x, rd.y, b.y);
+  let v = turn(ro.xz, yaw); ro = vec3<f32>(v.x, ro.y, v.y);
+  let w = turn(rd.xz, yaw); rd = vec3<f32>(w.x, rd.y, w.y);
   var t = 0.0; var near = 9.0; var at = 0.0;
-  for (var i = 0; i < 48; i++) {
-    let d = scene(ro + rd * t, n);
+  for (var i = 0; i < 56; i++) {
+    let d = scene(ro + rd * t, b, spin);
     if (d < near) { near = d; at = t; }
     if (d < o.px * 0.2 || t > 3.2) { break; }
     t += d;
@@ -551,22 +499,23 @@ fn scene(p: vec3<f32>, n: Now) -> f32 {
   if (cover <= 0.0) { discard; }
   let p = ro + rd * at;
   let h = 0.012; let k = vec2<f32>(1.0, -1.0);
-  let g = normalize(k.xyy * scene(p + k.xyy * h, n) + k.yyx * scene(p + k.yyx * h, n) + k.yxy * scene(p + k.yxy * h, n) + k.xxx * scene(p + k.xxx * h, n));
+  let g = normalize(k.xyy * scene(p + k.xyy * h, b, spin) + k.yyx * scene(p + k.yyx * h, b, spin) + k.yxy * scene(p + k.yxy * h, b, spin) + k.xxx * scene(p + k.xxx * h, b, spin));
   // 法线转回屏幕这边再打光：形体转，灯不转
   let g1 = turn(g.xz, -yaw); let g2 = turn(vec2<f32>(g.y, g1.y), pitch);
   let s = vec3<f32>(g1.x, g2.x, g2.y);
-  var c = mix(tint(n.a, p, n.t), tint(n.b, p, n.t), n.m);
-  if (o.look.y > 0.5) { c = mix(rgb(0xD8323Au), rgb(0xFF7A70u), clamp(0.5 + 0.5 * p.y, 0.0, 1.0)); }
+  let is = vec2<f32>(f32(ka == 8u), f32(kb == 8u)); let bad = vec2<f32>(f32(ka == 11u), f32(kb == 11u));
+  let red = max(o.look.x, mix(bad.x, bad.y, ease));
+  var c = tint(p, b, spin, mix(is.x, is.y, ease), red);
   // 干完了的淡一点，正在干的才鲜亮
   let gray = dot(c, vec3<f32>(0.3, 0.55, 0.15));
-  c = mix(mix(vec3<f32>(gray), c, 0.80), c, max(live, max(n.w, o.look.y)));
+  c = mix(mix(vec3<f32>(gray), c, 0.80), c, max(live, red));
   let lamp = normalize(vec3<f32>(-0.45, 0.75, 0.62));
   let soft = 0.5 + 0.5 * dot(s, lamp);
   let bounce = reflect(vec3<f32>(0.0, 0.0, -1.0), s);
   let shine = smoothstep(0.80, 0.97, dot(bounce, lamp));
   let edge = pow(1.0 - clamp(s.z, 0.0, 1.0), 3.0);
   c = c * (0.34 + 0.95 * soft * soft) + c * edge * 0.55 + (c * 0.5 + vec3<f32>(0.28)) * shine;
-  let alpha = cover * o.look.z;
+  let alpha = cover * o.look.y;
   return vec4<f32>(min(c, vec3<f32>(1.0)) * alpha, alpha);
 }
 "#;
@@ -592,19 +541,20 @@ mod tests {
         for i in 0..ALL {
             for col in 0..COLS {
                 let next = (i + 1) % ALL;
-                let (to, turned, run, flipped, ran) = match col {
-                    0 => (i, -9.0, 0.0, -9.0, 0.0),
-                    1 | 2 => (i, -9.0, 1.0, 50.0, now - 0.7 * col as f32),
-                    3..=8 => (next, now - TURN * (col - 2) as f32 / 7.0, 1.0, 50.0, now - 2.0),
-                    _ => (i, -9.0, 1.0, 50.0, now - 0.9),
+                let (to, turned, runs) = match col {
+                    0 => (i, -9.0, 0.0),
+                    1 | 2 => (i, -9.0 - col as f32, 3.0),
+                    3..=8 => (next, now - TURN * (col - 2) as f32 / 7.0, 3.0),
+                    _ => (i, -9.0, 0.0),
                 };
                 let size = if col == 9 { 40.0 } else { 88.0 };
                 let pad = (CELL as f32 - size) / 2.0;
                 s.all.push(Inst {
                     rect: [(col * CELL) as f32 + pad, (i * CELL) as f32 + pad, size, size],
                     clip: [0.0, 0.0, w as f32, h as f32],
-                    shape: [i as f32, to as f32, turned, flipped],
-                    look: [run, 0.0, 1.0, ran],
+                    shape: [i as f32, to as f32, turned, runs],
+                    look: [0.0, 1.0, 0.0, 0.0],
+                    speed: [0.6, 0.0, 0.6, 0.0],
                 });
             }
         }

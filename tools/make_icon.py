@@ -46,13 +46,12 @@ sizes = (16, 24, 32, 48, 64, 128, 256)
 fit(full, 256).save(at("icon.ico"), sizes=[(n, n) for n in sizes], append_images=[fit(full, n) for n in sizes[:-1]])
 fit(full, 256).save(at("icon-256.png"))
 
-# 菜单栏：18 点见方的两倍图，同一个波浪环的影子，中间一颗球
+# 菜单栏：18 点见方的两倍图，同一个波浪环的影子
 S = 1152
 bar = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 d = ImageDraw.Draw(bar)
 wave = lambda t: 0.78 * math.cos(7 * (t - 1.48)) + 0.22 * math.cos(3 * t + 0.6)  # 同 icon3d.swift
 edge = [(math.cos(t) * r + S / 2, S / 2 - math.sin(t) * r) for t in (i * math.tau / 720 for i in range(720)) for r in [S * (0.445 + 0.045 * wave(t))]]
 d.polygon(edge, fill=(0, 0, 0, 255))
-for r, a in ((0.27, 0), (0.165, 255)):
-    d.ellipse([S * (0.5 - r), S * (0.5 - r), S * (0.5 + r), S * (0.5 + r)], fill=(0, 0, 0, a))
+d.ellipse([S * 0.27, S * 0.27, S * 0.73, S * 0.73], fill=(0, 0, 0, 0))
 bar.resize((36, 36), Image.LANCZOS).save(at("tray.png"))
