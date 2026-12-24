@@ -38,6 +38,7 @@ mod frame;
 mod gfx;
 mod give;
 mod icon;
+mod kin;
 mod improve;
 mod print;
 mod prompts;
@@ -584,6 +585,10 @@ enum Hit {
     Adopt(usize),
     There(usize, usize),
     MoreIn(Option<usize>),
+    /// 收起、展开一段会话下面的子会话：第几个目录（None 是这个）、第几段
+    Kin(Option<usize>, usize),
+    /// 在第几段会话下面新开一段
+    Under(usize),
     AideDecide(bool),
     AideChoose(usize),
     /// 多选的这一题勾好了
@@ -2429,6 +2434,24 @@ impl State {
                 self.window.set_title(&title);
             }
             let hud = if o.hud { 300.0 } else { f32::MAX };
+            // 子会话：前面写着主会话，点一下回去
+            if let Some(up) = self.above().filter(|_| self.alone.is_none() && !only) {
+                let name = self.brain.summaries[up].title.clone();
+                let most = ((right - tx) * 0.35).min(220.0);
+                if most > 60.0 {
+                    let (k, lw, lh) = self.text.label(&name, 13.5, false, Some(most));
+                    let r = [tx - 6.0, HEAD_Y, lw + 12.0, 28.0];
+                    let over = self.over(r);
+                    if over {
+                        under.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
+                    }
+                    self.text.push(Src::Label(k), tx, (HEADER_H - lh) / 2.0, NO_CLIP, if over { look::INK } else { look::DIM });
+                    self.explain("回到主会话", r, NO_CLIP);
+                    self.hits.push((r, Hit::Row(up)));
+                    self.text.push(Src::Icon(icon::Icon::Right, 14), tx + lw + 6.0, HEADER_H / 2.0 - 7.0, NO_CLIP, look::FAINT);
+                    tx += lw + 24.0;
+                }
+            }
             let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - tx - 16.0).clamp(40.0, hud)));
             self.text.push(Src::Label(k), tx, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
         }

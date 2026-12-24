@@ -16,6 +16,7 @@ use crate::places::{self, Place};
 use crate::settings::TELL;
 use crate::shapes::Shape;
 use crate::icon::Icon;
+use crate::kin::{self, Kin};
 use crate::text::Src;
 use crate::web::{Keys, Web};
 use crate::when;
@@ -46,8 +47,8 @@ enum Line {
     Dir(Option<usize>),
     /// found 里第几段
     Here(usize),
-    /// 别的目录里的：第几个目录、第几段
-    There(usize, usize),
+    /// 别的目录里的：第几个目录、哪一段
+    There(usize, Kin),
     More(Option<usize>, usize),
 }
 
@@ -393,8 +394,8 @@ impl State {
             // 打开列着的第一段；是别的目录里的就换过去
             let found = self.found();
             let first = self.side_lines(&found, self.every_dir()).into_iter().find_map(|line| match line {
-                Line::Here(n) => Some(Hit::Row(found[n].0)),
-                Line::There(d, n) => Some(Hit::There(d, n)),
+                Line::Here(n) => Some(Hit::Row(found[n].at)),
+                Line::There(d, k) => Some(Hit::There(d, k.at)),
                 _ => None,
             });
             self.side.leave();
@@ -1384,19 +1385,20 @@ impl State {
 
     // ---------------- 会话列表 ----------------
 
-    /// 搜到的（没在搜就是全部）：在会话列表里的第几个；名字对不上、内容里有的排在后面，带着那一段
-    fn found(&mut self) -> Vec<(usize, Option<String>)> {
+    /// 列着的，从上到下：没在搜就是全部，子会话在主会话下面；搜到的不分层，名字对不上、内容里有的排在后面，带着那一段
+    fn found(&mut self) -> Vec<Kin> {
         let q = self.side.search.text.trim().to_lowercase();
         self.brain.look_inside(&q);
+        if q.is_empty() {
+            return kin::tree(&self.brain.summaries, self.kept.borrow().shut(), self.brain.current());
+        }
         let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || s.dir.to_lowercase().contains(w));
         let all = &self.brain.summaries;
-        let mut out: Vec<_> = all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, _)| (i, None)).collect();
-        out.sort_by_key(|(i, _)| !all[*i].pinned); // 置顶的在前，其余先后不变
-        if !q.is_empty() {
-            for (id, text) in &self.brain.inside {
-                if let Some(i) = all.iter().position(|s| s.id == *id && !hit(s)) {
-                    out.push((i, Some(text.clone())));
-                }
+        let mut out: Vec<Kin> = all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, s)| Kin::alone(i, s)).collect();
+        out.sort_by_key(|k| !k.pinned); // 置顶的在前，其余先后不变
+        for (id, text) in &self.brain.inside {
+            if let Some(i) = all.iter().position(|s| s.id == *id && !hit(s)) {
+                out.push(Kin { text: Some(text.clone()), ..Kin::alone(i, &all[i]) });
             }
         }
         out
@@ -1409,8 +1411,7 @@ impl State {
 
     /// ⌘1–9：从上往下第几段
     pub fn open_nth(&mut self, n: usize) {
-        if let Some((i, _)) = self.found().get(n) {
-            let i = *i;
+        if let Some(i) = self.found().get(n).map(|k| k.at) {
             self.open_row(i);
         }
     }
@@ -1418,7 +1419,7 @@ impl State {
     /// 打开列表里的第几段；是按内容搜到的就直接翻到那几个字
     pub fn open_row(&mut self, i: usize) {
         (self.page, self.back) = (None, None);
-        let within = self.found().into_iter().find(|hit| hit.0 == i).is_some_and(|hit| hit.1.is_some());
+        let within = self.found().into_iter().find(|k| k.at == i).is_some_and(|k| k.text.is_some());
         let word = self.side.search.text.split_whitespace().next().filter(|_| within).map(str::to_string);
         let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
         if self.elsewhere.contains(&id) {
@@ -1438,14 +1439,13 @@ impl State {
     }
 
     /// 会话列表从上到下有哪些行
-    fn side_lines(&self, found: &[(usize, Option<String>)], every: bool) -> Vec<Line> {
+    fn side_lines(&self, found: &[Kin], every: bool) -> Vec<Line> {
         let q = self.side.search.text.trim().to_lowercase();
         let mut out = Vec::new();
         if !every {
             // 没在搜的时候分段：置顶、今天、昨天……（只有一段今天的就不写）
             let today = when::today();
-            let section = |s: &brain::Summary| if s.pinned { "置顶" } else { when::section(s.updated, today) };
-            let heads: Vec<&'static str> = found.iter().map(|(i, _)| section(&self.brain.summaries[*i])).collect();
+            let heads: Vec<&'static str> = found.iter().map(|k| if k.pinned { "置顶" } else { when::section(k.latest, today) }).collect();
             let plain = !q.is_empty() || heads.last().is_none_or(|last| *last == "今天") && heads.first() == heads.last();
             for n in 0..found.len() {
                 if !plain && (n == 0 || heads[n - 1] != heads[n]) {
@@ -1455,37 +1455,54 @@ impl State {
             }
             return out;
         }
-        // 按目录分：这个目录的在最前；一个目录先列几段
-        let mut group = |d: Option<usize>, dir: &str, rows: Vec<Line>| {
+        // 按目录分：这个目录的在最前；一个目录先列几段（主会话连着它下面的）
+        let mut group = |d: Option<usize>, dir: &str, rows: Vec<(usize, Line)>| {
             if rows.is_empty() {
                 return;
             }
-            let most = if !q.is_empty() || self.side.wide.contains(dir) { rows.len() } else { FEW };
+            let mut families: Vec<Vec<Line>> = Vec::new();
+            for (deep, line) in rows {
+                match families.last_mut().filter(|_| deep > 0) {
+                    Some(family) => family.push(line),
+                    None => families.push(vec![line]),
+                }
+            }
+            let most = if !q.is_empty() || self.side.wide.contains(dir) { families.len() } else { FEW };
             out.push(Line::Dir(d));
             // 只多一段的不折
-            let most = if rows.len() <= most + 1 { rows.len() } else { most };
-            let (all, from) = (rows.len(), out.len());
-            // 在忙的不折进去
-            out.extend(rows.into_iter().enumerate().filter(|(n, line)| *n < most || self.busy_line(line, found)).map(|(_, line)| line));
-            let more = all - (out.len() - from);
+            let most = if families.len() <= most + 1 { families.len() } else { most };
+            let mut more = 0;
+            for (n, family) in families.into_iter().enumerate() {
+                // 在忙的不折进去
+                if n < most || family.iter().any(|line| self.busy_line(line, found)) {
+                    out.extend(family);
+                } else {
+                    more += family.len();
+                }
+            }
             if more > 0 {
                 out.push(Line::More(d, more));
             }
         };
         let here = self.place.as_ref().map(|p| p.dir.as_str()).unwrap_or_default();
-        group(None, here, (0..found.len()).map(Line::Here).collect());
+        group(None, here, found.iter().enumerate().map(|(n, k)| (k.deep, Line::Here(n))).collect());
         for (d, (dir, all)) in self.brain.others.iter().flatten().enumerate() {
             let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || dir.to_lowercase().contains(w));
-            group(Some(d), dir, all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(n, _)| Line::There(d, n)).collect());
+            let rows = if q.is_empty() {
+                kin::tree(all, self.kept.borrow().shut(), None)
+            } else {
+                all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, s)| Kin::alone(i, s)).collect()
+            };
+            group(Some(d), dir, rows.into_iter().map(|k| (k.deep, Line::There(d, k))).collect());
         }
         out
     }
 
-    fn busy_line(&self, line: &Line, found: &[(usize, Option<String>)]) -> bool {
-        match *line {
-            Line::Here(n) => self.brain.busy(&self.brain.summaries[found[n].0].id),
-            Line::There(d, n) => {
-                let id = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)).map(|s| s.id.as_str());
+    fn busy_line(&self, line: &Line, found: &[Kin]) -> bool {
+        match line {
+            Line::Here(n) => self.brain.busy(&self.brain.summaries[found[*n].at].id),
+            Line::There(d, k) => {
+                let id = self.brain.others.as_ref().and_then(|o| o.get(*d)?.1.get(k.at)).map(|s| s.id.as_str());
                 id.and_then(|id| self.aide.board.of(id)).is_some_and(|r| r.busy())
             }
             _ => false,
@@ -1513,10 +1530,12 @@ impl State {
                     self.hit_in(r, list, Hit::GoDir(d));
                 }
             }
-            Line::There(d, n) => {
-                let Some(s) = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)).cloned() else { return };
+            Line::There(d, k) => {
+                let Some(s) = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(k.at)).cloned() else { return };
+                let (x, tw) = (18.0 + k.inset(), SIDEBAR_W - 36.0 - k.inset());
+                self.kin_lines(&k, y, list, quads);
                 if over {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, list));
+                    quads.push(Quad::new(r[0] + k.inset(), r[1], r[2] - k.inset(), r[3], wash(look::FILL1), 10.0, list));
                 }
                 // 忙着的写在干什么；忙完了还没看的，和这个目录的一样是绿点
                 let busy = self.aide.board.of(&s.id).filter(|r| r.busy()).map(|r| (r.shape(), r.line.clone()));
@@ -1525,12 +1544,13 @@ impl State {
                     Some((shape, line)) => (shape, line),
                     None => (done.then_some(Shape::Done), brain::ago(s.updated, now)),
                 };
-                self.words(&s.title, 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0 - if dot.is_some() { 20.0 } else { 0.0 }, list, look::SOFT);
+                self.words(&s.title, 13.5, false, x, y + 9.0, tw - if dot.is_some() { 20.0 } else { 0.0 }, list, look::SOFT);
                 if let Some(shape) = dot {
                     self.shapes.keep(&format!("side:{}", s.id), shape, side_sign(y), list);
                 }
-                self.words(&line, 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, list, look::FAINT);
-                self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::There(d, n));
+                self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::There(d, k.at));
+                let used = self.kin_count(&k, Some(d), [x, y], true, list, look::FAINT);
+                self.words(&line, 11.5, false, x + used, y + 30.0, tw - used, list, look::FAINT);
             }
             Line::More(d, n) => {
                 self.words(&format!("还有 {n} 段"), 12.0, false, 18.0, y + 6.0, 120.0, list, if over { look::INK } else { look::DIM });
@@ -1538,6 +1558,41 @@ impl State {
             }
             Line::Here(_) => {}
         }
+    }
+
+    /// 子会话左边的竖线：一层一条
+    fn kin_lines(&mut self, k: &Kin, y: f32, list: [f32; 4], quads: &mut Vec<Quad>) {
+        let color = self.wash()(look::FILL3);
+        for n in 0..k.deep.min(3) {
+            quads.push(Quad::new(18.0 + kin::STEP * n as f32, y, 1.0, ROW_H, color, 0.0, list));
+        }
+    }
+
+    /// 第二行开头：下面有几段子会话，点一下收起、展开。返回占了多宽
+    /// more：后面还要写别的
+    fn kin_count(&mut self, k: &Kin, dir: Option<usize>, [x, y]: [f32; 2], more: bool, list: [f32; 4], color: u32) -> f32 {
+        if k.kids == 0 {
+            return 0.0;
+        }
+        let (label, lw, _) = self.text.label(&format!("{} 段子会话", k.kids), 11.5, false, None);
+        let r = [x - 3.0, y + 27.0, lw + 20.0, 21.0];
+        let color = if self.over(r) { look::INK } else { color };
+        self.text.push(Src::Icon(if k.shut { Icon::Right } else { Icon::Expand }, 12), x - 1.0, y + 31.5, list, color);
+        self.text.push(Src::Label(label), x + 13.0, y + 30.0, list, color);
+        self.explain(if k.shut { "展开" } else { "收起" }, r, list);
+        self.hit_in(r, list, Hit::Kin(dir, k.at));
+        if !more {
+            return 13.0 + lw;
+        }
+        let (dot, dw, _) = self.text.label(" · ", 11.5, false, None);
+        self.text.push(Src::Label(dot), x + 13.0 + lw, y + 30.0, list, look::FAINT);
+        13.0 + lw + dw
+    }
+
+    /// 打开着的是子会话：它的主会话在列表里第几个
+    pub fn above(&self) -> Option<usize> {
+        let id = self.brain.parent()?;
+        self.brain.summaries.iter().position(|s| s.id == id)
     }
 
     pub fn press_dirs(&mut self, hit: Hit, o: &Opts) -> bool {
@@ -1554,6 +1609,21 @@ impl State {
             Hit::MoreIn(d) => {
                 let dir = d.map_or_else(|| self.place.as_ref().map(|p| p.dir.clone()), |d| at(self, d));
                 self.side.wide.extend(dir);
+            }
+            Hit::Under(i) => {
+                if let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) {
+                    self.new_conversation();
+                    self.brain.new_under(&id);
+                }
+            }
+            Hit::Kin(d, n) => {
+                let id = match d {
+                    None => self.brain.summaries.get(n),
+                    Some(d) => self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)),
+                };
+                if let Some(id) = id.map(|s| s.id.clone()) {
+                    self.kept.borrow_mut().shut_kids(&id);
+                }
             }
             Hit::Adopt(i) => self.brain.adopt(i),
             Hit::GoDir(d) => {
@@ -1660,18 +1730,22 @@ impl State {
                 self.side_line(line, y, now, list, quads);
                 continue;
             };
-            let (i, inside_text) = &found[n];
-            let i = *i;
+            let k = &found[n];
+            let (i, x) = (k.at, 18.0 + k.inset());
             let s = self.brain.summaries[i].clone();
             let sel = self.brain.current() == Some(s.id.as_str());
-            let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
+            let r = [x - 10.0, y + 2.0, SIDEBAR_W - 7.0 - x, ROW_H - 4.0];
+            self.kin_lines(k, y, list, quads);
             let over = self.over(r) && self.mouse.1 > top && self.mouse.1 < bottom;
             let (asked, renaming) = (self.side.confirm.as_ref() == Some(&s.id), self.side.rename.as_ref().is_some_and(|x| x.0 == s.id));
             if sel || over || asked {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if sel { look::FILL2 } else { look::FILL1 }), 10.0, list));
             }
             self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
-            let asks = self.brain.approvals.iter().any(|a| a.session == s.id) || self.brain.questions.iter().any(|q| q.session == s.id);
+            let asking = |id: &str| self.brain.approvals.iter().any(|a| a.session == id) || self.brain.questions.iter().any(|q| q.session == id);
+            // 收着的几段有事，写在主会话上
+            let below = |of: &dyn Fn(&str) -> bool| k.hidden.iter().any(|n| of(&self.brain.summaries[*n].id));
+            let asks = asking(&s.id);
             let busy = asks || self.brain.busy(&s.id);
             let dot = match () {
                 _ if asks => Some(Shape::Wait),
@@ -1681,18 +1755,19 @@ impl State {
                     told.filter(|t| *t == Shape::Clock).or(self.brain.shape(&s.id)).or(told).or(Some(Shape::Think))
                 }
                 // 它自己说完了，派出去的还在干
-                _ if s.team || sel && self.brain.moving() => Some(Shape::Team),
-                _ if self.brain.unseen.contains(&s.id) => Some(Shape::Done),
+                _ if below(&asking) => Some(Shape::Wait),
+                _ if s.team || sel && self.brain.moving() || below(&|id| self.brain.busy(id)) => Some(Shape::Team),
+                _ if self.brain.unseen.contains(&s.id) || below(&|id| self.brain.unseen.contains(id)) => Some(Shape::Done),
                 _ => None,
             };
             let digit = numbered && n < 9;
-            let tw = SIDEBAR_W - 36.0 - if dot.is_some() || digit { 20.0 } else { 0.0 };
+            let tw = SIDEBAR_W - 18.0 - x - if dot.is_some() || digit { 20.0 } else { 0.0 };
             if renaming {
-                self.draw_field(RENAME, [12.0, y + 6.0, SIDEBAR_W - 25.0, 28.0], "", list, quads);
-                self.words("回车改好，Esc 不改", 11.5, false, 22.0, y + 35.0, tw, list, look::FAINT);
+                self.draw_field(RENAME, [x - 6.0, y + 6.0, SIDEBAR_W - 7.0 - x, 28.0], "", list, quads);
+                self.words("回车改好，Esc 不改", 11.5, false, x + 4.0, y + 35.0, tw, list, look::FAINT);
                 continue;
             }
-            self.words(&s.title, 13.5, sel, 18.0, y + 9.0, tw, list, if sel { look::INK } else { look::SOFT });
+            self.words(&s.title, 13.5, sel, x, y + 9.0, tw, list, if sel { look::INK } else { look::SOFT });
             if digit {
                 let b = [SIDEBAR_W - 35.0, y + 9.0, 18.0, 18.0];
                 quads.push(Quad::new(b[0], b[1], b[2], b[3], wash(look::FILL3), 6.0, list));
@@ -1707,6 +1782,9 @@ impl State {
                 links = vec![("删掉", look::RED, Hit::Remove(i)), ("留着", look::SOFT, Hit::Keep)];
             } else if over && self.brain.connected() {
                 if self.brain.manage {
+                    if self.alone.is_none() {
+                        links.push(("新建子会话", look::DIM, Hit::Under(i)));
+                    }
                     links.push((if s.pinned { "不置顶" } else { "置顶" }, look::DIM, Hit::Pin(i)));
                 }
                 if self.brain.manage && !busy {
@@ -1734,13 +1812,20 @@ impl State {
                 right = b[0];
             }
             let sub = match () {
+                _ if asked && k.kids > 0 => "子会话留着".to_string(),
                 _ if asked => "删掉不能恢复".to_string(),
-                _ if inside_text.is_some() => inside_text.clone().unwrap_or_default(),
+                _ if k.text.is_some() => k.text.clone().unwrap_or_default(),
                 _ if self.elsewhere.contains(&s.id) => format!("{} · 单独开着", brain::ago(s.updated, now)),
-                _ if every || s.dir.is_empty() => brain::ago(s.updated, now),
+                _ if every || k.deep + k.kids > 0 || s.dir.is_empty() => brain::ago(s.updated, now),
                 _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
             };
-            self.words(&sub, 11.5, false, 18.0, y + 30.0, right - 24.0, list, if asked { look::RED } else { if sel { look::DIM } else { look::FAINT } });
+            let color = if asked { look::RED } else { if sel { look::DIM } else { look::FAINT } };
+            // 主会话：右边有按钮时只写有几段子会话，时间不写
+            let room = k.kids == 0 || right > SIDEBAR_W - 20.0;
+            let used = if asked { 0.0 } else { self.kin_count(k, None, [x, y], room, list, color) };
+            if room || asked {
+                self.words(&sub, 11.5, false, x + used, y + 30.0, right - 6.0 - x - used, list, color);
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 //! 关了再开还在的：每段会话没发出去的话、窗口多大在哪、界面放大了多少。都在这台的 state.json 里。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,8 @@ struct Data {
     every_dir: bool,
     /// 会话列表收着
     folded: bool,
+    /// 下面的子会话收着的会话
+    shut: BTreeSet<String>,
     /// 右边那列卡片占窗口的几成（拖过才有）
     cards: Option<f32>,
     /// 改过的快捷键（keys.rs）
@@ -98,6 +100,17 @@ impl Kept {
 
     pub fn fold(&mut self, on: bool) {
         self.data.folded = on;
+        self.save();
+    }
+
+    pub fn shut(&self) -> &BTreeSet<String> {
+        &self.data.shut
+    }
+
+    pub fn shut_kids(&mut self, id: &str) {
+        if !self.data.shut.remove(id) {
+            self.data.shut.insert(id.into());
+        }
         self.save();
     }
 

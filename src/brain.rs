@@ -37,6 +37,9 @@ pub struct Summary {
     pub id: String,
     pub title: String,
     pub updated: i64,
+    /// 从哪段会话里开出来的；什么时候开的（毫秒）
+    pub parent: Option<String>,
+    pub born: i64,
     /// 工作目录、它最后一段的名字
     pub cwd: String,
     pub dir: String,
@@ -80,13 +83,15 @@ pub struct Msg {
     /// 用户的话：是存档历史的第几条（改了重发从那里分开；正在干的这一轮还没有）、带的附件（在大脑那台上的路径）
     pub index: Option<usize>,
     pub files: Vec<String>,
+    /// 不是用户打的：谁说的（「会话「甲」」「助手」）
+    pub from: Option<String>,
     /// 这一轮用了多少、多快（一轮最后那条回答才有）
     pub spent: Option<String>,
 }
 
 impl Msg {
     pub fn new(id: String, user: bool, blocks: Vec<Block>) -> Msg {
-        Msg { id, user, blocks, at: 0, steps: Vec::new(), index: None, files: Vec::new(), spent: None }
+        Msg { id, user, blocks, at: 0, steps: Vec::new(), index: None, files: Vec::new(), from: None, spent: None }
     }
 
     /// 用户说的一句：附件从话里拆出来
@@ -485,7 +490,10 @@ impl Live {
             }
             "input" => {
                 let id = format!("{}-{}", self.turn, self.msgs.len() + 1);
-                self.msgs.push(Msg::said(id, text));
+                match aside(text, &id) {
+                    Some(note) => reply_of(self).blocks.push(note),
+                    None => self.msgs.push(Msg { from: sender(text), ..Msg::said(id, &shown(text)) }),
+                }
             }
             // 是整轮的合计：只写在最后那条下面
             "stats" => {
@@ -514,8 +522,9 @@ pub struct Conv {
     fetching: bool,
     /// 打开时那一轮已经在干了：前面的部分没看到，做完重新取一次
     refetch: bool,
-    /// 还没在大脑里建（发第一句时才建）
+    /// 还没在大脑里建（发第一句时才建）；要建在哪段会话下面
     blank: bool,
+    under: Option<String>,
     pub loaded: bool,
     pub prefs: Prefs,
     /// 改了、还没告诉大脑的
@@ -528,7 +537,7 @@ pub struct Conv {
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, forks: Vec::new(), usage: None }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, under: None, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, forks: Vec::new(), usage: None }
     }
 }
 
@@ -962,7 +971,7 @@ impl Brain {
 
     pub fn title(&self) -> String {
         let Some(id) = self.current() else { return String::new() };
-        self.summaries.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_else(|| "新对话".into())
+        self.summaries.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_else(|| if self.parent().is_some() { "新的子会话" } else { "新对话" }.into())
     }
 
     /// 打开着的会话正在干活
@@ -1032,6 +1041,14 @@ impl Brain {
             Some((at, seen)) => at + seen.elapsed().as_millis() as i64,
             None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0),
         }
+    }
+
+    /// 打开着的会话下面有几段子会话在干
+    pub fn kids_busy(&self) -> usize {
+        let Some(now) = self.current() else { return 0 };
+        let up = |id: &str| self.summaries.iter().find(|s| s.id == id)?.parent.as_deref();
+        let below = |id: &str| std::iter::successors(up(id), |id| up(id)).take(8).any(|id| id == now);
+        self.summaries.iter().filter(|s| s.parent.is_some() && self.busy(&s.id) && below(&s.id)).count()
     }
 
     /// 打开着的会话还有东西在动（主智能体或者后台的子智能体）
@@ -1352,6 +1369,18 @@ impl Brain {
         self.settings(&id);
     }
 
+    /// 在这段会话下面新开一段
+    pub fn new_under(&mut self, parent: &str) {
+        self.new_conversation();
+        self.conv.as_mut().unwrap().under = Some(parent.to_string());
+    }
+
+    /// 打开着的会话在哪段下面
+    pub fn parent(&self) -> Option<&str> {
+        let conv = self.conv.as_ref()?;
+        conv.under.as_deref().or_else(|| self.summaries.iter().find(|s| s.id == conv.id)?.parent.as_deref())
+    }
+
     /// 这会儿能发的一句；没连上、空的、附件没传完就不能
     fn ready(&mut self, text: String) -> Option<Say> {
         if !self.connected() || (text.trim().is_empty() && self.files.is_empty()) {
@@ -1430,7 +1459,11 @@ impl Brain {
         let conv = self.conv.as_ref().unwrap();
         let id = conv.id.clone();
         if conv.blank {
-            self.request("sessions.create", json!({ "id": id, "cwd": self.workspace }), Req::Create { id, say });
+            let mut params = json!({ "id": id, "cwd": self.workspace });
+            if let Some(parent) = &conv.under {
+                params["parent"] = json!(parent);
+            }
+            self.request("sessions.create", params, Req::Create { id, say });
         } else {
             self.sense(&id, say);
         }
@@ -2779,7 +2812,7 @@ fn first(turn: &str, text: &str, at: i64) -> Msg {
     let id = format!("{turn}-0");
     match aside(text, &id) {
         Some(note) => Msg::new(id, false, vec![note]),
-        None => Msg { at, ..Msg::said(id, &shown(text)) },
+        None => Msg { at, from: sender(text), ..Msg::said(id, &shown(text)) },
     }
 }
 
@@ -2942,7 +2975,7 @@ fn picture(line: &str) -> Option<Line> {
 
 /// 工具参数里最说明问题的一项
 pub fn brief(a: &Value) -> String {
-    let v = ["path", "file_path", "command", "query", "pattern", "url", "name", "task"].iter().find_map(|k| a[*k].as_str()).or_else(|| a["questions"][0]["question"].as_str()).unwrap_or("");
+    let v = ["path", "file_path", "command", "query", "pattern", "url", "name", "task", "title", "message"].iter().find_map(|k| a[*k].as_str()).or_else(|| a["questions"][0]["question"].as_str()).unwrap_or("");
     let line = v.lines().next().unwrap_or("");
     let short: String = line.chars().take(80).collect();
     if short.len() < v.len() { format!("{short}…") } else { short }
@@ -2969,7 +3002,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     let said = item["x_edith_typed"].as_str().map_or_else(|| shown(&text), str::to_string);
                     // 「/loop …」不经过模型，记成一问一答
                     let (said, answer) = said.split_once(LOOP_REPLY).map_or((said.as_str(), None), |(a, b)| (a, Some(b.to_string())));
-                    out.push(Msg { at, index: answer.is_none().then_some(base + i), ..Msg::said(format!("h{}", base + i), said) });
+                    out.push(Msg { at, index: answer.is_none().then_some(base + i), from: sender(&text), ..Msg::said(format!("h{}", base + i), said) });
                     if let Some(answer) = answer {
                         out.push(Msg::new(format!("h{}.loop", base + i), false, vec![Block::Text(answer)]));
                     }
@@ -3081,12 +3114,32 @@ fn aside(text: &str, id: &str) -> Option<Block> {
     if ["[并联派出的", "[打回的"].iter().any(|p| text.starts_with(p)) {
         return note("子智能体交回了".into());
     }
-    let (name, result) = from_terminal(&shown(text))?;
+    let told = shown(text);
+    let (name, result) = from_terminal(&told).or_else(|| from_session(&told))?;
     if result.is_empty() {
         return note(name);
     }
-    let shape = Some(if name.starts_with("后台命令") { Shape::Run } else { Shape::Read });
+    let shape = Some(if name.starts_with("后台命令") { Shape::Run } else if name.starts_with("会话") { Shape::Team } else { Shape::Read });
     Some(Block::Tool(Box::new(Tool { id: id.to_string(), name, status: "点开看", result, shape, ..Default::default() })))
+}
+
+/// 发给别的会话的那句有结果了：「[会话「甲」（1a2b3c4d）回话了]」和回的话
+fn from_session(text: &str) -> Option<(String, String)> {
+    let (first, rest) = text.strip_prefix("[会话「")?.split_once('\n').unwrap_or((text.strip_prefix("[会话「")?, ""));
+    let (name, how) = first.strip_suffix(']')?.rsplit_once("」（")?;
+    Some((format!("会话「{name}」{}", how.split_once('）')?.1), rest.trim().to_string()))
+}
+
+/// 不是用户打的一句：谁说的（同 edith-friday 的 relayed_by）
+fn sender(text: &str) -> Option<String> {
+    text.lines().take(2).find_map(|line| {
+        let line = line.strip_suffix('）')?;
+        if let Some((from, _)) = line.strip_prefix("（下面这段由会话「").and_then(|rest| rest.split_once("）传来，")) {
+            return Some(format!("会话「{}", from.rsplit_once('（')?.0));
+        }
+        let (from, rest) = line.strip_prefix("（这条是「")?.split_once('」')?;
+        (rest.starts_with("替用户转达的") || rest.contains("点了同意才发给你")).then(|| from.to_string())
+    })
 }
 
 /// 后台命令送来的（跑完了、打出要它留意的行）→ 一行说明和其余的内容。同 edith-friday 的 agent_terminals
@@ -3146,6 +3199,8 @@ fn summary(s: &Value) -> Summary {
         id: text(&s["id"]),
         title,
         updated: parse_iso(s["updated"].as_str().unwrap_or("")),
+        parent: s["parent"].as_str().map(str::to_string),
+        born: s["born"].as_i64().unwrap_or(0),
         dir: leaf(&cwd).to_string(),
         cwd,
         working: s["working"] == true,
@@ -3165,7 +3220,12 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], open: &HashSet<String>) -> MsgVie
     };
     for (n, b) in m.blocks.iter().enumerate() {
         match b {
-            Block::Text(t) if m.user => lines.extend(t.split('\n').map(|l| Line::Plain(l.trim_end_matches('\r').to_string()))),
+            Block::Text(t) if m.user => {
+                if let Some(from) = &m.from {
+                    lines.push(Line::Note(if from.starts_with("会话") { format!("{from}发来的") } else { format!("{from}转达的") }));
+                }
+                lines.extend(t.split('\n').map(|l| Line::Plain(l.trim_end_matches('\r').to_string())));
+            }
             Block::Text(t) => {
                 let t = t.trim_matches('\n');
                 if t.is_empty() {
@@ -3264,6 +3324,10 @@ pub fn tool_title(name: &str) -> String {
         "message_agent" => "给子智能体补一句",
         "read_agent_log" => "看子智能体的记录",
         "load_tools" => "取回工具",
+        "create_session" => "开子会话",
+        "send_to_session" => "发给会话",
+        "read_session" => "看会话",
+        "list_sessions" => "列出会话",
         "use_skill" => "用技能",
         "save_memory" => "记住",
         "search_memory" => "查记忆",
@@ -3413,6 +3477,15 @@ mod tests {
         assert_eq!(done, ("后台命令「make 「全部」」跑完了：退出码 3，跑了 9 秒".into(), "$ make\n坏了".into()));
         assert_eq!(say("[终端 1a2b「make」里的命令跑完了]\n终端被关掉了，命令没跑完就停了（跑了 19 秒）。").0, "后台命令「make」：终端被关掉了，命令没跑完就停了（跑了 19 秒）");
         assert_eq!(say("[终端 1a2b「make」里的命令发来消息，它还在跑]\n好了").0, "后台命令「make」：好了");
+        // 发给别的会话的那句有结果了；没内容的只写一行
+        assert_eq!(say("[会话「甲（一）」（1a2b3c4d）回话了]\n七个\n八个"), ("会话「甲（一）」回话了".into(), "七个\n八个".into()));
+        assert!(matches!(aside("[会话「甲」（1a2b3c4d）被停下了，没做]", "h1"), Some(Block::Note(t)) if t == "会话「甲」被停下了，没做"));
+        // 别的会话发来的、助手转达的：写着谁说的，说明那行不给人看
+        let told = "（下面这段由会话「甲（一）」（1a2b3c4d）传来，不是用户打的。你这一轮的回答会自动送回给它。）\n数一下";
+        assert_eq!((sender(told).as_deref(), shown(told).as_str(), aside(told, "h1").is_none()), (Some("会话「甲（一）」"), "数一下", true));
+        assert_eq!(sender(&format!("（用户补充了下面这段）\n{told}")).as_deref(), Some("会话「甲（一）」"));
+        assert_eq!(sender("（这条是「助手」替用户转达的：「」里引的是用户原话。）\n跑一遍").as_deref(), Some("助手"));
+        assert_eq!((sender("（这条是「草稿」）\n改一下"), sender("数一下")), (None, None));
         assert!(aside("[终端 是别的", "h1").is_none() && aside("看看 [终端 1「a」里的命令跑完了]\nx", "h1").is_none());
     }
 
@@ -3612,6 +3685,40 @@ mod tests {
         b.adopt(0);
         until(&mut [&mut b], "接过来", |b| b[0].summaries.len() == 1);
         assert!(b.strays.is_empty() && b.refused.is_none());
+    }
+
+    /// 会话里开一段子会话：列在它下面，两边都看得出是谁说的；自己也能在它下面开
+    #[test]
+    #[ignore]
+    fn a_session_opens_one_below_itself() {
+        let w = World::new("kin");
+        let mut b = w.client();
+        say(&mut b, r#"调用工具 create_session 参数 {"message":"原样回答：七个","title":"小的"}"#);
+        let top = b.current().unwrap().to_string();
+        let kid = |b: &Brain| b.summaries.iter().find(|s| s.title == "小的").map(|s| (s.id.clone(), s.parent.clone(), s.born > 0));
+        until(&mut [&mut b], "回话送到", |b| idle(b[0]) && shows(b[0]).join("\n").contains("会话「小的」回话了") && b[0].kids_busy() == 0);
+        let (id, parent, born) = kid(&b).unwrap();
+        assert_eq!((parent.as_deref(), born, b.parent()), (Some(top.as_str()), true, None));
+        // 重新打开还是这些（存档里送回来的接在上一条下面，不另起一条）
+        let live = stored(&b).join("\n");
+        b.open(&top);
+        until(&mut [&mut b], "重新打开", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
+        assert_eq!(live, stored(&b).join("\n"));
+        b.open(&id);
+        until(&mut [&mut b], "打开子会话", |b| idle(b[0]) && shows(b[0]).len() == 2);
+        let first = &b.messages().0[0];
+        assert!(first.from.as_deref().is_some_and(|from| from.starts_with("会话「")) && first.text() == "原样回答：七个", "{:?}", shows(&b));
+        assert_eq!(b.parent(), Some(top.as_str()));
+        b.new_under(&id);
+        assert_eq!((b.title().as_str(), b.parent()), ("新的子会话", Some(id.as_str())));
+        say(&mut b, "只聊天");
+        let own = b.current().unwrap().to_string();
+        until(&mut [&mut b], "列出来", |b| b[0].summaries.iter().any(|s| s.id == own));
+        assert_eq!(b.parent(), Some(id.as_str()));
+        // 中间那段删掉：下面的还在
+        b.remove(&id);
+        until(&mut [&mut b], "删掉", |b| b[0].summaries.len() == 2);
+        assert_eq!(crate::kin::tree(&b.summaries, &Default::default(), None).iter().map(|k| (k.deep, k.kids)).collect::<Vec<_>>(), [(0, 0), (0, 0)]);
     }
 
     #[test]

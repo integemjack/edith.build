@@ -58,6 +58,7 @@ fn moved(hit: Hit, i: usize) -> Hit {
     match hit {
         Hit::Pin(_) => Hit::Pin(i),
         Hit::Rename(_) => Hit::Rename(i),
+        Hit::Under(_) => Hit::Under(i),
         Hit::AskRemove(_) => Hit::AskRemove(i),
         Hit::Give(crate::give::Do::Open(_)) => Hit::Give(crate::give::Do::Open(i)),
         Hit::Context(Do::Alone(_)) => Hit::Context(Do::Alone(i)),
@@ -162,6 +163,7 @@ impl State {
         let whole = self.alone.is_none();
         let all = [
             (whole && !self.elsewhere.contains(&s.id), "单独开窗口", Hit::Context(Do::Alone(i))),
+            (can && whole, "新建子会话", Hit::Under(i)),
             (can, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
             (can, "改名", Hit::Rename(i)),
             (can && free && whole, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),

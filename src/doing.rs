@@ -50,7 +50,10 @@ impl State {
     fn doing(&mut self) -> Option<Doing> {
         if !self.brain.generating() {
             // 它自己说完了，派出去的还没回来
-            let began = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min()?;
+            let Some(began) = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min() else {
+                let n = self.brain.kids_busy();
+                return (n > 0).then(|| (Shape::Team, format!("{n} 段子会话在干"), 0.0));
+            };
             let (shape, words) = if self.brain.stopping() { (Shape::Wait, "正在停下…".into()) } else { (Shape::Team, self.team_says()) };
             return Some((shape, words, (self.brain.now() - began).max(0) as f32 / 1000.0));
         }
