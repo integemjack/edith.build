@@ -10,6 +10,9 @@ use bytemuck::{Pod, Zeroable};
 /// 缩略图的框、放大看时最长的一边（像素）
 const THUMB: (u32, u32) = (2 * crate::doc::PIC_W as u32, 2 * crate::doc::PIC_H as u32);
 const FULL: u32 = 2600;
+/// 长截图放大看不缩高度，一共最多这么多像素；一块贴图最高多少
+const TALL: u64 = 40_000_000;
+const PIECE: u32 = 8000;
 /// 留着多少张
 const KEEP: usize = 60;
 
@@ -27,7 +30,8 @@ enum Entry {
     /// 要读、在读、在解码
     Wanted,
     Loading,
-    Ready { bind: wgpu::BindGroup, w: f32, h: f32, used: u64 },
+    /// bind：从上到下几块（多半一块）、各从第几行起
+    Ready { bind: Vec<(wgpu::BindGroup, f32)>, w: f32, h: f32, used: u64 },
     Failed,
 }
 
@@ -102,7 +106,8 @@ pub struct Pictures {
     solving: bool,
     next: Option<String>,
     /// 这一帧要画的：下面一层的、放大看的
-    draws: Vec<(Key, Inst)>,
+    /// 哪张的第几块、画在哪
+    draws: Vec<((Key, usize), Inst)>,
 }
 
 /// 一帧最多画几张
@@ -200,7 +205,14 @@ impl Pictures {
             // 等的时候清掉了的不要
             if let Some(slot) = self.cache.get_mut(&d.key) {
                 *slot = match d.image {
-                    Some((w, h, pixels)) => Entry::Ready { bind: upload(device, queue, &self.layout, &self.sampler, w, h, &pixels).1, w: w as f32, h: h as f32, used: self.frame },
+                    Some((w, h, pixels)) => {
+                        let row = w as usize * 4;
+                        let piece = |(i, part): (usize, &[u8])| {
+                            let (_, bind) = upload(device, queue, &self.layout, &self.sampler, w, (part.len() / row) as u32, part);
+                            (bind, (i as u32 * PIECE) as f32)
+                        };
+                        Entry::Ready { bind: pixels.chunks(row * PIECE as usize).enumerate().map(piece).collect(), w: w as f32, h: h as f32, used: self.frame }
+                    }
                     None => Entry::Failed,
                 };
             }
@@ -224,8 +236,13 @@ impl Pictures {
     }
 
     pub fn push(&mut self, path: &str, full: bool, rect: [f32; 4], clip: [f32; 4], radius: f32) {
-        if self.draws.len() < MAX {
-            self.draws.push(((path.to_string(), full), Inst { rect, clip, radius, _pad: [0.0; 3] }));
+        let key = (path.to_string(), full);
+        let Some(Entry::Ready { bind, h, .. }) = self.cache.get(&key) else { return };
+        // 块和块接在整的一格上，中间不留缝
+        let at = |row: f32| if row == 0.0 { rect[1] } else { (rect[1] + rect[3] * row / h).round() };
+        for (i, (_, from)) in bind.iter().enumerate().take(MAX.saturating_sub(self.draws.len())) {
+            let (top, bottom) = (at(*from), bind.get(i + 1).map_or(rect[1] + rect[3], |next| at(next.1)));
+            self.draws.push(((key.clone(), i), Inst { rect: [rect[0], top, rect[2], bottom - top], clip, radius, _pad: [0.0; 3] }));
         }
     }
 
@@ -252,7 +269,7 @@ impl Pictures {
         }
         let (texture, bind) = upload(device, queue, &self.layout, &self.sampler, w, h, pixels);
         self.live = Some((w, h, texture));
-        self.cache.insert((LIVE.into(), false), Entry::Ready { bind, w: w as f32, h: h as f32, used: u64::MAX });
+        self.cache.insert((LIVE.into(), false), Entry::Ready { bind: vec![(bind, 0.0)], w: w as f32, h: h as f32, used: u64::MAX });
     }
 
     /// 有画面没有、多大
@@ -325,11 +342,11 @@ impl Pictures {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, full: bool) {
-        for (i, (key, _)) in self.draws.iter().enumerate().filter(|(_, d)| d.0.1 == full) {
+        for (i, ((key, piece), _)) in self.draws.iter().enumerate().filter(|(_, d)| d.0.0.1 == full) {
             let Some(Entry::Ready { bind, .. }) = self.cache.get(key) else { continue };
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_bind_group(1, bind, &[]);
+            pass.set_bind_group(1, &bind[*piece].0, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
             pass.draw(0..4, i as u32..i as u32 + 1);
         }
@@ -366,13 +383,54 @@ fn fill(queue: &wgpu::Queue, texture: &wgpu::Texture, w: u32, h: u32, pixels: &[
     queue.write_texture(texture.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, size);
 }
 
+/// iPhone 拍的 HEIC 这些：这里解不了，Mac 上请系统转
+pub fn foreign_name(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    ["heic", "heif", "avif", "tif", "tiff"].contains(&ext.as_str())
+}
+
+fn foreign(bytes: &[u8]) -> bool {
+    bytes.get(4..8) == Some(b"ftyp") || bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")
+}
+
+/// 转成 JPG（只有 Mac 会）。要几百毫秒：别在画界面的线程上叫
+pub fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let from = std::env::temp_dir().join(format!("edith-{}", crate::proto::new_id()));
+    let to = from.with_extension("jpg");
+    let run = std::fs::write(&from, bytes).ok().and_then(|_| std::process::Command::new("/usr/bin/sips").args(["-s", "format", "jpeg"]).arg(&from).arg("--out").arg(&to).output().ok());
+    let made = std::fs::read(&to).ok().filter(|_| run.is_some_and(|o| o.status.success()));
+    let _ = (std::fs::remove_file(&from), std::fs::remove_file(&to));
+    made
+}
+
+/// 长截图：整张放进窗口就看不清了
+pub fn tall(w: f32, h: f32) -> bool {
+    h > w * 2.5
+}
+
 /// 解码、转正（照片里记的方向）、缩到用得着的大小
 fn decode(bytes: &[u8], (w, h): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
     use image::ImageDecoder;
+    let made = if foreign(bytes) { to_jpeg(bytes)? } else { Vec::new() };
+    let bytes = if made.is_empty() { bytes } else { &made };
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(turn);
+    let (mut w, mut h) = (w, h);
+    if tall(image.width() as f32, image.height() as f32) {
+        if (w, h) == THUMB {
+            // 整张缩小就成了一条线：小图只要最上面一截
+            image = image.crop_imm(0, 0, image.width(), image.width() * 3 / 2);
+        } else if w == FULL {
+            let all = u64::from(image.width()) * u64::from(image.height());
+            h = (f64::from(image.height()) * (TALL as f64 / all as f64).sqrt().min(1.0)) as u32;
+            w = FULL;
+        }
+    }
     if image.width() > w || image.height() > h {
         image = image.resize(w, h, image::imageops::FilterType::Triangle);
     }
@@ -392,6 +450,13 @@ mod tests {
         assert_eq!((w, h), (THUMB.0, THUMB.0 / 10));
         assert_eq!(&pixels[..4], [9, 8, 7, 255]);
         assert_eq!(decode(png.get_ref(), (FULL, FULL)).unwrap().0, 1000);
+        // 长截图：小图是最上面一截，放大看的不缩高度
+        let mut long = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(1000, 9000).write_to(&mut long, image::ImageFormat::Png).unwrap();
+        let (w, h, _) = decode(long.get_ref(), THUMB).unwrap();
+        assert!(w * 3 / 2 == h || w * 3 / 2 == h + 1, "{w}×{h}");
+        let (w, h, _) = decode(long.get_ref(), (FULL, FULL)).unwrap();
+        assert_eq!((w, h), (1000, 9000));
         assert!(decode(b"\x89PNG\r\n\x1a\nxxxx", THUMB).is_none() && decode(b"", THUMB).is_none());
     }
 }

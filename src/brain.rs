@@ -373,10 +373,10 @@ pub fn with_files(text: &str, files: &[String]) -> String {
     if files.is_empty() { text.to_string() } else { format!("{text}{FILES}{}）", files.join("、")) }
 }
 
-/// 模型能直接看的图
+/// 模型能看的图（大脑发之前会转成都认的格式）
 pub fn is_image(path: &str) -> bool {
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str()) || crate::pictures::foreign_name(path)
 }
 
 /// 上下文用了多少（token；最近一次请求报的）

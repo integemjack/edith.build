@@ -147,6 +147,8 @@ enum UserEvent {
     Picked(String),
     /// 选好了要附上的文件
     Files(Vec<PathBuf>),
+    /// 要传到别的机器去的照片转好了：名字、内容
+    Photo(String, Option<Vec<u8>>),
     /// 选好了要学声音的录音
     Voice(PathBuf),
     /// 装 edith 到哪一步了、装完了：给哪台装的（空的是本机）、装好的版本
@@ -794,6 +796,8 @@ struct State {
     quiz: quiz::Quiz,
     /// 放大看着哪张图
     viewing: Option<String>,
+    /// 放大看的长截图是哪张、滚到哪了
+    viewed: (String, f32),
     focused: bool,
     /// 没配模型时自己打开过设置页了
     asked_model: bool,
@@ -1177,6 +1181,15 @@ impl State {
     fn attach(&mut self, files: Vec<PathBuf>) {
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         for path in files {
+            // iPhone 的 HEIC 照片：那边多半认不了，在这里转成 JPG 再传
+            if !here && cfg!(target_os = "macos") && pictures::foreign_name(&path.to_string_lossy()) {
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let name = path.with_extension("jpg").file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let _ = proxy.send_event(UserEvent::Photo(name, std::fs::read(&path).ok().and_then(|b| pictures::to_jpeg(&b))));
+                });
+                continue;
+            }
             self.take_file(|brain| brain.attach_file(path, here));
         }
     }
@@ -3342,6 +3355,7 @@ impl App {
             web: Default::default(),
             pictures,
             viewing: None,
+            viewed: Default::default(),
             quiz: quiz::Quiz::default(),
             focused: true,
             asked_model: false,
@@ -3448,6 +3462,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             match ev.take() {
                 Some(UserEvent::Reconnect) if !st.brain.has_conn() => st.connect(&o, &post),
                 Some(UserEvent::Files(files)) => st.attach(files),
+                Some(UserEvent::Photo(name, Some(bytes))) => st.take_file(|brain| brain.attach_bytes(&name, bytes)),
+                Some(UserEvent::Photo(name, None)) => st.say(format!("{name} 打不开")),
                 Some(UserEvent::Voice(file)) => st.new_timbre(file),
                 Some(UserEvent::Update(ready)) => {
                     st.update = Some(ready.clone());
@@ -3533,7 +3549,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 if let Some(i) = self.o.roll.iter().position(|r| t >= r.1) {
                     let (dy, _) = self.o.roll.remove(i);
-                    if st.aide.shown {
+                    if st.aide.shown || st.viewing.is_some() {
                         // 助手页照鼠标在哪滚
                         let delta = MouseScrollDelta::PixelDelta((0.0, -dy as f64 * scale).into());
                         self.window_event(el, id, WindowEvent::MouseWheel { device_id: winit::event::DeviceId::dummy(), delta, phase: winit::event::TouchPhase::Moved });
@@ -3703,6 +3719,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 let (mx, my) = st.mouse;
                 if let Some(m) = st.menu.as_mut() {
                     m.scroll -= dy;
+                } else if st.viewing.is_some() {
+                    st.viewed.1 -= dy;
                 } else if st.in_sheet() {
                     let p = st.page.as_mut().unwrap();
                     match st.hits.iter().rev().find(|h| inside(h.0, mx, my)).map(|h| h.1) {
@@ -4099,6 +4117,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                     }
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
+                    Key::Named(key) if !cmd && st.picture_key(*key) => {}
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
                     Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
                     Key::Named(key) if !shift && !cmd && !alt && st.viewer_key(*key) => {}

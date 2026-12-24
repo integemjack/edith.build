@@ -267,6 +267,23 @@ impl State {
         }
     }
 
+    /// 放大看着图时的方向键、翻页：滚长截图
+    pub fn picture_key(&mut self, key: NamedKey) -> bool {
+        let page = self.gpu.config.height as f32 / self.scale() - 120.0;
+        let by = match key {
+            _ if self.viewing.is_none() => return false,
+            NamedKey::ArrowUp => -60.0,
+            NamedKey::ArrowDown => 60.0,
+            NamedKey::PageUp => -page,
+            NamedKey::PageDown | NamedKey::Space => page,
+            NamedKey::Home => f32::MIN,
+            NamedKey::End => f32::MAX,
+            _ => return false,
+        };
+        self.viewed.1 = (self.viewed.1 + by).max(0.0);
+        true
+    }
+
     /// 没在打字时的方向键、翻页；归它管的回 true
     pub fn viewer_key(&mut self, key: NamedKey) -> bool {
         let Some(tall) = self.viewing_file().map(|v| v.rect[3]) else { return false };

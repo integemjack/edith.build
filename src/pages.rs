@@ -1779,8 +1779,23 @@ impl State {
         match self.pictures.look(&path, true) {
             Look::Ready(iw, ih) => {
                 let scale = self.scale();
-                let (iw, ih) = fit(iw / scale, ih / scale, w - side * 2.0, h - top - 40.0);
-                self.pictures.push(&path, true, [(w - iw) / 2.0, top + (h - top - 40.0 - ih) / 2.0, iw, ih], NO_CLIP, 0.0);
+                if crate::pictures::tall(iw, ih) && ih / scale > h - top {
+                    // 长截图：按宽度铺开，往下滚着看
+                    let ww = (iw / scale).max(360.0).min(w - side * 2.0);
+                    let (ih, room) = (ih * ww / iw, h - top);
+                    if self.viewed.0 != path {
+                        self.viewed = (path.clone(), 0.0);
+                    }
+                    self.viewed.1 = self.viewed.1.clamp(0.0, (ih - room + 24.0).max(0.0));
+                    let x = (w - ww) / 2.0;
+                    self.pictures.push(&path, true, [x, top - self.viewed.1, ww, ih], [0.0, top, w, h], 0.0);
+                    let bar = (room * room / ih).max(30.0);
+                    let at = top + (room - bar) * self.viewed.1 / (ih - room + 24.0);
+                    over.push(Quad::new(x + ww + 10.0, at, 5.0, bar, rgba(look::FILL3, 1.0), 2.5, NO_CLIP));
+                } else {
+                    let (iw, ih) = fit(iw / scale, ih / scale, w - side * 2.0, h - top - 40.0);
+                    self.pictures.push(&path, true, [(w - iw) / 2.0, top + (h - top - 40.0 - ih) / 2.0, iw, ih], NO_CLIP, 0.0);
+                }
             }
             Look::Wait => {
                 self.words("正在读图…", 14.0, false, w / 2.0 - 34.0, h / 2.0, 200.0, NO_CLIP, look::DIM);
