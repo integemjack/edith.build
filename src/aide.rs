@@ -1358,7 +1358,7 @@ impl State {
             }
             top = y;
         }
-        self.draw_doing(x, top, r[2]);
+        self.draw_doing(x, top, r[2], quads);
         quads.push(Quad::fill(r, look::FILL1, 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));

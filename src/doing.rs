@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::brain::{self, Block};
 use crate::gfx::NO_CLIP;
 use crate::shapes::{of_tool, Shape, Sign};
-use crate::{agents, look, State};
+use crate::{agents, look, Hit, Quad, State};
 
 const HIGH: f32 = 36.0;
 const ICON: f32 = 28.0;
@@ -52,7 +52,8 @@ impl State {
             // 它自己说完了，派出去的还没回来
             let Some(began) = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min() else {
                 let n = self.brain.kids_busy();
-                return (n > 0).then(|| (Shape::Team, format!("{n} 段子会话在干"), 0.0));
+                let stopping = self.brain.stopping();
+                return (n > 0).then(|| if stopping { (Shape::Wait, "正在停下…".into(), 0.0) } else { (Shape::Team, format!("{n} 段子会话在干"), 0.0) });
             };
             let (shape, words) = if self.brain.stopping() { (Shape::Wait, "正在停下…".into()) } else { (Shape::Team, self.team_says()) };
             return Some((shape, words, (self.brain.now() - began).max(0) as f32 / 1000.0));
@@ -191,7 +192,7 @@ impl State {
     }
 
     /// 画在 y 上面；回来的是它的上沿
-    pub fn draw_doing(&mut self, x: f32, y: f32, w: f32) -> f32 {
+    pub fn draw_doing(&mut self, x: f32, y: f32, w: f32, quads: &mut Vec<Quad>) -> f32 {
         let (h, open) = (self.doing_h(), self.strip.open);
         if h <= 0.0 {
             return y;
@@ -205,6 +206,10 @@ impl State {
         let left = x + 10.0 + ICON + 8.0;
         let lw = self.words(said, 13.0, false, left, y - HIGH + 9.0, w - ICON - 90.0, clip, look::SOFT);
         self.words(took, 12.0, false, left + lw + 10.0, y - HIGH + 10.0, 60.0, clip, look::FAINT);
+        // 自己闲着、只有子会话在干：下面没有停下的按钮，在这里一次都停
+        if open == 1.0 && !self.at_aide() && !self.brain.moving() && self.brain.kids_busy() > 0 && !self.brain.stopping() {
+            self.buttons(x + w - 10.0, y - HIGH + 4.0, &[("都停下", look::FILL2, Hit::StopKids)], clip, quads);
+        }
         top
     }
 

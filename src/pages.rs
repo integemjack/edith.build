@@ -474,7 +474,7 @@ impl State {
             return true;
         }
         // 点了别处：不搜了、名字不改了
-        if !matches!(hit, Some(Hit::Field(SEARCH | RENAME) | Hit::Remove(_))) {
+        if !matches!(hit, Some(Hit::Field(SEARCH | RENAME) | Hit::Remove(..))) {
             self.side.leave();
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
@@ -541,14 +541,14 @@ impl State {
                 }
             }
             Hit::AskRemove(i) => self.side.confirm = session(self, i).map(|s| s.0),
-            Hit::Remove(i) => {
+            Hit::Remove(i, kids) => {
                 // 等着点的时候列表动过：点的不是刚才问的那段就不删
                 if let Some((id, _)) = session(self, i).filter(|s| self.side.confirm.as_ref() == Some(&s.0)) {
-                    if self.brain.current() == Some(id.as_str()) {
+                    if self.brain.current().is_some_and(|now| now == id || kids && self.brain.below(now, &id)) {
                         self.cancel_edit();
                         self.page = None;
                     }
-                    self.brain.remove(&id);
+                    self.brain.remove(&id, kids);
                 }
                 self.side.leave();
             }
@@ -1779,7 +1779,10 @@ impl State {
             // 第二行右边：移上去才有的
             let mut links: Vec<(&str, u32, Hit)> = Vec::new();
             if asked {
-                links = vec![("删掉", look::RED, Hit::Remove(i)), ("留着", look::SOFT, Hit::Keep)];
+                links = vec![("删掉", look::RED, Hit::Remove(i, false)), ("留着", look::SOFT, Hit::Keep)];
+                if k.kids > 0 {
+                    links = vec![("一起删", look::RED, Hit::Remove(i, true)), ("只删它", look::RED, Hit::Remove(i, false)), ("不删", look::SOFT, Hit::Keep)];
+                }
             } else if over && self.brain.connected() {
                 if self.brain.manage {
                     if self.alone.is_none() {
@@ -1812,7 +1815,7 @@ impl State {
                 right = b[0];
             }
             let sub = match () {
-                _ if asked && k.kids > 0 => "子会话留着".to_string(),
+                _ if asked && k.kids > 0 => format!("有 {} 段子会话", k.kids),
                 _ if asked => "删掉不能恢复".to_string(),
                 _ if k.text.is_some() => k.text.clone().unwrap_or_default(),
                 _ if self.elsewhere.contains(&s.id) => format!("{} · 单独开着", brain::ago(s.updated, now)),

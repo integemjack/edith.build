@@ -476,10 +476,11 @@ impl Live {
         Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new() }
     }
 
-    /// 整轮都是别的会话派来的（用户自己没说话）
-    fn sent(&self) -> bool {
+    /// 整轮都是别的会话派来的（用户自己没说话）。没人说话、是派出去的交回来带起的：None，照上一轮
+    fn sent(&self) -> Option<bool> {
         let mut said = self.msgs.iter().filter(|m| m.user).peekable();
-        said.peek().is_some() && said.all(|m| m.from.as_deref().is_some_and(|from| from.starts_with("会话「")))
+        said.peek()?;
+        Some(said.all(|m| m.from.as_deref().is_some_and(|from| from.starts_with("会话「"))))
     }
 
     /// 这一轮里的一件事
@@ -738,6 +739,8 @@ pub struct Brain {
     pub usual: String,
     /// 点了停、还没停下来的那段
     stopping: Option<String>,
+    /// 停的是连下面的子会话一起
+    halting: bool,
     /// 自己写的那段系统提示（None：还没报，或者那台旧了不会）
     pub own: Option<String>,
     /// 哪些事停下来交给用户：键、名字、停不停（空的：还没报，或者那台旧了不会）
@@ -805,6 +808,8 @@ pub struct Brain {
     pub alert: bool,
     /// 做完了还没看过的会话
     pub unseen: HashSet<String>,
+    /// 上一轮是别的会话派来的
+    relayed: HashSet<String>,
     /// 窗口藏着：正开着的那段做完了也算没看过
     pub away: bool,
     /// 刚删掉的：别的窗口也要知道
@@ -869,6 +874,7 @@ impl Brain {
             defs: Vec::new(),
             usual: String::new(),
             stopping: None,
+            halting: false,
             own: None,
             stops: Vec::new(),
             parted: None,
@@ -909,6 +915,7 @@ impl Brain {
             diff: None,
             alert: false,
             unseen: HashSet::new(),
+            relayed: HashSet::new(),
             away: false,
             removed: Vec::new(),
             reading: HashMap::new(),
@@ -1056,14 +1063,19 @@ impl Brain {
     }
 
     /// kid 在 top 下面（隔几层也算）
-    fn below(&self, kid: &str, top: &str) -> bool {
+    pub fn below(&self, kid: &str, top: &str) -> bool {
         let up = |id: &str| self.summaries.iter().find(|s| s.id == id)?.parent.as_deref();
         std::iter::successors(up(kid), |id| up(id)).take(8).any(|id| id == top)
     }
 
+    /// 这一轮是替别的会话干的：回答自己送回去
+    fn sent(&self, id: &str, live: &Live) -> bool {
+        live.sent().unwrap_or_else(|| self.relayed.contains(id))
+    }
+
     /// 这段派出去的（子智能体、下面的会话）还没回来
     fn awaits(&self, id: &str) -> bool {
-        self.summaries.iter().any(|s| s.id == id && s.team) || self.live.iter().any(|(kid, live)| live.sent() && self.below(kid, id))
+        self.summaries.iter().any(|s| s.id == id && s.team) || self.live.iter().any(|(kid, live)| self.sent(kid, live) && self.below(kid, id))
     }
 
     /// 打开着的会话还有东西在动（主智能体或者后台的子智能体）
@@ -1766,9 +1778,9 @@ impl Brain {
         self.request("files.find", json!({ "query": name.trim_start_matches("./") }), Req::Seek { name: name.to_string() });
     }
 
-    /// 删掉一段会话（在干活的那边先停下）
-    pub fn remove(&mut self, id: &str) {
-        self.request("sessions.remove", json!({ "id": id }), Req::Remove { id: id.to_string() });
+    /// 删掉一段会话（在干活的那边先停下）。kids：下面的子会话一起删
+    pub fn remove(&mut self, id: &str, kids: bool) {
+        self.request("sessions.remove", json!({ "id": id, "kids": kids }), Req::Remove { id: id.to_string() });
     }
 
     /// 这段会话改过哪些文件
@@ -1844,14 +1856,22 @@ impl Brain {
     pub fn stop(&mut self) {
         if self.moving() {
             let id = self.current().unwrap().to_string();
-            self.stopping = Some(id.clone());
+            (self.stopping, self.halting) = (Some(id.clone()), false);
             self.request("sessions.stop", json!({ "id": id }), Req::Other);
+        }
+    }
+
+    /// 打开着的这段连下面的子会话都停下
+    pub fn stop_all(&mut self) {
+        if let Some(id) = self.current().map(str::to_string) {
+            (self.stopping, self.halting) = (Some(id.clone()), true);
+            self.request("sessions.stop", json!({ "id": id, "kids": true }), Req::Other);
         }
     }
 
     /// 打开着的这段点了停、还没停下来
     pub fn stopping(&mut self) -> bool {
-        if self.stopping.is_some() && self.stopping.as_deref() == self.current() && !self.moving() {
+        if self.stopping.is_some() && self.stopping.as_deref() == self.current() && !self.moving() && !(self.halting && self.kids_busy() > 0) {
             self.stopping = None;
         }
         self.stopping.is_some() && self.stopping.as_deref() == self.current()
@@ -2512,8 +2532,11 @@ impl Brain {
             }
             Req::Rename => self.list(),
             Req::Remove { id } => {
-                self.gone(&id);
-                self.removed.push(id);
+                let kids = r["kids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
+                for id in std::iter::once(id).chain(kids) {
+                    self.gone(&id);
+                    self.removed.push(id);
+                }
             }
             Req::Changes { id } => {
                 if self.current() == Some(&id) {
@@ -2727,7 +2750,12 @@ impl Brain {
                 let live = self.live.remove(session);
                 self.list();
                 // 别的会话派来的：回答自己送回去，那边做完了再说。派出去的还没回来：等它们回来再开的那一轮
-                let sent = live.as_ref().is_some_and(Live::sent);
+                let sent = live.as_ref().is_some_and(|live| self.sent(session, live));
+                if sent {
+                    self.relayed.insert(session.to_string());
+                } else {
+                    self.relayed.remove(session);
+                }
                 self.alert |= !sent && (data["error"].is_string() || !self.awaits(session));
                 if !sent && (!here || self.away) {
                     self.unseen.insert(session.to_string());
@@ -3765,11 +3793,41 @@ mod tests {
         until(&mut [&mut b], "列出来", |b| b[0].summaries.iter().any(|s| s.id == own));
         assert_eq!(b.parent(), Some(id.as_str()));
         // 中间那段删掉：下面的还在
-        b.remove(&id);
+        b.remove(&id, false);
         until(&mut [&mut b], "删掉", |b| b[0].summaries.len() == 3);
         let mut left: Vec<_> = crate::kin::tree(&b.summaries, &Default::default(), None).iter().map(|k| (k.deep, k.kids)).collect();
         left.sort();
         assert_eq!(left, [(0, 0), (0, 1), (1, 0)]);
+        // 隔一层的：中间那段等下面的回来又干一轮，还是替主会话干的，不单独标、不多提醒
+        b.open(&top);
+        until(&mut [&mut b], "打开主会话", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
+        b.alert = false;
+        let deep = json!({ "message": r#"调用工具 run_shell 参数 {"command":"sleep 0.6"}"#, "title": "底下的" });
+        let middle = json!({ "message": format!("调用工具 create_session 参数 {deep}"), "title": "中间的" });
+        b.send(format!("调用工具 create_session 参数 {middle}"), false);
+        let (t, mut rang) = (Instant::now(), 0);
+        while !(idle(&b) && b.kids_busy() == 0 && shows(&b).join("\n").contains("会话「中间的」回话了")) {
+            assert!(t.elapsed() < Duration::from_secs(12), "{}", shows(&b).join("\n"));
+            std::thread::sleep(Duration::from_millis(2));
+            b.poll();
+            rang += std::mem::take(&mut b.alert) as usize;
+        }
+        let middle = b.summaries.iter().find(|s| s.title == "中间的").unwrap().id.clone();
+        assert_eq!((rang, b.unseen.contains(&middle)), (1, false));
+        // 主会话闲着、子会话在干：一次都停下，不又自己接着干；一起删，打开着的是下面那段也一样
+        let nap = json!({ "message": r#"调用工具 run_shell 参数 {"command":"sleep 9"}"#, "title": "睡着的" });
+        b.send(format!("调用工具 create_session 参数 {nap}"), false);
+        until(&mut [&mut b], "交出去", |b| idle(b[0]) && b[0].kids_busy() == 1 && !b[0].moving());
+        b.stop_all();
+        assert!(b.stopping());
+        until(&mut [&mut b], "都停下", |b| idle(b[0]) && b[0].kids_busy() == 0 && shows(b[0]).join("\n").contains("会话「睡着的」被停下了"));
+        assert!(!b.stopping() && !b.moving());
+        let nap = b.summaries.iter().find(|s| s.title == "睡着的").unwrap().id.clone();
+        b.open(&nap);
+        until(&mut [&mut b], "打开它", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
+        b.remove(&top, true);
+        until(&mut [&mut b], "一起删", |b| b[0].conv.is_none() && b[0].summaries.len() == 1);
+        assert_eq!(b.summaries[0].id, own);
     }
 
     #[test]
@@ -3801,7 +3859,7 @@ mod tests {
         let id = b.current().unwrap().to_string();
         b.rename(&id, "新名字");
         until(&mut [&mut b], "改名", |b| b[0].title() == "新名字");
-        b.remove(&id);
+        b.remove(&id, false);
         until(&mut [&mut b], "删掉", |b| idle(b[0]) && b[0].conv.is_none() && b[0].summaries.is_empty());
         b.remove_model(&m.id);
         until(&mut [&mut b], "删模型", |b| b[0].models.is_empty() && b[0].unset);
@@ -3832,7 +3890,7 @@ mod tests {
         assert_eq!(stored(&a), stored(&b));
         a.save_model(None, "http://127.0.0.1:9/v1", "", "多的一个", "", "", json!({}));
         until(&mut [&mut a, &mut b], "多了个模型", |b| b[1].models.iter().any(|m| m.title == "多的一个"));
-        a.remove(&id);
+        a.remove(&id, false);
         until(&mut [&mut a, &mut b], "删掉", |b| b[1].conv.is_none() && b[1].summaries.is_empty());
         assert_eq!(b.removed, [id]);
     }

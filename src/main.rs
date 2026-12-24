@@ -350,6 +350,8 @@ enum Hit {
     /// 右边卡片标题栏上的（cards.rs）
     Card(cards::Do),
     StopAgent,
+    /// 连下面的子会话都停下
+    StopKids,
     Composer,
     /// 输入框下面那排：加附件、弹出哪个菜单、菜单里的第几项
     Attach,
@@ -373,7 +375,8 @@ enum Hit {
     Pin(usize),
     Rename(usize),
     AskRemove(usize),
-    Remove(usize),
+    /// 后一个：下面的子会话一起
+    Remove(usize, bool),
     Keep,
     /// 模型那页：打开、加一个、改第几个、哪家服务、问有哪些、用报的第几个、存、回到列表、设为默认、问要不要删、真的删
     Models,
@@ -2465,7 +2468,7 @@ impl State {
         } else {
             let y = self.draw_attached(cr, &mut under);
             let y = self.draw_above([cr[0], y, cr[2], cr[3]], &mut under);
-            self.draw_doing(cr[0], y, cr[2])
+            self.draw_doing(cr[0], y, cr[2], &mut under)
         };
         let area = [cx, HEADER_H, cw, h - HEADER_H];
         let list = if self.at_aide() { self.aide_list(area) } else { [cx, HEADER_H, cw, above - 6.0 - HEADER_H] };
@@ -3951,6 +3954,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 st.brain.stop_agent(&id);
                             }
                             Some(Hit::Stop) => st.brain.stop(),
+                            Some(Hit::StopKids) => st.brain.stop_all(),
                             Some(Hit::Send) => {
                                 let text = st.composer.text.clone();
                                 if st.composer.preedit.is_none() {
