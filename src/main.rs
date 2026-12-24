@@ -1799,7 +1799,9 @@ impl State {
         let meter = self.aide.usage.meter(&model);
         // 用完了：名字后面写什么时候恢复
         let note = meter.as_ref().filter(|m| !m.note.is_empty()).map(|m| self.text.label(&m.note, 12.5, false, None));
-        let gap = note.as_ref().map_or(0.0, |n| n.1 + 6.0);
+        // 套餐出了新模型、还没打开菜单看过
+        let news = self.brain.news().then(|| self.text.label("新", 11.0, true, None));
+        let gap = note.as_ref().map_or(0.0, |n| n.1 + 6.0) + news.map_or(0.0, |n| n.1 + 16.0);
         let whole = self.text.label(name, 12.5, false, None).1;
         let (k, lw, lh) = self.text.label(name, 12.5, false, Some((room - ARROW - gap).clamp(24.0, 244.0)));
         let (arrow, _, ah) = self.text.label("▾", 12.5, false, None);
@@ -1816,6 +1818,9 @@ impl State {
             self.text.push(Src::Label(k), r[0] + 17.0 + lw, y + (26.0 - h) / 2.0, NO_CLIP, look::AMBER);
         }
         self.text.push(Src::Label(arrow), r[0] + 11.0 + lw + gap + ARROW - 10.0, y + (26.0 - ah) / 2.0, NO_CLIP, look::DIM);
+        if let Some((_, w, _)) = news {
+            self.draw_new([r[0] + 11.0 + lw + gap - w - 10.0, y + 13.0], NO_CLIP, quads);
+        }
         // 问得了还剩多少的：停上去浮出来，读屏软件念出来
         if self.hover_usage(&model, r) {
             let said = [name.to_string(), about.to_string(), self.aide.usage.of(&model)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("，");
@@ -1828,6 +1833,21 @@ impl State {
         self.hits.push((r, Hit::Menu(pref)));
     }
 
+    /// 灰色的小「新」：左边、中线
+    fn draw_new(&mut self, [x, mid]: [f32; 2], clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let (k, w, h) = self.text.label("新", 11.0, true, None);
+        quads.push(Quad::fill([x, mid - 8.0, w + 10.0, 16.0], look::FILL3, 8.0, clip));
+        self.text.push(Src::Label(k), x + 5.0, mid - h / 2.0, clip, look::SOFT);
+    }
+
+    /// 打开了选模型的菜单：看看套餐、Claude Code 又出了新的没有
+    fn look_for_new(&mut self) {
+        self.brain.glance();
+        if self.aide.connected() {
+            self.aide.ask("models.refresh", serde_json::json!({}), aide::Ask::Nudge);
+        }
+    }
+
     /// 弹着的菜单（画在上面那层）
     fn draw_menu(&mut self, quads: &mut Vec<Quad>) {
         let Some((pref, from, sel, scroll)) = self.menu.as_ref().map(|m| (m.pref, m.from, m.sel, m.scroll)) else { return };
@@ -1837,7 +1857,8 @@ impl State {
             return self.menu = None;
         }
         let rows = heights(&list, pref);
-        let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0;
+        let w: f32 = list.iter().fold(120.0f32, |w, c| w.max(self.text.label(&c.1, 13.5, false, None).1).max(self.text.label(&c.2, 11.5, false, None).1)).min(360.0) + 52.0
+            + if matches!(pref, Pref::Engine | Pref::Opened) && self.brain.models.iter().any(|m| m.fresh) { 30.0 } else { 0.0 };
         let full: f32 = rows.iter().sum();
         let h = full.min((from[1] - HEADER_H - 30.0).max(46.0));
         let scroll = scroll.clamp(0.0, full - h);
@@ -1871,8 +1892,12 @@ impl State {
             } else if on {
                 self.text.push(Src::Icon(icon::Icon::Check, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, look::ACCENT);
             }
-            let (k, _, lh) = self.text.label(label, 13.5, false, Some(w - 48.0));
+            let fresh = matches!(pref, Pref::Engine | Pref::Opened) && self.brain.models.iter().any(|m| m.fresh && m.id == *value);
+            let (k, lw, lh) = self.text.label(label, 13.5, false, Some(w - if fresh { 78.0 } else { 48.0 }));
             self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, look::INK);
+            if fresh {
+                self.draw_new([x + 40.0 + lw, ry + tall / 2.0], clip, quads);
+            }
             if !detail.is_empty() {
                 let (k, _, _) = self.text.label(detail, 11.5, false, Some(w - 48.0));
                 self.text.push(Src::Label(k), x + 34.0, ry + 25.0, clip, look::DIM);
@@ -4058,6 +4083,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
                                 let sel = Some(st.choices(pref).1).filter(|i| *i != usize::MAX).unwrap_or(0);
                                 st.menu = Some(Menu { pref, from, sel, scroll: 0.0 });
+                                if matches!(pref, Pref::Engine | Pref::Opened) {
+                                    st.look_for_new();
+                                }
                                 st.retry_aide();
                                 st.menu_go(0);
                             }

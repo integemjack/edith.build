@@ -219,6 +219,8 @@ pub struct Memo {
 pub struct Model {
     /// 细项现在是什么（旧的 edith 没有，是 null）、能不能看图
     pub tune: Value,
+    /// 套餐、Claude Code 新出的，还没打开菜单看过
+    pub fresh: bool,
     pub vision: bool,
     pub id: String,
     pub title: String,
@@ -682,6 +684,8 @@ enum Req {
     /// 停下打开着的这段：没轮到的话还回来
     Stop,
     Models,
+    /// 同上，打开着模型菜单
+    Look,
     Prefs { id: String },
     Forks { id: String },
     /// 分好了接着发
@@ -775,6 +779,8 @@ pub struct Brain {
     pub stops: Vec<(String, String, bool)>,
     /// 额度用完时：switch 换一个能用的、wait 等恢复（旧的 edith 只会等，是空的）
     pub fallback: String,
+    /// 打开菜单看过那几个新的了：胶囊上不再写「新」，等下一回模型表变了
+    pub glanced: bool,
     /// 刚另开出来的那段：打开它
     pub parted: Option<String>,
     /// 刚改了它：别的窗口也重新问
@@ -911,6 +917,7 @@ impl Brain {
             own: None,
             stops: Vec::new(),
             fallback: String::new(),
+            glanced: false,
             parted: None,
             eased: false,
             def: None,
@@ -1614,6 +1621,17 @@ impl Brain {
         self.request("models.list", json!({ "details": true }), Req::Models);
     }
 
+    /// 打开了模型菜单：那边知道看过了，顺便问各家有没有又出新的（有会报模型表变了）
+    pub fn glance(&mut self) {
+        self.glanced = true;
+        self.request("models.list", json!({ "details": true, "look": true }), Req::Look);
+    }
+
+    /// 有没看过的新模型
+    pub fn news(&self) -> bool {
+        !self.glanced && self.models.iter().any(|m| m.fresh)
+    }
+
     /// 存一个（给了 id 是改）。密钥空着就用那边存着的
     pub fn save_model(&mut self, id: Option<&str>, url: &str, key: &str, model: &str, title: &str, secret: &str, tune: Value) {
         let mut params = json!({ "baseURL": url, "model": model, "title": title, "secret": secret });
@@ -2194,7 +2212,7 @@ impl Brain {
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
-            Err(_) if matches!(req, Req::Models | Req::News | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
+            Err(_) if matches!(req, Req::Models | Req::Look | Req::News | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
             Err(_) if matches!(req, Req::Search { .. } | Req::Commands | Req::Named { .. } | Req::Seek { .. }) => {
                 match req {
                     Req::Seek { name } => self.sought = Some((name, None)),
@@ -2392,10 +2410,11 @@ impl Brain {
                 }
                 self.sense(&id, say);
             }
-            Req::Models => {
+            Req::Models | Req::Look => {
+                self.glanced &= matches!(req, Req::Look);
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                 let levels = |m: &Value| m["levels"].as_array().into_iter().flatten().map(text).collect();
-                self.default_model = text(&r["default"]);
+                let was = std::mem::replace(&mut self.default_model, text(&r["default"]));
                 let all = r["models"].as_array().map(Vec::as_slice).unwrap_or_default();
                 // 老的 edith 没配模型就起不来，所以空的也是新的
                 self.modern = true;
@@ -2405,6 +2424,7 @@ impl Brain {
                 self.unset = all.is_empty();
                 let model = |m: &Value| Model {
                     tune: m["tune"].clone(),
+                    fresh: m["new"] == true,
                     vision: m["vision"] == true,
                     id: text(&m["id"]),
                     title: text(&m["title"]),
@@ -2418,6 +2438,12 @@ impl Brain {
                     standin: m["standin"]["until"].as_str().map(|until| (text(&m["standin"]["id"]), parse_iso(until))),
                 };
                 self.models = all.iter().map(model).collect();
+                // 默认的换了：聊过的那段定在原来的上，问一声
+                if !was.is_empty() && was != self.default_model
+                    && let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone())
+                {
+                    self.settings(&id);
+                }
                 self.reask();
                 self.look_usual();
             }
@@ -4093,6 +4119,34 @@ mod tests {
     }
 
     /// 额度用完：换一个接着做；设成等的写着在等、等到几点，叫现在再试、半路打开都行
+    /// 套餐出了新模型：胶囊上标「新」，新对话换成它，聊着的那段不动；打开菜单看过就不标了
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn tells_when_a_plan_has_a_newer_model() {
+        let mut w = World::new("newer-model");
+        w.fresh = true;
+        let base = format!("http://127.0.0.1:{}/v1", w.port);
+        let engine = json!({ "id": "E1", "title": "套餐", "baseURL": base, "model": "glm-5.2", "apiKeySecret": "none", "billing": "plan" });
+        std::fs::write(w.root.join("home/config.json"), json!({ "defaultEngine": "E1", "engines": [engine] }).to_string()).unwrap();
+        std::fs::write(w.root.join("home/seen-models.json"), json!({ base: ["glm-5.2"] }).to_string()).unwrap();
+        std::fs::write(w.root.join("requests.jsonl.models"), json!({ "data": [{ "id": "glm-5.2" }, { "id": "glm-5.4" }] }).to_string()).unwrap();
+        let (mut b, mut other) = (w.client(), w.client());
+        until(&mut [&mut b, &mut other], "模型列表", |b| b.iter().all(|b| b.models.len() == 1));
+        assert!(!b.news());
+        say(&mut b, "只聊天");
+        until(&mut [&mut b, &mut other], "出了新的", |b| b.iter().all(|b| b.news()));
+        let name = |b: &Brain| b.model().unwrap().name.clone();
+        until(&mut [&mut b], "聊着的还是原来的", |b| idle(b[0]) && name(b[0]) == "glm-5.2");
+        assert_ne!(b.default_model, "E1");
+        b.glance();
+        until(&mut [&mut b, &mut other], "看过了", |b| idle(b[0]) && !b[1].models.iter().any(|m| m.fresh));
+        assert!(!b.news() && !other.news() && b.models[1].fresh, "菜单里这一回还标着");
+        b.new_conversation();
+        say(&mut b, "只聊天");
+        until(&mut [&mut b], "新对话用新的", |b| idle(b[0]) && name(b[0]) == "glm-5.4");
+        assert!(std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap().lines().last().unwrap().contains("glm-5.4"));
+    }
+
     #[test]
     #[ignore = "要 edith 的程序"]
     fn swaps_or_waits_when_a_model_runs_out() {

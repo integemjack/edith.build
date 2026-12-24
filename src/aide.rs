@@ -204,6 +204,8 @@ pub enum Ask {
     Picked(bool),
     /// 只看成没成
     Do(&'static str),
+    /// 顺便叫它去看看，不成也不说
+    Nudge,
 }
 
 #[derive(Default)]
@@ -595,6 +597,7 @@ impl Aide {
             (Ask::Code(id), Ok(v)) => self.code = v["code"].as_str().map(|c| (id, c.to_string())),
             (Ask::Picked(cut), Ok(v)) => self.picked = Some((v["text"].as_str().unwrap_or("").into(), cut)),
             (Ask::Picked(_), Err(_)) => self.note = Some("这台的助手还太旧，网页里的字复制不出来".into()),
+            (Ask::Nudge, _) => {}
             (Ask::Do(_), Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
                     self.take_channels(&json!({ "channels": list }));
