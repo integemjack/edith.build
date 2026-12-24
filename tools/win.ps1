@@ -26,6 +26,10 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+  [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint t);
+  public static string Front() { uint p; var t = GetWindowThreadProcessId(GetForegroundWindow(), out p); return p + " 键盘 " + GetKeyboardLayout(t).ToString("x"); }
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
@@ -99,6 +103,7 @@ foreach ($step in $args) {
     'wheel' { $x, $y, $n = [int[]]($what -split ','); [void][U]::SetCursorPos($x, $y); [U]::mouse_event(0x800, 0, 0, $n * 120, [IntPtr]::Zero) }
     'key' { [System.Windows.Forms.SendKeys]::SendWait($what) }
     'vk' {
+      "按键到 $([U]::Front())（要的是 $Id）"
       foreach ($c in $what.ToUpper().ToCharArray()) {
         $scan = [U]::MapVirtualKeyW([byte]$c, 0)
         [U]::keybd_event([byte]$c, $scan, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40; [U]::keybd_event([byte]$c, $scan, 2, [IntPtr]::Zero); Start-Sleep -Milliseconds 80

@@ -79,13 +79,41 @@ shot("拼音正写着")
 do("vk: ", "sleep:800", "vk:shijie1", "sleep:800")
 shot("拼音选上了")
 do("tree")
-do("lang:0409", "sleep:500")
-# 开着的时候改放大比例，再重新打开一次
-do("scale:2")
-for i in range(4):
-    time.sleep(2)
-    print("放大后", do("rect", quiet=True))
+# 对照：记事本里同样打一遍（也没有字就是输入法没起来，不是我们没接住）
+ours, app = app, subprocess.Popen(["notepad"])
+time.sleep(4)
+do("lang:0804", "sleep:1500", "vk:nihao", "sleep:1500")
+shot("记事本里正写着")
+do("vk: ", "sleep:800")
+do("tree")
+app.kill()
+app = ours
+do("lang:0409", "sleep:500", "press:给 EDITH 的话", "vk:abc", "sleep:500")
+do("tree")
+shot("英文字母")
+# 开着的时候改放大比例：窗口跟着变大（记事本做对照）
+def grow(name):
+    do("scale:2")
+    time.sleep(3)
+    print(name, "放大后", do("rect", quiet=True))
+
+
+app = note
+grow("记事本")
+do("scale:0")
+note.kill()
+app = ours
+time.sleep(2)
+print("缩回来", do("rect", quiet=True))
+grow("客户端")
+do("press:给 EDITH 的话", "vk:xyz", "sleep:500", "tree")
 shot("放大到 150%")
+do("scale:0")
+app.kill()
+time.sleep(1)
+start(size=None, env={"EDITH_FRAME": "system"})
+grow("系统标题栏的")
+shot("系统标题栏的")
 app.kill()
 time.sleep(1)
 forget()

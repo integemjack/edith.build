@@ -14,10 +14,10 @@ const WIDE: f32 = 46.0;
 /// 离边多近算拖边
 const EDGE: f32 = 5.0;
 
-/// 按钮、边自己画自己管（EDITH_FRAME=own：在 mac 上也这样，看样子用）
+/// 按钮、边自己画自己管（EDITH_FRAME=own：在 mac 上也这样；system：别处也用系统的，看样子用）
 pub fn own() -> bool {
     static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OWN.get_or_init(|| !cfg!(target_os = "macos") || std::env::var("EDITH_FRAME").is_ok_and(|v| v == "own"))
+    *OWN.get_or_init(|| std::env::var("EDITH_FRAME").map_or(!cfg!(target_os = "macos"), |v| v == "own"))
 }
 
 /// 标题行左边让出来多少（系统的三个按钮）、右边让出来多少（自己画的三个）

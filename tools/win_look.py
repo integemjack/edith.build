@@ -86,10 +86,10 @@ def do(*steps, quiet=False):
     return said
 
 
-def start(*more, size="1000x690"):
+def start(*more, size="1000x690", env={}):
     """起客户端，等到窗口出来、大脑连上。size 空着就是客户端自己定多大"""
     global app
-    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more], stdout=log, stderr=subprocess.STDOUT)
+    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **env})
     for _ in range(60):
         if app.poll() is not None or "EDITH " in do("tree", quiet=True):
             return

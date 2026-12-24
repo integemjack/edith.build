@@ -3352,6 +3352,9 @@ impl App {
         // 指定了深浅色的：垫在侧边栏后面的那层跟着
         let theme = o.look.as_ref().map(|l| if l.ends_with("dark") { winit::window::Theme::Dark } else { winit::window::Theme::Light });
         let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height)).with_window_icon(icon());
+        // 任务栏上的是另一个
+        #[cfg(windows)]
+        let attrs = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attrs, icon());
         #[cfg(target_os = "linux")]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop");
         let attrs = match (from, at) {
@@ -3653,6 +3656,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 st.gpu.resize(s.width, s.height);
                 frame::seat(&st.window);
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => eprintln!("屏幕放大到 {scale_factor}"),
             // 被挡住、藏着时画不了：露出来补一帧
             WindowEvent::Occluded(covered) => {
                 st.covered = covered;
