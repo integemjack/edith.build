@@ -223,6 +223,10 @@ impl State {
                 .filter(|i| !matches!(stops[*i].1, Hit::Said(m) if !matches!(said.get(&m), Some(Target::Toggle(_)))))
                 .min_by(|a, b| (stops[*a].0[2] * stops[*a].0[3]).total_cmp(&(stops[*b].0[2] * stops[*b].0[3])));
             if let Some(i) = owner {
+                // 菜单盖着的字（单数层是浮在上面的）不算菜单的
+                if it.layer % 2 == 0 && matches!(stops[i].1, Hit::Pick(_) | Hit::Context(_)) {
+                    continue;
+                }
                 words[i].push(((top / 12.0) as i32, left as i32, text));
                 continue;
             }

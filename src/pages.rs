@@ -182,6 +182,16 @@ fn fine(tune: &serde_json::Value) -> (&'static str, &'static str) {
     (vision, THINKING.iter().map(|t| t.0).find(|t| tune["thinking"] == **t).unwrap_or("auto"))
 }
 
+/// 填在格子里的长度，读回去不差：256000 → 256k，131072 → 131072，0 → 空着
+fn length(n: u64) -> String {
+    match n {
+        0 => String::new(),
+        n if n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
+        n if n % 1_000 == 0 => format!("{}k", n / 1_000),
+        n => n.to_string(),
+    }
+}
+
 /// 差异里折好的一行：+ / − / 空格 / …、行号（折下来的是 0）、字
 type Laid = (char, usize, String);
 
@@ -590,10 +600,10 @@ impl State {
             }
             Hit::SaveModel => self.save_model(),
             Hit::Fine(part, to) => {
-                let field = Composer::new(&mut self.text.fs, 14.0);
+                let more = [0; 2].map(|_| Composer::new(&mut self.text.fs, 14.0));
                 if let Some(Page { kind: Kind::Models { fine, .. }, fields, .. }) = self.page.as_mut() {
                     if fields.len() == 4 {
-                        fields.push(field);
+                        fields.extend(more);
                     }
                     let (vision, thinking) = fine.unwrap_or(("auto", "auto"));
                     *fine = Some(match part {
@@ -1028,16 +1038,18 @@ impl State {
         self.brain.page_error.clear();
         let old = id.as_ref().and_then(|id| self.brain.models.iter().find(|m| m.id == *id)).cloned();
         // 细项动过的直接展开
-        let fine = old.as_ref().map(|m| fine(&m.tune)).filter(|f| *f != ("auto", "auto") || old.as_ref().is_some_and(|m| m.tune["extraBody"] != ""));
+        let typed = |m: &crate::brain::Model| m.tune["extraBody"] != "" || m.tune["contextTokens"].as_u64().is_some_and(|n| n > 0);
+        let fine = old.as_ref().map(|m| fine(&m.tune)).filter(|f| *f != ("auto", "auto") || old.as_ref().is_some_and(typed));
         let fine = fine.filter(|_| old.as_ref().is_some_and(|m| m.tune.is_object()));
         let mut p = Page::new(Kind::Models { editing: true, id, secret: "", fine });
-        p.fields = (0..if fine.is_some() { 5 } else { 4 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+        p.fields = (0..if fine.is_some() { 6 } else { 4 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[1].secret = true;
         if let Some(m) = old {
             for (i, text) in [(0, &m.url), (2, &m.name), (3, &m.title)] {
                 p.fields[i].set(text);
             }
-            if let Some(extra) = p.fields.get_mut(4) {
+            if let [_, _, _, _, context, extra] = &mut p.fields[..] {
+                context.set(&length(m.tune["contextTokens"].as_u64().unwrap_or(0)));
                 extra.set(m.tune["extraBody"].as_str().unwrap_or(""));
             }
             p.focus = 2;
@@ -1080,7 +1092,7 @@ impl State {
             let at = |i: usize| fields[i].text.trim();
             // 地址改成别家的了：密钥的名字按地址起
             let secret = SERVICES.iter().find(|s| s.2 == *secret && host(s.1) == host(at(0))).map_or("", |s| s.2);
-            let tune = fine.map_or_else(|| serde_json::json!({}), |(vision, thinking)| serde_json::json!({ "vision": vision, "thinking": thinking, "extraBody": at(4) }));
+            let tune = fine.map_or_else(|| serde_json::json!({}), |(vision, thinking)| serde_json::json!({ "vision": vision, "thinking": thinking, "contextTokens": at(4), "extraBody": at(5) }));
             self.brain.save_model(id.as_deref(), at(0), at(1), at(2), at(3), secret, tune);
         }
     }
@@ -1246,12 +1258,22 @@ impl State {
                 self.words("思考", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
                 let all: Vec<_> = std::iter::once(("auto", auto.as_str())).chain(THINKING).map(|(v, label)| (label, v == thinking, Hit::Fine("thinking", v))).collect();
                 y = self.picks(&all, [bx, y, w - label_w], NO_CLIP, quads);
+                // 旧的 edith 不认得
+                if self.brain.models.iter().all(|m| !m.tune["contextTokens"].is_null()) {
+                    let hint = match old.as_ref().and_then(|m| m.tune["context"].as_u64()) {
+                        Some(n) => format!("最多装多长，如 {}；空着就按服务报的 {}", if n > 400_000 { "256k" } else { "64k" }, brain::tokens(n)),
+                        None => "最多装多长，如 256k、1M；空着就按服务报的".into(),
+                    };
+                    self.words("上下文", 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
+                    self.draw_field(4, [bx, y, w - label_w, 36.0], &hint, NO_CLIP, quads);
+                    y += 44.0;
+                }
                 self.words("额外参数", 13.0, false, x, y + 9.0, label_w, NO_CLIP, look::SOFT);
-                self.draw_field(4, [bx, y, w - label_w, 36.0], "每次都带上的 JSON，如 {\"top_p\": 0.9}；可以空着", NO_CLIP, quads);
+                self.draw_field(5, [bx, y, w - label_w, 36.0], "每次都带上的 JSON，如 {\"top_p\": 0.9}；可以空着", NO_CLIP, quads);
                 y += 48.0;
             }
             None if known && fine.is_none() && self.brain.offered.is_empty() => {
-                self.button(bx, y, "看图、思考、额外参数…", look::FILL1, look::SOFT, Hit::Fine("", ""), quads);
+                self.button(bx, y, "看图、思考、上下文、额外参数…", look::FILL1, look::SOFT, Hit::Fine("", ""), quads);
                 y += 40.0;
             }
             None => y += 4.0,

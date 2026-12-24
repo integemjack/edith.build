@@ -4262,13 +4262,15 @@ mod tests {
         b.save_model(None, "127.0.0.1", "", "fake", "", "", json!({}));
         until(&mut [&mut b], "存完", |b| !b[0].waiting);
         assert!(b.page_error.contains("http"), "{}", b.page_error);
-        b.save_model(None, &url, "k", "fake", "假的", "", json!({ "vision": "no", "thinking": "toggle", "extraBody": "{\"top_p\": 0.9}" }));
+        b.save_model(None, &url, "k", "fake", "假的", "", json!({ "vision": "no", "thinking": "toggle", "contextTokens": "64k", "extraBody": "{\"top_p\": 0.9}" }));
         until(&mut [&mut b], "存好", |b| b[0].saved && b[0].models.len() == 1 && b[0].pending.is_empty());
         let m = b.models[0].clone();
         assert_eq!((m.title.as_str(), m.name.as_str(), m.key, m.fixed, b.default_model.as_str()), ("假的", "fake", true, false, m.id.as_str()));
         assert_eq!((m.vision, m.tune["vision"].as_str(), m.tune["thinking"].as_str(), m.levels.len()), (false, Some("no"), Some("toggle"), 2));
-        assert_eq!(m.tune["extraBody"], "{\"top_p\": 0.9}");
+        assert_eq!((&m.tune["extraBody"], &m.tune["contextTokens"]), (&json!("{\"top_p\": 0.9}"), &json!(64_000)));
         say(&mut b, "只聊天");
+        let usage = b.conv.as_ref().and_then(|c| c.usage.clone()).unwrap();
+        assert_eq!((usage.limit, usage.guessed, usage.compact.is_some()), (64_000, false, true));
         let id = b.current().unwrap().to_string();
         b.rename(&id, "新名字");
         until(&mut [&mut b], "改名", |b| b[0].title() == "新名字");

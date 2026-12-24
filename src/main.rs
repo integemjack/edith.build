@@ -1614,6 +1614,9 @@ impl State {
                 let mut lines = vec![format!("上下文用了 {} / {about}{}（{}）", brain::tokens(u.used()), brain::tokens(u.limit), u.percent())];
                 lines.extend(u.parts.iter().filter(|p| p.1 > 0).map(|(name, n)| format!("{name}　{}", brain::tokens(*n))));
                 lines.extend(u.compact.map(|n| format!("到 {} 时自动把前面的压短", brain::tokens(n))));
+                if u.guessed {
+                    lines.push("服务没报最多装多长；在 设置 › 模型 里能填".into());
+                }
                 return (lines.into_iter().map(|l| (String::new(), l, String::new())).collect(), usize::MAX);
             }
         };
