@@ -193,7 +193,7 @@ pub fn here() -> Option<String> {
 }
 
 /// 改 EDITH_SSH 的测试一条一条来：同时跑会连到别的测试的假 ssh 上
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub static FAKE_SSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]

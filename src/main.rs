@@ -4599,6 +4599,7 @@ fn main() {
     if alone && tray::called(&dir) {
         return;
     }
+    fonts::start();
     let el = EventLoop::<(u32, UserEvent)>::with_user_event().build().expect("event loop");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();

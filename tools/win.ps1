@@ -4,7 +4,7 @@
 #   set:名字=字        往输入框里填
 #   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  wheel:x,y,格数    屏幕上的点
 #   key:^k             SendKeys 的写法
-#   rect               窗口在哪；place:x,y,w,h 挪过去
+#   rect               窗口在哪；place:x,y,w,h 挪过去；screen:w,h 改屏幕多大（pid 给 0 也行）
 #   shot:文件          整个屏幕
 #   sleep:毫秒
 param([int]$Id)
@@ -19,12 +19,23 @@ public static class U {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DEVMODE {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short spec, driver, size, extra; public int fields, x, y, orient, fixedOut;
+    public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short pixels; public int bits, width, height, flags, hz;
+    public int icm, intent, media, dither, r1, r2, pw, ph;
+  }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int EnumDisplaySettingsW(string d, int n, ref DEVMODE m);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int ChangeDisplaySettingsW(ref DEVMODE m, int f);
+  public static int Screen(int w, int h) {
+    var m = new DEVMODE(); m.size = (short)Marshal.SizeOf(typeof(DEVMODE)); EnumDisplaySettingsW(null, -1, ref m); m.width = w; m.height = h; m.fields = 0x180000; return ChangeDisplaySettingsW(ref m, 0);
+  }
 }
 '@
 [void][U]::SetProcessDPIAware()
 $A = [System.Windows.Automation.AutomationElement]
 $S = [System.Windows.Automation.TreeScope]
 $mine = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $Id)
+if ($args.Count -eq 1 -and $args[0] -match '^screen:(\d+),(\d+)$') { "屏幕改成 $($Matches[1])x$($Matches[2])：$([U]::Screen($Matches[1], $Matches[2]))"; exit 0 }
 $tops = $A::RootElement.FindAll($S::Children, $mine)
 if ($tops.Count -eq 0) { Write-Output "没有窗口"; exit 1 }
 $win = $tops[0]

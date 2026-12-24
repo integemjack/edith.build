@@ -65,15 +65,26 @@ write("小店/src/店.rs", "fn main() {\n    println!(\"开门\");\n}\n")
 subprocess.run('git init -q . && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm "头一次"', shell=True, cwd=WORK)
 
 log = open(os.path.join(OUT, "log.txt"), "w", encoding="utf-8")
-app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), "--size", "1100x760"], stdout=log, stderr=subprocess.STDOUT)
+app = None
 
 
-def do(*steps):
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "win.ps1"), str(app.pid), *steps], capture_output=True)
+def do(*steps, quiet=False):
+    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "win.ps1"), str(app.pid if app else 0), *steps], capture_output=True)
     said = (out.stdout + out.stderr).decode("utf-8", "replace").strip()
-    if said:
+    if said and not quiet:
         print(f"[{' '.join(steps)[:80]}]\n{said}", flush=True)
     return said
+
+
+def start(*more):
+    """起客户端，等到窗口出来、大脑连上"""
+    global app
+    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), "--size", "1100x760", *more], stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(60):
+        if app.poll() is not None or "EDITH " in do("tree", quiet=True):
+            return
+        time.sleep(0.5)
+    print("一直没连上")
 
 
 count = 0
@@ -85,18 +96,19 @@ def shot(name, *steps):
     do(*steps, "sleep:500", "shot:" + os.path.join(OUT, f"{count:02}-{name}.png"))
 
 
+def at():
+    """窗口在屏幕上的位置：左、上、宽、高"""
+    return [int(v) for v in do("rect", quiet=True).split(" ")[0].split(",")]
+
+
 def say(text, wait):
     do("set:给 EDITH 的话=" + text, "sleep:300", "press:发送", f"sleep:{wait}")
 
 
 try:
-    for _ in range(40):
-        time.sleep(1)
-        if app.poll() is not None or do("rect") not in ("", "没有窗口"):
-            break
     exec(open(os.path.join(HERE, "win_steps.py"), encoding="utf-8").read())
 finally:
     print("客户端还在" if app.poll() is None else f"客户端没了：{app.poll()}")
-    app.terminate()
+    app.kill()
     log.close()
     print(open(os.path.join(OUT, "log.txt"), encoding="utf-8", errors="replace").read())

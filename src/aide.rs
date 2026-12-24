@@ -1537,6 +1537,7 @@ mod tests {
     use super::*;
 
     /// 那头：说 Friday 远程协议里助手和语音那几句，收到的记下来
+    #[cfg(unix)]
     const FAKE: &str = r#"
 import base64, json, sys
 log = open(sys.argv[1], "w", buffering=1)
@@ -1579,6 +1580,7 @@ for line in sys.stdin:
     if "id" in m: out({"id": m["id"], "result": result})
 "#;
 
+    #[cfg(unix)]
     fn until(a: &mut Aide, what: &str, done: impl Fn(&Aide) -> bool) {
         let t = Instant::now();
         while !done(a) {

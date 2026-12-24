@@ -51,6 +51,12 @@ jobs:
         run: |
           gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -D brain
           cd brain && 7z x -y *.zip > /dev/null && find . -name edith.exe -exec cp {} . \; ; ls
+      # arm64 那台头一次登录的「隐私设置」盖着整个桌面
+      - name: Clear the desktop
+        shell: powershell
+        run: |
+          Get-Process | Where-Object MainWindowTitle | Format-Table -AutoSize Name, MainWindowTitle | Out-String -Width 200
+          Get-Process WWAHost, UserOOBEBroker, CloudExperienceHost*, SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: Look
         shell: bash
         run: |

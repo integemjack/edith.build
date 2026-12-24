@@ -13,8 +13,8 @@ const SANS: [&str; 8] = ["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
 const MONO: [&str; 7] = ["Menlo", "Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"];
 /// 系统名单里的中文字体没装时先看这几个
 const HAN: [&str; 8] = ["Microsoft YaHei UI", "Microsoft YaHei", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback"];
-/// 界面用的两档粗：正文的标题 600、等宽的 700
-const BOLD: [Weight; 2] = [Weight::SEMIBOLD, Weight::BOLD];
+/// 界面用的几档粗细：正文 400、标题 600、等宽的 700
+const WEIGHTS: [Weight; 3] = [Weight::NORMAL, Weight::SEMIBOLD, Weight::BOLD];
 
 static MONO_NAME: OnceLock<&'static str> = OnceLock::new();
 static FOUND: OnceLock<Found> = OnceLock::new();
@@ -114,12 +114,12 @@ impl Fallback for Found {
     }
 }
 
-/// 排版库只用正好有那一档粗细的字体；没有的（Noto、雅黑没有 600，不少中文字体只有一档）拿最接近的顶上：先往粗里找
+/// 排版库只用正好有那一档粗细的字体；没有的（Noto、雅黑没有 600，冬青黑体只有 300 和 600）拿最接近的顶上，要粗的先往粗里找
 fn fill_weights(db: &mut Database, names: &[&str]) {
     let mut more = Vec::new();
     for name in names {
         let faces: Vec<&FaceInfo> = db.faces().filter(|face| named(face, name) && face.style == Style::Normal).collect();
-        for want in BOLD {
+        for want in WEIGHTS {
             let varies = |data: &[u8], index: u32| {
                 let axis = swash::FontRef::from_index(data, index as usize)?.variations().find_by_tag(swash::tag_from_bytes(b"wght"))?;
                 Some((axis.min_value()..=axis.max_value()).contains(&(want.0 as f32)))
@@ -127,7 +127,7 @@ fn fill_weights(db: &mut Database, names: &[&str]) {
             if faces.iter().any(|face| face.weight == want || db.with_face_data(face.id, varies).flatten() == Some(true)) {
                 continue;
             }
-            let near = |face: &&&FaceInfo| (face.weight < want, face.weight.0.abs_diff(want.0));
+            let near = |face: &&&FaceInfo| (want > Weight::NORMAL && face.weight < want, face.weight.0.abs_diff(want.0));
             more.extend(faces.iter().min_by_key(near).map(|face| FaceInfo { weight: want, ..(*face).clone() }));
         }
     }
@@ -149,12 +149,71 @@ fn build(locale: String, mut db: Database) -> (FontSystem, Found, &'static str) 
     (FontSystem::new_with_locale_and_db_and_fallback(locale, db, found.clone()), found, mono)
 }
 
-/// 装着的字体都读进来
+/// 系统的语言、装着的字体
+#[cfg(not(windows))]
+fn installed() -> (String, Database) {
+    FontSystem::new().into_locale_and_db()
+}
+
+/// 杀毒软件每打开一个字体都要查一遍，头一次开一个个读要十来秒：几个线程分着读
+#[cfg(windows)]
+fn installed() -> (String, Database) {
+    let dirs = [("SystemRoot", "Fonts"), ("LOCALAPPDATA", "Microsoft\\Windows\\Fonts"), ("APPDATA", "Microsoft\\Windows\\Fonts")];
+    let dirs = dirs.iter().filter_map(|(root, dir)| Some(std::path::PathBuf::from(std::env::var_os(root)?).join(dir)));
+    (sys_locale::get_locale().unwrap_or_else(|| "en-US".into()), read(dirs))
+}
+
+/// 这几个目录里的字体（不看子目录），先后和一个个读的一样
+#[cfg(any(windows, test))]
+fn read(dirs: impl Iterator<Item = std::path::PathBuf>) -> Database {
+    let known = |path: &std::path::PathBuf| path.extension().is_some_and(|e| ["ttf", "ttc", "otf", "otc"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+    let files: Vec<_> = dirs.filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten().map(|e| e.path()).filter(known).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut got = Vec::new();
+        while let Some((i, file)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, files.get(i)?))) {
+            let mut one = Database::new();
+            let _ = one.load_font_file(file);
+            got.push((i, one));
+        }
+        got
+    };
+    let many = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 12);
+    let mut all: Vec<_> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..many).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    });
+    all.sort_by_key(|(i, _)| *i);
+    let mut db = Database::new();
+    all.iter().flat_map(|(_, one)| one.faces()).for_each(|face| {
+        db.push_face_info(face.clone());
+    });
+    db
+}
+
+static ALL: OnceLock<(String, Database)> = OnceLock::new();
+
+fn all() -> &'static (String, Database) {
+    ALL.get_or_init(|| {
+        let t = std::time::Instant::now();
+        let (locale, db) = installed();
+        let read = t.elapsed();
+        let (fs, found, mono) = build(locale, db);
+        let _ = (MONO_NAME.set(mono), FOUND.set(found));
+        eprintln!("字体库：{} 个字体，读 {:.0} ms，挑 {:.0} ms", fs.db().len(), read.as_secs_f64() * 1000.0, (t.elapsed() - read).as_secs_f64() * 1000.0);
+        fs.into_locale_and_db()
+    })
+}
+
+/// 一启动就在旁边读起来，建窗口、开显卡时不闲着
+pub fn start() {
+    let _ = std::thread::Builder::new().name("fonts".into()).spawn(all);
+}
+
+/// 装着的字体都读进来；只读一遍，再开窗口用现成的
 pub fn load() -> FontSystem {
-    let (locale, db) = FontSystem::new().into_locale_and_db();
-    let (fs, found, mono) = build(locale, db);
-    let _ = (MONO_NAME.set(mono), FOUND.set(found));
-    fs
+    let (locale, db) = all();
+    copy(locale.clone(), db.clone())
 }
 
 /// 另一个线程用的：字体、id 都一样
@@ -198,7 +257,34 @@ mod tests {
         }
     }
 
-    /// 界面要的两档粗细都有，常用的字都画得出来
+    /// 分着读的和一个个读的一样
+    #[test]
+    fn reads_the_same_in_parts() {
+        let Some(dir) = ["C:\\Windows\\Fonts", "/System/Library/Fonts", "/usr/share/fonts/truetype/dejavu"].iter().find(|dir| std::path::Path::new(dir).is_dir()) else { return };
+        let faces = |db: &Database| db.faces().map(|face| (face.post_script_name.clone(), face.index, face.weight)).collect::<Vec<_>>();
+        let (parts, mut one) = (read([dir.into()].into_iter()), Database::new());
+        let files = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file());
+        files.filter(|p| p.extension().is_some_and(|e| ["ttf", "ttc", "otf", "otc"].iter().any(|k| e.eq_ignore_ascii_case(k)))).for_each(|p| drop(one.load_font_file(p)));
+        assert!(!parts.is_empty());
+        assert_eq!(faces(&parts), faces(&one));
+    }
+
+    /// 只有 300 和 600 的（冬青黑体）：正文用细的那份，粗的都用粗的那份
+    #[test]
+    fn lends_the_nearest_weight() {
+        let (_, db) = FontSystem::new().into_locale_and_db();
+        let plain = |face: &&FaceInfo| db.with_face_data(face.id, |data, index| swash::FontRef::from_index(data, index as usize).is_some_and(|f| f.variations().next().is_none())).unwrap_or(false);
+        let Some(face) = db.faces().filter(|face| face.style == Style::Normal).find(plain) else { return };
+        let mut two = Database::new();
+        for weight in [300, 600] {
+            two.push_face_info(FaceInfo { weight: Weight(weight), post_script_name: weight.to_string(), families: vec![("两档".into(), face.families[0].1)], ..face.clone() });
+        }
+        fill_weights(&mut two, &["两档"]);
+        let from = |want: Weight| two.faces().find(|face| face.weight == want).map(|face| face.post_script_name.as_str());
+        assert_eq!(WEIGHTS.map(from), [Some("300"), Some("600"), Some("600")]);
+    }
+
+    /// 界面要的几档粗细都有，常用的字都画得出来
     #[test]
     fn every_weight_has_a_face() {
         let (mut fs, found, mono) = {
@@ -211,7 +297,7 @@ mod tests {
         let sans = fs.db().family_name(&Family::SansSerif).to_string();
         // 中文字体里不一定有英文字母
         for (name, text) in [(sans.as_str(), "a"), (mono, "a")].into_iter().chain(found.han.map(|h| (h, "中"))) {
-            for weight in BOLD {
+            for weight in WEIGHTS {
                 let attrs = Attrs::new().family(Family::Name(name)).weight(weight);
                 let mut b = Buffer::new(&mut fs, Metrics::new(15.0, 24.0));
                 b.set_text(text, &attrs, Shaping::Advanced, None);

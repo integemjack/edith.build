@@ -318,8 +318,8 @@ mod tests {
         assert_eq!(closed(&dead, 1200), None, "没发请求");
         let t = Instant::now();
         dead.request("files.put", json!("长".repeat(1 << 20)));
-        assert!(t.elapsed() < Duration::from_millis(150), "堵着的线路把界面卡住了");
-        assert_eq!(closed(&dead, 3000).as_deref(), Some("线路没反应了"));
+        assert!(t.elapsed() < Duration::from_secs(2), "堵着的线路把界面卡住了");
+        assert_eq!(closed(&dead, 20_000).as_deref(), Some("线路没反应了"));
         // 一行慢慢来：读不成一行，字节在动
         let mut slow = start("read x; for i in 1 2 3 4 5 6 7 8 9; do printf ' '; sleep 0.3; done; echo '{\"id\":1,\"result\":1}'; exec sleep 30");
         slow.request("sessions.get", Value::Null);

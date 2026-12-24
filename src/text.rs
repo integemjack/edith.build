@@ -92,9 +92,7 @@ fn warm(fs: &FontSystem) -> Receiver<FontSystem> {
 
 impl TextSys {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, fine: bool) -> TextSys {
-        let t = std::time::Instant::now();
         let mut fs = crate::fonts::load();
-        eprintln!("字体库：{} 个字体，{:.0} ms", fs.db().len(), t.elapsed().as_secs_f64() * 1000.0);
         let (viewport, atlas, renderers) = Self::gear(device, queue, format);
         let blank = Buffer::new(&mut fs, Metrics::new(16.0, 16.0));
         let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None };

@@ -129,7 +129,7 @@ fn turned(p: &Pose, now: f32) -> (f32, f32) {
 }
 
 pub struct Shapes {
-    pipeline: Option<wgpu::RenderPipeline>,
+    pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     buffer: wgpu::Buffer,
@@ -155,12 +155,6 @@ pub struct Shapes {
 
 impl Shapes {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Shapes {
-        // 立体的太复杂，有的软件渲染建不起来（32 位 Windows）：换平的。拿建不起来的去画，整帧都没了
-        Self::with(device, format, &["fs", "plain"])
-    }
-
-    /// looks：画法，从前往后哪个建得起来用哪个
-    fn with(device: &wgpu::Device, format: wgpu::TextureFormat, looks: &[&str]) -> Shapes {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shapes"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shapes uniform"),
@@ -182,18 +176,29 @@ impl Shapes {
             layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
-        let mut pipeline = None;
-        for look in looks {
-            let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
-            let made = Self::pipeline(device, format, &layout, &shader, look);
-            match scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).last() {
-                None => {
-                    pipeline = Some(made);
-                    break;
-                }
-                Some(e) => eprintln!("图标的画法 {look} 用不了：{e}"),
-            }
-        }
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shapes"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &attrs })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
         Shapes {
             pipeline,
             uniform,
@@ -213,32 +218,6 @@ impl Shapes {
             calm: false,
             soft: false,
         }
-    }
-
-    fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, layout: &wgpu::BindGroupLayout, shader: &wgpu::ShaderModule, look: &str) -> wgpu::RenderPipeline {
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(layout)], ..Default::default() });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shapes"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs"),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &attrs })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(look),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        })
     }
 
     /// 换了显卡设备：样子接着原来的
@@ -378,8 +357,10 @@ impl Shapes {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.all.is_empty()) else { return };
-        pass.set_pipeline(pipeline);
+        if self.all.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..4, 0..self.all.len() as u32);
@@ -489,25 +470,14 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
   return mix(mix(own, warm, 0.85 * wait), red, 0.92 * bad);
 }
 
-fn out(o: O) -> bool { return o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w; }
-// 平的圈：离中心多远、多粗、转多快；一头淡一头浓，顺时针转
-fn circle(o: O, r: f32, w: f32, c: vec3<f32>, faint: f32, fast: f32) -> vec4<f32> {
-  let off = abs(length(o.uv) - r) - w;
-  let a = fract(atan2(o.uv.y, o.uv.x) / TAU + u.time * fast);
-  let on = (1.0 - smoothstep(-o.px * 0.5, o.px * 0.5, off)) * mix(faint, 0.95, a);
-  return vec4<f32>(c * on, on);
-}
-// 立体的画不了的机器上：一样大的平环，在动的转，出错的红
-@fragment fn plain(o: O) -> @location(0) vec4<f32> {
-  if (out(o)) { discard; }
-  if (o.shape.x > 98.0) { return circle(o, 0.74, 0.13, pow(o.speed.xyz, vec3<f32>(2.2)), 0.08, 1.1); }
-  let runs = u32(o.shape.w) >> 1u;
-  let c = mix(vec3<f32>(0.10, 0.22, 0.75), vec3<f32>(0.70, 0.08, 0.06), max(o.look.x, f32(u32(o.shape.y) == 11u)));
-  return circle(o, 0.56, 0.20, c, select(0.95, 0.25, runs == 1u), 0.5 * f32(runs)) * o.look.y;
-}
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
-  if (out(o)) { discard; }
-  if (o.shape.x > 98.0) { return circle(o, 0.74, 0.13, pow(o.speed.xyz, vec3<f32>(2.2)), 0.08, 1.1); }
+  if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
+  if (o.shape.x > 98.0) { // 平的圈：一头淡一头浓，顺时针转
+    let off = abs(length(o.uv) - 0.74) - 0.13;
+    let a = 1.0 - fract(atan2(o.uv.y, o.uv.x) / TAU + u.time * 1.1);
+    let on = (1.0 - smoothstep(-o.px * 0.5, o.px * 0.5, off)) * mix(0.08, 0.95, 1.0 - a);
+    return vec4<f32>(pow(o.speed.xyz, vec3<f32>(2.2)) * on, on);
+  }
   let dt = max(u.time - o.shape.z, 0.0);
   let x = clamp(dt / 0.6, 0.0, 1.0);
   let ease = x * x * (3.0 - 2.0 * x);
@@ -571,20 +541,10 @@ mod tests {
     /// 每个形体停着、动着、变到下一个的中间，画出来都得有东西。图在 out/shapes.png（没有显卡的机器跳过）
     #[test]
     fn every_shape_shows_and_never_vanishes_midway() {
-        shown(&["fs", "plain"], "shapes");
-    }
-
-    /// 立体的画不了的机器上那种平的
-    #[test]
-    fn plain_ones_show_too() {
-        shown(&["没有这种", "plain"], "shapes-plain");
-    }
-
-    fn shown(looks: &[&str], name: &str) {
         let instance = wgpu::Instance::default();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let mut s = Shapes::with(&device, wgpu::TextureFormat::Rgba8UnormSrgb, looks);
+        let mut s = Shapes::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         // 停着、动着两刻、变的六刻、列表里那么大的
         const COLS: u32 = 10;
         const CELL: u32 = 96;
@@ -656,7 +616,7 @@ mod tests {
         let data = back.slice(..).get_mapped_range().unwrap();
         let rgba: Vec<u8> = (0..h).flat_map(|y| data[(y * stride) as usize..(y * stride + w * 4) as usize].to_vec()).collect();
         if std::fs::create_dir_all("out").is_ok() {
-            let _ = std::fs::write(format!("out/{name}.png"), crate::gfx::png(&rgba, w, h).unwrap());
+            let _ = std::fs::write("out/shapes.png", crate::gfx::png(&rgba, w, h).unwrap());
         }
         for i in 0..ALL {
             for col in 0..COLS {
