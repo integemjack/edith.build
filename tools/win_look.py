@@ -111,6 +111,18 @@ def at():
     return [int(v) for v in do("rect", quiet=True).split(" ")[0].split(",")]
 
 
+def stacks():
+    """卡住时主线程停在哪（用 Windows SDK 带的调试器）"""
+    kits = os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Windows Kits", "10", "Debuggers")
+    here = "arm64" if "aarch64" in APP else "x64"
+    cdb = os.path.join(kits, here, "cdb.exe")
+    if not os.path.exists(cdb):
+        return print("没有调试器：", os.listdir(kits) if os.path.exists(kits) else kits)
+    symbols = "srv*C:\\symbols*https://msdl.microsoft.com/download/symbols;" + os.path.dirname(APP)
+    out = subprocess.run([cdb, "-pv", "-p", str(app.pid), "-y", symbols, "-c", "~0 kn 80; !locks; ~*k 12; qd"], capture_output=True, timeout=300)
+    print(out.stdout.decode("utf-8", "replace")[-24000:], flush=True)
+
+
 def forget():
     """窗口上次在哪、多大：当成没开过"""
     at = os.path.join(ROOT, "config", "state.json")

@@ -26,6 +26,8 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool alt);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
   [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint t);
@@ -67,6 +69,8 @@ function Mouse([uint32[]]$flags, [int]$x, [int]$y) {
   foreach ($f in $flags) { [U]::mouse_event($f, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40 }
 }
 [void][U]::SetForegroundWindow($handle)
+# 别人在前面时系统不让抢：换一个办法
+if ([U]::GetForegroundWindow() -ne $handle) { [U]::SwitchToThisWindow($handle, $true); Start-Sleep -Milliseconds 300 }
 foreach ($step in $args) {
   $do, $what = $step -split ':', 2
   switch ($do) {
@@ -121,3 +125,4 @@ foreach ($step in $args) {
     default { "不认识 $step" }
   }
 }
+if ([U]::IsHungAppWindow($handle)) { "窗口没反应了" }

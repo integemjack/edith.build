@@ -2,6 +2,13 @@
 for wide in ["1920,1080", "1600,900", "1440,900", "1280,1024", "1280,720"]:
     if do("screen:" + wide).endswith("：0"):
         break
+# 临时：切到中文打字为什么卡住
+start()
+do("lang:0804", "sleep:3000", "rect")
+do("vk:n", "sleep:6000", "rect")
+shot("打了一个字母")
+stacks()
+raise SystemExit
 start()
 say("看看排版的样子", 4000)
 say("干活", 14000)
@@ -86,8 +93,7 @@ do("lang:0804", "sleep:1500", "vk:nihao", "sleep:1500")
 shot("记事本里正写着")
 do("vk: ", "sleep:800")
 do("tree")
-app.kill()
-app = ours
+note, app = app, ours
 do("lang:0409", "sleep:500", "press:给 EDITH 的话", "vk:abc", "sleep:500")
 do("tree")
 shot("英文字母")
