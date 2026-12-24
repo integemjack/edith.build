@@ -83,7 +83,7 @@ pub fn near(b: &crate::brain::Brain, name: &str) -> Vec<Word> {
     all.sort_by_key(|s| !kin(s));
     let word = |s: &crate::brain::Summary| {
         let of = if above == Some(s.id.as_str()) { "主会话" } else if kin(s) { "子会话" } else { "会话" };
-        let state = if b.busy(&s.id) { "在干".into() } else { crate::brain::ago(s.updated, b.now() / 1000) };
+        let state = if b.busy(&s.id) { "在干".into() } else { crate::when::since(s.updated, b.now() / 1000) };
         Word { name: s.title.clone(), about: format!("{of} · {state}"), put: crate::kin::written(&s.id, &s.title) }
     };
     all.into_iter().take(if name.is_empty() { 3 } else { 5 }).map(word).collect()

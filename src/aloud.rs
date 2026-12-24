@@ -111,7 +111,7 @@ impl State {
                     return self.say(match e {
                         _ if code == -32601 => "那台的助手程序太旧，还不能念".into(),
                         e if e.contains("能念的") => e,
-                        e if e.contains("没有可用的提供方") => "现在没有能念话的：到 设置 › 模型 给「说话」挑一个，或者装本地语音".into(),
+                        e if e.contains("没有可用的提供方") => "现在没有能念话的：到 设置 › 模型 › 能力 给「说话」挑一个，或者装本地语音".into(),
                         // 后面是说给智能体听的
                         e => format!("没念成：{}", e.split("。没有别的").next().unwrap_or("")),
                     });

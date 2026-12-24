@@ -3,6 +3,8 @@
 
 use serde_json::{Value, json};
 
+use crate::gfx::NO_CLIP;
+use crate::settings::ROW;
 use crate::aide::Ask;
 use crate::brain::parse_iso;
 use crate::gfx::Quad;
@@ -113,15 +115,10 @@ impl State {
         self.aide.loops.iter().flatten().enumerate().filter(|(_, t)| mine(t)).map(|(i, _)| i).collect()
     }
 
-    /// 有几个（画多高要先知道）
-    pub fn loop_count(&self) -> usize {
-        self.aide.loops.as_ref().map_or(0, Vec::len)
-    }
-
     /// 没有东西可列时说什么
     pub fn loop_note(&self) -> String {
         match &self.aide.loops {
-            Some(_) => "还没有。在对话里打「/loop 每天9:00 看看邮件」就建一个，到点它自己做".into(),
+            Some(_) => "还没有。在对话里打「/loop 每天9:00 看看邮件」就建一个".into(),
             None => self.aide_note(),
         }
     }
@@ -135,9 +132,23 @@ impl State {
         }
     }
 
-    pub fn draw_loops(&mut self, x: f32, mut y: f32, w: f32, row: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        for (i, t) in self.aide.loops.clone().unwrap_or_default().iter().enumerate() {
-            if y + row > clip[1] && y < clip[3] {
+    /// 设置 › 智能体 › 定时任务
+    pub fn draw_loops(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, clip) = self.draw_top(area, "到点它自己做，做的在建它的那段对话里", &[], quads);
+        if let Some(on) = self.aide.startup {
+            self.text_right("电脑重启后也照常到点", x + w - 46.0, area[1] + 16.0, NO_CLIP, look::FAINT);
+            self.switch(x + w, area[1] + 14.0, on, Hit::Startup, NO_CLIP, quads);
+        }
+        let loops = self.aide.loops.clone().unwrap_or_default();
+        if loops.is_empty() {
+            let note = self.loop_note();
+            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
+        }
+        let tall = loops.len() as f32 * ROW;
+        let mut y = clip[1] - self.scrolled(clip[1], clip[3], tall + 20.0);
+        self.card([x, y, w, tall], ROW, clip, quads);
+        for (i, t) in loops.iter().enumerate() {
+            if y + ROW > clip[1] && y < clip[3] {
                 let (paused, running) = (t["paused"] == true, t["runStartedAt"].is_string());
                 let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉…", look::FILL3, Hit::LoopRemove(i))];
                 // 没做成的一次：要么马上跑、要么删
@@ -150,7 +161,7 @@ impl State {
                 let name = t["content"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
                 self.draw_row(x, y, w, &name, (&schedule(&t["trigger"]), look::DIM), (&detail(t), look::FAINT), paused, false, &all, clip, quads);
             }
-            y += row;
+            y += ROW;
         }
     }
 }

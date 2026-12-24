@@ -7,10 +7,12 @@ use winit::keyboard::{Key, NamedKey};
 use crate::cards::Card;
 use crate::chat::Target;
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
+use crate::icon::Icon;
 use crate::text::Src;
 use crate::{Hit, Hold, State, TEXT_X, aloud, inside, look};
 
 const ROW: f32 = 28.0;
+const GAP: f32 = 9.0;
 
 /// 没有按钮的几样
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -38,13 +40,14 @@ pub enum Do {
 
 pub struct Popup {
     at: (f32, f32),
+    /// 没有字的是一条线
     items: Vec<(&'static str, Hit)>,
     /// 哪段会话的：菜单开着时列表可能动，点的时候再找它在第几
     who: Option<String>,
     /// 指着的链接、文件
     link: String,
-    /// 画出来的每一项在哪
-    rows: Vec<[f32; 4]>,
+    /// 画出来的每一项：第几项、在哪
+    rows: Vec<(usize, [f32; 4])>,
 }
 
 /// 按下的时候菜单开着：没开、点在外面、点中了哪个按钮、已经做完了
@@ -55,12 +58,16 @@ pub enum Popped {
     Done,
 }
 
+/// 隔开几项的那条线
+const LINE: (&str, Hit) = ("", Hit::Keep);
+
 /// 说的是第几段会话的，换成它现在的位置
 fn moved(hit: Hit, i: usize) -> Hit {
     match hit {
         Hit::Pin(_) => Hit::Pin(i),
         Hit::Rename(_) => Hit::Rename(i),
         Hit::Under(_) => Hit::Under(i),
+        Hit::NewBeside(_) => Hit::NewBeside(i),
         Hit::Remove(_) => Hit::Remove(i),
         Hit::Give(crate::give::Do::Open(_)) => Hit::Give(crate::give::Do::Open(i)),
         Hit::Context(Do::Alone(_)) => Hit::Context(Do::Alone(i)),
@@ -160,22 +167,35 @@ impl State {
         self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, Hit::Context(i.2))).collect());
     }
 
-    fn pop_row(&mut self, i: usize) {
-        let Some(s) = self.brain.summaries.get(i).cloned() else { return };
-        let (can, free) = (self.brain.connected() && self.brain.manage, !self.brain.busy(&s.id));
-        let whole = self.alone.is_none();
+    /// 会话列表里的一段：右键、点后面那三个点
+    pub fn pop_row(&mut self, i: usize) {
+        let Some(s) = self.brain.listed(i).cloned() else { return };
+        let (can, free, here) = (self.brain.connected() && self.brain.manage, !self.busy_row(i), self.brain.far(i).is_none());
         let all = [
-            (whole && !self.elsewhere.contains(&s.id), "单独开窗口", Hit::Context(Do::Alone(i))),
-            (can && whole, "新建子会话", Hit::Under(i)),
-            (can, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
-            (can, "改名", Hit::Rename(i)),
-            (can && free && whole, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
+            (can, "在同一目录新建对话", Hit::NewBeside(i)),
+            (can && here, "新建子会话", Hit::Under(i)),
+            (can, LINE.0, LINE.1),
+            (can, if s.pinned { "取消置顶" } else { "置顶" }, Hit::Pin(i)),
+            (!self.elsewhere.contains(&s.id), "在新窗口中打开", Hit::Context(Do::Alone(i))),
+            (can, "重命名", Hit::Rename(i)),
+            (can && free && here, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
+            (can, LINE.0, LINE.1),
             (self.brain.connected(), "删除…", Hit::Remove(i)),
         ];
         self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
         if let Some(p) = &mut self.popup {
             p.who = Some(s.id);
         }
+    }
+
+    /// 会话列表怎么排
+    pub fn pop_sorts(&mut self) {
+        self.pop(vec![("目录排序", Hit::ByTime(false)), ("时间排序", Hit::ByTime(true))]);
+    }
+
+    /// 菜单开着的是哪段会话的
+    pub fn popped_row(&self) -> Option<&str> {
+        self.popup.as_ref()?.who.as_deref()
     }
 
     /// 文件卡片里的一个文件、目录
@@ -257,10 +277,10 @@ impl State {
     /// 菜单开着时按下了
     pub fn press_popup(&mut self, x: f32, y: f32) -> Popped {
         let Some(p) = self.popup.take() else { return Popped::Shut };
-        let Some(n) = p.rows.iter().position(|r| inside(*r, x, y)) else { return Popped::Away };
+        let Some(n) = p.rows.iter().find(|r| inside(r.1, x, y)).map(|r| r.0) else { return Popped::Away };
         let mut hit = p.items[n].1;
         if let Some(who) = &p.who {
-            let Some(i) = self.brain.summaries.iter().position(|s| s.id == *who) else { return Popped::Done };
+            let Some(i) = self.brain.find_listed(who) else { return Popped::Done };
             hit = moved(hit, i);
         }
         // 改动列表也会变
@@ -289,7 +309,7 @@ impl State {
                 let code = self.chat.code_at(seg, piece);
                 self.copy(code);
             }
-            Do::Alone(i) => self.want = self.brain.summaries.get(i).map(|s| crate::windows::Want::Alone(s.id.clone(), None)),
+            Do::Alone(i) => self.stand_alone(i, None),
         }
         self.relayout_composer();
         Popped::Done
@@ -299,7 +319,7 @@ impl State {
     pub fn popup_key(&mut self, key: &Key) -> bool {
         let Some(p) = &self.popup else { return false };
         let n = p.rows.len();
-        let now = p.rows.iter().position(|r| self.over(*r));
+        let now = p.rows.iter().position(|r| self.over(r.1));
         let to = match key {
             Key::Named(NamedKey::ArrowDown) => now.map_or(0, |i| (i + 1) % n.max(1)),
             Key::Named(NamedKey::ArrowUp) => now.map_or(n.saturating_sub(1), |i| (i + n - 1) % n.max(1)),
@@ -310,7 +330,7 @@ impl State {
                 return false;
             }
         };
-        if let Some(r) = p.rows.get(to) {
+        if let Some((_, r)) = p.rows.get(to) {
             self.mouse = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         }
         false
@@ -319,22 +339,41 @@ impl State {
     pub fn draw_popup(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
         let Some(mut p) = self.popup.take() else { return };
         let labels: Vec<_> = p.items.iter().map(|i| self.text.label(i.0, 13.0, false, None)).collect();
-        let pw = labels.iter().fold(90.0f32, |m, l| m.max(l.1)) + 36.0;
-        let ph = p.items.len() as f32 * ROW + 10.0;
+        let by_time = self.kept.borrow().by_time();
+        let icon = |label, hit| match hit {
+            Hit::ByTime(on) => (on == by_time).then_some(Icon::Check),
+            _ => crate::signs::sign(label, hit, look::FILL1).map(|i| i.0),
+        };
+        let icons: Vec<_> = p.items.iter().map(|i| icon(i.0, i.1)).collect();
+        // 有一项带图标，字就都往右让
+        let left = if icons.iter().any(Option::is_some) { 34.0 } else { 11.0 };
+        let high = |label: &str| if label.is_empty() { GAP } else { ROW };
+        let pw = labels.iter().fold(90.0f32, |m, l| m.max(l.1)) + left + 25.0;
+        let ph = p.items.iter().map(|i| high(i.0)).sum::<f32>() + 10.0;
         // 右边、下面放不下就往左、往上
         let x = if p.at.0 + pw > w - 6.0 { p.at.0 - pw } else { p.at.0 }.max(6.0);
         let y = if p.at.1 + ph > h - 6.0 { p.at.1 - ph } else { p.at.1 }.max(6.0);
         quads.push(gfx::rim([x, y, pw, ph], self.scale(), 10.0, NO_CLIP));
         quads.push(Quad::new(x, y, pw, ph, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
         p.rows.clear();
+        let mut top = y + 5.0;
         for (i, (k, _, lh)) in labels.into_iter().enumerate() {
-            let r = [x + 5.0, y + 5.0 + i as f32 * ROW, pw - 10.0, ROW];
+            let (label, hit) = p.items[i];
+            let r = [x + 5.0, top, pw - 10.0, high(label)];
+            top += r[3];
+            if label.is_empty() {
+                quads.push(Quad::fill([r[0] + 6.0, r[1] + GAP / 2.0 - 0.5, r[2] - 12.0, 1.0], look::FILL3, 0.0, NO_CLIP));
+                continue;
+            }
             if self.over(r) {
                 quads.push(Quad::fill(r, look::FILL3, 6.0, NO_CLIP));
             }
-            self.text.push(Src::Label(k), r[0] + 11.0, r[1] + (ROW - lh) / 2.0, NO_CLIP, look::INK);
-            self.hits.push((r, p.items[i].1));
-            p.rows.push(r);
+            if let Some(icon) = icons[i] {
+                self.text.push(Src::Icon(icon, 15), r[0] + 10.0, r[1] + 6.5, NO_CLIP, look::SOFT);
+            }
+            self.text.push(Src::Label(k), r[0] + left, r[1] + (ROW - lh) / 2.0, NO_CLIP, look::INK);
+            self.hits.push((r, hit));
+            p.rows.push((i, r));
         }
         self.popup = Some(p);
     }

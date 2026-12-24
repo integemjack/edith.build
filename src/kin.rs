@@ -104,6 +104,11 @@ impl Kin {
 /// all（新的在前）排成从上到下的样子：置顶的在前，一家按里面最近动过的那段算；子会话照开的先后。
 /// shut：收着的；now：打开着的那段，它上面的收着也列出来
 pub fn tree(all: &[Summary], shut: &BTreeSet<String>, now: Option<&str>) -> Vec<Kin> {
+    families(all, shut, now).into_iter().flatten().collect()
+}
+
+/// 一家一家分开的
+pub fn families(all: &[Summary], shut: &BTreeSet<String>, now: Option<&str>) -> Vec<Vec<Kin>> {
     // 自己置顶的单独放在上面；上一层删掉了的自己算一家
     let places: HashMap<&str, usize> = all.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
     let up: Vec<Option<usize>> = all.iter().map(|s| s.parent.as_deref().filter(|_| !s.pinned).and_then(|id| places.get(id).copied())).collect();
@@ -148,7 +153,7 @@ pub fn tree(all: &[Summary], shut: &BTreeSet<String>, now: Option<&str>) -> Vec<
         families.push(shown);
     }
     families.sort_by_key(|f| (!f[0].pinned, std::cmp::Reverse(f[0].latest)));
-    families.into_iter().flatten().collect()
+    families
 }
 
 #[cfg(test)]
@@ -187,7 +192,6 @@ mod tests {
                 born: id.bytes().next().unwrap() as i64,
                 updated: *updated,
                 cwd: String::new(),
-                dir: String::new(),
                 working: false,
                 team: false,
                 pinned: id.ends_with('!'),

@@ -42,9 +42,8 @@ pub struct Summary {
     /// 从哪段会话里开出来的；什么时候开的（毫秒）
     pub parent: Option<String>,
     pub born: i64,
-    /// 工作目录、它最后一段的名字
+    /// 工作目录
     pub cwd: String,
-    pub dir: String,
     pub working: bool,
     /// 派出去的还没交回
     pub team: bool,
@@ -1565,6 +1564,7 @@ impl Brain {
             self.mark(Changed::Reset);
         }
         self.list();
+        self.list_others();
     }
 
     /// 发一句；没连上就不收（话留在输入框里）
@@ -1704,6 +1704,10 @@ impl Brain {
 
     pub fn look_tools(&mut self) {
         self.request("tools.list", json!({}), Req::Tools);
+        self.look_secrets();
+    }
+
+    pub fn look_secrets(&mut self) {
         self.request("secrets.list", json!({}), Req::Secrets);
     }
 
@@ -1897,12 +1901,13 @@ impl Brain {
 
     // ---------------- 改名、删除、文件改动、读文件 ----------------
 
-    pub fn rename(&mut self, id: &str, title: &str) {
-        self.request("sessions.rename", json!({ "id": id, "title": title }), Req::Rename);
+    /// 改名、置顶、删掉一段会话
+    pub fn manage(&mut self, id: &str, method: &str, params: Value) {
+        self.request(method, params, if method == "sessions.remove" { Req::Remove { id: id.to_string() } } else { Req::Rename });
     }
 
-    pub fn pin(&mut self, id: &str, on: bool) {
-        self.request("sessions.pin", json!({ "id": id, "pinned": on }), Req::Rename);
+    pub fn rename(&mut self, id: &str, title: &str) {
+        self.manage(id, "sessions.rename", json!({ "id": id, "title": title }));
     }
 
     /// 存档在别处记了一笔：开着的那段重新取
@@ -1915,11 +1920,6 @@ impl Brain {
     /// 照名字找一个文件在哪
     pub fn seek_file(&mut self, name: &str) {
         self.request("files.find", json!({ "query": name.trim_start_matches("./") }), Req::Seek { name: name.to_string() });
-    }
-
-    /// 删掉一段会话（在干活的那边先停下）。kids：下面的子会话一起删
-    pub fn remove(&mut self, id: &str, kids: bool) {
-        self.request("sessions.remove", json!({ "id": id, "kids": kids }), Req::Remove { id: id.to_string() });
     }
 
     /// 这段会话改过哪些文件
@@ -2206,13 +2206,7 @@ impl Brain {
                 let version = format!("EDITH {}", b["version"].as_str().unwrap_or(""));
                 self.server = [dir, &version].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                 // 不报 senses、没有动作：只看事件的界面不进系统提示，连上断开都不影响别的会话的前缀缓存
-                Ok(json!({
-                    "protocolVersion": "1", "name": "desktop",
-                    "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
-                    "senses": [], "actions": [], "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true,
-                    // 那台的时区常和这里不一样（服务器多半是 UTC）：说的钟点照这里的
-                    "utcOffset": chrono::Local::now().offset().local_minus_utc() / 60,
-                }))
+                Ok(introduce(true))
             }
             "ping" => Ok(json!({})),
             "approve" => {
@@ -3466,15 +3460,13 @@ fn summary(s: &Value) -> Summary {
     if title.is_empty() {
         title = "新对话".into();
     }
-    let cwd = text(&s["cwd"]);
     Summary {
         id: text(&s["id"]),
         title,
         updated: parse_iso(s["updated"].as_str().unwrap_or("")),
         parent: s["parent"].as_str().map(str::to_string),
         born: s["born"].as_i64().unwrap_or(0),
-        dir: leaf(&cwd).to_string(),
-        cwd,
+        cwd: text(&s["cwd"]),
         working: s["working"] == true,
         team: s["team"].as_u64().is_some_and(|n| n > 0),
         pinned: s["pinned"] == true,
@@ -3853,14 +3845,16 @@ pub fn parse_iso(s: &str) -> i64 {
     t
 }
 
-pub fn ago(t: i64, now: i64) -> String {
-    let d = (now - t).max(0);
-    match d {
-        0..=59 => "刚刚".into(),
-        60..=3599 => format!("{} 分钟前", d / 60),
-        3600..=86399 => format!("{} 小时前", d / 3600),
-        _ => format!("{} 天前", d / 86400),
-    }
+/// 大脑问来的是谁时怎么答。whole：开着窗口在用的，它要问人的都能来问；不是的只办一件事就走。
+/// 不报 senses、没有动作：只看事件的界面不进系统提示，连上断开都不影响别的会话的前缀缓存
+pub fn introduce(whole: bool) -> Value {
+    json!({
+        "protocolVersion": "1", "name": "desktop",
+        "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
+        "senses": [], "actions": [], "receives": if whole { &["*", "changed"][..] } else { &[] }, "sessions": "all", "approves": whole, "asks": whole, "secrets": whole,
+        // 那台的时区常和这里不一样（服务器多半是 UTC）：说的钟点照这里的
+        "utcOffset": chrono::Local::now().offset().local_minus_utc() / 60,
+    })
 }
 
 
@@ -4300,9 +4294,9 @@ mod tests {
         assert_eq!(b.parent(), Some(top.as_str()));
         // 输入框里 @ 得到别的会话：连着这段的在前，这段自己不列
         let near = |b: &Brain, name: &str| crate::find::near(b, name).into_iter().map(|w| (w.name, w.about, w.put)).collect::<Vec<_>>();
-        let main = ("主".to_string(), "主会话 · 刚刚".to_string(), format!("会话「主」（{}）", &top[..8]));
+        let main = ("主".to_string(), "主会话 · 现在".to_string(), format!("会话「主」（{}）", &top[..8]));
         let all = near(&b, "");
-        assert_eq!((all.len(), &all[0], all[1].1.as_str()), (2, &main, "会话 · 刚刚"));
+        assert_eq!((all.len(), &all[0], all[1].1.as_str()), (2, &main, "会话 · 现在"));
         assert_eq!((near(&b, "主"), near(&b, "小的").len()), (vec![main], 0));
         b.new_under(&id);
         assert_eq!((b.title().as_str(), b.parent()), ("新的子会话", Some(id.as_str())));
@@ -4311,7 +4305,7 @@ mod tests {
         until(&mut [&mut b], "列出来", |b| b[0].summaries.iter().any(|s| s.id == own));
         assert_eq!(b.parent(), Some(id.as_str()));
         // 中间那段删掉：下面的还在
-        b.remove(&id, false);
+        b.manage(&id, "sessions.remove", json!({ "id": id, "kids": false }));
         until(&mut [&mut b], "删掉", |b| b[0].summaries.len() == 3);
         let mut left: Vec<_> = crate::kin::tree(&b.summaries, &Default::default(), None).iter().map(|k| (k.deep, k.kids)).collect();
         left.sort();
@@ -4343,7 +4337,7 @@ mod tests {
         let nap = b.summaries.iter().find(|s| s.title == "睡着的").unwrap().id.clone();
         b.open(&nap);
         until(&mut [&mut b], "打开它", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
-        b.remove(&top, true);
+        b.manage(&top, "sessions.remove", json!({ "id": top, "kids": true }));
         until(&mut [&mut b], "一起删", |b| b[0].conv.is_none() && b[0].summaries.len() == 1);
         assert_eq!(b.summaries[0].id, own);
     }
@@ -4379,7 +4373,7 @@ mod tests {
         let id = b.current().unwrap().to_string();
         b.rename(&id, "新名字");
         until(&mut [&mut b], "改名", |b| b[0].title() == "新名字");
-        b.remove(&id, false);
+        b.manage(&id, "sessions.remove", json!({ "id": id, "kids": false }));
         until(&mut [&mut b], "删掉", |b| idle(b[0]) && b[0].conv.is_none() && b[0].summaries.is_empty());
         b.remove_model(&m.id);
         until(&mut [&mut b], "删模型", |b| b[0].models.is_empty() && b[0].unset);
@@ -4410,7 +4404,7 @@ mod tests {
         assert_eq!(stored(&a), stored(&b));
         a.save_model(None, "http://127.0.0.1:9/v1", "", "多的一个", "", "", json!({}));
         until(&mut [&mut a, &mut b], "多了个模型", |b| b[1].models.iter().any(|m| m.title == "多的一个"));
-        a.remove(&id, false);
+        a.manage(&id, "sessions.remove", json!({ "id": id, "kids": false }));
         until(&mut [&mut a, &mut b], "删掉", |b| b[1].conv.is_none() && b[1].summaries.is_empty());
         assert_eq!(b.removed, [id]);
     }
@@ -4950,7 +4944,7 @@ mod tests {
         // 置顶：别的客户端也看得到，再点就取消
         let mine = b.current().unwrap().to_string();
         for on in [true, false] {
-            b.pin(&mine, on);
+            b.manage(&mine, "sessions.pin", json!({ "id": mine, "pinned": on }));
             until(&mut [&mut b], "置顶", |d| d[0].summaries.iter().any(|s| s.id == mine && s.pinned == on));
         }
         assert_eq!(said(&b), ["/发版 1.2"]);

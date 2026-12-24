@@ -1,4 +1,4 @@
-//! 设置 › 智能体 › 提示词：改过的每一版（人改的、智能体改的、采用了建议的），看那一版改了什么、退回去、恢复成自带的；
+//! 设置 › 智能体 › 自我改进 › 提示词：改过的每一版（人改的、智能体改的、采用了建议的），看那一版改了什么、退回去、恢复成自带的；
 //! 拿评测集比现在的和上一版。文件和历史都在 edith-friday 那头（`prompts.*`，和 Friday 是同一份），走助手那条连接。
 
 use serde_json::{Value, json};
@@ -46,7 +46,7 @@ fn list(state: &Value, key: &str) -> Vec<String> {
     state[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
 }
 
-/// 「智能体」那页的一行写什么、要不要标黄
+/// 「自我改进」那页的一行写什么、要不要标黄
 fn brief(state: &Value) -> (String, bool) {
     let (all, bad) = (history(state), list(state, "problems").len());
     match () {
@@ -116,7 +116,7 @@ impl State {
         true
     }
 
-    /// 「智能体」那页底下的一行
+    /// 「自我改进」那页的一行
     pub fn draw_prompts_row(&mut self, x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let known = self.aide.prompts.is_object();
         let (about, warn) = match known {

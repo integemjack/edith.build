@@ -1,6 +1,8 @@
 //! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
 //! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
 
+use serde_json::json;
+
 use crate::ask::asks;
 use crate::rail::Of;
 use crate::ring::{self, Zone};
@@ -13,17 +15,15 @@ use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::{self, Place};
 use crate::settings::{ROW, TELL};
-use crate::shapes::Shape;
+use crate::side::Side;
 use crate::icon::Icon;
-use crate::kin::{self, Kin};
 use crate::text::Src;
 use crate::web::{Keys, Web};
-use crate::when;
-use crate::{local, reveal, wrap, Hit, Hold, Opts, State, HEADER_H, HEAD_Y, ROW_H, SIDEBAR_W};
+use crate::{local, reveal, wrap, Hit, Hold, State, HEAD_Y};
 
 /// 侧边栏的两个输入框（页上的从 0 数）
-const SEARCH: usize = 100;
-const RENAME: usize = 101;
+pub const SEARCH: usize = 100;
+pub const RENAME: usize = 101;
 /// 网页那张卡片上的：地址栏、回网页问的话
 pub const URL: usize = 105;
 pub const REPLY: usize = 106;
@@ -31,38 +31,6 @@ pub const REPLY: usize = 106;
 pub const KEY: usize = 104;
 /// 被设置盖着的那页上的输入框，从这里数
 const BACK: usize = 200;
-/// 会话列表里一段的标题多高
-const PART_H: f32 = 28.0;
-/// 按目录分的时候，一个目录先列几段
-const FEW: usize = 5;
-
-/// 会话列表里的一行
-enum Line {
-    /// 置顶、今天……
-    Head(&'static str),
-    /// 一个目录（None 是这个目录，别的是 others 里第几个）
-    Dir(Option<usize>),
-    /// found 里第几段
-    Here(usize),
-    /// 别的目录里的：第几个目录、哪一段
-    There(usize, Kin),
-    More(Option<usize>, usize),
-}
-
-/// 一段会话右边的图标放哪
-fn side_sign(y: f32) -> [f32; 4] {
-    [SIDEBAR_W - 33.0, y + 8.0, 20.0, 20.0]
-}
-
-impl Line {
-    fn high(&self) -> f32 {
-        match self {
-            Line::Head(_) | Line::Dir(_) | Line::More(..) => PART_H,
-            Line::Here(_) | Line::There(..) => ROW_H,
-        }
-    }
-}
-
 
 pub enum Kind {
     /// 设置：通用
@@ -150,7 +118,7 @@ impl Page {
 
     /// 左边一组的头一页，不是从里面点开的
     fn is_top(&self) -> bool {
-        matches!(self.kind, Kind::General | Kind::Models { editing: false, .. } | Kind::Agents | Kind::Tools { form: None } | Kind::Memory { editing: None, .. } | Kind::AideSettings)
+        matches!(self.kind, Kind::General | Kind::Models { editing: false, .. } | Kind::Agents | Kind::Improve(_) | Kind::Tools { form: None } | Kind::Memory { editing: None, .. } | Kind::AideSettings)
     }
 
     /// 从里面一页回来：单子还没列全时先到能到的地方，列全了再到原来那里；自己滚过就算了
@@ -179,32 +147,6 @@ fn length(n: u64) -> String {
         n if n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
         n if n % 1_000 == 0 => format!("{}k", n / 1_000),
         n => n.to_string(),
-    }
-}
-
-/// 会话列表上的
-pub struct Side {
-    pub search: Composer,
-    searching: bool,
-    /// 智能体要的密钥、正在往里打（卡片在输入框上面）
-    pub key: Composer,
-    pub keying: bool,
-    /// 正在改哪段会话的名字
-    pub rename: Option<(String, Composer)>,
-    /// 按目录分时，全列出来的目录
-    wide: std::collections::HashSet<String>,
-}
-
-impl Side {
-    pub fn new(fs: &mut glyphon::FontSystem) -> Side {
-        let mut key = Composer::new(fs, 14.0);
-        key.secret = true;
-        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, wide: Default::default() }
-    }
-
-    /// 不在这边打字了
-    pub fn leave(&mut self) {
-        (self.searching, self.rename) = (false, None);
     }
 }
 
@@ -369,28 +311,12 @@ impl State {
         if let Some((id, name)) = self.side.rename.take() {
             let name = name.text.trim();
             if !name.is_empty() {
-                self.brain.rename(&id, name);
+                self.manage(&id, "sessions.rename", json!({ "id": id, "title": name }));
             }
             return None;
         }
         if self.side.searching {
-            // 打开列着的第一段；是别的目录里的就换过去
-            let found = self.found();
-            let first = self.side_lines(&found, self.every_dir()).into_iter().find_map(|line| match line {
-                Line::Here(n) => Some(Hit::Row(found[n].at)),
-                Line::There(d, k) => Some(Hit::There(d, k.at)),
-                _ => None,
-            });
-            self.side.leave();
-            match first {
-                Some(Hit::Row(i)) => self.open_row(i),
-                Some(Hit::There(d, n)) => {
-                    let (dir, all) = self.brain.others.as_ref()?.get(d)?;
-                    self.wanted = Some(all.get(n)?.id.clone());
-                    return Some(Place { host: self.place.as_ref()?.host.clone(), dir: dir.clone() });
-                }
-                _ => {}
-            }
+            self.open_first();
             return None;
         }
         match self.page.as_ref().map(|p| &p.kind) {
@@ -432,7 +358,11 @@ impl State {
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
                 Kind::Memory { open, .. } if open.is_some() => *open = None,
-                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
+                Kind::Improve(shown) if shown.filling() => {
+                    *shown = Default::default();
+                    p.fields.clear();
+                }
+                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -480,7 +410,6 @@ impl State {
     /// 真去做（要问的已经答应了）
     pub fn press_hit(&mut self, hit: Hit) -> bool {
         let model = |st: &State, i: usize| st.brain.models.get(i).map(|m| m.id.clone());
-        let session = |st: &State, i: usize| st.brain.summaries.get(i).map(|s| (s.id.clone(), s.title.clone()));
         match hit {
             Hit::Field(i) => {
                 if i == SEARCH {
@@ -510,26 +439,13 @@ impl State {
                     *focus = 1;
                 }
             }
-            Hit::Pin(i) => {
-                if let Some((id, pinned)) = self.brain.summaries.get(i).map(|s| (s.id.clone(), s.pinned)) {
-                    self.brain.pin(&id, !pinned);
-                }
-            }
-            Hit::Rename(i) => {
-                if let Some((id, title)) = session(self, i) {
-                    let mut name = Composer::new(&mut self.text.fs, 13.0);
-                    name.insert(&title);
-                    name.select(0, title.len());
-                    self.side.rename = Some((id, name));
-                }
-            }
             Hit::Keep => {}
-            Hit::Models => self.open_models(),
+            Hit::Models => self.open_tab(crate::settings::Tab::Models),
             Hit::NewModel => self.edit_model(None),
             Hit::EditModel(i) => {
                 // 对话里出错那行点进来的：下面垫上模型那页
                 if self.page.is_none() {
-                    self.open_models();
+                    self.open_tab(crate::settings::Tab::Models);
                 }
                 self.edit_model(model(self, i));
             }
@@ -642,7 +558,7 @@ impl State {
         }
         if self.brain.unset && !self.asked_model && self.page.is_none() {
             self.asked_model = true;
-            self.open_models();
+            self.open_tab(crate::settings::Tab::Models);
         }
         self.follow_diff();
         for (path, got) in std::mem::take(&mut self.brain.read) {
@@ -663,12 +579,17 @@ impl State {
     /// 单行的输入框：长了往左挪，光标总看得见
     pub fn draw_field(&mut self, i: usize, r: [f32; 4], hint: &str, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let on = self.focus_id() == Some(i);
-        quads.push(Quad::fill(r, if on { look::ACCENT } else { look::FILL3 }, 8.0, clip));
+        // 搜会话的是胶囊，前面一个放大镜
+        let (round, pad) = if i == SEARCH { (r[3] / 2.0, 30.0) } else { (6.0, 10.0) };
+        quads.push(Quad::fill(r, if on { look::ACCENT } else { look::FILL3 }, round, clip));
         let e = crate::gfx::hair(self.scale());
-        quads.push(Quad::new(r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0, rgba(look::FILL1, 1.0), 8.0 - e, clip));
+        quads.push(Quad::new(r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0, rgba(look::FILL1, 1.0), round - e, clip));
+        if i == SEARCH {
+            self.text.push(Src::Icon(Icon::Search, 14), r[0] + 10.0, r[1] + (r[3] - 14.0) / 2.0, clip, look::DIM);
+        }
         self.hit_in(r, clip, Hit::Field(i));
         let source = self.source(i);
-        let inner = [r[0] + 10.0, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
+        let inner = [r[0] + pad, r[1].max(clip[1]), r[0] + r[2] - 10.0, (r[1] + r[3]).min(clip[3])];
         let State { page, side, find, tell, web, text, .. } = self;
         let field = match i {
             SEARCH => &mut side.search,
@@ -680,11 +601,11 @@ impl State {
             _ => &mut page.as_mut().unwrap().fields[i],
         };
         if field.wide.is_some() {
-            field.draw(Src::Field(source), r[0] + 10.0, r[1] + 8.0, r[3] - 16.0, inner, text, quads, hint, on);
+            field.draw(Src::Field(source), r[0] + pad, r[1] + 8.0, r[3] - 16.0, inner, text, quads, hint, on);
             return;
         }
-        let off = (field.caret.0 - (r[2] - 24.0)).max(0.0);
-        field.draw(Src::Field(source), r[0] + 10.0 - off, r[1] + (r[3] - chat::LINE) / 2.0, chat::LINE, inner, text, quads, hint, on);
+        let off = (field.caret.0 - (r[2] - pad - 14.0)).max(0.0);
+        field.draw(Src::Field(source), r[0] + pad - off, r[1] + (r[3] - chat::LINE) / 2.0, chat::LINE, inner, text, quads, hint, on);
     }
 
     /// 从 right 往左排几个按钮，返回最左边
@@ -892,8 +813,8 @@ impl State {
     // ---------------- 模型 ----------------
 
     pub fn open_models(&mut self) {
-        self.tab = crate::settings::Tab::Models;
         self.brain.look_models();
+        self.brain.look_secrets();
         self.aide.usage.refresh();
         self.list_models();
         if self.brain.models.is_empty() && self.reachable() {
@@ -980,17 +901,17 @@ impl State {
     }
 
     fn draw_models(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "", "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", quads);
-        self.buttons(x + w, y - 38.0, &[("加一个", look::TINT, Hit::NewModel)], NO_CLIP, quads);
-        let top = self.draw_page_error(x, y, w);
-        let bottom = area[1] + area[3];
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        if self.tab == crate::settings::Tab::Powers {
+            return self.draw_powers(area, quads);
+        }
+        let (x, w, clip) = self.draw_top(area, "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", &[("加一个", look::TINT, Hit::NewModel)], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let models = self.brain.models.clone();
         let row = 52.0;
         // 旧的 edith 只会等；就一个模型没得换
         let (switch, high) = (self.brain.fallback == "switch", models.len() as f32 * row);
         let rest = if self.brain.fallback.is_empty() || models.len() < 2 { 0.0 } else { 14.0 + ROW };
-        let scroll = self.scrolled(top, bottom, high + rest + self.local_height());
+        let scroll = self.scrolled(top, bottom, high + rest + self.secrets_height() + 20.0);
         self.card([x, top - scroll, w, high], row, clip, quads);
         if rest > 0.0 {
             let ry = top - scroll + high + 14.0;
@@ -1000,7 +921,7 @@ impl State {
             self.card([x, ry, w, ROW], ROW, clip, quads);
             self.draw_row(x, ry, w, "额度用完时", ("", look::DIM), (say, look::FAINT), false, true, &all, clip, quads);
         }
-        self.draw_local(x, top - scroll + high + rest, w, clip, quads);
+        self.draw_secrets(x, top - scroll + high + rest, w, clip, quads);
         let (x, w) = (x + 14.0, w - 28.0);
         for (i, m) in models.iter().enumerate() {
             let ry = top + i as f32 * row - scroll;
@@ -1189,435 +1110,6 @@ impl State {
         let (k, lw, _) = self.text.label(t, 12.5, false, None);
         self.text.push(Src::Label(k), right - lw, y, clip, color);
         right - lw
-    }
-
-    // ---------------- 会话列表 ----------------
-
-    /// 列着的，从上到下：没在搜就是全部，子会话在主会话下面；搜到的不分层，名字对不上、内容里有的排在后面，带着那一段
-    fn found(&mut self) -> Vec<Kin> {
-        let q = self.side.search.text.trim().to_lowercase();
-        self.brain.look_inside(&q);
-        if q.is_empty() {
-            return kin::tree(&self.brain.summaries, self.kept.borrow().shut(), self.brain.current());
-        }
-        let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || s.dir.to_lowercase().contains(w));
-        let all = &self.brain.summaries;
-        let mut out: Vec<Kin> = all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, s)| Kin::alone(i, s)).collect();
-        out.sort_by_key(|k| !k.pinned); // 置顶的在前，其余先后不变
-        for (id, text) in &self.brain.inside {
-            if let Some(i) = all.iter().position(|s| s.id == *id && !hit(s)) {
-                out.push(Kin { text: Some(text.clone()), ..Kin::alone(i, &all[i]) });
-            }
-        }
-        out
-    }
-
-    /// ⌘ 按着有一会儿了
-    pub fn numbered(&self) -> bool {
-        self.held.is_some_and(|at| at.elapsed() >= crate::HOLD)
-    }
-
-    /// ⌘1–9：从上往下第几段
-    pub fn open_nth(&mut self, n: usize) {
-        if let Some(i) = self.found().get(n).map(|k| k.at) {
-            self.open_row(i);
-        }
-    }
-
-    /// 打开列表里的第几段；是按内容搜到的就直接翻到那几个字
-    pub fn open_row(&mut self, i: usize) {
-        (self.page, self.back) = (None, None);
-        let within = self.found().into_iter().find(|k| k.at == i).is_some_and(|k| k.text.is_some());
-        let word = self.side.search.text.split_whitespace().next().filter(|_| within).map(str::to_string);
-        let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
-        if self.elsewhere.contains(&id) {
-            self.want = Some(crate::windows::Want::Front(id));
-            return;
-        }
-        if self.brain.current() != Some(id.as_str()) {
-            self.open(&id);
-        }
-        if let Some(word) = word {
-            self.open_find(Some(&word));
-        }
-    }
-
-    pub fn every_dir(&self) -> bool {
-        self.kept.borrow().every_dir() && self.brain.others.as_ref().is_some_and(|o| !o.is_empty())
-    }
-
-    /// 会话列表从上到下有哪些行
-    fn side_lines(&self, found: &[Kin], every: bool) -> Vec<Line> {
-        let q = self.side.search.text.trim().to_lowercase();
-        let mut out = Vec::new();
-        if !every {
-            // 没在搜的时候分段：置顶、今天、昨天……（只有一段今天的就不写）
-            let today = when::today();
-            let heads: Vec<&'static str> = found.iter().map(|k| if k.pinned { "置顶" } else { when::section(k.latest, today) }).collect();
-            let plain = !q.is_empty() || heads.last().is_none_or(|last| *last == "今天") && heads.first() == heads.last();
-            for n in 0..found.len() {
-                if !plain && (n == 0 || heads[n - 1] != heads[n]) {
-                    out.push(Line::Head(heads[n]));
-                }
-                out.push(Line::Here(n));
-            }
-            return out;
-        }
-        // 按目录分：这个目录的在最前；一个目录先列几段（主会话连着它下面的）
-        let mut group = |d: Option<usize>, dir: &str, rows: Vec<(usize, Line)>| {
-            if rows.is_empty() {
-                return;
-            }
-            let mut families: Vec<Vec<Line>> = Vec::new();
-            for (deep, line) in rows {
-                match families.last_mut().filter(|_| deep > 0) {
-                    Some(family) => family.push(line),
-                    None => families.push(vec![line]),
-                }
-            }
-            let most = if !q.is_empty() || self.side.wide.contains(dir) { families.len() } else { FEW };
-            out.push(Line::Dir(d));
-            // 只多一段的不折
-            let most = if families.len() <= most + 1 { families.len() } else { most };
-            let mut more = 0;
-            for (n, family) in families.into_iter().enumerate() {
-                // 在忙的不折进去
-                if n < most || family.iter().any(|line| self.busy_line(line, found)) {
-                    out.extend(family);
-                } else {
-                    more += family.len();
-                }
-            }
-            if more > 0 {
-                out.push(Line::More(d, more));
-            }
-        };
-        let here = self.place.as_ref().map(|p| p.dir.as_str()).unwrap_or_default();
-        group(None, here, found.iter().enumerate().map(|(n, k)| (k.deep, Line::Here(n))).collect());
-        for (d, (dir, all)) in self.brain.others.iter().flatten().enumerate() {
-            let hit = |s: &brain::Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || dir.to_lowercase().contains(w));
-            let rows = if q.is_empty() {
-                kin::tree(all, self.kept.borrow().shut(), None)
-            } else {
-                all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, s)| Kin::alone(i, s)).collect()
-            };
-            group(Some(d), dir, rows.into_iter().map(|k| (k.deep, Line::There(d, k))).collect());
-        }
-        out
-    }
-
-    fn busy_line(&self, line: &Line, found: &[Kin]) -> bool {
-        match line {
-            Line::Here(n) => self.brain.busy(&self.brain.summaries[found[*n].at].id),
-            Line::There(d, k) => {
-                let id = self.brain.others.as_ref().and_then(|o| o.get(*d)?.1.get(k.at)).map(|s| s.id.as_str());
-                id.and_then(|id| self.aide.board.of(id)).is_some_and(|r| r.busy())
-            }
-            _ => false,
-        }
-    }
-
-    /// 段名、目录名、别的目录里的会话、「还有几段」
-    fn side_line(&mut self, line: Line, y: f32, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
-        let wash = self.wash();
-        let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, line.high() - 4.0];
-        let over = self.over(r) && self.mouse.1 > list[1] && self.mouse.1 < list[3];
-        let dir_of = |st: &State, d: Option<usize>| match d {
-            Some(d) => st.brain.others.as_ref().and_then(|o| o.get(d)).map(|o| o.0.clone()).unwrap_or_default(),
-            None => st.place.as_ref().map(|p| p.dir.clone()).unwrap_or_default(),
-        };
-        match line {
-            Line::Head(name) => drop(self.words(name, 11.5, true, 18.0, y + 8.0, 120.0, list, look::FAINT)),
-            Line::Dir(d) => {
-                let name = Place { host: None, dir: dir_of(self, d) }.name();
-                self.words(&name, 11.5, true, 18.0, y + 8.0, SIDEBAR_W - 90.0, list, if over && d.is_some() { look::INK } else { look::DIM });
-                if let Some(d) = d {
-                    if over {
-                        self.words("换过去", 11.5, false, SIDEBAR_W - 60.0, y + 8.0, 44.0, list, look::DIM);
-                    }
-                    self.hit_in(r, list, Hit::GoDir(d));
-                }
-            }
-            Line::There(d, k) => {
-                let Some(s) = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(k.at)).cloned() else { return };
-                let (x, tw) = (18.0 + k.inset(), SIDEBAR_W - 36.0 - k.inset());
-                self.kin_lines(&k, y, list, quads);
-                if over {
-                    quads.push(Quad::new(r[0] + k.inset(), r[1], r[2] - k.inset(), r[3], wash(look::FILL1), 10.0, list));
-                }
-                // 忙着的写在干什么；忙完了还没看的，和这个目录的一样是绿点
-                let busy = self.aide.board.of(&s.id).filter(|r| r.busy()).map(|r| (r.shape(), r.line.clone()));
-                let done = self.aide.board.finished.iter().any(|id| id.eq_ignore_ascii_case(&s.id)) && !self.elsewhere.contains(&s.id);
-                let (dot, line) = match busy {
-                    Some((shape, line)) => (shape, line),
-                    None => (done.then_some(Shape::Done), brain::ago(s.updated, now)),
-                };
-                self.words(&s.title, 13.5, false, x, y + 9.0, tw - if dot.is_some() { 20.0 } else { 0.0 }, list, look::SOFT);
-                if let Some(shape) = dot {
-                    self.shapes.keep(&format!("side:{}", s.id), shape, side_sign(y), list);
-                }
-                self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::There(d, k.at));
-                let used = self.kin_count(&k, Some(d), [x, y], true, list, look::FAINT);
-                self.words(&line, 11.5, false, x + used, y + 30.0, tw - used, list, look::FAINT);
-            }
-            Line::More(d, n) => {
-                self.words(&format!("还有 {n} 段"), 12.0, false, 18.0, y + 6.0, 120.0, list, if over { look::INK } else { look::DIM });
-                self.hit_in(r, list, Hit::MoreIn(d));
-            }
-            Line::Here(_) => {}
-        }
-    }
-
-    /// 子会话左边的竖线：一层一条
-    fn kin_lines(&mut self, k: &Kin, y: f32, list: [f32; 4], quads: &mut Vec<Quad>) {
-        let color = self.wash()(look::FILL3);
-        for n in 0..k.deep.min(3) {
-            quads.push(Quad::new(18.0 + kin::STEP * n as f32, y, 1.0, ROW_H, color, 0.0, list));
-        }
-    }
-
-    /// 第二行开头：下面有几段子会话，点一下收起、展开。返回占了多宽
-    /// more：后面还要写别的
-    fn kin_count(&mut self, k: &Kin, dir: Option<usize>, [x, y]: [f32; 2], more: bool, list: [f32; 4], color: u32) -> f32 {
-        if k.kids == 0 {
-            return 0.0;
-        }
-        let (label, lw, _) = self.text.label(&format!("{} 段子会话", k.kids), 11.5, false, None);
-        let r = [x - 3.0, y + 27.0, lw + 20.0, 21.0];
-        let color = if self.over(r) { look::INK } else { color };
-        self.text.push(Src::Icon(if k.shut { Icon::Right } else { Icon::Expand }, 12), x - 1.0, y + 31.5, list, color);
-        self.text.push(Src::Label(label), x + 13.0, y + 30.0, list, color);
-        self.explain(if k.shut { "展开" } else { "收起" }, r, list);
-        self.hit_in(r, list, Hit::Kin(dir, k.at));
-        if !more {
-            return 13.0 + lw;
-        }
-        let (dot, dw, _) = self.text.label(" · ", 11.5, false, None);
-        self.text.push(Src::Label(dot), x + 13.0 + lw, y + 30.0, list, look::FAINT);
-        13.0 + lw + dw
-    }
-
-    /// 打开着的是子会话：它的主会话在列表里第几个
-    pub fn above(&self) -> Option<usize> {
-        let id = self.brain.parent()?;
-        self.brain.summaries.iter().position(|s| s.id == id)
-    }
-
-    pub fn press_dirs(&mut self, hit: Hit, o: &Opts) -> bool {
-        let at = |st: &State, d: usize| st.brain.others.as_ref().and_then(|o| o.get(d)).map(|o| o.0.clone());
-        match hit {
-            Hit::Fold => self.fold(!self.folded),
-            Hit::EveryDir(on) => {
-                self.kept.borrow_mut().show_dirs(on);
-                self.side_scroll = 0.0;
-                if on {
-                    self.brain.list_others();
-                }
-            }
-            Hit::MoreIn(d) => {
-                let dir = d.map_or_else(|| self.place.as_ref().map(|p| p.dir.clone()), |d| at(self, d));
-                self.side.wide.extend(dir);
-            }
-            Hit::Under(i) => {
-                if let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) {
-                    self.new_conversation();
-                    self.brain.new_under(&id);
-                }
-            }
-            Hit::Kin(d, n) => {
-                let id = match d {
-                    None => self.brain.summaries.get(n),
-                    Some(d) => self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)),
-                };
-                if let Some(id) = id.map(|s| s.id.clone()) {
-                    self.kept.borrow_mut().shut_kids(&id);
-                }
-            }
-            Hit::Adopt(i) => self.brain.adopt(i),
-            Hit::GoDir(d) => {
-                if let Some(dir) = at(self, d) {
-                    self.go_dir(dir, None, o);
-                }
-            }
-            Hit::There(d, n) => {
-                let id = self.brain.others.as_ref().and_then(|o| o.get(d)?.1.get(n)).map(|s| s.id.clone());
-                match (at(self, d), id) {
-                    (_, Some(id)) if self.elsewhere.contains(&id) => self.want = Some(crate::windows::Want::Front(id)),
-                    (Some(dir), Some(id)) => self.go_dir(dir, Some(id), o),
-                    _ => {}
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// 换到这台机器的另一个目录，打开那段会话
-    pub fn go_dir(&mut self, dir: String, id: Option<String>, o: &Opts) {
-        let host = self.place.as_ref().and_then(|p| p.host.clone());
-        let proxy = self.proxy.clone();
-        self.go_to(Place { host, dir }, o, &proxy);
-        self.wanted = id;
-    }
-
-    pub fn draw_conversations(&mut self, bottom: f32, quads: &mut Vec<Quad>) {
-        if self.place.is_none() {
-            return;
-        }
-        let wash = self.wash();
-        // 会话要大脑管得了设置（全权的连接）才谈得上助手
-        let mut y = HEADER_H;
-        if self.brain.manage {
-            let r = [8.0, y, SIDEBAR_W - 17.0, 32.0];
-            if self.at_aide() || self.over(r) {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if self.at_aide() { look::FILL2 } else { look::FILL1 }), 10.0, NO_CLIP));
-            }
-            let lw = self.words(if self.aide.on_call() { "助手 · 在说话" } else { "助手" }, 13.5, true, 18.0, y + 6.0, 100.0, NO_CLIP, look::INK);
-            if self.aide.fresh {
-                quads.push(Quad::new(24.0 + lw, y + 13.0, 7.0, 7.0, rgba(look::ACCENT, 1.0), 3.5, NO_CLIP));
-            }
-            self.hits.push((r, Hit::Aide));
-            y += 38.0;
-        }
-        self.draw_field(SEARCH, [8.0, y, SIDEBAR_W - 17.0, 30.0], "搜会话", NO_CLIP, quads);
-        y += 36.0;
-        // 别的目录里也有会话：能一起列，按目录分
-        let every = self.every_dir();
-        if self.brain.others.as_ref().is_some_and(|o| !o.is_empty()) {
-            let mut x = 8.0;
-            for (label, on) in [("这个目录", false), ("全部", true)] {
-                let (k, lw, lh) = self.text.label(label, 12.0, false, None);
-                let r = [x, y, lw + 20.0, 24.0];
-                if on == every || self.over(r) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if on == every { look::FILL2 } else { look::FILL1 }), 6.0, NO_CLIP));
-                }
-                self.text.push(Src::Label(k), x + 10.0, y + (24.0 - lh) / 2.0, NO_CLIP, if on == every { look::INK } else { look::DIM });
-                self.hits.push((r, Hit::EveryDir(on)));
-                self.picked(r, on == every);
-                x += r[2] + 2.0;
-            }
-            y += 30.0;
-        }
-        // 这个目录还没有会话，旁边有个找不到了的：多半是改了名、挪过来的
-        if self.brain.summaries.is_empty() && self.side.search.text.is_empty() {
-            for (i, (dir, count)) in self.brain.strays.clone().into_iter().enumerate() {
-                let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, ROW_H - 4.0];
-                if self.over(r) {
-                    quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, NO_CLIP));
-                }
-                let name = Place { host: None, dir: dir.clone() }.name();
-                self.words(&format!("把「{name}」的 {count} 段会话接到这里"), 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0, NO_CLIP, look::ACCENT);
-                self.words("原来的目录找不到了，是挪到这里了吗", 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, NO_CLIP, look::FAINT);
-                self.hits.push((r, Hit::Adopt(i)));
-                y += ROW_H;
-            }
-        }
-        let top = y;
-        let list = [0.0, top, SIDEBAR_W, bottom];
-        let found = self.found();
-        let lines = self.side_lines(&found, every);
-        if lines.is_empty() && !self.side.search.text.trim().is_empty() {
-            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, look::FAINT);
-        }
-        let total: f32 = lines.iter().map(Line::high).sum();
-        let most = (total - (bottom - top)).max(0.0);
-        self.side_scroll = self.side_scroll.clamp(0.0, most);
-        let from = self.hits.len();
-        self.zones.push(Zone { hits: from..from, top, bottom, up: self.side_scroll > 0.5, down: self.side_scroll < most - 0.5, place: ring::Place::Side });
-        self.rail(Of::Side, [top, bottom, SIDEBAR_W - 1.0], bottom - top, total, self.side_scroll);
-        let numbered = self.numbered();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let mut below = top - self.side_scroll;
-        for line in lines {
-            let y = below;
-            below += line.high();
-            if below < top || y > bottom {
-                continue;
-            }
-            let Line::Here(n) = line else {
-                self.side_line(line, y, now, list, quads);
-                continue;
-            };
-            let k = &found[n];
-            let (i, x) = (k.at, 18.0 + k.inset());
-            let s = self.brain.summaries[i].clone();
-            let sel = self.brain.current() == Some(s.id.as_str());
-            let r = [x - 10.0, y + 2.0, SIDEBAR_W + 1.0 - x, ROW_H - 4.0];
-            self.kin_lines(k, y, list, quads);
-            let over = self.over(r) && self.mouse.1 > top && self.mouse.1 < bottom;
-            let renaming = self.side.rename.as_ref().is_some_and(|x| x.0 == s.id);
-            if sel || over {
-                quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if sel { look::FILL2 } else { look::FILL1 }), 10.0, list));
-            }
-            self.hit_in([8.0, y, SIDEBAR_W - 16.0, ROW_H], list, Hit::Row(i));
-            let asking = |id: &str| self.brain.approvals.iter().any(|a| a.session == id) || self.brain.questions.iter().any(|q| q.session == id);
-            // 收着的几段有事，写在主会话上
-            let below = |of: &dyn Fn(&str) -> bool| k.hidden.iter().any(|n| of(&self.brain.summaries[*n].id));
-            let asks = asking(&s.id);
-            let busy = asks || self.brain.busy(&s.id);
-            let dot = match () {
-                _ if asks => Some(Shape::Wait),
-                // 等额度的状态板知道；别的自己看得更准（在写还是在想）
-                _ if busy => {
-                    let told = self.aide.board.of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
-                    told.filter(|t| *t == Shape::Clock).or(self.brain.shape(&s.id)).or(told).or(Some(Shape::Think))
-                }
-                // 它自己说完了，派出去的还在干
-                _ if below(&asking) => Some(Shape::Wait),
-                _ if s.team || sel && self.brain.moving() || below(&|id| self.brain.busy(id)) => Some(Shape::Team),
-                _ if self.brain.unseen.contains(&s.id) || below(&|id| self.brain.unseen.contains(id)) => Some(Shape::Done),
-                _ => None,
-            };
-            let digit = numbered && n < 9;
-            let tw = SIDEBAR_W - 18.0 - x - if dot.is_some() || digit { 20.0 } else { 0.0 };
-            if renaming {
-                self.draw_field(RENAME, [x - 6.0, y + 6.0, SIDEBAR_W - 7.0 - x, 28.0], "", list, quads);
-                self.words("回车改好，Esc 不改", 11.5, false, x + 4.0, y + 35.0, tw, list, look::FAINT);
-                continue;
-            }
-            self.words(&s.title, 13.5, sel, x, y + 9.0, tw, list, if sel { look::INK } else { look::SOFT });
-            if digit {
-                let b = [SIDEBAR_W - 35.0, y + 9.0, 18.0, 18.0];
-                quads.push(Quad::new(b[0], b[1], b[2], b[3], wash(look::FILL3), 6.0, list));
-                let (k, lw, lh) = self.text.label(&(n + 1).to_string(), 11.5, true, None);
-                self.text.push(Src::Label(k), b[0] + (b[2] - lw) / 2.0, b[1] + (b[3] - lh) / 2.0, list, look::SOFT);
-            } else if let Some(shape) = dot {
-                self.shapes.keep(&format!("side:{}", s.id), shape, side_sign(y), list);
-            }
-            // 第二行右边：移上去才有的
-            let mut links = Vec::new();
-            if over && self.brain.connected() {
-                let (can, free, whole) = (self.brain.manage, !busy, self.alone.is_none());
-                let all = [
-                    (can && whole, Icon::Plus, "新建子会话", Hit::Under(i)),
-                    (can, if s.pinned { Icon::Unpin } else { Icon::Pin }, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
-                    (can && free, Icon::Pencil, "改名", Hit::Rename(i)),
-                    (can && free && whole, Icon::Leave, "带走", Hit::Give(crate::give::Do::Open(i))),
-                    (true, Icon::Trash, "删除", Hit::Remove(i)),
-                ];
-                links.extend(all.into_iter().filter(|l| l.0).map(|l| (l.1, l.2, l.3)));
-            }
-            let mut right = SIDEBAR_W - 16.0;
-            for (icon, label, hit) in links.into_iter().rev() {
-                let b = [right - 24.0, y + 26.0, 24.0, 22.0];
-                self.small_sign(icon, label, b, list, look::DIM);
-                self.hit_in(b, list, hit);
-                right = b[0];
-            }
-            let sub = match () {
-                _ if k.text.is_some() => k.text.clone().unwrap_or_default(),
-                _ if self.elsewhere.contains(&s.id) => format!("{} · 单独开着", brain::ago(s.updated, now)),
-                _ if every || k.deep + k.kids > 0 || s.dir.is_empty() => brain::ago(s.updated, now),
-                _ => format!("{} · {}", s.dir, brain::ago(s.updated, now)),
-            };
-            let color = if sel { look::DIM } else { look::FAINT };
-            // 主会话：右边有按钮时只写有几段子会话，时间不写
-            let room = k.kids == 0 || right > SIDEBAR_W - 20.0;
-            let used = self.kin_count(k, None, [x, y], room, list, color);
-            if room {
-                self.words(&sub, 11.5, false, x + used, y + 30.0, right - 6.0 - x - used, list, color);
-            }
-        }
     }
 
     // ---------------- 图 ----------------

@@ -19,6 +19,8 @@ tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package
 | `src/proto.rs`、`src/brain.rs` | 和大脑的连接；会话、正在干的、要批准的 |
 | `src/chat.rs`、`src/doc.rs`、`src/shaper.rs` | 长对话：切段、Markdown、后台排版 |
 | `src/aide.rs` | 助手，和它住的 edith-friday |
+| `src/side.rs` | 会话栏：分组、排序、搜索、改别的目录里的会话 |
+| `src/settings.rs`、`src/toolbox.rs` | 设置的几组几页；自带的工具按类收着 |
 | `src/roster.rs` | 智能体卡片的列表：按轮排、点开看一个 |
 | `src/agents.rs`、`src/scene3d.rs` | Agent 树的 2D 缩放图和 3D 总览 |
 | `src/look.rs` | 配色。颜色只从这里取 |

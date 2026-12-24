@@ -37,8 +37,9 @@ struct Data {
     full: bool,
     /// 智能体那张卡片上回怎么看的
     agents: Look,
-    /// 会话列表里也列别的目录的
-    every_dir: bool,
+    /// 会话列表按日子分组（平时按目录）、收着的组
+    by_time: bool,
+    shut_groups: BTreeSet<String>,
     /// 会话列表收着
     folded: bool,
     /// 下面的子会话收着的会话
@@ -53,6 +54,13 @@ struct Data {
     /// 别的工具里有新东西时怎么办（bring.rs）：空的是提一句，auto 直接导入，off 不管；提过的不再提
     news: String,
     offered: BTreeSet<String>,
+}
+
+/// 收着的展开、展开的收着
+fn turn(shut: &mut BTreeSet<String>, key: &str) {
+    if !shut.remove(key) {
+        shut.insert(key.into());
+    }
 }
 
 #[derive(Default)]
@@ -124,12 +132,21 @@ impl Kept {
         self.save();
     }
 
-    pub fn every_dir(&self) -> bool {
-        self.data.every_dir
+    pub fn by_time(&self) -> bool {
+        self.data.by_time
     }
 
-    pub fn show_dirs(&mut self, on: bool) {
-        self.data.every_dir = on;
+    pub fn sort_by_time(&mut self, on: bool) {
+        self.data.by_time = on;
+        self.save();
+    }
+
+    pub fn shut_groups(&self) -> &BTreeSet<String> {
+        &self.data.shut_groups
+    }
+
+    pub fn shut_group(&mut self, key: &str) {
+        turn(&mut self.data.shut_groups, key);
         self.save();
     }
 
@@ -147,9 +164,7 @@ impl Kept {
     }
 
     pub fn shut_kids(&mut self, id: &str) {
-        if !self.data.shut.remove(id) {
-            self.data.shut.insert(id.into());
-        }
+        turn(&mut self.data.shut, id);
         self.save();
     }
 

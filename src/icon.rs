@@ -62,16 +62,23 @@ pub enum Icon {
     Clock,
     More,
     Dock,
+    Hand,
+    Ask,
+    Sort,
+    Dots,
+    Cut,
+    Paste,
+    Select,
 }
 
-pub const ALL: [Icon; 57] = [
+pub const ALL: [Icon; 64] = [
     Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize,
     Icon::Restore, Icon::Up, Icon::Back, Icon::Expand, Icon::Fold, Icon::Left, Icon::Right, Icon::Down, Icon::Mic, Icon::List, Icon::Chat,
     Icon::Terminal, Icon::Folder, Icon::Clip, Icon::Plus, Icon::Pencil, Icon::Trash, Icon::File, Icon::Eye, Icon::Refresh, Icon::Download, Icon::Stop,
     Icon::Pause, Icon::Play, Icon::Out, Icon::Leave, Icon::Power, Icon::Copy, Icon::Link, Icon::Speaker, Icon::Branch, Icon::Undo, Icon::Pin,
     Icon::Star, Icon::Archive, Icon::Search, Icon::Check, Icon::EyeOff, Icon::Unpin,
     Icon::Bolt,
-    Icon::Side, Icon::Globe, Icon::Key, Icon::Image, Icon::Clock, Icon::More, Icon::Dock,
+    Icon::Side, Icon::Globe, Icon::Key, Icon::Image, Icon::Clock, Icon::More, Icon::Dock, Icon::Hand, Icon::Ask, Icon::Sort, Icon::Dots, Icon::Cut, Icon::Paste, Icon::Select,
 ];
 
 impl Icon {
@@ -151,6 +158,13 @@ impl Icon {
             Icon::Image => "M5.5 4.5H18.5A2 2 0 0 1 20.5 6.5V17.5A2 2 0 0 1 18.5 19.5H5.5A2 2 0 0 1 3.5 17.5V6.5A2 2 0 0 1 5.5 4.5Z M10 9.3A1.4 1.4 0 1 1 7.2 9.3A1.4 1.4 0 1 1 10 9.3Z M4.5 17.5L9.5 13L12.5 15.8L16 12L20 16",
             Icon::Clock => "M20 12A8 8 0 1 1 4 12A8 8 0 1 1 20 12Z M12 7.5V12L15 14",
             Icon::More => "M5.6 12A0.6 0.6 0 1 1 4.4 12A0.6 0.6 0 1 1 5.6 12Z M12.6 12A0.6 0.6 0 1 1 11.4 12A0.6 0.6 0 1 1 12.6 12Z M19.6 12A0.6 0.6 0 1 1 18.4 12A0.6 0.6 0 1 1 19.6 12Z",
+            Icon::Hand => "M8 12.5V6.4A1.3 1.3 0 0 1 10.6 6.4V11 M10.6 10.5V4.8A1.3 1.3 0 0 1 13.2 4.8V10.5 M13.2 10.8V5.8A1.3 1.3 0 0 1 15.8 5.8V11.5 M15.8 11.5V8.2A1.3 1.3 0 0 1 18.4 8.2V14.5A6 6 0 0 1 12.4 20.5C9.6 20.5 8.4 19.4 7.2 17.4L4.7 13.4A1.3 1.3 0 0 1 6.9 12L8 13.6",
+            Icon::Ask => "M20.5 12A8.5 8.5 0 1 1 3.5 12A8.5 8.5 0 1 1 20.5 12Z M9.4 9.6A2.7 2.7 0 1 1 13.3 11.9C12.4 12.4 12 12.9 12 13.8 M12 16.9V17",
+            Icon::Sort => "M4 7H20 M7 12H17 M10 17H14",
+            Icon::Cut => "M8.5 6A2.5 2.5 0 1 1 3.5 6A2.5 2.5 0 1 1 8.5 6Z M8.5 18A2.5 2.5 0 1 1 3.5 18A2.5 2.5 0 1 1 8.5 18Z M20 4L8.1 15.9 M14.5 14.5L20 20 M8.1 8.1L12 12",
+            Icon::Paste => "M9 4.5H7A2 2 0 0 0 5 6.5V19A2 2 0 0 0 7 21H17A2 2 0 0 0 19 19V6.5A2 2 0 0 0 17 4.5H15 M9 3H15V6.5H9Z",
+            Icon::Select => "M4 7V6A2 2 0 0 1 6 4H7 M10.5 4H13.5 M17 4H18A2 2 0 0 1 20 6V7 M20 10.5V13.5 M20 17V18A2 2 0 0 1 18 20H17 M13.5 20H10.5 M7 20H6A2 2 0 0 1 4 18V17 M4 13.5V10.5 M8.5 12L11 14.5L15.5 9.5",
+            Icon::Dots => "M12.6 5A0.6 0.6 0 1 1 11.4 5A0.6 0.6 0 1 1 12.6 5Z M12.6 12A0.6 0.6 0 1 1 11.4 12A0.6 0.6 0 1 1 12.6 12Z M12.6 19A0.6 0.6 0 1 1 11.4 19A0.6 0.6 0 1 1 12.6 19Z",
             Icon::Dock => "M5.5 5H18.5A2 2 0 0 1 20.5 7V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7A2 2 0 0 1 5.5 5Z M14.5 5V19",
             Icon::Side => "M5.5 5H18.5A2 2 0 0 1 20.5 7V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7A2 2 0 0 1 5.5 5Z M9.5 5V19",
         }

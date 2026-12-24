@@ -1,4 +1,4 @@
-//! 设置 › 模型 下面的两段：下在大脑那台的本地模型（下、设成默认、删），和跑它们、念话听写用的本地能力（装、更新、关、删）。
+//! 设置 › 模型 › 能力：下在大脑那台的本地模型（下、设成默认、删），和跑它们、念话听写用的本地能力（装、更新、关、删）。
 //! 都是 edith-friday 管的（`models.*`、`powers.*`，和 Friday 是同一份），走助手那条连接。
 
 use serde_json::{Value, json};
@@ -403,15 +403,13 @@ impl State {
         true
     }
 
-    /// 两段一共多高
-    pub fn local_height(&self) -> f32 {
-        let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
-        PART * 2.0 + tall(self.local_list("downloads").len() + self.local_list("local").len()) + tall(self.local_list("powers").len()) + 20.0
-    }
-
-    pub fn draw_local(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    /// 设置 › 模型 › 能力
+    pub fn draw_powers(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+        let (x, w, clip) = self.draw_top(area, "装在大脑那台机器上，不联网也能用", &[], quads);
         let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
+        let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
         let (downloads, local, powers) = (self.local_list("downloads"), self.local_list("local"), self.local_list("powers"));
+        let mut y = clip[1] - self.scrolled(clip[1], clip[3], PART * 2.0 + tall(downloads.len() + local.len()) + tall(powers.len()) + 20.0);
         let asked = !self.aide.stock.is_null();
         self.words("本地模型", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         if asked {

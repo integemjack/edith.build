@@ -40,6 +40,11 @@ impl Row {
         self.status == "idle" && !self.team
     }
 
+    /// 在等人：回答（真）、确认（假）
+    pub fn asks(&self) -> Option<bool> {
+        matches!(self.status.as_str(), "approval" | "question").then(|| self.status == "question")
+    }
+
     /// 前面那个图标；空闲的没有
     pub fn shape(&self) -> Option<Shape> {
         Some(match self.status.as_str() {
@@ -207,11 +212,8 @@ fn rest(text: &str) -> &str {
 }
 
 impl State {
-    /// 列着别的目录：哪段在跑、在等你，助手那边的状态板知道（助手关着也记）；没连就悄悄连上
+    /// 别的目录的会话哪段在跑、在等你，助手那边的状态板知道（助手关着也记）；没连就悄悄连上
     pub fn follow_board(&mut self, o: &Opts) {
-        if !self.every_dir() {
-            return;
-        }
         if self.aide.sender().is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);
         }
@@ -265,6 +267,7 @@ impl State {
         match (found, row) {
             (Some(i), _) if self.alone.is_some() => self.want = Some(crate::windows::Want::Visit(self.brain.summaries[i].id.clone())),
             (Some(i), _) => self.open_row(i),
+            (_, Some(row)) if self.alone.is_some() && !row.dir.is_empty() => self.want = Some(crate::windows::Want::Alone(row.id, Some(row.dir), None)),
             (_, Some(row)) if row.dir.is_empty() => self.say("不知道它在哪个目录".into()),
             // 别的目录里的：换过去再打开
             (_, Some(row)) => self.go_dir(row.dir, Some(row.id), o),
@@ -274,7 +277,7 @@ impl State {
 
     /// 编号（开头几位）是哪段：标题
     pub fn title_of(&self, id: &str) -> Option<String> {
-        let here = self.brain.summaries.iter().find(|s| s.id.to_lowercase().starts_with(id)).map(|s| s.title.clone());
+        let here = self.brain.all_listed().find(|s| s.id.to_lowercase().starts_with(id)).map(|s| s.title.clone());
         here.or_else(|| self.aide.board.seek(id).map(|r| r.title.clone()))
     }
 

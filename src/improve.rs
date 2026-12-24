@@ -8,7 +8,7 @@ use crate::proto::text;
 use crate::composer::Composer;
 use crate::diff::{self, Row};
 use crate::gfx::{Quad, rgba};
-use crate::pages::{Kind, Page};
+use crate::pages::Kind;
 use crate::{Hit, State, look, wrap};
 
 const ROW: f32 = crate::settings::ROW;
@@ -19,7 +19,6 @@ const SIZE: f32 = 12.5;
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
-    Open,
     Turn,
     Run,
     /// 改改它自己
@@ -44,6 +43,13 @@ pub struct Shown {
     /// 看着哪条的改动、按这个样子折好的行
     open: Option<String>,
     laid: (String, Vec<Line>),
+}
+
+impl Shown {
+    /// 在填源码目录
+    pub fn filling(&self) -> bool {
+        self.repo
+    }
 }
 
 /// 改动里的一行：加的 +、删的 −、小标题 #、说明（空格）；是不是折下来的
@@ -130,11 +136,6 @@ impl State {
         let Hit::Improve(what) = hit else { return false };
         let id = |st: &State, i: usize| json!({ "id": st.aide.improve["proposals"][i]["id"] });
         let (method, params) = match what {
-            Do::Open => {
-                self.brain.page_error.clear();
-                self.sheet(Page::new(Kind::Improve(Shown::default())));
-                return true;
-            }
             Do::Models | Do::Old | Do::Show(_) => {
                 let key = if let Do::Show(i) = what { text(&self.aide.improve["proposals"][i], "id").to_string() } else { String::new() };
                 if let Some(shown) = self.unfolded() {
@@ -189,30 +190,15 @@ impl State {
         if self.aide.improve_old { "那台的助手程序太旧，等它自己升级".into() } else { self.aide_note() }
     }
 
-    /// 「智能体」那页底下的一行
-    pub fn draw_improve_row(&mut self, x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let state = &self.aide.improve;
-        let known = state.is_object();
-        let on = state["enabled"] == true;
-        let waiting = state["pendingCount"].as_u64().unwrap_or(0);
-        let (tag, about) = match () {
-            _ if !known => ("", self.improve_note()),
-            _ if waiting > 0 => (if on { "开着" } else { "关着" }, format!("有 {waiting} 条建议等你看")),
-            _ => (if on { "开着" } else { "关着" }, "改几段提示词，你点头了才用".into()),
-        };
-        let all: &[(&str, u32, Hit)] = if known { &[("看看", look::FILL3, Hit::Improve(Do::Open))] } else { &[] };
-        self.draw_row(x, y, w, "每天看一次哪里没做好", (tag, look::DIM), (&about, if waiting > 0 { look::AMBER } else { look::FAINT }), !on, true, all, clip, quads);
-    }
-
     pub fn draw_improve(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "自我改进", "每天看一次最近哪里没做好、改几段提示词，等你点头才用；用了效果变差会自动退回", quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", "每天看一次最近哪里没做好、改几段提示词，等你点头才用；用了效果变差会自动退回", quads);
         let top = self.draw_page_error(x, y, w);
         let bottom = area[1] + area[3] - 12.0;
         let clip = [area[0], top, area[0] + area[2], bottom];
         let state = self.aide.improve.clone();
         if !state.is_object() {
-            let note = self.aide_note();
-            self.words(&note, 13.0, false, x, top, w, clip, look::FAINT);
+            let note = self.improve_note();
+            self.words(&note, 12.5, false, x, top, w, clip, look::FAINT);
             return;
         }
         let all = proposals(&state);
@@ -229,7 +215,7 @@ impl State {
         let (fresh, past): (Vec<_>, Vec<_>) = all.iter().enumerate().partition(|(_, p)| active(p));
         let body = |p: &Value| if open.as_deref() == p["id"].as_str() && open.is_some() { laid.len() as f32 * LINE + 16.0 } else { 0.0 };
         let tall = |list: &[(usize, &Value)]| list.iter().map(|(_, p)| ROW + body(p)).sum::<f32>();
-        let first = ROW * 4.0 + if picking { models.len() as f32 * PICK } else { 0.0 } + if filling { 52.0 } else { 0.0 };
+        let first = ROW * 5.0 + if picking { models.len() as f32 * PICK } else { 0.0 } + if filling { 52.0 } else { 0.0 };
         let total = first
             + PART
             + if fresh.is_empty() { 30.0 } else { tall(&fresh) }
@@ -277,6 +263,8 @@ impl State {
             self.buttons(x + w - 14.0, y + 10.0, &[("存", look::TINT, Hit::SavePage)], clip, quads);
             y += 52.0;
         }
+        self.draw_prompts_row(x, y, w, clip, quads);
+        y += ROW;
 
         self.words("等你看的", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += PART;

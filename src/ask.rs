@@ -1,10 +1,12 @@
 //! 要问一声再做的（删掉、撤回、推送……）：点了先弹出来问，盖住整个窗口（设置开着也盖），答应了才做。
 //! 各页的按钮带的就是要做的那件事；哪些要问、问什么都在这里。
 
+use serde_json::json;
+
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::text::Src;
 use crate::files::bytes;
-use crate::{Hit, State, improve, kin, look, prompts, wrap};
+use crate::{Hit, State, improve, look, prompts, wrap};
 
 const PAD: f32 = 22.0;
 /// 名字太长的只写这么多字
@@ -67,9 +69,8 @@ impl State {
         let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or("").to_string();
         Some(match hit {
             Hit::Remove(i) => {
-                let s = b.summaries.get(i)?;
-                let kids = kin::tree(&b.summaries, &Default::default(), None).iter().find(|k| k.at == i).map_or(0, |k| k.kids);
-                let busy = b.busy(&s.id) || kids > 0 && b.summaries.iter().any(|k| b.busy(&k.id) && b.below(&k.id, &s.id));
+                let s = b.listed(i)?;
+                let (kids, busy) = b.family(i, |id| b.busy(id) || self.aide.board.of(id).is_some_and(|r| r.busy()));
                 session(&s.id, &s.title, kids, busy)
             }
             Hit::RemoveModel(i) => {
@@ -201,7 +202,7 @@ impl State {
         let Some((hit, who)) = self.asking.take() else { return false };
         // 会话的先后常变：还是那一段，看它现在在第几
         let hit = match hit {
-            Hit::Remove(_) => self.brain.summaries.iter().position(|s| s.id == who).map(Hit::Remove),
+            Hit::Remove(_) => self.brain.find_listed(&who).map(Hit::Remove),
             hit => Some(hit),
         };
         self.asking = hit.filter(|hit| self.question(*hit).is_some_and(|q| q.who == who)).map(|hit| (hit, who));
@@ -226,7 +227,7 @@ impl State {
             self.cancel_edit();
             self.page = None;
         }
-        self.brain.remove(id, kids);
+        self.manage(id, "sessions.remove", json!({ "id": id, "kids": kids }));
     }
 
     pub fn draw_ask(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {

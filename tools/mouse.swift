@@ -1,5 +1,5 @@
 // 往指定进程发真的鼠标事件（不动用户的光标），看窗口怎么响应：mouse <pid> 步骤…
-// 步骤：click:x,y / right:x,y（右键）/ middle:x,y（中键）/ cmdclick:x,y / ctrlclick:x,y / double:x,y / drag:x0,y0,x1,y1 / wheel:x,y,dy（往下滚是负的）（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ win:<几>（后面的给第几大的窗口，0 是最大的）/ id（窗口号，截图用）
+// 步骤：move:x,y（只挪过去）/ click:x,y / right:x,y（右键）/ middle:x,y（中键）/ cmdclick:x,y / ctrlclick:x,y / double:x,y / drag:x0,y0,x1,y1 / wheel:x,y,dy（往下滚是负的）（窗口里的坐标，左上角是 0,0）/ sleep:<毫秒> / rect（打印窗口在哪、多大）/ win:<几>（后面的给第几大的窗口，0 是最大的）/ id（窗口号，截图用）
 import AppKit
 import Foundation
 
@@ -40,6 +40,7 @@ for step in args[2...] {
     case "rect": let r = window().1; print("窗口 \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))")
     case "cmdclick", "ctrlclick":
         for type: NSEvent.EventType in [.mouseMoved, .leftMouseDown, .leftMouseUp] { post(type, n[0], n[1], 1, parts[0] == "cmdclick" ? .command : .control) }
+    case "move": post(.mouseMoved, n[0], n[1])
     case "right":
         for type: NSEvent.EventType in [.mouseMoved, .rightMouseDown, .rightMouseUp] { post(type, n[0], n[1]) }
     case "middle":

@@ -72,6 +72,7 @@ mod scene3d;
 mod scripts;
 mod settings;
 mod signin;
+mod side;
 mod signs;
 mod term;
 mod shaper;
@@ -79,6 +80,7 @@ mod shapes;
 mod text;
 mod timbre;
 mod timeline;
+mod toolbox;
 mod tray;
 mod update;
 mod usage;
@@ -109,7 +111,8 @@ use composer::{Composer, Go};
 use windows::{Post, Want};
 use gfx::{rgba, Gpu, Quad, QuadRenderer, NO_CLIP};
 use brain::{Attachment, Brain, Changed, Pref};
-use pages::{Page, Side};
+use pages::Page;
+use side::Side;
 use pictures::Pictures;
 use places::{Place, Places};
 use roster::Look;
@@ -122,7 +125,6 @@ const SIDEBAR_W: f32 = 256.0;
 /// 几种权限：怎么记、叫什么、什么意思
 const MODES: [(&str, &str, &str); 3] =
     [("auto", "自动", "都自动执行，删除类的先问"), ("plan", "计划", "先给计划，确认后再做；会改动系统的都问"), ("full", "完全", "包括删除都自动执行，不再问")];
-const ROW_H: f32 = 54.0;
 /// 按着 ⌘ 多久才显示数字（随手按 ⌘C 不闪）
 const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
@@ -165,6 +167,8 @@ enum UserEvent {
     Installed(Option<String>, install::Want, Result<Option<String>, String>),
     /// 用密码登录、放公钥：哪台、成了没有
     LoggedIn(String, Result<(), String>),
+    /// 别的目录里的会话改好了（side.rs）
+    Managed(proto::Answer),
     /// 客户端的新版本准备好了
     Update(update::Ready),
     /// 点了菜单栏图标里的哪条
@@ -550,6 +554,9 @@ enum Hit {
     EditSkill(usize),
     RemoveSkill(usize),
     SwitchTool(usize),
+    /// 自带的工具里的一类：点开 / 收起、整类开关
+    ToolKind(usize),
+    SwitchKind(usize),
     /// 子智能体、命令、技能：加一个；前两样：改第几个、看它的文件、删
     EditOwn,
     /// 哪些事停下来交给用户：打开那页、改第几样
@@ -603,19 +610,23 @@ enum Hit {
     BoardIdle,
     BoardOpen(usize),
     BoardTell(Option<usize>),
-    /// 会话列表：别的目录的也列不列；换到那个目录、打开那里的第几段、把一个目录的全列出来
-    EveryDir(bool),
+    /// 会话列表（side.rs）：整栏收起；第几组收起、多列几段（真：都列出来了，收回去）、在那个目录新建；怎么排
     Fold,
+    Group(usize),
+    MoreIn(usize, bool),
+    NewIn(usize),
+    Sorts,
+    ByTime(bool),
+    /// 第几段的菜单、在它那个目录新建
+    RowMenu(usize),
+    NewBeside(usize),
     /// 只有键盘用（ring.rs）：正文里能点的、面板图里第几个子智能体
     Said(u64),
     Lane(usize),
-    GoDir(usize),
     /// 把找不到了的那个目录的会话接到这里
     Adopt(usize),
-    There(usize, usize),
-    MoreIn(Option<usize>),
-    /// 收起、展开一段会话下面的子会话：第几个目录（None 是这个）、第几段
-    Kin(Option<usize>, usize),
+    /// 收起、展开第几段会话下面的子会话
+    Kin(usize),
     /// 在第几段会话下面新开一段
     Under(usize),
     AideDecide(bool),
@@ -836,6 +847,9 @@ struct State {
     typing_at: (bool, Option<usize>),
     /// 设置上次停在哪页
     tab: settings::Tab,
+    tabs: settings::Last,
+    /// 自带的工具点开着哪几类（一类一位）
+    kinds: u8,
     side: Side,
     words: find::Words,
     find: find::Find,
@@ -1655,7 +1669,7 @@ impl State {
     fn choose(&mut self, pref: Pref, i: usize) {
         let (list, now) = self.choices(pref);
         if list.get(i).is_some_and(|c| c.0 == MANAGE) {
-            return self.open_models();
+            return self.open_tab(settings::Tab::Models);
         }
         if list.get(i).is_some_and(|c| c.0 == CONSOLE) {
             let m = self.brain.model().cloned().unwrap_or_default();
@@ -3436,8 +3450,8 @@ impl State {
 }
 
 impl App {
-    /// 开一个窗口。from：从哪个窗口开的（没有就是刚启动）；alone：只有这一段会话；only：只有一张卡片；at：放在哪
-    fn open_window(&mut self, el: &ActiveEventLoop, from: Option<usize>, alone: Option<String>, only: Option<Card>, at: Option<PhysicalPosition<f64>>) {
+    /// 开一个窗口。from：从哪个窗口开的（没有就是刚启动）；dir：那台机器上的哪个目录（没有就同一个）；alone：只有这一段会话；only：只有一张卡片；at：放在哪
+    fn open_window(&mut self, el: &ActiveEventLoop, from: Option<usize>, dir: Option<String>, alone: Option<String>, only: Option<Card>, at: Option<PhysicalPosition<f64>>) {
         let t0 = Instant::now();
         self.opened += 1;
         let post = Post { proxy: self.proxy.clone(), win: self.opened };
@@ -3505,7 +3519,7 @@ impl App {
         let panel = Panel { tree, tl, ov, scene, look, pick: None, view_rect: [0.0; 4], shown: o.tree, conv: None, version: u64::MAX };
         // 命令行给了就开那个；没给就接着开上次的
         let place = match (&o.ssh, o.dir.as_str()) {
-            _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()),
+            _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()).map(|p| Place { dir: dir.unwrap_or(p.dir), ..p }),
             (Some(host), dir) => Some(Place { host: Some(host.clone()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
             (None, "") => places.recent.first().cloned(),
             // 主机:目录（C:\\ 不是主机）
@@ -3588,6 +3602,8 @@ impl App {
             x11: on_x11(el),
             typing_at: (false, None),
             tab: settings::Tab::General,
+            tabs: Default::default(),
+            kinds: 0,
             side,
             words: Default::default(),
             find,
@@ -3682,7 +3698,7 @@ fn system_dark(window: &Window) -> bool {
 impl ApplicationHandler<(u32, UserEvent)> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.windows.is_empty() {
-            self.open_window(el, None, None, None, None);
+            self.open_window(el, None, None, None, None, None);
         }
     }
 
@@ -3724,6 +3740,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         st.connect(&o, &post);
                     }
                 }
+                Some(UserEvent::Managed(done)) => st.managed(done),
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
                 Some(UserEvent::Picked(dir)) if st.picked_store(&dir) || st.picked_plugin(&dir) => {}
                 Some(UserEvent::Picked(dir)) => st.choose_place(local(&dir), &o, &post),
@@ -3885,7 +3902,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if on && st.brain.connected() {
                     st.brain.look_models();
                 }
-                if on && st.kept.borrow().every_dir() {
+                if on {
                     st.retry_aide();
                     st.brain.list_others();
                 }

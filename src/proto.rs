@@ -7,7 +7,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::prelude::*;
 use serde_json::{json, Value};
@@ -249,6 +249,21 @@ impl Conn {
         id
     }
 
+    /// 连上去办一件事就走。hello：大脑问来的是谁时怎么答
+    pub fn once(mut self, hello: Value, method: &str, params: Value) -> Answer {
+        let (until, mut asked) = (Instant::now() + Duration::from_secs(60), None);
+        loop {
+            match self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Incoming::Request { id, method, .. }) => self.reply(id, if method == "initialize" { Ok(hello.clone()) } else { Err((-32601, "没有这个方法")) }),
+                Ok(Incoming::Event { method: said, .. }) if said == "initialized" => asked = Some(self.request(method, params.clone())),
+                Ok(Incoming::Reply { id, result }) if Some(id) == asked => return result,
+                Ok(Incoming::Closed(why)) => return Err((0, why)),
+                Ok(_) => {}
+                Err(_) => return Err((0, "那边没回应".into())),
+            }
+        }
+    }
+
     /// 回大脑问的
     pub fn reply(&mut self, id: Value, result: Result<Value, (i64, &str)>) {
         self.write(match result {
@@ -301,7 +316,7 @@ mod tests {
         };
         let mut dead = start("exec sleep 30");
         assert_eq!(closed(&dead, 1200), None, "没发请求");
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         dead.request("files.put", json!("长".repeat(1 << 20)));
         assert!(t.elapsed() < Duration::from_millis(150), "堵着的线路把界面卡住了");
         assert_eq!(closed(&dead, 3000).as_deref(), Some("线路没反应了"));

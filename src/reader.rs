@@ -148,6 +148,8 @@ fn plain(hit: Hit) -> &'static str {
         Hit::DropFile(_) => "去掉这个附件",
         Hit::Forget(_) => "从最近里去掉",
         Hit::Composer => "给 EDITH 的话",
+        Hit::Field(crate::pages::RENAME) => "新名字",
+        Hit::Field(crate::pages::SEARCH) => "搜索对话",
         Hit::Seek(1) => "下一处",
         Hit::Seek(_) => "上一处",
         _ => "",
@@ -369,7 +371,7 @@ impl State {
                     }
                     let picked = match hit {
                         Hit::Settings(tab) if floor > 0 => Some(tab == self.tab),
-                        Hit::Row(i) => Some(self.brain.current().is_some() && self.brain.current() == self.brain.summaries.get(i).map(|s| s.id.as_str())),
+                        Hit::Row(i) => Some(self.opened().is_some() && self.opened() == self.brain.listed(i).map(|s| s.id.as_str())),
                         _ => None,
                     };
                     if let Some(picked) = picked {

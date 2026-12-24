@@ -1,4 +1,4 @@
-//! 设置 › 工具 里的插件和钩子：都存在大脑那台、由 edith-friday 管（和 Friday 是同一份），走助手那条连接。
+//! 设置 › 扩展 里的插件和钩子两页：都存在大脑那台、由 edith-friday 管（和 Friday 是同一份），走助手那条连接。
 //! 插件从 GitHub、这台电脑上的文件夹装，先列出里面有什么、会跑哪些命令，点了才装；项目带的钩子信任了才跑。
 
 use base64::Engine;
@@ -12,7 +12,6 @@ use crate::pages::{Kind, Page};
 use crate::{Hit, Opts, State, look, wrap};
 
 const ROW: f32 = crate::settings::ROW;
-const PART: f32 = 46.0;
 /// 钩子有哪几个时机
 const EVENTS: [&str; 4] = ["UserPromptSubmit：", "PreToolUse：", "PostToolUse：", "Stop："];
 
@@ -116,7 +115,7 @@ impl State {
                 self.say("装好了，下一句话起生效".into());
                 if let Some(Kind::Plugin { found }) = self.page.as_mut().map(|p| &mut p.kind) {
                     *found = None;
-                    self.open_tab(crate::settings::Tab::Tools);
+                    self.open_tab(self.tab);
                 }
             }
             (News::Saved(e), Some(Kind::Hooks)) if !e.is_empty() => self.brain.page_error = e,
@@ -245,33 +244,24 @@ impl State {
         n("builtin") + n("hooks") + usize::from(h["projectExists"] == true)
     }
 
-    /// 插件、钩子两段一共多高
-    pub fn plugins_height(&self) -> f32 {
-        let plugins = self.aide.plugins.as_ref().map_or(0, Vec::len);
-        let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
-        PART * 2.0 + tall(plugins) + tall(self.hook_rows()) + if self.hook_problems().is_empty() { 0.0 } else { 24.0 }
-    }
-
     fn hook_problems(&self) -> String {
         let h = &self.aide.hooks;
         let all = ["globalProblems", "projectProblems"].into_iter().flat_map(|key| h[key].as_array().into_iter().flatten()).filter_map(Value::as_str);
         all.collect::<Vec<_>>().join("；")
     }
 
-    pub fn draw_plugins(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
+    /// 设置 › 扩展 › 插件
+    pub fn draw_plugins(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let asked = self.aide.plugins.is_some();
+        let all: &[_] = if asked { &[("加一个", look::TINT, Hit::AddPlugin)] } else { &[] };
+        let (x, w, clip) = self.draw_top(area, "一次带来几样技能、命令、MCP 服务、钩子；Claude Code 的插件也认", all, quads);
+        let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
         let plugins = self.aide.plugins.clone().unwrap_or_default();
-        self.words("插件", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
-        if asked {
-            self.buttons(x + w, y + 8.0, &[("加一个", look::TINT, Hit::AddPlugin)], clip, quads);
-        }
-        y += PART;
         if plugins.is_empty() {
-            let note = if asked { "还没有。一次带来几样技能、命令、MCP 服务、钩子；Claude Code 的插件也认".into() } else { self.aide_note() };
-            self.words(&note, 12.5, false, x, y, w, clip, look::FAINT);
-            y += 34.0;
+            let note = if asked { "还没有。给一个 GitHub 地址，或者挑这台电脑上的文件夹".into() } else { self.aide_note() };
+            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
         }
+        let mut y = clip[1] - self.scrolled(clip[1], clip[3], plugins.len() as f32 * ROW + 20.0);
         self.card([x, y, w, plugins.len() as f32 * ROW], ROW, clip, quads);
         for (i, p) in plugins.iter().enumerate() {
             if shown(y) {
@@ -288,22 +278,25 @@ impl State {
             }
             y += ROW;
         }
+    }
 
-        self.words("钩子", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
+    /// 设置 › 扩展 › 钩子
+    pub fn draw_hooks(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let state = self.aide.hooks.clone();
-        if state.is_object() {
-            self.buttons(x + w, y + 8.0, &[("改全局的", look::FILL3, Hit::EditHooks)], clip, quads);
-        }
-        y += PART;
+        let all: &[_] = if state.is_object() { &[("改全局的", look::FILL3, Hit::EditHooks)] } else { &[] };
+        let (x, w, mut clip) = self.draw_top(area, "到了某个时候自己跑一条命令，如改完文件跑一遍检查；写法和 Claude Code 一样", all, quads);
         let problems = self.hook_problems();
         if !problems.is_empty() {
-            self.words(&problems, 12.5, false, x, y - 4.0, w, clip, look::RED);
-            y += 24.0;
+            self.words(&problems, 12.5, false, x, clip[1] - 4.0, w, NO_CLIP, look::RED);
+            clip[1] += 24.0;
         }
+        let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
         let rows = self.hook_rows();
         if rows == 0 {
-            self.words("到了某个时候自己跑一条命令，如改完文件跑一遍检查", 12.5, false, x, y, w, clip, look::FAINT);
+            let note = if state.is_object() { "还没有".into() } else { self.aide_note() };
+            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
         }
+        let mut y = clip[1] - self.scrolled(clip[1], clip[3], rows as f32 * ROW + 20.0);
         self.card([x, y, w, rows as f32 * ROW], ROW, clip, quads);
         for (i, h) in state["builtin"].as_array().into_iter().flatten().enumerate() {
             if shown(y) {

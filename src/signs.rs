@@ -33,7 +33,7 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "附件" => Icon::Clip,
         "加一个" | "新建子会话" | "写一个" | "记一条" | "+" | "大一点" => Icon::Plus,
         "−" | "小一点" => Icon::Minimize,
-        "改" | "写" | "填" | "填密钥" | "编辑" | "改名" | "改全局的" => Icon::Pencil,
+        "改" | "写" | "填" | "填密钥" | "编辑" | "改名" | "重命名" | "改全局的" => Icon::Pencil,
         "删掉" | "删除" | "删掉选着的" | "清掉" | "清空" | "丢掉" => Icon::Trash,
         "看文件" | "看全文" | "看改动" => Icon::File,
         "看看" | "看看有什么" | "看看缺什么" | "藏着的也列" => Icon::Eye,
@@ -55,13 +55,18 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "另开一段" => Icon::Branch,
         "撤回" | "全部撤回" | "还原" | "原样" | "恢复" | "退回这版" | "恢复成登记时的" | "恢复成自带的" => Icon::Undo,
         "置顶" | "设为常驻" => Icon::Pin,
-        "不置顶" | "不常驻" => Icon::Unpin,
+        "取消置顶" | "不常驻" => Icon::Unpin,
         "设为默认" => Icon::Star,
-        "带走" => Icon::Leave,
+        "带走" | "带到别的机器" => Icon::Leave,
         "归档" => Icon::Archive,
         "找" | "查旧对话" => Icon::Search,
         "存" | "改好" | "换上" | "用它" | "存下" => Icon::Check,
         "上一层" => Icon::Up,
+        "在同一目录新建对话" => Icon::Compose,
+        "在新窗口中打开" => Icon::Out,
+        "剪切" => Icon::Cut,
+        "粘贴" => Icon::Paste,
+        "全选" => Icon::Select,
         _ => return None,
     })
 }
@@ -147,6 +152,11 @@ impl State {
     /// 鼠标在 r 上：记下要写的话
     pub fn explain(&mut self, label: &str, r: [f32; 4], clip: [f32; 4]) {
         self.name(label, r, None);
+        self.hint(label, r, clip);
+    }
+
+    /// 鼠标停上去写出来的
+    pub fn hint(&mut self, label: &str, r: [f32; 4], clip: [f32; 4]) {
         let (x, y) = self.mouse;
         if inside(r, x, y) && y >= clip[1] && y < clip[3] {
             self.tip = Some((label.trim_end_matches('…').to_string(), r));

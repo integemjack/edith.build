@@ -7,6 +7,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::cards::Card;
+use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
 use crate::{App, Hold, Opts, SIDEBAR_W, State, UserEvent, look};
@@ -25,10 +26,15 @@ impl Post {
     }
 }
 
+/// 同一台机器上的（目录可以不同）
+fn same_host(a: &Option<Place>, b: &Option<Place>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a.host == b.host)
+}
+
 /// 窗口自己办不了、要外面办的
 pub enum Want {
-    /// 这段会话单独开一个窗口（松手的地方，屏幕上的像素）
-    Alone(String, Option<PhysicalPosition<f64>>),
+    /// 这段会话单独开一个窗口：在别的目录的话是哪个目录、放在哪（松手的地方，屏幕上的像素）
+    Alone(String, Option<String>, Option<PhysicalPosition<f64>>),
     /// 已经单独开着的：叫到前面来
     Front(String),
     /// 单独一段的窗口里点了别的会话：在完整的窗口里打开，没有就也单独开
@@ -66,16 +72,27 @@ impl State {
         if self.brain.unseen.iter().any(asks) {
             return Some(look::GREEN);
         }
+        // 别的目录的
+        let far = |of: &dyn Fn(&str) -> bool| self.brain.others.iter().flatten().flat_map(|o| &o.1).any(|s| of(&s.id));
+        if far(&|id| self.aide.board.of(id).is_some_and(|r| r.asks().is_some())) {
+            return Some(look::AMBER);
+        }
         (self.aide.fresh || self.update.is_some()).then_some(look::ACCENT)
+    }
+
+    /// 列表里的第几段单独开一个窗口
+    pub fn stand_alone(&mut self, i: usize, at: Option<PhysicalPosition<f64>>) {
+        if let Some(id) = self.brain.listed(i).map(|s| s.id.clone()) {
+            self.want = Some(Want::Alone(id, self.brain.far(i).map(|f| f.0.into()), at));
+        }
     }
 
     /// 在列表的一段上按下：按住 ⌘ 直接单独开；不然等松手，看是点还是拖
     pub fn press_row(&mut self, i: usize) {
-        let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) else { return };
         if if cfg!(target_os = "macos") { self.mods.super_key() } else { self.mods.control_key() } {
-            self.want = Some(Want::Alone(id, None));
-        } else {
-            self.hold = Hold::Row(id, self.mouse);
+            self.stand_alone(i, None);
+        } else if let Some(s) = self.brain.listed(i) {
+            self.hold = Hold::Row(s.id.clone(), self.mouse);
         }
     }
 
@@ -91,7 +108,7 @@ impl State {
         match self.dragging_row().map(|d| d.1) {
             None => {
                 self.hold = Hold::None;
-                if let Some(i) = self.brain.summaries.iter().position(|s| s.id == id) {
+                if let Some(i) = self.brain.find_listed(&id) {
                     self.open_row(i);
                 }
             }
@@ -99,7 +116,9 @@ impl State {
                 // 标题行大概在手底下
                 let s = self.scale() as f64;
                 let at = self.window.inner_position().ok().map(|p| PhysicalPosition::new(p.x as f64 + self.mouse.0 as f64 * s - 160.0 * s, p.y as f64 + self.mouse.1 as f64 * s - 20.0 * s));
-                self.want = Some(Want::Alone(id, at));
+                if let Some(i) = self.brain.find_listed(&id) {
+                    self.stand_alone(i, at);
+                }
             }
             Some(false) => {}
         }
@@ -108,7 +127,7 @@ impl State {
     /// 跟着鼠标的那一小条
     pub fn draw_dragged(&mut self, over: &mut Vec<Quad>) {
         let Some((id, out)) = self.dragging_row() else { return };
-        let title = self.brain.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone());
+        let title = self.brain.all_listed().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone());
         let hint = if out { "松开：单独开一个窗口" } else { "拖出去：单独开一个窗口" };
         self.text.top = true;
         let (a, aw, _) = self.text.label(&title, 13.0, true, Some(220.0));
@@ -160,7 +179,7 @@ impl App {
             }
             for id in std::mem::take(&mut self.windows[i].brain.removed) {
                 let place = self.windows[i].place.clone();
-                for (_, st) in self.windows.iter_mut().enumerate().filter(|(j, s)| *j != i && s.place == place) {
+                for (_, st) in self.windows.iter_mut().enumerate().filter(|(j, s)| *j != i && same_host(&s.place, &place)) {
                     st.brain.gone(&id);
                     st.window.request_redraw();
                 }
@@ -208,7 +227,7 @@ impl App {
         }
         for i in 0..self.windows.len() {
             match self.windows[i].want.take() {
-                Some(Want::Alone(id, at)) => {
+                Some(Want::Alone(id, dir, at)) => {
                     // 正看着的那段搬出去：草稿跟着走，这边换成新对话
                     let st = &mut self.windows[i];
                     if st.brain.current() == Some(id.as_str()) && !st.brain.blank() {
@@ -216,7 +235,7 @@ impl App {
                         st.window.request_redraw();
                     }
                     if !self.front(i, &id) {
-                        self.open_window(el, Some(i), Some(id), None, at);
+                        self.open_window(el, Some(i), dir, Some(id), None, at);
                     }
                 }
                 Some(Want::Front(id)) => drop(self.front(i, &id)),
@@ -230,7 +249,7 @@ impl App {
                             }
                             st.come_back();
                         }
-                        None => self.open_window(el, Some(i), Some(id), None, None),
+                        None => self.open_window(el, Some(i), None, Some(id), None, None),
                     }
                 }
                 Some(Want::Visit(_)) => {}
@@ -244,7 +263,7 @@ impl App {
                         let id = st.brain.current().unwrap_or_default().to_string();
                         st.shut_card(c);
                         st.window.request_redraw();
-                        self.open_window(el, Some(i), Some(id), Some(c), None);
+                        self.open_window(el, Some(i), None, Some(id), Some(c), None);
                         if let (Some(had), Some(st)) = (had, self.windows.last_mut()) {
                             st.take_terminals(had);
                         }
@@ -256,7 +275,7 @@ impl App {
                     }
                 },
                 Some(Want::Dock(c)) => self.dock(el, i, c),
-                Some(Want::Another) => self.open_window(el, Some(i), None, None, None),
+                Some(Want::Another) => self.open_window(el, Some(i), None, None, None, None),
                 None => {}
             }
         }
@@ -266,7 +285,7 @@ impl App {
             let place = self.windows[i].place.clone();
             let popped: Vec<Card> = crate::cards::ALL.into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
             self.windows[i].cards.out = popped;
-            let out: HashSet<String> = self.windows.iter().filter(|s| s.place == place && s.cards.only.is_none()).filter_map(|s| s.alone.clone()).collect();
+            let out: HashSet<String> = self.windows.iter().filter(|s| same_host(&s.place, &place) && s.cards.only.is_none()).filter_map(|s| s.alone.clone()).collect();
             let st = &mut self.windows[i];
             if st.alone.is_none() {
                 st.brain.unseen.retain(|id| !out.contains(id));
@@ -290,7 +309,7 @@ impl App {
         let to = match same.or_else(|| self.windows.iter().position(|s| fits(s) && s.alone.is_none())) {
             Some(to) => to,
             None => {
-                self.open_window(el, Some(i), None, None, None);
+                self.open_window(el, Some(i), None, None, None, None);
                 let to = self.windows.len() - 1;
                 self.windows[to].wanted = Some(id.clone()).filter(|id| !id.is_empty());
                 to
@@ -327,7 +346,7 @@ impl App {
     /// 这段会话单独开着的窗口叫到前面；没有回 false
     fn front(&self, from: usize, id: &str) -> bool {
         let place = &self.windows[from].place;
-        let Some(st) = self.windows.iter().find(|s| s.alone.as_deref() == Some(id) && s.place == *place && s.cards.only.is_none()) else { return false };
+        let Some(st) = self.windows.iter().find(|s| s.alone.as_deref() == Some(id) && same_host(&s.place, place) && s.cards.only.is_none()) else { return false };
         st.window.set_minimized(false);
         st.window.focus_window();
         true

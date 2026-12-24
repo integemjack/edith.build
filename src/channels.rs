@@ -244,19 +244,13 @@ impl State {
         self.card([x, y, w, channels.len() as f32 * 50.0], 50.0, clip, quads);
         for (i, c) in channels.iter().enumerate() {
             let off = c["enabled"] == false;
-            let r = [x + 4.0, y + 3.0, w - 8.0, 44.0];
-            let over = self.over(r) && self.mouse.1 > clip[1];
-            if over {
-                quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
-            }
-            self.hit_in(r, clip, Hit::ChannelOpen(i));
-            let all = [("设置", look::FILL3, Hit::ChannelOpen(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i)), ("删掉…", look::FILL3, Hit::ChannelRemove(i))];
-            let left = if over { self.buttons(x + w - 14.0, y + 10.0, &all, clip, quads) } else { x + w - 14.0 };
+            self.hit_in([x + 4.0, y + 3.0, w - 8.0, 44.0], clip, Hit::ChannelOpen(i));
+            let all = [("设置", look::FILL3, Hit::ChannelOpen(i)), ("删掉…", look::FILL3, Hit::ChannelRemove(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i))];
             let who: Vec<String> = bound(c).into_iter().map(|b| b.2).collect();
             let detail = if who.is_empty() { "还没绑人：点「设置」出绑定码".into() } else { format!("绑了 {}", who.join("、")) };
             let detail = [text(c, "statusText"), &detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            self.words(text(c, "title"), 14.0, false, x + 14.0, y + 5.0, left - x - 26.0, clip, if off { look::DIM } else { look::INK });
-            self.words(&detail, 11.5, false, x + 14.0, y + 26.0, left - x - 26.0, clip, if text(c, "status") == "error" { look::RED } else { look::FAINT });
+            let color = if text(c, "status") == "error" { look::RED } else { look::FAINT };
+            self.draw_row(x, y, w, text(c, "title"), ("", look::DIM), (&detail, color), off, false, &all, clip, quads);
             y += 50.0;
         }
         let config = self.aide.state["config"].clone();
