@@ -311,11 +311,20 @@ impl State {
 
 const FILE: &str = "running";
 
+fn reach(dir: &Path) -> Option<TcpStream> {
+    let port = std::fs::read_to_string(dir.join(FILE)).ok()?.trim().parse().ok()?;
+    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(500)).ok()
+}
+
+/// 已经有一个在等着被叫
+pub fn open(dir: &Path) -> bool {
+    reach(dir).is_some()
+}
+
 /// 已经开着一个，叫出来了
 pub fn called(dir: &Path) -> bool {
     let call = || -> Option<bool> {
-        let port = std::fs::read_to_string(dir.join(FILE)).ok()?.trim().parse().ok()?;
-        let mut to = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(500)).ok()?;
+        let mut to = reach(dir)?;
         to.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
         to.write_all(b"edith show\n").ok()?;
         let mut said = String::new();
@@ -372,9 +381,11 @@ mod tests {
     #[test]
     fn second_one_calls_the_first() {
         let dir = std::env::temp_dir().join(format!("edith-tray-{}", std::process::id()));
-        assert!(!called(&dir));
+        assert!(!called(&dir) && !open(&dir));
         let (tx, rx) = std::sync::mpsc::channel();
         answer(&dir, move || tx.send(()).unwrap()).unwrap();
+        // 看一眼有没有，不算叫它
+        assert!(open(&dir) && rx.try_recv().is_err());
         assert!(called(&dir));
         assert!(rx.try_recv().is_ok());
         // 端口换了主人：不认识的回话不算

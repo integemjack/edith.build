@@ -1420,7 +1420,7 @@ impl State {
                 None
             };
             // 头一回见到：它是干什么的
-            let what = if matches!(next, Some((_, Hit::AideInstall))) { "。装上后它盯着这里的会话：做完了、等你批准了告诉你；本地模型、语音、定时任务、聊天工具也归它管" } else { "" };
+            let what = if matches!(next, Some((_, Hit::AideInstall))) && !self.aide.status.starts_with("没装成") { "。装上后它盯着这里的会话：做完了、等你批准了告诉你；本地模型、语音、定时任务、聊天工具也归它管" } else { "" };
             Some((format!("{}{what}", self.aide.status), next))
         } else if !self.aide.enabled() && self.aide.entries.is_empty() {
             Some(("助手现在关着。打开后它盯着这台机器上的会话：做完了、等你批准了告诉你，你说一句它替你转达".into(), Some(("打开助手", Hit::AideSwitch("enabled")))))
@@ -1431,6 +1431,9 @@ impl State {
         };
         if let Some((text, next)) = stuck {
             let lines = wrap(&text, 14.0, (r[2] - 40.0).min(520.0));
+            // 说得长、地方矮：往上挪，按钮要看得见
+            let high = lines.len() as f32 * 23.0 + 48.0;
+            let mid = mid.min(area[1] + area[3] - high).max(area[1]);
             for (i, line) in lines.iter().enumerate() {
                 let (k, lw, _) = self.text.label(line, 14.0, false, None);
                 self.text.push(Src::Label(k), area[0] + (area[2] - lw) / 2.0, mid + i as f32 * 23.0, NO_CLIP, look::DIM);

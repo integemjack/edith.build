@@ -123,7 +123,14 @@ pub fn matches(file: &Path, sha256: &str) -> bool {
 
 /// tar.gz / zip 解到 into（要先建好）
 pub fn extract(archive: &Path, into: &Path) -> Result<(), String> {
-    let out = command(system("tar")).arg("-xf").arg(archive).arg("-C").arg(into).output().map_err(|e| format!("跑不了 tar：{e}"))?;
+    let mut tar = command(system("tar"));
+    if cfg!(windows) {
+        // 它的 tar 打不开系统语言写不出的路径（英文系统上的中文用户名）：到里面去解，包从标准输入给
+        tar.args(["-xf", "-"]).current_dir(into).stdin(std::fs::File::open(archive).map_err(|e| e.to_string())?);
+    } else {
+        tar.arg("-xf").arg(archive).arg("-C").arg(into);
+    }
+    let out = tar.output().map_err(|e| format!("跑不了 tar：{e}"))?;
     if out.status.success() { Ok(()) } else { Err(format!("解不开 {}：{}", archive.display(), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
@@ -199,6 +206,21 @@ pub static FAKE_SSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 装在中文目录里（Windows 自带的 tar 认不得系统语言以外的字）
+    #[test]
+    fn unpacks_into_any_folder() {
+        let root = std::env::temp_dir().join(format!("edith-desktop-解包-{}", std::process::id()));
+        let into = root.join("家");
+        std::fs::create_dir_all(&into).unwrap();
+        std::fs::write(root.join("a.txt"), "在").unwrap();
+        let made = std::process::Command::new("tar").args(["-czf", "p.tar.gz", "a.txt"]).current_dir(&root).status();
+        assert!(made.unwrap().success());
+        std::fs::rename(root.join("p.tar.gz"), root.join("包.tar.gz")).unwrap();
+        extract(&root.join("包.tar.gz"), &into).unwrap();
+        assert_eq!(std::fs::read_to_string(into.join("a.txt")).unwrap(), "在");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn picks_the_package_for_a_platform() {

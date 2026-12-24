@@ -4475,13 +4475,15 @@ fn main() {
         let p = proxy.clone();
         desktop_theme::watch(move |on| drop(p.send_event((0, UserEvent::Dark(on)))));
     }
-    if alone {
+    // 指着目录开的也等着被叫：关了窗口它一样藏在图标里
+    let one = alone || !cfg!(target_os = "macos") && o.shot.is_none() && o.bench.is_none() && !tray::open(&dir);
+    if one {
         let p = proxy.clone();
         if let Err(e) = tray::answer(&dir, move || drop(p.send_event((0, UserEvent::Tray("show".into()))))) {
             eprintln!("再点开时叫不到这个：{e}");
         }
     }
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), one: alone.then_some(dir) };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), one: one.then_some(dir) };
     el.run_app(&mut app).expect("run");
     // 退出前放手：有剪贴板管理的桌面会接过去，关了窗口也还能粘
     #[cfg(target_os = "linux")]
