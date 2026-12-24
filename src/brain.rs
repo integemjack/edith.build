@@ -4234,6 +4234,7 @@ mod tests {
     /// 目录挪走了：在新地方打开，给出原来的几段，点一下接过来
     #[cfg(unix)]
     #[test]
+    #[ignore = "要 edith 的程序"]
     fn sessions_come_along_to_a_new_place() {
         let mut w = World::new("moved");
         let mut b = w.client();

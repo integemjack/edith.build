@@ -208,11 +208,12 @@ mod tests {
             return;
         }
         let sans = fs.db().family_name(&Family::SansSerif).to_string();
-        for name in [sans.as_str(), mono].into_iter().chain(found.han) {
+        // 中文字体里不一定有英文字母
+        for (name, text) in [(sans.as_str(), "a"), (mono, "a")].into_iter().chain(found.han.map(|h| (h, "中"))) {
             for weight in BOLD {
                 let attrs = Attrs::new().family(Family::Name(name)).weight(weight);
                 let mut b = Buffer::new(&mut fs, Metrics::new(15.0, 24.0));
-                b.set_text("a", &attrs, Shaping::Advanced, None);
+                b.set_text(text, &attrs, Shaping::Advanced, None);
                 b.shape_until_scroll(&mut fs, false);
                 let id = b.layout_runs().next().unwrap().glyphs[0].font_id;
                 assert!(!has(fs.db(), name) || named(fs.db().face(id).unwrap(), name), "{name} {weight:?}");
