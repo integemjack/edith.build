@@ -2,13 +2,6 @@
 for wide in ["1920,1080", "1600,900", "1440,900", "1280,1024", "1280,720"]:
     if do("screen:" + wide).endswith("：0"):
         break
-# 临时：切到中文打字为什么卡住
-start()
-do("lang:0804", "sleep:3000", "rect")
-do("vk:n", "sleep:6000", "rect")
-shot("打了一个字母")
-stacks()
-raise SystemExit
 start()
 say("看看排版的样子", 4000)
 say("干活", 14000)

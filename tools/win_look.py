@@ -76,11 +76,16 @@ subprocess.run('git init -q . && git add -A && git -c user.name=t -c user.email=
 
 log = open(os.path.join(OUT, "log.txt"), "w", encoding="utf-8")
 app = None
+stuck = False
 
 
 def do(*steps, quiet=False):
     out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "win.ps1"), str(app.pid if app else 0), *steps], capture_output=True)
     said = (out.stdout + out.stderr).decode("utf-8", "replace").strip()
+    global stuck
+    if "窗口没反应了" in said and not stuck:
+        stuck = True
+        stacks()
     if said and not quiet:
         print(f"[{' '.join(steps)[:80]}]\n{said}", flush=True)
     return said
