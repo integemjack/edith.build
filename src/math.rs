@@ -63,7 +63,7 @@ pub fn formula(latex: &str, display: bool) -> Option<Arc<Formula>> {
         return f.clone();
     }
     // 排版库里万一有没想到的，不能让整个界面跟着退
-    let made = std::panic::catch_unwind(|| make(latex, display)).ok().flatten().map(Arc::new);
+    let made = crate::crash::guarded(|| make(latex, display)).map(Arc::new);
     let mut all = MADE.lock().unwrap();
     if all.len() > 3000 {
         all.clear();

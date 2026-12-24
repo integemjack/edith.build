@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::crash::guarded;
+
 /// 缩略图的框、放大看时最长的一边（像素）
 const THUMB: (u32, u32) = (2 * crate::doc::PIC_W as u32, 2 * crate::doc::PIC_H as u32);
 const FULL: u32 = 2600;
@@ -257,7 +259,7 @@ impl Pictures {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
             use base64::Engine;
-            let image = base64::prelude::BASE64_STANDARD.decode(data).ok().and_then(|b| std::panic::catch_unwind(|| decode(&b, (3840, 3840))).ok().flatten());
+            let image = base64::prelude::BASE64_STANDARD.decode(data).ok().and_then(|b| guarded(|| decode(&b, (3840, 3840))));
             let _ = tx.send(Decoded { key: (LIVE.into(), false), image });
             wake();
         });
@@ -292,7 +294,7 @@ impl Pictures {
     /// 放大看的那张，不缩
     pub fn raw(&self) -> Option<(u32, u32, Vec<u8>)> {
         let bytes = self.raw.as_ref()?;
-        std::panic::catch_unwind(|| decode(bytes, (u32::MAX, u32::MAX))).ok().flatten()
+        guarded(|| decode(bytes, (u32::MAX, u32::MAX)))
     }
 
     /// 还没去读的
@@ -325,7 +327,7 @@ impl Pictures {
         std::thread::spawn(move || {
             for key in keys {
                 // 坏图让解码的库崩了也只是这张看不了
-                let image = std::panic::catch_unwind(|| decode(&bytes, if key.1 { (FULL, FULL) } else { THUMB })).ok().flatten();
+                let image = guarded(|| decode(&bytes, if key.1 { (FULL, FULL) } else { THUMB }));
                 let _ = tx.send(Decoded { key, image });
             }
             wake();

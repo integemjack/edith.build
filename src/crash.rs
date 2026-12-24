@@ -9,12 +9,22 @@ use crate::look;
 
 const LOG: &str = "crash.log";
 
+thread_local!(static CAUGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// 里面崩了只是这件事没做成，不算程序崩了：不写记录
+pub fn guarded<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
+    let before = CAUGHT.replace(true);
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    CAUGHT.set(before);
+    done.ok().flatten()
+}
+
 /// 界面线程崩了：在哪、说了什么写进 crash.log（别的线程崩了程序还在，解坏图片那种有人接着）
 pub fn note(dir: PathBuf) {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         usual(info);
-        if std::thread::current().name() == Some("main") {
+        if std::thread::current().name() == Some("main") && !CAUGHT.get() {
             let trace = std::backtrace::Backtrace::force_capture();
             let (at, tag, os) = (chrono::Local::now().format("%F %T"), crate::update::TAG.unwrap_or("dev"), std::env::consts::OS);
             let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(LOG), format!("{at}　{tag}　{os}\n{info}\n\n{trace}")));
@@ -75,6 +85,9 @@ mod tests {
         std::fs::write(dir.join(LOG), "x").unwrap();
         assert_eq!(last(&dir), Some(dir.join("crash-last.log")));
         assert_eq!(last(&dir), None);
+        // 接住了的不算
+        assert_eq!(guarded(|| -> Option<u8> { panic!("公式排不了") }), None);
+        assert!(guarded(|| Some(CAUGHT.get())) == Some(true) && !CAUGHT.get());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

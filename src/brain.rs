@@ -2062,7 +2062,10 @@ impl Brain {
             }
             Err(_) if matches!(req, Req::Others) => return self.others = Some(Vec::new()),
             Err(_) if matches!(req, Req::Strays) => return,
-            Err((_, msg)) if matches!(req, Req::Adopt) => return self.refused = Some(msg),
+            Err((_, msg)) if matches!(req, Req::Adopt) => {
+                self.request("sessions.strays", json!({}), Req::Strays); // 没接成：那一行还在，过会儿再点
+                return self.refused = Some(msg);
+            }
             Err(_) if matches!(req, Req::Space) => return self.space = None,
             Err((_, msg)) if matches!(req, Req::Cleared) => {
                 self.waiting = false;
