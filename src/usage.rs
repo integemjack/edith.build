@@ -1,18 +1,27 @@
-//! 模型那家服务还剩多少：打开模型菜单时问一遍，写在模型名字下面。
+//! 模型那家服务还剩多少（同 Friday）：选模型的那个外框上，用掉的部分从左往右描实；停上去浮出额度、余额的进度条；菜单里写在模型名字下面。
 //! 查的是 edith-friday（`services.usage`，密钥不出那台），没装助手的不显示。怎么写、哪些算用完和 Friday 一样。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
 use crate::brain::{Model, parse_iso};
-use crate::{Opts, Pref, State, when};
+use crate::gfx::{NO_CLIP, Quad, rgba, rim};
+use crate::text::Src;
+use crate::{Opts, Pref, State, look, when};
 
 /// 多久之内不再问（用完了的一会儿就再问）
 const FRESH: Duration = Duration::from_secs(300);
 const FRESH_WARNING: Duration = Duration::from_secs(60);
+/// 正用着的那家：在干活时隔这么久、一轮做完和鼠标停上去时至少隔这么久
+const BUSY: Duration = Duration::from_secs(30);
+const NOW: Duration = Duration::from_secs(10);
+/// 只有余额的按这么多算满（剩 5 元 = 用了 95%），货币不换算
+const FULL_BALANCE: f64 = 100.0;
+/// 浮条多宽
+const WIDE: f32 = 264.0;
 
 /// 哪家：接口地址、密钥叫什么
 type Key = (String, String);
@@ -20,58 +29,236 @@ type Key = (String, String);
 #[derive(Default)]
 pub struct Usage {
     asked: HashMap<Key, Instant>,
-    lines: HashMap<Key, (String, bool)>,
+    /// 在问的
+    asking: HashSet<Key>,
+    /// 那头回的（report、observed）
+    seen: HashMap<Key, Value>,
+    /// 输入框下面写着的模型是哪家
+    shown: Option<Key>,
+    /// 上回看时是哪家、那段在不在干活
+    was: (Option<Key>, bool),
+    /// 鼠标停在哪个模型上：哪家、模型名、服务的地址
+    over: Option<(Key, String, String)>,
 }
 
-fn key(m: &Model) -> Key {
-    (m.url.clone(), m.secret.clone())
+/// 外框上画的
+#[derive(Debug, PartialEq, Clone)]
+pub struct Meter {
+    /// 用掉的部分 0–1
+    pub used: f64,
+    /// 用了八成以上
+    pub warn: bool,
+    /// 用完了时名字后面写的：「15:20 恢复」「额度用完」「余额不足」
+    pub note: String,
+}
+
+/// 浮条里的一条：上面的字、填多少、该不该提醒、下面的字
+#[derive(Debug, PartialEq)]
+struct Bar {
+    label: String,
+    fill: f64,
+    warn: bool,
+    below: String,
+}
+
+/// 能问的才有
+fn key(m: &Model) -> Option<Key> {
+    (!m.secret.is_empty() || m.url.starts_with("power://")).then(|| (m.url.clone(), m.secret.clone()))
 }
 
 impl Usage {
-    /// 该问的（同一家的几个模型只问一次）
-    fn due(&mut self, models: &[Model]) -> Vec<Key> {
+    /// 该问的（同一家的几个模型只问一次）：within 之内问过的不再问
+    fn due(&mut self, keys: impl Iterator<Item = Key>, within: Duration) -> Vec<Key> {
         let mut out = Vec::new();
-        for k in models.iter().filter(|m| !m.secret.is_empty() || m.url.starts_with("power://")).map(key) {
-            let fresh = if self.lines.get(&k).is_some_and(|l| l.1) { FRESH_WARNING } else { FRESH };
-            if self.asked.get(&k).is_none_or(|at| at.elapsed() > fresh) {
+        for k in keys {
+            let out_of = self.seen.get(&k).is_some_and(|v| meter(v, now()).is_some_and(|m| !m.note.is_empty()));
+            let fresh = if out_of { within.min(FRESH_WARNING) } else { within };
+            if !self.asking.contains(&k) && self.asked.get(&k).is_none_or(|at| at.elapsed() > fresh) {
                 self.asked.insert(k.clone(), Instant::now());
+                self.asking.insert(k.clone());
                 out.push(k);
             }
         }
         out
     }
 
-    pub fn told(&mut self, k: Key, v: &Value) {
-        match line(v, chrono::Utc::now().timestamp()) {
-            Some(l) => self.lines.insert(k, l),
-            // 这一次没查成：上次的还算数
-            None if v["error"].is_string() => None,
-            None => self.lines.remove(&k),
-        };
+    pub fn told(&mut self, k: Key, v: Option<&Value>) {
+        self.asking.remove(&k);
+        // 这一次没查成：上次的还算数
+        if let Some(v) = v.filter(|v| !v["error"].is_string() || !v["report"].is_null() || !self.seen.contains_key(&k)) {
+            self.seen.insert(k, v.clone());
+        }
     }
 
-    pub fn of(&self, m: &Model) -> &str {
-        self.lines.get(&key(m)).map_or("", |l| &l.0)
+    /// 连接断了：在问的不会回了
+    pub fn hang_up(&mut self) {
+        self.asking.clear();
+    }
+
+    fn get(&self, m: &Model) -> Option<&Value> {
+        self.seen.get(&key(m)?)
+    }
+
+    /// 菜单里名字下面那一句
+    pub fn of(&self, m: &Model) -> String {
+        self.get(m).and_then(|v| line(v, now())).map_or(String::new(), |l| l.0)
+    }
+
+    pub fn meter(&self, m: &Model) -> Option<Meter> {
+        meter(self.get(m)?, now())
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// 接口地址里的那台：「api.deepseek.com」
+fn host(url: &str) -> &str {
+    match url.strip_prefix("power://") {
+        Some("claudecode") => "Claude Code",
+        Some(name) => name,
+        None => url.split('/').nth(2).unwrap_or(""),
     }
 }
 
 impl State {
-    /// 模型菜单开着：问一遍（没连着助手就先连）
+    /// 写着的那家换了、一轮做完、鼠标停上去时问；模型菜单开着时几家都问（没连着助手就先连）
     pub fn follow_usage(&mut self, o: &Opts) {
-        if self.menu.as_ref().is_none_or(|m| m.pref != Pref::Engine) || !self.brain.manage {
+        if !self.brain.manage {
             return;
         }
+        let menu = self.menu.as_ref().is_some_and(|m| m.pref == Pref::Engine);
         if !self.aide.connected() {
-            if self.aide.status.is_empty() {
+            self.aide.usage.hang_up();
+            if menu && self.aide.status.is_empty() {
                 self.reach_aide(o);
             }
             return;
         }
-        for (url, secret) in self.aide.usage.due(&self.brain.models) {
+        let busy = self.brain.current().is_some_and(|id| self.brain.busy(id));
+        let usage = &mut self.aide.usage;
+        let mine = usage.shown.clone();
+        let (was, was_busy) = std::mem::replace(&mut usage.was, (mine.clone(), busy));
+        let mut due = Vec::new();
+        if was != mine {
+            due.extend(usage.due(mine.into_iter(), FRESH));
+        } else if busy || was_busy {
+            due.extend(usage.due(mine.into_iter(), if busy { BUSY } else { NOW }));
+        }
+        if let Some((k, ..)) = usage.over.clone() {
+            due.extend(usage.due(std::iter::once(k), NOW));
+        }
+        if menu {
+            due.extend(usage.due(self.brain.models.iter().filter_map(key), FRESH));
+        }
+        for (url, secret) in due {
             // 不认得的地址当中转服务问问看（多半是 one-api 那类），不认就没有
             let params = json!({ "baseURL": url, "secretName": secret, "custom": true });
             self.aide.ask("services.usage", params, Ask::Usage(url, secret));
         }
+    }
+
+    /// 选模型的那个外框：淡淡一圈，用掉的部分从左往右描实，八成以上、用完了是橙的
+    pub fn draw_meter(&mut self, r: [f32; 4], meter: Option<&Meter>, quads: &mut Vec<Quad>) {
+        let mut ring = |color, right: f32| quads.push(Quad { line: 1.5, ..Quad::fill(r, color, r[3] / 2.0, [r[0] - 1.0, r[1] - 1.0, right, r[1] + r[3] + 1.0]) });
+        ring(look::faded(0.14), r[0] + r[2] + 1.0);
+        if let Some(m) = meter.filter(|m| m.used > 0.0) {
+            ring(if m.warn { look::AMBER } else { look::faded(0.5) }, r[0] + r[2] * m.used as f32);
+        }
+    }
+
+    /// 输入框下面写着的模型：鼠标停在上面就记着，浮条由 draw_tip 画。问不了还剩多少的回 false
+    pub fn hover_usage(&mut self, m: &Model, r: [f32; 4]) -> bool {
+        self.aide.usage.shown = key(m);
+        let Some(k) = key(m).filter(|_| self.brain.manage && self.aide.connected()) else { return false };
+        if self.over(r) {
+            self.tip = Some((String::new(), r));
+            self.aide.usage.over = Some((k, self.brain.model_name(m), host(&m.url).to_string()));
+        }
+        true
+    }
+
+    /// 没停在模型上了
+    pub fn leave_usage(&mut self) {
+        self.aide.usage.over = None;
+    }
+
+    /// 浮条：模型、哪家，几条进度，上次什么时候查的
+    pub fn draw_usage(&mut self, r: [f32; 4], w: f32, quads: &mut Vec<Quad>) {
+        let Some((k, name, host)) = self.aide.usage.over.clone() else { return };
+        let (at, asking, v) = (now(), self.aide.usage.asking.contains(&k), self.aide.usage.seen.get(&k).cloned().unwrap_or_default());
+        let all = bars(&v, at);
+        // 画成条的不再写一遍
+        let said = line(&v, at).filter(|_| all.is_empty() || ran_out(&v, at).is_some());
+        let fetched = time(&v["report"]["fetchedAt"]).map(|t| format!("{} 查的", clock(t)));
+        let below = match (asking, said, fetched) {
+            (true, said, _) => [said, Some(("正在查…".into(), false))],
+            (false, None, None) if all.is_empty() => [None, Some(("这家查不到余额和用量".into(), false))],
+            (false, said, fetched) => [said, fetched.map(|t| (t, false))],
+        };
+        let room = WIDE - 28.0;
+        let heads = [(self.text.label(&name, 13.0, true, Some(room)), look::INK), (self.text.label(&host, 11.5, false, Some(room)), look::DIM)];
+        let low = below.into_iter().flatten().flat_map(|(t, warn)| crate::wrap(&t, 11.5, room).into_iter().map(move |t| (t, warn))).collect::<Vec<_>>();
+        let tall = |b: &Bar| 32.0 + if b.below.is_empty() { 0.0 } else { 17.0 };
+        let h = 58.0 + all.iter().map(tall).sum::<f32>() + low.len() as f32 * 17.0 + if low.is_empty() { 0.0 } else { 4.0 };
+        // 浮在上面；上面放不下时往下
+        let x = (r[0] + (r[2] - WIDE) / 2.0).clamp(6.0, (w - WIDE - 6.0).max(6.0));
+        let y = if r[1] - 6.0 - h > 6.0 { r[1] - 6.0 - h } else { r[1] + r[3] + 6.0 };
+        let panel = [x, y, WIDE, h];
+        quads.push(rim(panel, self.scale(), 10.0, NO_CLIP));
+        quads.push(Quad::fill(panel, look::FILL1, 10.0, NO_CLIP));
+        let (x, mut y) = (x + 14.0, y + 11.0);
+        for ((k, _, h), color) in heads {
+            self.text.push(Src::Label(k), x, y, NO_CLIP, color);
+            y += h + 1.0;
+        }
+        y += 7.0;
+        for b in &all {
+            self.words(&b.label, 12.0, false, x, y, room, NO_CLIP, if b.warn { look::AMBER } else { look::INK });
+            quads.push(Quad::new(x, y + 18.0, room, 6.0, rgba(look::FILL3, 1.0), 3.0, NO_CLIP));
+            if b.fill > 0.0 {
+                quads.push(Quad::new(x, y + 18.0, (room * b.fill as f32).max(6.0), 6.0, rgba(if b.warn { look::AMBER } else { look::SOFT }, 1.0), 3.0, NO_CLIP));
+            }
+            if !b.below.is_empty() {
+                self.words(&b.below, 11.0, false, x, y + 27.0, room, NO_CLIP, look::DIM);
+            }
+            y += tall(b);
+        }
+        for (t, warn) in low {
+            self.words(&t, 11.5, false, x, y + 2.0, room, NO_CLIP, if warn { look::AMBER } else { look::DIM });
+            y += 17.0;
+        }
+        // 倒计时跟着走
+        if all.iter().any(|b| !b.below.is_empty()) || asking {
+            self.wake_by(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
+    /// 过了重置的时间，外框自己变
+    pub fn wake_for_reset(&mut self, m: &Model) {
+        let at = now();
+        let Some(v) = self.aide.usage.get(m) else { return };
+        let resets = v["report"]["windows"].as_array().into_iter().flatten().map(|w| &w["resetAt"]).chain([&v["observed"]["resumeAt"]]);
+        if let Some(next) = resets.filter_map(time).filter(|t| *t > at).min() {
+            self.wake_by(Instant::now() + Duration::from_secs((next - at) as u64 + 1));
+        }
+    }
+}
+
+/// 今天的只写几点
+fn clock(t: i64) -> String {
+    when::clock(t, when::today()).trim_start_matches("今天 ").to_string()
+}
+
+/// 还有多久：只写两级，后一级是 0 的不写
+fn countdown(left: i64) -> String {
+    let pair = |big: i64, unit: &str, small: i64, less: &str| if small > 0 { format!("{big} {unit} {small} {less}") } else { format!("{big} {unit}") };
+    match left.max(0) {
+        s @ 86400.. => pair(s / 86400, "天", s % 86400 / 3600, "小时"),
+        s @ 3600.. => pair(s / 3600, "小时", s % 3600 / 60, "分"),
+        s @ 60.. => pair(s / 60, "分", s % 60, "秒"),
+        s => format!("{s} 秒"),
     }
 }
 
@@ -103,38 +290,96 @@ fn money(amount: f64, currency: &str) -> String {
     }
 }
 
+/// 算得出用了多少的几段：叫什么、什么时候重置（过了的不算）、用了多少
+fn windows(report: &Value, now: i64) -> Vec<(&str, Option<i64>, f64)> {
+    let all = report["windows"].as_array().into_iter().flatten();
+    all.filter_map(|w| Some((w["title"].as_str()?, time(&w["resetAt"]).filter(|t| *t > now), used(w, now)?))).collect()
+}
+
+/// 用得最多的两段，照原来的先后
+fn most<T: Copy>(all: &[(T, Option<i64>, f64)]) -> Vec<(T, Option<i64>, f64)> {
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by(|a, b| all[*b].2.total_cmp(&all[*a].2));
+    order.truncate(2);
+    order.sort();
+    order.into_iter().map(|i| all[i]).collect()
+}
+
+/// 请求时碰上了额度用完、余额不足，之后还没成功过，也没查到已经恢复：是不是余额、什么时候恢复
+fn ran_out(v: &Value, now: i64) -> Option<(bool, Option<i64>)> {
+    let (report, seen) = (&v["report"], &v["observed"]);
+    let out = time(&seen["quotaAt"]).filter(|t| time(&seen["okAt"]).is_none_or(|ok| ok <= *t))?;
+    let balance = seen["quotaKind"] == "balance";
+    let all = windows(report, now);
+    let back = if balance {
+        report["available"] == true || report["available"] != false && number(&report["balances"][0]["amount"]).is_some_and(|n| n > 0.0)
+    } else {
+        !all.is_empty() && all.iter().all(|w| w.2 < 1.0)
+    };
+    let resume = time(&seen["resumeAt"]);
+    (!back && (balance || resume.map_or(now - out < 7 * 86400, |t| t > now))).then_some((balance, resume))
+}
+
+/// 外框上画的：几段额度取用得最多的那段，只有余额的按 100 算满
+fn meter(v: &Value, now: i64) -> Option<Meter> {
+    let full = |note: String| Some(Meter { used: 1.0, warn: true, note });
+    let again = |t: Option<i64>| t.map_or("额度用完".into(), |t| format!("{} 恢复", clock(t)));
+    let report = &v["report"];
+    if let Some((balance, resume)) = ran_out(v, now) {
+        return full(if balance { "余额不足".into() } else { again(resume) });
+    }
+    if report["available"] == false {
+        return full("余额不足".into());
+    }
+    let part = match windows(report, now).into_iter().max_by(|a, b| a.2.total_cmp(&b.2)) {
+        Some((_, reset, used)) if used >= 1.0 => return full(again(reset)),
+        Some((.., used)) => used,
+        None => match number(&report["balances"][0]["amount"])? {
+            left if left <= 0.0 => return full("余额不足".into()),
+            left => (1.0 - left / FULL_BALANCE).clamp(0.0, 1.0),
+        },
+    };
+    Some(Meter { used: part, warn: part >= 0.8, note: String::new() })
+}
+
+/// 浮条里的：额度填用掉的，余额填剩的
+fn bars(v: &Value, now: i64) -> Vec<Bar> {
+    let report = &v["report"];
+    let mut all: Vec<Bar> = most(&windows(report, now))
+        .into_iter()
+        .map(|(title, reset, used)| Bar {
+            label: format!("{title} · 已用 {}%", (used * 100.0).round()),
+            fill: used,
+            warn: used >= 0.8,
+            below: reset.map_or(String::new(), |t| format!("{}后重置", countdown(t - now))),
+        })
+        .collect();
+    let b = &report["balances"][0];
+    if let Some(left) = number(&b["amount"]) {
+        let currency = b["currency"].as_str().unwrap_or("");
+        let gift = number(&b["granted"]).filter(|g| *g > 0.0 && *g < left);
+        let fill = (left / FULL_BALANCE).clamp(0.0, 1.0);
+        let below = gift.map_or(String::new(), |g| format!("其中赠送 {}", money(g, currency)));
+        all.push(Bar { label: format!("余额 {}", money(left, currency)), fill, warn: fill <= 0.2 || report["available"] == false, below });
+    }
+    all
+}
+
 /// 菜单里那一句、是不是该提醒
 fn line(v: &Value, now: i64) -> Option<(String, bool)> {
-    let (report, seen) = (&v["report"], &v["observed"]);
-    let at = |t: i64| when::clock(t, when::today());
-    let windows: Vec<(&str, &Value, f64)> = report["windows"].as_array().into_iter().flatten().filter_map(|w| Some((w["title"].as_str()?, w, used(w, now)?))).collect();
-    let full = windows.iter().find(|w| w.2 >= 1.0);
-    // 用完之后还没成功过，也没查到已经恢复
-    if let Some(out) = time(&seen["quotaAt"]).filter(|t| time(&seen["okAt"]).is_none_or(|ok| ok <= *t)) {
-        let back = match seen["quotaKind"].as_str() {
-            Some("balance") => report["available"] == true || report["available"] != false && number(&report["balances"][0]["amount"]).is_some_and(|n| n > 0.0),
-            _ => !windows.is_empty() && full.is_none(),
-        };
-        let resume = time(&seen["resumeAt"]);
-        if !back && seen["quotaKind"] == "balance" {
-            return Some(("余额不足，充值后恢复".into(), true));
-        }
-        if !back && resume.map_or(now - out < 7 * 86400, |t| t > now) {
-            return Some((resume.map_or("额度用完了".into(), |t| format!("额度用完，{} 恢复", at(t))), true));
-        }
+    let report = &v["report"];
+    match ran_out(v, now) {
+        Some((true, _)) => return Some(("余额不足，充值后恢复".into(), true)),
+        Some((_, resume)) => return Some((resume.map_or("额度用完了".into(), |t| format!("额度用完，{} 恢复", clock(t))), true)),
+        None => {}
     }
-    if let Some((title, w, _)) = full {
-        let reset = time(&w["resetAt"]).filter(|t| *t > now).map_or(String::new(), |t| format!("，{} 重置", at(t)));
+    let windows = windows(report, now);
+    if let Some((title, reset, _)) = windows.iter().find(|w| w.2 >= 1.0) {
+        let reset = reset.map_or(String::new(), |t| format!("，{} 重置", clock(t)));
         return Some((format!("{title}用完了{reset}"), true));
     }
     if !windows.is_empty() {
-        // 用得最多的两段，照原来的先后
-        let mut order: Vec<usize> = (0..windows.len()).collect();
-        order.sort_by(|a, b| windows[*b].2.total_cmp(&windows[*a].2));
-        order.truncate(2);
-        order.sort();
-        let said = order.iter().map(|i| {
-            let (title, _, used) = windows[*i];
+        let said = most(&windows).into_iter().map(|(title, _, used)| {
             let space = if title.ends_with(|c: char| c.is_ascii_alphabetic()) { " " } else { "" };
             format!("{title}{space}剩 {}%", ((1.0 - used) * 100.0).round())
         });
@@ -192,16 +437,40 @@ mod tests {
     }
 
     #[test]
+    fn frame_and_bars() {
+        let now = parse_iso("2026-12-22T04:00:00Z");
+        let see = |v: Value| meter(&v, now).map(|m| ((m.used * 100.0).round(), m.warn, m.note));
+        let money = |n: f64| json!({ "report": { "balances": [{ "amount": n, "currency": "CNY", "granted": 2.0 }] } });
+        // 只有余额的按 100 算满：剩得越少描得越多
+        assert_eq!((see(money(110.0)), see(money(60.0))), (Some((0.0, false, "".into())), Some((40.0, false, "".into()))));
+        assert_eq!((see(money(5.0)), see(money(0.0))), (Some((95.0, true, "".into())), Some((100.0, true, "余额不足".into()))));
+        let plan = json!({ "report": { "windows": [{ "title": "5 小时", "remainingPercent": 38.0, "resetAt": "2026-12-22T06:15:00Z" }, { "title": "每周", "remainingPercent": 90 },
+            { "title": "每月", "remainingPercent": 60 }], "balances": [{ "amount": 12.0, "currency": "USD" }] } });
+        assert_eq!(see(plan.clone()), Some((62.0, false, "".into())));
+        let shown: Vec<_> = bars(&plan, now).into_iter().map(|b| (b.label, (b.fill * 100.0).round(), b.warn, b.below)).collect();
+        let bar = |l: &str, n: f64, warn: bool, below: &str| (l.to_string(), n, warn, below.to_string());
+        assert_eq!(shown, [bar("5 小时 · 已用 62%", 62.0, false, "2 小时 15 分后重置"), bar("每月 · 已用 40%", 40.0, false, ""), bar("余额 $12.00", 12.0, true, "")]);
+        assert_eq!(bars(&money(60.0), now)[0].below, "其中赠送 ¥2.00");
+        let full = json!({ "report": { "windows": [{ "title": "每周", "remainingPercent": 0 }] } });
+        assert_eq!((see(full), see(json!({ "report": null })), see(json!({ "report": { "available": false } }))), (Some((100.0, true, "额度用完".into())), None, Some((100.0, true, "余额不足".into()))));
+        assert_eq!([countdown(90061), countdown(7200), countdown(270), countdown(0)], ["1 天 1 小时", "2 小时", "4 分 30 秒", "0 秒"]);
+        assert_eq!((host("https://api.deepseek.com/v1"), host("power://claudecode")), ("api.deepseek.com", "Claude Code"));
+    }
+
+    #[test]
     fn asks_each_service_once() {
         let m = |id: &str, url: &str, secret: &str| Model { id: id.into(), url: url.into(), secret: secret.into(), ..Default::default() };
         let models = [m("1", "https://a", "A"), m("2", "https://a", "A"), m("3", "https://b", ""), m("4", "power://claudecode", "")];
         let mut u = Usage::default();
-        assert_eq!(u.due(&models).len(), 2);
-        assert!(u.due(&models).is_empty());
-        u.told(("https://a".into(), "A".into()), &json!({ "report": { "balances": [{ "amount": 1, "currency": "CNY" }] } }));
-        assert_eq!((u.of(&models[1]), u.of(&models[2])), ("余额 ¥1.00", ""));
+        let all = || models.iter().filter_map(key);
+        assert_eq!(u.due(all(), FRESH).len(), 2);
+        // 在问的、刚问过的不再问
+        assert!(u.due(all(), Duration::ZERO).is_empty() && u.due(all(), FRESH).is_empty());
+        u.told(("https://a".into(), "A".into()), Some(&json!({ "report": { "balances": [{ "amount": 1, "currency": "CNY" }] } })));
+        assert_eq!((u.of(&models[1]), u.of(&models[2])), ("余额 ¥1.00".into(), String::new()));
         // 这回没查成：留着上次的
-        u.told(("https://a".into(), "A".into()), &json!({ "error": "超时" }));
+        u.told(("https://a".into(), "A".into()), Some(&json!({ "error": "超时" })));
+        u.told(("https://a".into(), "A".into()), None);
         assert_eq!(u.of(&models[0]), "余额 ¥1.00");
     }
 }

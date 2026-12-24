@@ -180,6 +180,8 @@ pub struct Server {
     pub what: String,
     /// 写在项目里的
     pub project: bool,
+    /// 哪个插件带来的
+    pub plugin: String,
     pub off: bool,
     /// 连过的才知道有几个工具
     pub tools: Option<usize>,
@@ -1234,7 +1236,7 @@ impl Brain {
     }
 
     /// 选了这个时用的是哪个：没选、没有了就是默认的
-    fn model_of(&self, engine: &str) -> Option<&Model> {
+    pub fn model_of(&self, engine: &str) -> Option<&Model> {
         let find = |id: &str| self.models.iter().find(|m| m.id == id);
         find(engine).or_else(|| find(&self.default_model)).or(self.models.first())
     }
@@ -2276,6 +2278,9 @@ impl Brain {
                 }
                 if std::mem::take(&mut self.relist) {
                     self.list();
+                } else {
+                    // 交了话以后问的，它的编号已经在里面了：先立着的收掉。这一行这次没变的也要收（上一次就带来了，不然一句列两遍）
+                    self.summaries.iter_mut().for_each(|s| s.waiting.retain(|w| !w.item.is_empty()));
                 }
             }
             Req::Strays => self.strays = r.as_array().into_iter().flatten().filter_map(|d| Some((d["dir"].as_str()?.into(), d["count"].as_u64()?))).collect(),
@@ -2469,7 +2474,7 @@ impl Brain {
                     let mut written = c.clone();
                     written.as_object_mut().into_iter().for_each(|c| c.retain(|key, _| key != "scope" && key != "disabled"));
                     let config = if r["mcp"]["edits"] == true { serde_json::to_string_pretty(&written).unwrap_or_default() } else { String::new() };
-                    Server { name: name.clone(), what, project: c["scope"] != "全局", off, tools: (!off && !has(unknown, name)).then_some(count), config }
+                    Server { name: name.clone(), what, project: c["scope"] != "全局", plugin: c["fridayPlugin"].as_str().unwrap_or("").into(), off, tools: (!off && !has(unknown, name)).then_some(count), config }
                 }).collect();
             }
             Req::Secrets => {
@@ -2689,9 +2694,9 @@ impl Brain {
                 self.hint.clear();
                 let adding = r["disposition"] == "interjected";
                 if adding || r["disposition"] == "queued" {
-                    // 没轮到的画在输入框上面，从列表里拿；拿到之前先立着
+                    // 没轮到的画在输入框上面，从列表里拿；拿到之前先立着（列表先到了的就不用）
                     let word = Waiting { item: String::new(), text: with_files(&say.text, &say.files), adding };
-                    if let Some(all) = r["session"].as_str().and_then(|id| self.waiting_of(id)) {
+                    if let Some(all) = r["session"].as_str().and_then(|id| self.waiting_of(id)).filter(|all| !all.iter().any(|w| (&w.text, w.adding) == (&word.text, adding))) {
                         let at = if adding { all.iter().take_while(|w| w.adding).count() } else { all.len() };
                         all.insert(at, word);
                     }
@@ -3994,7 +3999,7 @@ mod tests {
     fn until(all: &mut [&mut Brain], what: &str, done: impl Fn(&[&mut Brain]) -> bool) {
         let t = Instant::now();
         while !done(all) {
-            assert!(t.elapsed() < Duration::from_secs(12), "等不到：{what}（{}）\n{}", all[0].status, shows(all[0]).join("\n"));
+            assert!(t.elapsed() < Duration::from_secs(12), "等不到：{what}（{} {}）等着 {:?} 查过 {:?}\n{}", all[0].status, all[0].page_error, all[0].waiting(), all[0].checked, shows(all[0]).join("\n"));
             std::thread::sleep(Duration::from_millis(5));
             for b in all.iter_mut() {
                 b.poll();
@@ -4503,6 +4508,35 @@ mod tests {
         let mut msgs = history(&[json!({ "role": "user", "content": "改", "x_edith_at": 1 }), call, json!({ "role": "tool", "tool_call_id": "a", "content": "未能打开文件" })], 0);
         assert_eq!(tool_mut(msgs.last_mut().unwrap(), "a").unwrap().status, "失败");
         assert_eq!(result_status("错误：EDITH 中途退出了，不知道做没做完。接着做之前先看看现在是什么样"), Some("没做完"));
+    }
+
+    #[test]
+    fn a_queued_line_is_listed_once() {
+        let queued = |b: &mut Brain| {
+            let say = Say { text: "后面的".into(), files: Vec::new(), later: true, at: Instant::now() };
+            b.on_reply(Req::Sense { say }, Ok(json!({ "session": "s", "disposition": "queued" })));
+        };
+        let listed = |b: &mut Brain, rows: Value| b.on_reply(Req::List, Ok(json!({ "sessions": rows, "gone": [] })));
+        let row = json!([{ "id": "s", "title": "排队", "queue": [{ "turn": "1", "text": "后面的" }] }]);
+        let items = |b: &Brain| b.summaries[0].waiting.iter().map(|w| w.item.clone()).collect::<Vec<_>>();
+        // 列表比回话先到，之后又没变
+        let mut b = Brain::new();
+        listed(&mut b, row.clone());
+        queued(&mut b);
+        assert_eq!(items(&b), ["1"]);
+        listed(&mut b, json!([]));
+        assert_eq!(items(&b), ["1"]);
+        // 回话先到：先立着，列表到了换成有编号的；还没来得及列就轮到了的也收掉
+        let mut b = Brain::new();
+        listed(&mut b, json!([{ "id": "s", "title": "排队" }]));
+        queued(&mut b);
+        assert_eq!(items(&b), [""]);
+        listed(&mut b, row);
+        assert_eq!(items(&b), ["1"]);
+        listed(&mut b, json!([{ "id": "s", "title": "排队" }]));
+        queued(&mut b);
+        listed(&mut b, json!([]));
+        assert!(items(&b).is_empty());
     }
 
     #[test]

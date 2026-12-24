@@ -109,7 +109,7 @@ fn id(what: impl Hash, seen: &mut HashMap<u64, u64>) -> NodeId {
 
 /// 念的时候不要的：箭头、圆点
 fn clean(s: &str) -> String {
-    s.replace(['▾', '▸', '●', '✓'], "").trim().trim_matches('，').to_string()
+    s.replace(['▾', '▸', '●', '✓'], "").trim().trim_matches('，').replace("，，", "，")
 }
 
 /// 能滚的一块：往哪翻

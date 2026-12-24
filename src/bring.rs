@@ -60,6 +60,7 @@ fn groups(found: &Value) -> Vec<Group> {
                 "key" => "密钥和那台不一样的 · 勾上就换成这台的",
                 "command" => "命令",
                 "agent" => "子智能体",
+                "plugin" => "插件",
                 _ => "技能",
             };
             let of = if key.2.is_empty() { String::new() } else { format!(" · 只在 {}", leaf(&key.2)) };
@@ -81,7 +82,7 @@ fn changed(found: &Value) -> HashSet<String> {
 /// 拷完说一句；没成的另外写
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
-    let all = [("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
+    let all = [("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
     let did = if carry { "带过去了" } else { "导入了" };
     let all: Vec<String> = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key))).collect();
     let failed = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；");
@@ -238,6 +239,8 @@ impl State {
                 // 在线服务是助手那边管的：问一声它就重读
                 if self.aide.connected() {
                     self.aide.ask("capabilities.state", json!({}), Ask::Do("看在线服务"));
+                    // 插件也是：列一遍就把它的 MCP 服务、子智能体、钩子接上
+                    self.aide.ask("plugins.list", json!({}), Ask::Plugins);
                 }
                 self.brain.look_tools();
                 self.brain.forget_memos();
@@ -328,7 +331,7 @@ impl State {
         let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
         let host = self.place.as_ref().and_then(|p| p.host.clone()).unwrap_or_default();
         let (title, note) = if carry {
-            (format!("从这台电脑带到 {host}"), "拷一份过去，那台已经有的不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务要的程序那台也得有")
+            (format!("从这台电脑带到 {host}"), "拷一份过去，那台已经有的不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务、插件要的程序那台也得有")
         } else {
             ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Claude Code 的技能和命令本来就能用，不用导入")
         };

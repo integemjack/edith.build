@@ -134,13 +134,15 @@ pub struct Page {
     pub fields: Vec<Composer>,
     pub focus: usize,
     pub scroll: f32,
+    /// 从里面一页回来的：原来滚到哪、现在先放在哪
+    pub resume: Option<(f32, f32)>,
     /// 上回画了多高（只有助手那几页记）
     pub high: f32,
 }
 
 impl Page {
     pub fn new(kind: Kind) -> Page {
-        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, high: 0.0 }
+        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, resume: None, high: 0.0 }
     }
 
     /// 设置里的（弹窗），不是占着对话那块的
@@ -149,6 +151,20 @@ impl Page {
             Kind::File(v) => v.from.as_ref().is_some_and(|p| p.in_sheet()),
             kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. }),
         }
+    }
+
+    /// 左边一组的头一页，不是从里面点开的
+    fn is_top(&self) -> bool {
+        matches!(self.kind, Kind::General | Kind::Models { editing: false, .. } | Kind::Agents | Kind::Tools { form: None } | Kind::Memory { editing: None, .. } | Kind::AideSettings)
+    }
+
+    /// 从里面一页回来：单子还没列全时先到能到的地方，列全了再到原来那里；自己滚过就算了
+    fn settle(&mut self, most: f32) {
+        if let Some((want, _)) = self.resume.take().filter(|r| r.1 == self.scroll) {
+            self.scroll = want.min(most);
+            self.resume = (most < want).then_some((want, self.scroll));
+        }
+        self.scroll = self.scroll.clamp(0.0, most);
     }
 
     pub fn is_changes(&self) -> bool {
@@ -323,11 +339,16 @@ impl State {
     }
 
     /// 在设置里打开一页；原来开着的那页（助手、文件改动）留在后面
-    pub fn sheet(&mut self, p: Page) {
+    pub fn sheet(&mut self, mut p: Page) {
         if !self.in_sheet() {
             self.side.leave();
             (self.telling, self.find.typing, self.menu) = (false, false, None);
             self.back = self.page.take();
+        }
+        match self.page.as_ref().map(|old| (old.is_top(), p.is_top(), old.resume.map_or(old.scroll, |r| r.0))) {
+            Some((true, false, at)) => self.top_at = (self.tab, at),
+            Some((false, true, _)) if self.top_at.0 == self.tab => p.resume = Some((self.top_at.1, 0.0)),
+            _ => {}
         }
         self.page = Some(p);
     }
@@ -786,7 +807,7 @@ impl State {
     pub fn scrolled(&mut self, top: f32, bottom: f32, total: f32) -> f32 {
         let Some(p) = self.page.as_mut() else { return 0.0 };
         let most = (total - (bottom - top)).max(0.0);
-        p.scroll = p.scroll.clamp(0.0, most);
+        p.settle(most);
         let from = self.hits.len();
         self.zones.push(Zone { hits: from..from, top, bottom, up: p.scroll > 0.5, down: p.scroll < most - 0.5, place: ring::Place::Page });
         let at = p.scroll;
@@ -1796,6 +1817,25 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comes_back_to_where_it_was() {
+        let back = || Page { resume: Some((300.0, 0.0)), ..Page::new(Kind::General) };
+        let mut p = back();
+        // 单子还没列全：先到底；列全了到原来那里，之后不再管
+        p.settle(0.0);
+        p.settle(120.0);
+        assert_eq!((p.scroll, p.resume), (120.0, Some((300.0, 120.0))));
+        p.settle(900.0);
+        assert_eq!((p.scroll, p.resume), (300.0, None));
+        // 等的时候自己滚了：听他的
+        let mut p = back();
+        p.settle(120.0);
+        p.scroll -= 50.0;
+        p.settle(900.0);
+        assert_eq!((p.scroll, p.resume), (70.0, None));
+        assert!(!Page::new(Kind::Store).is_top());
+    }
 
     #[test]
     fn long_lines_fold_and_keep_one_number() {

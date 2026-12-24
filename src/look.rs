@@ -97,6 +97,15 @@ pub fn veil(fill: u32) -> f32 {
     all[(fill - FILL1) as usize]
 }
 
+/// 正文色在底上盖 a 那么多是什么颜色：按编码后的颜色算，和系统控件一样深浅
+pub fn faded(a: f32) -> u32 {
+    let (bg, ink) = (hex(BG), hex(INK));
+    [16, 8, 0].iter().fold(0, |all, s| {
+        let part = |c: u32| ((c >> s) & 255) as f32;
+        all | ((part(bg) + (part(ink) - part(bg)) * a).round() as u32) << s
+    })
+}
+
 /// 角色换成颜色；本来就是颜色的不动
 pub fn hex(c: u32) -> u32 {
     if c < ROLE {

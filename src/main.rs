@@ -791,6 +791,8 @@ struct State {
     page: Option<Page>,
     /// 设置盖着的那页（没有就是对话）；正在画被盖着的
     back: Option<Page>,
+    /// 从哪一组点进了里面一页、那时滚到哪：回来还在那儿
+    top_at: (settings::Tab, f32),
     behind: bool,
     /// 正问着的（ask.rs 的弹窗）：要做哪件事、说的是哪一个
     asking: Option<(Hit, String)>,
@@ -1545,7 +1547,7 @@ impl State {
             ),
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {
-                let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m).to_string())).collect();
+                let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m))).collect();
                 if self.brain.manage && self.alone.is_none() {
                     all.push((MANAGE.into(), "加、改模型…".into(), String::new()));
                 }
@@ -1553,7 +1555,7 @@ impl State {
             }
             Pref::Opened => {
                 let now = self.aide.state["config"]["sessionEngineID"].as_str().unwrap_or("").to_string();
-                let about = |id: &str| self.brain.models.iter().find(|m| m.id == id).map_or(String::new(), |m| self.aide.usage.of(m).to_string());
+                let about = |id: &str| self.brain.models.iter().find(|m| m.id == id).map_or(String::new(), |m| self.aide.usage.of(m));
                 let usual = self.aide_models().into_iter().find(|m| m.0 == self.brain.default_model).map_or(String::new(), |m| m.1);
                 let all = self.aide_models().into_iter().map(|(id, name)| (id.clone(), name, about(&id)));
                 (std::iter::once((String::new(), "跟新对话一样".into(), usual)).chain(all).collect(), now)
@@ -1694,7 +1696,7 @@ impl State {
         let thinking = self.brain.model().is_some_and(|m| !m.levels.is_empty()).then(|| format!("思考 {} ▾", name(self, Pref::Thinking).unwrap_or("默认".into())));
         let think = thinking.as_ref().map_or(0.0, |t| self.text.label(t, 12.5, false, Some(120.0)).1 + 16.0);
         let mut right = cr[0] + cr[2] - 6.0;
-        let edge = right - think - whole.min(110.0) - ARROW - 24.0;
+        let edge = right - think - whole.min(110.0) - ARROW - 27.0;
         // 权限、模式收在加号里；不是平常那样的写出来，免得忘了开着「完全」
         for pref in [Pref::Mode, Pref::Team] {
             let (list, at) = self.choices(pref);
@@ -1740,18 +1742,36 @@ impl State {
 
     /// 靠右的一个「名字 ▾」，点了出菜单：窄了只截名字，停上去看全的（about 是另外要说明的）
     pub fn draw_named(&mut self, name: &str, [right, y, room]: [f32; 3], pref: Pref, about: &str, quads: &mut Vec<Quad>) {
+        let model = self.brain.model_of(match pref {
+            Pref::Opened => self.aide.state["config"]["sessionEngineID"].as_str().unwrap_or(""),
+            _ => self.brain.conv.as_ref().map_or("", |c| c.prefs.engine.as_str()),
+        });
+        let model = model.cloned().unwrap_or_default();
+        let meter = self.aide.usage.meter(&model);
+        // 用完了：名字后面写什么时候恢复
+        let note = meter.as_ref().filter(|m| !m.note.is_empty()).map(|m| self.text.label(&m.note, 12.5, false, None));
+        let gap = note.as_ref().map_or(0.0, |n| n.1 + 6.0);
         let whole = self.text.label(name, 12.5, false, None).1;
-        let (k, lw, lh) = self.text.label(name, 12.5, false, Some((room - ARROW).clamp(24.0, 244.0)));
+        let (k, lw, lh) = self.text.label(name, 12.5, false, Some((room - ARROW - gap).clamp(24.0, 244.0)));
         let (arrow, _, ah) = self.text.label("▾", 12.5, false, None);
-        let wide = lw + ARROW + 16.0;
+        let wide = lw + gap + ARROW + 19.0;
         let r = [right - wide, y, wide, 26.0];
         let open = self.menu.as_ref().is_some_and(|m| m.pref == pref);
         if open || (self.menu.is_none() && inside(r, self.mouse.0, self.mouse.1)) {
-            quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
+            quads.push(Quad::fill(r, look::FILL2, 13.0, NO_CLIP));
         }
-        self.text.push(Src::Label(k), r[0] + 8.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
-        self.text.push(Src::Label(arrow), r[0] + 8.0 + lw + ARROW - 10.0, y + (26.0 - ah) / 2.0, NO_CLIP, look::DIM);
-        if !about.is_empty() {
+        self.draw_meter(r, meter.as_ref(), quads);
+        self.wake_for_reset(&model);
+        self.text.push(Src::Label(k), r[0] + 11.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+        if let Some((k, _, h)) = note {
+            self.text.push(Src::Label(k), r[0] + 17.0 + lw, y + (26.0 - h) / 2.0, NO_CLIP, look::AMBER);
+        }
+        self.text.push(Src::Label(arrow), r[0] + 11.0 + lw + gap + ARROW - 10.0, y + (26.0 - ah) / 2.0, NO_CLIP, look::DIM);
+        // 问得了还剩多少的：停上去浮出来，读屏软件念出来
+        if self.hover_usage(&model, r) {
+            let said = [name.to_string(), about.to_string(), self.aide.usage.of(&model)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("，");
+            self.name(&said, r, None);
+        } else if !about.is_empty() {
             self.explain(&format!("{name}：{about}"), r, NO_CLIP);
         } else if lw + 1.0 < whole {
             self.explain(name, r, NO_CLIP);
@@ -3463,6 +3483,7 @@ impl App {
             places,
             page: None,
             back: None,
+            top_at: (settings::Tab::General, 0.0),
             behind: false,
             asking: None,
             ime_area: Cell::new(None),

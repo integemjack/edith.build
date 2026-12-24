@@ -609,9 +609,8 @@ impl Aide {
             (Ask::Commands, Ok(v)) => self.commands = v["commands"].as_array().into_iter().flatten().map(Command::of).collect(),
             // 旧的网关没有：不弹单子
             (Ask::Commands, Err(_)) => {}
-            (Ask::Usage(url, secret), Ok(v)) => self.usage.told((url, secret), &v),
+            (Ask::Usage(url, secret), r) => self.usage.told((url, secret), r.ok().as_ref()),
             // 旧的网关不会：菜单里不写就是了
-            (Ask::Usage(..), Err(_)) => {}
             (Ask::Attach(id), Ok(v)) => self.streams.push((id, v)),
             // 刚好没了：列表马上会来
             (Ask::Attach(_), Err(_)) => {}
