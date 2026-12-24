@@ -42,6 +42,9 @@ struct Data {
     shut: BTreeSet<String>,
     /// 右边那列卡片占窗口的几成（拖过才有）
     cards: Option<f32>,
+    /// 看文件时左边列着单子、它多宽（拖过才有）
+    file_side: bool,
+    file_side_wide: Option<f32>,
     /// 改过的快捷键（keys.rs）
     keys: BTreeMap<String, String>,
     /// 别的工具里有新东西时怎么办（bring.rs）：空的是提一句，auto 直接导入，off 不管；提过的不再提
@@ -145,6 +148,23 @@ impl Kept {
     /// 拖着的时候不存，关窗口时一起存
     pub fn widen_cards(&mut self, part: f32) {
         self.data.cards = Some(part);
+    }
+
+    pub fn file_side(&self) -> bool {
+        self.data.file_side
+    }
+
+    pub fn show_file_side(&mut self, on: bool) {
+        self.data.file_side = on;
+        self.save();
+    }
+
+    pub fn file_side_wide(&self) -> Option<f32> {
+        self.data.file_side_wide
+    }
+
+    pub fn widen_file_side(&mut self, wide: Option<f32>) {
+        self.data.file_side_wide = wide;
     }
 
     pub fn key(&self, id: &str) -> Option<&str> {

@@ -1,5 +1,5 @@
-//! 右边那一列卡片：智能体、网页、终端。开着几张就上下排几张，左边线、两张之间能拖；
-//! 一张能放大到盖住对话，也能在新窗口里打开（那个窗口里只有它）。
+//! 右边那一列卡片：智能体、文件、网页、终端。开着几张就上下排几张，左边线、两张之间能拖；
+//! 一张能放大到盖住对话，也能在新窗口里打开：那个窗口整个是它，标题栏并进窗口的标题行，点一下又放回来。
 //! 窗口窄得并排放不下时，看着的那张排到对话上面，输入框一直露着。
 
 use winit::window::CursorIcon;
@@ -13,18 +13,20 @@ use crate::{HEADER_H, Hit, Hold, State, inside, look};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Card {
     Tree,
+    Files,
     Web,
     Term,
 }
 
-const ALL: [Card; 3] = [Card::Tree, Card::Web, Card::Term];
+pub const ALL: [Card; 4] = [Card::Tree, Card::Files, Card::Web, Card::Term];
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
     /// 放大、放回去
     Max(Card),
-    /// 在新窗口中打开
+    /// 在新窗口中打开；从那个窗口放回主窗口
     Out(Card),
+    Back(Card),
     Shut(Card),
 }
 
@@ -36,8 +38,8 @@ const CHAT: f32 = 380.0;
 /// 排在对话上面时：卡片最矮、对话（连输入框）最少留多高
 const LOW: f32 = 150.0;
 const TALK: f32 = 230.0;
-/// 卡片的标题栏多高
-pub const BAR: f32 = 38.0;
+/// 卡片的标题栏多高（单独的窗口里和标题行一样高）
+const BAR: f32 = 38.0;
 
 #[derive(Default)]
 pub struct Cards {
@@ -48,7 +50,7 @@ pub struct Cards {
     /// 在别的窗口里开着的
     pub out: Vec<Card>,
     /// 几张之间怎么分高矮
-    share: Option<[f32; 3]>,
+    share: Option<[f32; 4]>,
     /// 这一帧画在哪
     rects: Vec<(Card, [f32; 4])>,
     /// 这一列的左边线
@@ -68,7 +70,7 @@ impl Cards {
 }
 
 /// 一列里几张各多高：按份数分，加上中间的空
-fn stack(all: &[Card], share: [f32; 3], r: [f32; 4]) -> Vec<(Card, [f32; 4])> {
+fn stack(all: &[Card], share: [f32; 4], r: [f32; 4]) -> Vec<(Card, [f32; 4])> {
     let sum: f32 = all.iter().map(|c| share[*c as usize]).sum();
     let room = r[3] - GAP * (all.len().max(1) - 1) as f32;
     let mut y = r[1];
@@ -88,6 +90,7 @@ impl State {
         match c {
             _ if self.cards.only.is_some() => self.cards.only == Some(c),
             Card::Tree => self.panel.shown,
+            Card::Files => self.files.shown && self.brain.manage,
             Card::Web => self.web.shown && !self.web_tabs().is_empty(),
             Card::Term => self.terms.shown,
         }
@@ -100,6 +103,16 @@ impl State {
 
     pub fn card_rect(&self, c: Card) -> Option<[f32; 4]> {
         self.cards.rects.iter().find(|r| r.0 == c).map(|r| r.1)
+    }
+
+    /// 卡片的标题栏多高
+    pub fn bar(&self) -> f32 {
+        if self.cards.only.is_some() { HEADER_H } else { BAR }
+    }
+
+    /// 标题栏从哪写起：单独的窗口里让开系统的三个按钮
+    pub fn bar_left(&self, r: [f32; 4]) -> f32 {
+        if self.cards.only.is_some() { r[0] + crate::frame::left() / self.zoom } else { r[0] }
     }
 
     /// 对话那块整个被一张卡片盖着
@@ -158,10 +171,12 @@ impl State {
         self.cards.room = w;
         self.cards.left = w - wide;
         self.cards.under = 0.0;
-        if let Some(c) = self.cards.only.or(self.cards.full.as_ref().map(|f| f.0)) {
+        if let Some(c) = self.cards.only {
+            self.cards.rects.push((c, [0.0, 0.0, w, h]));
+        } else if let Some(c) = self.cards.full.as_ref().map(|f| f.0) {
             self.cards.rects.push((c, [cx + GAP, area[1], area[2] - GAP, area[3]]));
         } else if wide > 0.0 {
-            self.cards.rects = stack(&open, self.cards.share.unwrap_or([1.0, 1.3, 1.0]), [w - wide, area[1], wide - GAP, area[3]]);
+            self.cards.rects = stack(&open, self.cards.share.unwrap_or([1.0, 1.3, 1.3, 1.0]), [w - wide, area[1], wide - GAP, area[3]]);
         } else if let Some(c) = self.cards.last.filter(|_| tall > 0.0) {
             self.cards.rects.push((c, [cx + GAP, area[1], area[2] - GAP, tall]));
             self.cards.under = area[1] + tall;
@@ -185,6 +200,10 @@ impl State {
     pub fn show_card(&mut self, c: Card) {
         match c {
             Card::Tree => (self.panel.shown, self.panel.version) = (true, u64::MAX),
+            Card::Files => {
+                // 可能变过了
+                (self.files.shown, self.brain.stale) = (true, true);
+            }
             Card::Web => self.open_web(),
             Card::Term => self.enter_terminal(),
         }
@@ -195,6 +214,10 @@ impl State {
     pub fn shut_card(&mut self, c: Card) {
         match c {
             Card::Tree => self.panel.shown = false,
+            Card::Files => {
+                self.give_keys(false);
+                self.files.shown = false;
+            }
             Card::Web => (self.web.shown, self.web.keys) = (false, None),
             Card::Term => (self.terms.shown, self.terms.focused) = (false, false),
         }
@@ -205,6 +228,7 @@ impl State {
         match what {
             Do::Max(c) => self.cards.full = if self.card_full() { None } else { Some((c, self.seeing())) },
             Do::Out(c) => self.want = Some(Want::Card(c)),
+            Do::Back(c) => self.want = Some(Want::Dock(c)),
             Do::Shut(c) => self.shut_card(c),
         }
     }
@@ -212,22 +236,26 @@ impl State {
     /// 卡片的底；右上角几个按钮，返回它们左边到哪
     pub fn draw_card(&mut self, c: Card, quads: &mut Vec<Quad>) -> f32 {
         let Some(r) = self.card_rect(c) else { return 0.0 };
+        if self.cards.only.is_some() {
+            let b = [r[0] + r[2] - 44.0 - crate::frame::right(), r[1] + self.bar() / 2.0 - 14.0, 28.0, 28.0];
+            self.bar_sign(Icon::Dock, "放回主窗口", b, look::SOFT, quads);
+            self.hits.push((b, Hit::Card(Do::Back(c))));
+            return b[0];
+        }
         quads.push(Quad::fill(r, look::FILL3, 16.0, NO_CLIP));
         let e = crate::gfx::hair(self.scale());
         quads.push(Quad::new(r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0, rgba(look::BG, 1.0), 16.0 - e, NO_CLIP));
         let mut x = r[0] + r[2] - 8.0;
-        if self.cards.only.is_none() {
-            let max = if self.card_full() { (Icon::Restore, "放回去") } else { (Icon::Maximize, "最大化") };
-            for (icon, label, what) in [(Icon::Close, "收起", Do::Shut(c)), (max.0, max.1, Do::Max(c)), (Icon::Out, "在新窗口中打开", Do::Out(c))] {
-                // 智能体的图、网页说的是一段会话：还没有会话就没什么可单独看的
-                if what == Do::Out(c) && c != Card::Term && self.brain.current().is_none() {
-                    continue;
-                }
-                x -= 28.0;
-                let b = [x, r[1] + 5.0, 28.0, 28.0];
-                self.small_sign(icon, label, b, NO_CLIP, look::SOFT);
-                self.hits.push((b, Hit::Card(what)));
+        let max = if self.card_full() { (Icon::Restore, "放回去") } else { (Icon::Maximize, "最大化") };
+        for (icon, label, what) in [(Icon::Close, "收起", Do::Shut(c)), (max.0, max.1, Do::Max(c)), (Icon::Out, "在新窗口中打开", Do::Out(c))] {
+            // 智能体的图、文件、网页说的是一段会话：还没有会话就没什么可单独看的
+            if what == Do::Out(c) && c != Card::Term && self.brain.current().is_none() {
+                continue;
             }
+            x -= 28.0;
+            let b = [x, r[1] + 5.0, 28.0, 28.0];
+            self.bar_sign(icon, label, b, look::SOFT, quads);
+            self.hits.push((b, Hit::Card(what)));
         }
         x
     }
@@ -268,7 +296,7 @@ impl State {
             return self.kept.borrow_mut().widen_cards(((self.cards.room - x - GAP / 2.0) / self.cards.room).clamp(0.1, 0.9));
         }
         let [Some((a, ra)), Some((b, rb))] = [i - 1, i].map(|i| self.cards.rects.get(i).copied()) else { return };
-        let mut share = [1.0; 3];
+        let mut share = [1.0; 4];
         self.cards.rects.iter().for_each(|(c, r)| share[*c as usize] = r[3].max(1.0));
         let both = ra[3] + rb[3];
         let least = 120.0f32.min(both / 2.0);
@@ -285,9 +313,9 @@ mod tests {
     #[test]
     fn cards_share_the_column() {
         let r = [100.0, 60.0, 400.0, 708.0];
-        assert_eq!(stack(&[Card::Term], [1.0, 1.3, 1.0], r), [(Card::Term, r)]);
-        let two = stack(&[Card::Web, Card::Term], [9.0, 3.0, 1.0], r);
+        assert_eq!(stack(&[Card::Term], [1.0, 1.0, 1.3, 1.0], r), [(Card::Term, r)]);
+        let two = stack(&[Card::Web, Card::Term], [9.0, 9.0, 3.0, 1.0], r);
         assert_eq!(two, [(Card::Web, [100.0, 60.0, 400.0, 525.0]), (Card::Term, [100.0, 593.0, 400.0, 175.0])]);
-        assert!(stack(&[], [1.0; 3], r).is_empty());
+        assert!(stack(&[], [1.0; 4], r).is_empty());
     }
 }

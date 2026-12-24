@@ -35,6 +35,8 @@ pub enum Want {
     Visit(String),
     /// 这张卡片在新窗口中打开；开着的叫到前面来
     Card(Card),
+    /// 单独开着的这张卡片放回主窗口
+    Dock(Card),
     /// 再开一个完整的
     Another,
 }
@@ -237,6 +239,8 @@ impl App {
                     None => {
                         let st = &mut self.windows[i];
                         let had = (c == Card::Term).then(|| st.hand_terminals());
+                        let files = (c == Card::Files).then(|| st.hand_files());
+                        let solid = st.panel.panel3d;
                         let id = st.brain.current().unwrap_or_default().to_string();
                         st.shut_card(c);
                         st.window.request_redraw();
@@ -244,8 +248,13 @@ impl App {
                         if let (Some(had), Some(st)) = (had, self.windows.last_mut()) {
                             st.take_terminals(had);
                         }
+                        if let Some(st) = self.windows.last_mut() {
+                            st.panel.panel3d = solid;
+                            st.files = files.unwrap_or_default();
+                        }
                     }
                 },
+                Some(Want::Dock(c)) => self.dock(el, i, c),
                 Some(Want::Another) => self.open_window(el, Some(i), None, None, None),
                 None => {}
             }
@@ -254,7 +263,7 @@ impl App {
         // 哪些会话单独开着：列表里点它是叫到前面；做完了也不算没看过
         for i in 0..self.windows.len() {
             let place = self.windows[i].place.clone();
-            let popped: Vec<Card> = [Card::Tree, Card::Web, Card::Term].into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
+            let popped: Vec<Card> = crate::cards::ALL.into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
             self.windows[i].cards.out = popped;
             let out: HashSet<String> = self.windows.iter().filter(|s| s.place == place && s.cards.only.is_none()).filter_map(|s| s.alone.clone()).collect();
             let st = &mut self.windows[i];
@@ -266,6 +275,44 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 单独开着的卡片放回去：看着那段会话的窗口，没有就在完整的窗口里打开那段；都关了的话开一个完整的
+    fn dock(&mut self, el: &ActiveEventLoop, i: usize, c: Card) {
+        let st = &mut self.windows[i];
+        let (place, id) = (st.place.clone(), st.brain.current().map(str::to_string).or(st.alone.clone()).unwrap_or_default());
+        let (had, files, solid) = ((c == Card::Term).then(|| st.hand_terminals()), (c == Card::Files).then(|| st.hand_files()), st.panel.panel3d);
+        st.closing = true;
+        let fits = |s: &State| !s.closing && s.cards.only.is_none() && s.place == place;
+        let same = self.windows.iter().position(|s| fits(s) && s.brain.current() == Some(id.as_str()));
+        let to = match same.or_else(|| self.windows.iter().position(|s| fits(s) && s.alone.is_none())) {
+            Some(to) => to,
+            None => {
+                self.open_window(el, Some(i), None, None, None);
+                let to = self.windows.len() - 1;
+                self.windows[to].wanted = Some(id.clone()).filter(|id| !id.is_empty());
+                to
+            }
+        };
+        let st = &mut self.windows[to];
+        // 终端看目录，不看会话：在哪段都一样
+        if c != Card::Term
+            && st.brain.current() != Some(id.as_str())
+            && let Some(row) = st.brain.summaries.iter().position(|s| s.id == id)
+        {
+            st.open_row(row);
+        }
+        if let Some(had) = had {
+            st.take_terminals(had);
+        }
+        if let Some(files) = files {
+            st.take_files(files, &id);
+        }
+        if c == Card::Tree {
+            st.panel.panel3d = solid;
+        }
+        st.show_card(c);
+        st.come_back();
     }
 
     /// 从第 i 个窗口看，这张卡片单独开着的窗口是哪个：终端看目录，别的看会话

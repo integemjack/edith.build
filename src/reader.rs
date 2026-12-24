@@ -113,8 +113,18 @@ fn clean(s: &str) -> String {
 }
 
 /// 能滚的一块：往哪翻
-const ROLLS: [(Place, bool, &str); 6] =
-    [(Place::Side, true, "往上翻"), (Place::Side, false, "往下翻"), (Place::Chat, true, "往上翻"), (Place::Chat, false, "往下翻"), (Place::Page, true, "往上翻"), (Place::Page, false, "往下翻")];
+const ROLLS: [(Place, bool, &str); 10] = [
+    (Place::Side, true, "往上翻"),
+    (Place::Side, false, "往下翻"),
+    (Place::Chat, true, "往上翻"),
+    (Place::Chat, false, "往下翻"),
+    (Place::Page, true, "往上翻"),
+    (Place::Page, false, "往下翻"),
+    (Place::Files, true, "往上翻"),
+    (Place::Files, false, "往下翻"),
+    (Place::File, true, "往上翻"),
+    (Place::File, false, "往下翻"),
+];
 /// 编号不能撞，撞了整个程序会停：1 窗口、2 主动念的、再是各组、上下翻，别的从 FIRST 起
 const ROLL: u64 = 3 + GROUPS.len() as u64;
 const FIRST: u64 = 1000;
@@ -299,7 +309,7 @@ impl State {
                     let text = f.map_or(String::new(), |f| if secret { "•".repeat(f.text.chars().count()) } else { f.text.clone() });
                     let hint = if text.is_empty() { written } else { String::new() };
                     n.set_value(text);
-                    n.set_label(Some(plain(hit).to_string()).filter(|s| !s.is_empty()).or_else(|| beside(r, group)).unwrap_or_else(|| if hint.is_empty() { "填字的格子".into() } else { hint.clone() }));
+                    n.set_label(Some(plain(hit).to_string()).filter(|s| !s.is_empty()).or_else(|| beside(r, group).filter(|_| hit != Hit::Field(crate::find::FIND))).unwrap_or_else(|| if hint.is_empty() { "填字的格子".into() } else { hint.clone() }));
                     if !hint.is_empty() {
                         n.set_placeholder(hint);
                     }
@@ -336,7 +346,7 @@ impl State {
                     if own.is_empty() && on.is_none() {
                         continue;
                     }
-                    if matches!(hit, Hit::Said(_) | Hit::Leaf(_)) && raw.starts_with(['▸', '▾']) {
+                    if matches!(hit, Hit::Said(_) | Hit::Leaf(_) | Hit::Files(crate::files::Do::Fold)) && raw.starts_with(['▸', '▾']) {
                         let open = raw.starts_with('▾');
                         // macOS 上这个库不报展开没有，写成说明
                         if cfg!(target_os = "macos") {
@@ -422,6 +432,7 @@ impl State {
                 Place::Chat => 2,
                 Place::Page if self.in_sheet() => 5,
                 Place::Page => 2,
+                Place::Files | Place::File => 4,
             };
             if floor > 0 && group != 5 {
                 continue;

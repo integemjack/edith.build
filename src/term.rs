@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use crate::cards::{BAR, Card};
+use crate::cards::Card;
 use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
 use crate::look;
@@ -787,11 +787,12 @@ impl State {
         let shells = self.shells();
         let own = shells.len().max(1);
         let single = own + jobs.len() == 1;
-        let room = right - r[0] - PAD - if single && at.is_none() { 34.0 } else { 62.0 };
+        let room = right - self.bar_left(r) - PAD - if single && at.is_none() { 34.0 } else { 62.0 };
         let each = if single { room } else { (room / (own + jobs.len()) as f32).min(240.0) };
         let mine = self.shell_at().and_then(|at| shells.iter().position(|i| *i == at)).unwrap_or(0);
         let names: Vec<String> = shells.iter().map(|i| tab_name(&self.terms.all[*i].t.title).to_string()).collect();
-        let mut tx = r[0] + PAD;
+        let bar = self.bar();
+        let mut tx = self.bar_left(r) + PAD;
         for i in 0..own + jobs.len() {
             let on = i == at.map_or(mine, |at| at + own);
             let numbered = if own > 1 && i < own { format!("{} {}", i + 1, names[i]) } else { "终端".into() };
@@ -802,7 +803,7 @@ impl State {
             };
             let left = if dot.is_some() { 13.0 } else { 0.0 };
             let (k, lw, lh) = self.text.label(label, 12.0, false, Some((each - left - 18.0).max(20.0)));
-            let tab = [tx - 8.0, r[1] + 6.0, left + lw + 16.0, BAR - 12.0];
+            let tab = [tx - 8.0, r[1] + bar / 2.0 - 13.0, left + lw + 16.0, 26.0];
             if !single {
                 if on || self.over(tab) {
                     quads.push(Quad::fill(tab, if on { look::FILL2 } else { look::FILL1 }, 6.0, NO_CLIP));
@@ -810,9 +811,9 @@ impl State {
                 self.hits.push((tab, Hit::TerminalTab(i)));
             }
             if let Some(color) = dot {
-                quads.push(Quad::new(tx, r[1] + BAR / 2.0 - 3.0, 6.0, 6.0, rgba(color, 1.0), 3.0, NO_CLIP));
+                quads.push(Quad::new(tx, r[1] + bar / 2.0 - 3.0, 6.0, 6.0, rgba(color, 1.0), 3.0, NO_CLIP));
             }
-            self.text.push(Src::Label(k), tx + left, r[1] + (BAR - lh) / 2.0, NO_CLIP, if on && !single { look::INK } else { look::DIM });
+            self.text.push(Src::Label(k), tx + left, r[1] + (bar - lh) / 2.0, NO_CLIP, if on && !single { look::INK } else { look::DIM });
             tx += tab[2] + 4.0;
         }
         let running = at.is_some_and(|i| jobs[i].running);
@@ -820,8 +821,8 @@ impl State {
         for (icon, label, hit, on) in [(Icon::Plus, "再开一个终端", Hit::NewTerminal, true), (Icon::Power, "关掉这个终端", Hit::CloseTerminal, at.is_none() && own > 1), (Icon::Power, if running { "停掉" } else { "关掉" }, Hit::StopJob, at.is_some())] {
             if on {
                 x -= 28.0;
-                let b = [x, r[1] + 5.0, 28.0, 28.0];
-                self.small_sign(icon, label, b, NO_CLIP, look::SOFT);
+                let b = [x, r[1] + bar / 2.0 - 14.0, 28.0, 28.0];
+                self.bar_sign(icon, label, b, look::SOFT, quads);
                 self.hits.push((b, hit));
             }
         }
@@ -829,7 +830,9 @@ impl State {
             self.terms.cw = self.text.mono_in(&"M".repeat(100), FONT, false).1 / 100.0;
         }
         let cw = self.terms.cw;
-        let body = [r[0] + PAD, r[1] + BAR, r[2] - PAD * 2.0, r[3] - BAR - 10.0];
+        // 单独的窗口里标题栏下面有一道线：字让开点
+        let top = r[1] + bar + if self.cards.only.is_some() { 8.0 } else { 0.0 };
+        let body = [r[0] + PAD, top, r[2] - PAD * 2.0, r[1] + r[3] - top - 10.0];
         self.terms.body = body;
         let focused = self.terms.focused && self.focused && !self.behind;
         let (own_at, tab) = (self.shell_at(), self.terms.tab.clone());
@@ -845,7 +848,7 @@ impl State {
                 (term.grid().history_size() as f32, term.grid().display_offset() as f32)
             };
             let rails = self.rail_count();
-            self.rail(Of::Term, [r[1] + BAR, r[1] + r[3] - 12.0, r[0] + r[2] - 2.0], body[3], past * CELL_H + body[3], (past - back) * CELL_H);
+            self.rail(Of::Term, [r[1] + bar, r[1] + r[3] - 12.0, r[0] + r[2] - 2.0], body[3], past * CELL_H + body[3], (past - back) * CELL_H);
             self.draw_rails(rails, quads);
         }
     }
@@ -867,7 +870,7 @@ impl State {
     pub fn press_terminal(&mut self, x: f32, y: f32, button: MouseButton) -> bool {
         let r = self.terms.rect;
         self.terms.focused = self.card_on(Card::Term) && inside(r, x, y);
-        if !self.terms.focused || y < r[1] + BAR {
+        if !self.terms.focused || y < r[1] + self.bar() {
             return false;
         }
         let clicks = self.clicked(x, y);

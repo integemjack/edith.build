@@ -742,6 +742,8 @@ pub struct Brain {
     pub levels: HashMap<String, crate::files::Level>,
     leveling: HashSet<String>,
     pub stale: bool,
+    /// 智能体又做完了一步：改动可能多了（文件卡片开着才去问）
+    pub stepped: bool,
     /// 数据目录里各样东西占多少；没有是还没算好、或者那台的 edith 旧了不会
     pub space: Option<Space>,
     /// 密钥库里有哪些（那台的 edith 旧了不会列是 None）；刚才那句话里贴着的收成了哪几个
@@ -842,6 +844,8 @@ pub struct Brain {
     pub saved: bool,
     /// 打开着的会话改过哪些文件、点开的那个的差异（没看成的写着原因）
     pub changes: Vec<Change>,
+    /// 上面那份问回来了没有
+    pub counted: bool,
     pub diff: Option<(String, Result<Value, String>)>,
     /// 要叫人看一眼（一轮做完、等批准），界面取走
     pub alert: bool,
@@ -894,6 +898,7 @@ impl Brain {
             levels: HashMap::new(),
             leveling: HashSet::new(),
             stale: false,
+            stepped: false,
             space: None,
             secrets: None,
             kept: None,
@@ -955,6 +960,7 @@ impl Brain {
             no_key: false,
             saved: false,
             changes: Vec::new(),
+            counted: false,
             diff: None,
             alert: false,
             unseen: HashSet::new(),
@@ -1907,6 +1913,7 @@ impl Brain {
     /// 这段会话改过哪些文件
     fn look_changes(&mut self, id: &str) {
         self.changes.clear();
+        self.counted = false;
         self.diff = None;
         self.request("changes.list", json!({ "session": id }), Req::Changes { id: id.to_string() });
     }
@@ -1932,6 +1939,20 @@ impl Brain {
             if (stale || !self.levels.contains_key(&path)) && self.leveling.insert(path.clone()) {
                 self.request("files.list", json!({ "path": path }), Req::Level { path });
             }
+        }
+    }
+
+    /// 这一层再看一遍（刚展开）
+    pub fn look_again(&mut self, path: &str) {
+        if self.connected() && self.levels.contains_key(path) && self.leveling.insert(path.to_string()) {
+            self.request("files.list", json!({ "path": path }), Req::Level { path: path.to_string() });
+        }
+    }
+
+    /// 改了哪些再问一遍；问的时候原来的照旧列着
+    pub fn renew_changes(&mut self) {
+        if let Some(id) = self.current().map(str::to_string).filter(|_| self.connected()) {
+            self.request("changes.list", json!({ "session": id }), Req::Changes { id });
         }
     }
 
@@ -2177,6 +2198,8 @@ impl Brain {
                     "protocolVersion": "1", "name": "desktop",
                     "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
                     "senses": [], "actions": [], "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true,
+                    // 那台的时区常和这里不一样（服务器多半是 UTC）：说的钟点照这里的
+                    "utcOffset": chrono::Local::now().offset().local_minus_utc() / 60,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -2691,6 +2714,7 @@ impl Brain {
                         removed: f["removed"].as_u64().unwrap_or(0),
                     };
                     self.changes = r["files"].as_array().into_iter().flatten().map(change).collect();
+                    self.counted = true;
                 }
             }
             Req::Space => {
@@ -2703,7 +2727,11 @@ impl Brain {
             }
             Req::Level { path } => {
                 self.leveling.remove(&path);
-                self.levels.insert(path, crate::files::level(&r));
+                let now = crate::files::level(&r);
+                // 有东西变了：改动多半也变了
+                if self.levels.insert(path, now.clone()).is_some_and(|had| had != now) {
+                    self.renew_changes();
+                }
             }
             Req::Diff { id, path } => {
                 if self.current() == Some(&id) {
@@ -2881,7 +2909,7 @@ impl Brain {
             }
         }
         if matches!(kind, "result" | "done") {
-            self.stale = true; // 文件可能变了
+            (self.stale, self.stepped) = (true, true); // 文件可能变了
         }
         match kind {
             // 别的客户端改了这段会话（自己改的不会推来）

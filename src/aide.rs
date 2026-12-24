@@ -1291,20 +1291,19 @@ impl State {
         let (x, right) = (r[0], r[0] + r[2]);
         let y = area[1] + 10.0;
         let connected = self.aide.connected();
-        let mut all: Vec<(&str, u32, Hit)> = vec![("设置", look::FILL2, Hit::Settings(Tab::Aide)), ("关闭", look::FILL2, Hit::ClosePicker)];
         let reacting = connected && self.aide.reacting();
+        let mut left = self.corner(right, y, "关闭", Hit::ClosePicker, look::SOFT, quads);
+        if connected {
+            left = self.corner(left, y, "设置", Hit::Settings(Tab::Aide), look::SOFT, quads);
+        }
         if self.has_board() {
-            all.insert(0, ("会话", if board.is_some() { look::FILL3 } else { look::FILL2 }, Hit::Board));
+            left = self.corner(left, y, "会话", Hit::Board, if board.is_some() { look::ACCENT } else { look::SOFT }, quads);
         }
         // 有以前说过的话时，关着这件事写在标题旁边，不压在话上
         let off = connected && !self.aide.enabled() && !self.aide.entries.is_empty();
         if off {
-            all.insert(0, ("打开助手", look::TINT, Hit::AideSwitch("enabled")));
+            left = self.buttons(left - 6.0, y, &[("打开助手", look::TINT, Hit::AideSwitch("enabled"))], NO_CLIP, quads);
         }
-        if !connected {
-            all.remove(0);
-        }
-        let left = self.buttons(right, y, &all, NO_CLIP, quads);
         let w = self.words("助手", 15.0, true, x, y + 4.0, 80.0, NO_CLIP, look::INK);
         let note = match (connected && self.aide.enabled(), self.aide.board.working()) {
             (false, _) if off => "现在关着，不盯会话、也不回话".into(),

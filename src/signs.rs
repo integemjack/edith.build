@@ -105,11 +105,43 @@ impl State {
         }
     }
 
-    /// 小一号的、没有底的图标（会话列表、消息下面）：返回鼠标在不在上面
+    /// 小一号的、没有底的图标（会话列表、消息下面）
     pub fn small_sign(&mut self, icon: Icon, label: &str, r: [f32; 4], clip: [f32; 4], color: u32) {
-        let over = self.over(r);
-        self.text.push(Src::Icon(icon, 14), r[0] + (r[2] - 14.0) / 2.0, r[1] + (r[3] - 14.0) / 2.0, clip, if over { look::INK } else { color });
+        self.bare_sign(icon, 14, label, r, clip, color);
+    }
+
+    /// 窗口右上角、卡片标题栏里的：鼠标在上面才有底，图标和按钮上的一样大
+    pub fn bar_sign(&mut self, icon: Icon, label: &str, r: [f32; 4], color: u32, quads: &mut Vec<Quad>) {
+        if self.over(r) {
+            quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
+        }
+        self.bare_sign(icon, SIZE, label, r, NO_CLIP, color);
+    }
+
+    fn bare_sign(&mut self, icon: Icon, size: u8, label: &str, r: [f32; 4], clip: [f32; 4], color: u32) {
+        let (over, s) = (self.over(r), size as f32);
+        self.text.push(Src::Icon(icon, size), r[0] + (r[2] - s) / 2.0, r[1] + (r[3] - s) / 2.0, clip, if over { look::INK } else { color });
         self.explain(label, r, clip);
+    }
+
+    /// 右上角的一个：和卡片标题栏里的一样，后面跟着数；从右往左排，返回它的左边
+    pub fn corner(&mut self, right: f32, y: f32, label: &str, hit: Hit, color: u32, quads: &mut Vec<Quad>) -> f32 {
+        let Some((icon, rest)) = sign(label, hit, look::FILL2) else { return right };
+        let count = (!rest.is_empty()).then(|| self.text.label(rest, 12.0, false, None));
+        let w = 28.0 + count.map_or(0.0, |c| c.1 + 5.0);
+        let r = [right - w, y, w, 28.0];
+        let over = self.over(r);
+        if over {
+            quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
+        }
+        let color = if over { look::INK } else { color };
+        self.text.push(Src::Icon(icon, SIZE), r[0] + 5.5, y + 5.5, NO_CLIP, color);
+        self.explain(label, r, NO_CLIP);
+        if let Some((k, _, lh)) = count {
+            self.text.push(Src::Label(k), r[0] + 27.0, y + (28.0 - lh) / 2.0, NO_CLIP, color);
+        }
+        self.hits.push((r, hit));
+        r[0]
     }
 
     /// 鼠标在 r 上：记下要写的话

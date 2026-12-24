@@ -119,7 +119,8 @@ impl State {
         if !matches!(hit, Hit::OpenFile) {
             return false;
         }
-        let Some(path) = self.viewing_file().map(|v| self.brain.full(v.path())).filter(|p| kind(p).is_some()) else { return true };
+        let shown = self.viewer().map(|v| v.path().to_string());
+        let Some(path) = shown.map(|p| self.brain.full(&p)).filter(|p| kind(p).is_some()) else { return true };
         if self.place.as_ref().is_some_and(|p| p.host.is_none()) {
             if let Err(why) = open_file(Path::new(&path)) {
                 self.say(why);

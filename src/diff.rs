@@ -6,9 +6,10 @@ use similar::{ChangeTag, TextDiff};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    /// 中间省掉的：新的里头从哪起（从 0 数）、几行
-    Gap(usize, usize),
-    Same(usize, String),
+    /// 中间省掉的：旧的、新的里头从哪起（从 0 数），几行
+    Gap { old: usize, new: usize, n: usize },
+    /// 没变的：旧的、新的第几行
+    Same(usize, usize, String),
     /// 加的（新的第几行）、删的（旧的第几行）
     Add(usize, String),
     Del(usize, String),
@@ -16,40 +17,48 @@ pub enum Row {
 
 /// 一行最多画这么多字
 const WIDE: usize = 600;
+/// 省掉的只有这么几行就不省了
+const FEW: usize = 2;
 
 pub fn rows(old: &str, new: &str) -> Vec<Row> {
     let diff = TextDiff::configure().timeout(Duration::from_millis(100)).diff_lines(old, new);
     let mut out = Vec::new();
-    // 上一段画到新的第几行
-    let mut shown = 0;
+    // 上一段画到旧的、新的第几行
+    let mut shown = (0, 0);
+    let skip = |out: &mut Vec<Row>, (old, at): (usize, usize), n: usize| match n {
+        0 => {}
+        ..=FEW => out.extend(same(new, old, at, n)),
+        _ => out.push(Row::Gap { old, new: at, n }),
+    };
     for group in diff.grouped_ops(3) {
-        let start = group.first().map_or(shown, |op| op.new_range().start);
-        if start > shown {
-            out.push(Row::Gap(shown, start - shown));
-        }
+        let start = group.first().map_or(shown.1, |op| op.new_range().start);
+        skip(&mut out, shown, start - shown.1);
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
             let text = clean(change.value());
             let at = |i: Option<usize>| i.map_or(0, |i| i + 1);
             out.push(match change.tag() {
-                ChangeTag::Equal => Row::Same(at(change.new_index()), text),
+                ChangeTag::Equal => Row::Same(at(change.old_index()), at(change.new_index()), text),
                 ChangeTag::Insert => Row::Add(at(change.new_index()), text),
                 ChangeTag::Delete => Row::Del(at(change.old_index()), text),
             });
         }
-        shown = group.last().map_or(shown, |op| op.new_range().end);
+        shown = group.last().map_or(shown, |op| (op.old_range().end, op.new_range().end));
     }
-    let total = new.lines().count();
-    if !out.is_empty() && total > shown {
-        out.push(Row::Gap(shown, total - shown));
+    if !out.is_empty() {
+        skip(&mut out, shown, new.lines().count().saturating_sub(shown.1));
     }
     out
 }
 
+/// 没变的几行：旧的从 old、新的从 at 起
+fn same(new: &str, old: usize, at: usize, n: usize) -> impl Iterator<Item = Row> {
+    new.lines().skip(at).take(n).enumerate().map(move |(i, text)| Row::Same(old + i + 1, at + i + 1, clean(text)))
+}
+
 /// 省掉的那一段摆出来
 pub fn unfold(rows: &mut Vec<Row>, i: usize, new: &str) {
-    if let Some(&Row::Gap(from, n)) = rows.get(i) {
-        let all: Vec<Row> = new.lines().enumerate().skip(from).take(n).map(|(at, text)| Row::Same(at + 1, clean(text))).collect();
-        rows.splice(i..=i, all);
+    if let Some(&Row::Gap { old, new: at, n }) = rows.get(i) {
+        rows.splice(i..=i, same(new, old, at, n));
     }
 }
 
@@ -86,16 +95,19 @@ mod tests {
         let old: String = (1..=20).map(|n| format!("{n}\n")).collect();
         let new = old.replace("10\n", "\t十\n");
         let got = rows(&old, &new);
-        assert_eq!((&got[0], got.last().unwrap()), (&Row::Gap(0, 6), &Row::Gap(13, 7)));
+        assert_eq!((&got[0], got.last().unwrap()), (&Row::Gap { old: 0, new: 0, n: 6 }, &Row::Gap { old: 13, new: 13, n: 7 }));
         assert!(got.contains(&Row::Del(10, "10".into())) && got.contains(&Row::Add(10, "    十".into())), "{got:?}");
         assert_eq!(got.len(), 10);
         let mut whole = got.clone();
         unfold(&mut whole, 9, &new);
         unfold(&mut whole, 0, &new);
         unfold(&mut whole, 0, &new);
-        assert_eq!((whole.len(), &whole[0], &whole[5], whole.last().unwrap()), (21, &Row::Same(1, "1".into()), &Row::Same(6, "6".into()), &Row::Same(20, "20".into())));
+        assert_eq!((whole.len(), &whole[0], &whole[5], whole.last().unwrap()), (21, &Row::Same(1, 1, "1".into()), &Row::Same(6, 6, "6".into()), &Row::Same(20, 20, "20".into())));
         assert_eq!(rows("", "a\nb"), [Row::Add(1, "a".into()), Row::Add(2, "b".into())]);
         assert!(rows("a\n", "a\n").is_empty());
+        // 前面多了一行：两边的行号错开；只隔一两行的不收
+        let got = rows("a\nb\nc\nd\ne\n", "新\na\nb\nc\nd\ne\n");
+        assert_eq!(got.last(), Some(&Row::Same(5, 6, "e".into())), "{got:?}");
     }
 
     /// 复制出去的真能用：git apply 打上去和新的一字不差

@@ -41,6 +41,9 @@ pub enum Place {
     Page,
     /// 对话正文
     Chat,
+    /// 文件卡片的单子、看着的文件
+    Files,
+    File,
 }
 
 /// 到了这块的头，滚一段再接着走
@@ -279,6 +282,7 @@ impl State {
             Place::Side => self.side_scroll += by,
             Place::Chat => self.chat.scroll_by(by),
             Place::Page => self.page.iter_mut().for_each(|p| p.scroll += by),
+            Place::Files | Place::File => self.roll_files(place == Place::Files, |at| at + by),
         }
         if let Some(r) = &mut self.ring {
             r.at.1 -= by;

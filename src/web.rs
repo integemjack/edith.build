@@ -433,10 +433,10 @@ impl State {
     /// 标题栏：一页一个标签
     fn draw_web_tabs(&mut self, r: [f32; 4], right: f32, now: &Value, quads: &mut Vec<Quad>) {
         let tabs: Vec<(String, bool)> = self.web_tabs().iter().map(|t| (text(t, "title").to_string(), t["id"] == now["id"])).collect();
-        let mut x = r[0] + 8.0;
+        let (mut x, y) = (self.bar_left(r) + 8.0, r[1] + self.bar() / 2.0);
         let each = ((right - x - 34.0) / tabs.len() as f32).min(200.0);
         for (i, (title, on)) in tabs.iter().enumerate() {
-            let t = [x, r[1] + 6.0, each - 4.0, 26.0];
+            let t = [x, y - 13.0, each - 4.0, 26.0];
             let over = self.over(t);
             if *on || over {
                 quads.push(Quad::fill(t, if *on { look::FILL2 } else { look::FILL1 }, 6.0, NO_CLIP));
@@ -453,13 +453,14 @@ impl State {
             }
             x += each;
         }
-        let b = [x, r[1] + 5.0, 28.0, 28.0];
-        self.small_sign(Icon::Plus, "再开一页", b, NO_CLIP, look::SOFT);
+        let b = [x, y - 14.0, 28.0, 28.0];
+        self.bar_sign(Icon::Plus, "再开一页", b, look::SOFT, quads);
         self.hits.push((b, Hit::Web(Do::New)));
     }
 
     pub fn draw_web(&mut self, area: [f32; 4], right: f32, quads: &mut Vec<Quad>) {
-        let (x, w, mut y) = (area[0] + 10.0, area[2] - 20.0, area[1] + crate::cards::BAR);
+        let only = self.cards.only.is_some();
+        let (x, w, mut y) = (area[0] + 10.0, area[2] - 20.0, area[1] + self.bar() + if only { 8.0 } else { 0.0 });
         let Some(tab) = self.web_tab().cloned() else {
             let says = if self.brain.connected() && self.aide.connected() { "这段会话没有开着的网页" } else { "正在连…" };
             self.words(says, 13.0, false, x + 14.0, y + 10.0, w - 28.0, NO_CLIP, look::DIM);
@@ -512,8 +513,9 @@ impl State {
             }
             y += 46.0;
         }
-        // 网页跟着这块地方变大小；智能体定了大小的（手机宽）按比例放进来
-        let (room_w, room_h) = (w, (area[1] + area[3] - 10.0 - y).max(60.0));
+        // 网页跟着这块地方变大小；智能体定了大小的（手机宽）按比例放进来。单独的窗口里铺到边
+        let (x, w, gap) = if only { (area[0], area[2], 0.0) } else { (x, w, 10.0) };
+        let (room_w, room_h) = (w, (area[1] + area[3] - gap - y).max(60.0));
         self.web.room = (room_w as u32, room_h as u32);
         let side = |i: usize, or: f32| tab["viewport"][i].as_f64().map_or(or, |v| v as f32).max(1.0);
         let mut view = (side(0, room_w), side(1, room_h));
@@ -524,10 +526,13 @@ impl State {
         let k = (room_w / view.0).min(room_h / view.1).min(1.0);
         let body = [x + ((room_w - view.0 * k) / 2.0).round(), y, view.0 * k, view.1 * k];
         (self.web.body, self.web.view) = (body, view);
-        quads.push(Quad::new(body[0] - 1.0, body[1] - 1.0, body[2] + 2.0, body[3] + 2.0, rgba(look::FILL3, 1.0), 10.0, NO_CLIP));
-        quads.push(Quad::fill(body, look::BG, 9.0, NO_CLIP));
+        let round = if only { 0.0 } else { 9.0 };
+        if !only {
+            quads.push(Quad::new(body[0] - 1.0, body[1] - 1.0, body[2] + 2.0, body[3] + 2.0, rgba(look::FILL3, 1.0), 10.0, NO_CLIP));
+        }
+        quads.push(Quad::fill(body, look::BG, round, NO_CLIP));
         if self.pictures.live_size().is_some() {
-            self.pictures.push(LIVE, false, body, NO_CLIP, 9.0);
+            self.pictures.push(LIVE, false, body, NO_CLIP, round);
         } else {
             let says = if self.aide.connected() { "正在等网页的画面…" } else { "和助手断开了，正在重新连…" };
             self.words(says, 13.0, false, body[0] + 20.0, body[1] + 18.0, body[2] - 40.0, NO_CLIP, look::DIM);

@@ -414,12 +414,12 @@ enum Hit {
     Sure(bool),
     Unsure,
     RemoveModel(usize),
-    /// 文件改动那页：打开、展开第几个、撤回第几个、全部撤回
+    /// 文件卡片：开、收；里面的几个按钮
     Changes,
+    Files(files::Do),
+    /// 看第几个改动；目录里第几行；藏着的列不列
     File(usize),
-    /// 下面的目录：第几行、把它写进话里、藏着的列不列
     Leaf(usize),
-    Quote(usize),
     Hidden,
     /// 设置 › 通用 › 存储：清掉第几样里没用的
     Clear(usize),
@@ -427,7 +427,7 @@ enum Hit {
     /// 把第几个的改动复制走；省掉的第几段摆出来
     CopyDiff(usize),
     Unfold(usize),
-    /// 看文件那页
+    /// 看着的文件
     CopyFile,
     RevealFile,
     Code,
@@ -689,6 +689,8 @@ enum Hold {
     Row(String, (f32, f32)),
     /// 拖右边那几张卡片的边（cards.rs）
     CardEdge(usize),
+    /// 拖文件卡片里单子的边
+    FileEdge,
     /// 终端里选字、鼠标归里面的程序
     Terminal,
     TerminalMouse(u8),
@@ -736,6 +738,7 @@ struct State {
     /// 会话列表收着
     folded: bool,
     terms: term::Terminals,
+    files: files::Files,
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
@@ -1273,6 +1276,7 @@ impl State {
     /// 粘贴：复制的文件、图片当附件，太长的字也是（plain：就要字），别的当字
     fn paste(&mut self, plain: bool) {
         self.drop_ring();
+        self.leave_file();
         let field = self.page.is_some() || self.focus_id().is_some() || self.card_full();
         let single = field && self.field().wide.is_none();
         let field_only = field && (single || !self.takes_files());
@@ -2542,7 +2546,6 @@ impl State {
         if sheet || asked {
             self.mouse = (-1.0, -1.0);
         }
-        let web_open = self.card_on(Card::Web);
 
         // ---- 左：会话列表 ----
         if self.side() > 0.0 {
@@ -2560,6 +2563,9 @@ impl State {
         };
         let mut right = w - 16.0 - frame::right();
         let only = self.cards.only.is_some();
+        // 开着的那几张亮着
+        let open: Vec<Card> = cards::ALL.into_iter().filter(|c| self.card_on(*c)).collect();
+        let on = |c: Card| if open.contains(&c) { look::ACCENT } else { look::SOFT };
         if self.brain.conv.is_some() && !only {
             let (all, busy) = (self.brain.agents.len(), self.brain.agents.iter().filter(|a| a.running()).count());
             let label = match (all, busy) {
@@ -2567,35 +2573,23 @@ impl State {
                 (n, 0) => format!("智能体 {n}"),
                 (n, b) => format!("智能体 {b}/{n}"),
             };
-            let bg = if self.card_on(Card::Tree) { look::FILL3 } else { look::FILL2 };
-            right -= self.button_w(&label, Hit::Tree, bg);
-            self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Tree, &mut under);
-            right -= 8.0;
+            right = self.corner(right, HEAD_Y, &label, Hit::Tree, if busy > 0 { look::BLUE } else { on(Card::Tree) }, &mut under);
         }
         if self.brain.connected() && self.brain.manage && !only {
             let n = if self.brain.conv.is_some() { self.brain.changes.len() } else { 0 };
             let label = if n > 0 { format!("文件 · 改了 {n}") } else { "文件".into() };
-            let bg = if self.page.as_ref().is_some_and(Page::is_changes) { look::FILL3 } else { look::FILL2 };
-            right -= self.button_w(&label, Hit::Changes, bg);
-            self.button(right, HEAD_Y, &label, bg, look::SOFT, Hit::Changes, &mut under);
-            right -= 8.0;
+            right = self.corner(right, HEAD_Y, &label, Hit::Changes, on(Card::Files), &mut under);
         }
         if self.place.is_some() && !only {
             // 智能体开在后台的命令还在跑几个
             let busy = self.jobs().iter().filter(|j| j.running).count();
             let label = if busy > 0 { format!("终端 {busy}") } else { "终端".into() };
-            let bg = if self.card_on(Card::Term) { look::FILL3 } else { look::FILL2 };
-            right -= self.button_w(&label, Hit::Terminal, bg);
-            self.button(right, HEAD_Y, &label, bg, if busy > 0 { look::BLUE } else { look::SOFT }, Hit::Terminal, &mut under);
-            right -= 8.0;
+            right = self.corner(right, HEAD_Y, &label, Hit::Terminal, if busy > 0 { look::BLUE } else { on(Card::Term) }, &mut under);
         }
         // 网页：智能体开的、自己开的；等着人去里面做事的标出来
         if !only && self.can_web() {
-            let bg = if web_open { look::FILL3 } else { look::FILL2 };
-            let hit = Hit::Web(web::Do::Toggle);
-            right -= self.button_w("网页", hit, bg);
-            self.button(right, HEAD_Y, "网页", bg, if self.wants_hand() { look::AMBER } else { look::SOFT }, hit, &mut under);
-            right -= 8.0;
+            let color = if self.wants_hand() { look::AMBER } else { on(Card::Web) };
+            right = self.corner(right, HEAD_Y, "网页", Hit::Web(web::Do::Toggle), color, &mut under);
         }
         // 没有列表：系统的三个按钮在这行左边
         let mut tx = if self.side() > 0.0 { cx + 12.0 } else { frame::left() / self.zoom };
@@ -2644,8 +2638,11 @@ impl State {
                     tx += lw + 24.0;
                 }
             }
-            let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - tx - 16.0).clamp(40.0, hud)));
-            self.text.push(Src::Label(k), tx, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
+            // 单独一张卡片的窗口：这一行是它的标题栏
+            if !only {
+                let (k, _, lh) = self.text.label(&title, 15.0, true, Some((right - tx - 16.0).clamp(40.0, hud)));
+                self.text.push(Src::Label(k), tx, (HEADER_H - lh) / 2.0, NO_CLIP, look::INK);
+            }
         }
         under.push(Quad::new(cx, HEADER_H - 1.0, w - cx, 1.0, rgba(look::FILL1, 1.0), 0.0, NO_CLIP));
         self.relayout_composer();
@@ -2772,7 +2769,7 @@ impl State {
         if !picking {
             under.push(Quad::fill(cr, look::FILL1, 16.0, NO_CLIP));
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.moving(), self.dictation.is_some()), cr[1] + cr[3] - 6.0];
-            let typing = self.focus_id().is_none() && !self.in_terminal() && !self.in_web();
+            let typing = self.focus_id().is_none() && !self.in_terminal() && !self.in_web() && !self.on_file();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
                 true => "点上面的选项，或者在这里写你的回答",
@@ -2794,7 +2791,7 @@ impl State {
             self.text.top = true;
             self.draw_menu(&mut over);
             self.draw_words(cr, &mut over);
-            if self.page.is_none() {
+            if self.page.is_none() && !self.on_file() {
                 self.draw_find([cx + cw - 366.0, head + 8.0, 350.0, 42.0], &mut over);
             }
             self.text.top = false;
@@ -2839,14 +2836,16 @@ impl State {
             self.text.top = false;
             self.hits.push((r, Hit::Bottom));
         }
-        for c in [Card::Web, Card::Term] {
+        for c in [Card::Files, Card::Web, Card::Term] {
             let right = self.draw_card(c, &mut under);
             match self.card_rect(c) {
+                Some(r) if c == Card::Files => self.draw_files(r, right, &mut under),
                 Some(r) if c == Card::Web => self.draw_web(r, right, &mut under),
                 Some(r) => self.draw_terminal(r, right, &mut under),
                 None => {}
             }
         }
+        self.draw_file_find(&mut over);
 
         // ---- 智能体那张卡片：Agent 树 ----
         let time = self.started.elapsed().as_secs_f32();
@@ -2856,8 +2855,9 @@ impl State {
         if let Some(p) = self.card_rect(Card::Tree) {
             let telling = self.running_agent().is_some();
             let solid = self.panel.panel3d;
-            let hy = p[1] + 5.0;
-            let mut x = p[0] + 8.0;
+            let bar = self.bar();
+            let hy = p[1] + bar / 2.0 - 14.0;
+            let mut x = self.bar_left(p) + 8.0;
             for (label, hit, on) in [("2D 缩放图", Hit::Panel2d, !solid), ("3D 总览", Hit::Panel3d, solid)] {
                 let (k, lw, lh) = self.text.label(label, 13.0, on, None);
                 let r = [x, hy, lw + 20.0, 28.0];
@@ -2880,11 +2880,13 @@ impl State {
             }
             // 矮得放不下两样时只画图
             let card_h = if p[3] < 340.0 { 14.0 } else { 160.0 + if telling { 40.0 } else { 0.0 } };
-            let view = [p[0] + 1.0, p[1] + cards::BAR + 2.0, p[2] - 2.0, p[3] - cards::BAR - 2.0 - card_h];
+            let view = if only { [0.0, bar, p[2], p[3] - bar - card_h] } else { [p[0] + 1.0, p[1] + bar + 2.0, p[2] - 2.0, p[3] - bar - 2.0 - card_h] };
             card = (card_h > 20.0).then_some([p[0] + 12.0, p[1] + p[3] - card_h + 4.0, p[2] - 24.0, card_h - 16.0]);
             pn.view_rect = view;
             self.lanes_at = Some(self.hits.len());
-            under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+            if !only {
+                under.push(Quad::new(view[0], view[1] - 2.0, view[2], 2.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+            }
             let s = &pn.tree.s;
             if s.turns.is_empty() && s.agents.len() == 1 {
                 card = None;
@@ -3286,6 +3288,7 @@ impl State {
                 _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
                 Some(Hit::Sheet | Hit::Web(web::Do::Page)) => CursorIcon::Default,
                 _ if self.card_cursor(x, y).is_some() => self.card_cursor(x, y).unwrap(),
+                _ if self.file_edge(x, y) => CursorIcon::ColResize,
                 _ if self.rail_at(x, y).is_some() => CursorIcon::Default,
                 Some(Hit::Composer | Hit::Field(_) | Hit::Code) => CursorIcon::Text,
                 Some(_) => CursorIcon::Pointer,
@@ -3327,6 +3330,10 @@ impl State {
             }
             Hold::CardEdge(i) => {
                 self.drag_card_edge(i, x, y);
+                true
+            }
+            Hold::FileEdge => {
+                self.drag_file_edge(x);
                 true
             }
             Hold::Terminal | Hold::TerminalMouse(_) => {
@@ -3514,6 +3521,7 @@ impl App {
             chat: Chat::new(),
             composer,
             terms: Default::default(),
+            files: Default::default(),
             aide: Default::default(),
             carrying: None,
             news: None,
@@ -3954,7 +3962,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_terminal(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
+                } else if st.wheel_files(mx, my, dy) || st.wheel_terminal(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if !st.card_full() && st.on_chat(mx, my) {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
@@ -4057,7 +4065,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             st.window.request_redraw();
                             return;
                         }
-                        if st.press_card_edge(mx, my) {
+                        if st.press_card_edge(mx, my) || st.press_file_edge(mx, my) {
                             return;
                         }
                         if !st.in_sheet() && st.press_terminal(mx, my, button) && hit.is_none() {
@@ -4250,6 +4258,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 // 输入法吃掉的键不会当普通键报上来：在打字了，圈就该放掉
                 if matches!(&ime, Ime::Commit(_)) || matches!(&ime, Ime::Preedit(s, _) if !s.is_empty()) {
                     st.drop_ring();
+                    st.leave_file();
                 }
                 st.move_preedit();
                 if st.in_web() {
@@ -4368,7 +4377,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     return;
                 }
                 let (cmd, shift, alt) = (st.mods.super_key() || st.mods.control_key(), st.mods.shift_key(), st.mods.alt_key());
-                let picking = st.page.is_some() || st.focus_id().is_some() || st.card_full();
+                let picking = st.page.is_some() || st.focus_id().is_some() || st.card_full() || st.on_file();
                 let by = |plain: Go, word: Go, line: Go| if cmd { line } else if alt { word } else { plain };
                 match &event.logical_key {
                     Key::Named(NamedKey::ArrowUp) if st.menu.is_some() => st.menu_go(-1),
@@ -4440,6 +4449,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         if let Some(t) = &event.text
                             && !cmd && t.chars().all(|c| !c.is_control())
                         {
+                            st.leave_file();
                             st.field().insert(t);
                         }
                     }

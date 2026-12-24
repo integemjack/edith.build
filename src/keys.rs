@@ -24,6 +24,7 @@ pub enum Act {
     Search,
     Dictate,
     Terminal,
+    Files,
     Agents,
     Fold,
     Open,
@@ -31,13 +32,14 @@ pub enum Act {
 }
 
 /// 做什么、存的名字、写给人看的、本来的键
-const ACTS: [(Act, &str, &str, &str); 10] = [
+const ACTS: [(Act, &str, &str, &str); 11] = [
     (Act::New, "new", "新对话", "cmd+n"),
     (Act::Another, "another", "再开一个窗口", "cmd+shift+n"),
     (Act::Find, "find", "在对话里找", "cmd+f"),
     (Act::Search, "search", "搜会话", "cmd+shift+f"),
     (Act::Dictate, "dictate", "语音输入", "cmd+d"),
     (Act::Terminal, "terminal", "终端", if MAC { "cmd+j" } else { "cmd+`" }),
+    (Act::Files, "files", "文件", "cmd+shift+e"),
     (Act::Agents, "agents", "智能体面板", "cmd+t"),
     (Act::Fold, "fold", "会话列表", "cmd+b"),
     (Act::Open, "open", "换目录", "cmd+o"),
@@ -153,6 +155,7 @@ impl State {
                 }
             }
             Act::Terminal => self.toggle_terminal(),
+            Act::Files if self.brain.manage => self.toggle_card(Card::Files),
             Act::Agents => self.toggle_card(Card::Tree),
             Act::Fold => self.fold(!self.folded),
             Act::Open if !self.picking_place() && self.alone.is_none() => self.pick_place(),

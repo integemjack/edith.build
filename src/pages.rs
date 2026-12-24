@@ -5,11 +5,9 @@ use crate::ask::asks;
 use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::look;
-use crate::brain::{self, Change};
+use crate::brain;
 use crate::chat;
 use crate::composer::Composer;
-use crate::diff::{self, Row};
-use crate::files::PART;
 use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
@@ -123,10 +121,7 @@ pub enum Kind {
     Timbre(std::path::PathBuf),
     /// 登记声纹（print.rs）
     Print,
-    /// 点开的文件、它的差异、看不成的原因、按这个宽度折好的行；下面的目录（files.rs）
-    /// texts：点开那个的旧的、新的；copy：读到了就把改动复制走
-    Changes { open: Option<String>, rows: Vec<Row>, texts: (String, String), copy: bool, note: String, laid: (f32, Vec<Laid>), tree: crate::files::Tree },
-    /// 看一个文件（viewer.rs）
+    /// 设置里点的「看文件」（viewer.rs）
     File(Box<crate::viewer::Viewer>),
 }
 
@@ -149,8 +144,7 @@ impl Page {
     /// 设置里的（弹窗），不是占着对话那块的
     pub fn in_sheet(&self) -> bool {
         match &self.kind {
-            Kind::File(v) => v.from.as_ref().is_some_and(|p| p.in_sheet()),
-            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide | Kind::Changes { .. }),
+            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide),
         }
     }
 
@@ -166,10 +160,6 @@ impl Page {
             self.resume = (most < want).then_some((want, self.scroll));
         }
         self.scroll = self.scroll.clamp(0.0, most);
-    }
-
-    pub fn is_changes(&self) -> bool {
-        matches!(self.kind, Kind::Changes { .. })
     }
 }
 
@@ -191,9 +181,6 @@ fn length(n: u64) -> String {
         n => n.to_string(),
     }
 }
-
-/// 差异里折好的一行：+ / − / 空格 / …、行号（折下来的是 0）、字
-type Laid = (char, usize, String);
 
 /// 会话列表上的
 pub struct Side {
@@ -252,35 +239,6 @@ fn host(url: &str) -> &str {
     url.split('/').nth(2).unwrap_or(url)
 }
 
-/// 差异按宽度折行：等宽字，汉字算两个
-fn lay(rows: &[Row], columns: usize) -> Vec<Laid> {
-    let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let (mark, at, text) = match row {
-            // 点了摆出来：记着是第几个
-            Row::Gap(_, n) => {
-                out.push(('…', i, format!("展开 {n} 行没变的")));
-                continue;
-            }
-            Row::Same(at, t) => (' ', *at, t),
-            Row::Add(at, t) => ('+', *at, t),
-            Row::Del(at, t) => ('−', *at, t),
-        };
-        let (mut line, mut used, mut at) = (String::new(), 0, at);
-        for c in text.chars() {
-            let wide = if c.is_ascii() { 1 } else { 2 };
-            if used + wide > columns {
-                out.push((mark, at, std::mem::take(&mut line)));
-                (used, at) = (0, 0);
-            }
-            line.push(c);
-            used += wide;
-        }
-        out.push((mark, at, line));
-    }
-    out
-}
-
 /// 图在框里最大能画多大：不放大，靠左上
 fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     let k = (max_w / w).min(max_h / h).min(1.0);
@@ -326,7 +284,7 @@ impl State {
         if self.asking.is_some() {
             return &mut self.sink;
         }
-        let full = self.card_full();
+        let (full, file) = (self.card_full(), self.on_file());
         match (self.focus_id(), &mut self.page) {
             (Some(RENAME), _) => &mut self.side.rename.as_mut().unwrap().1,
             (Some(SEARCH), _) => &mut self.side.search,
@@ -336,7 +294,7 @@ impl State {
             (Some(i @ (URL | REPLY)), _) => &mut self.web.fields[i - URL],
             (Some(i), Some(p)) => &mut p.fields[i],
             (None, Some(_)) => &mut self.sink,
-            _ if full => &mut self.sink,
+            _ if full || file => &mut self.sink,
             _ => &mut self.composer,
         }
     }
@@ -350,7 +308,7 @@ impl State {
         self.page.as_ref().is_some_and(Page::in_sheet)
     }
 
-    /// 在设置里打开一页；原来开着的那页（助手、文件改动）留在后面
+    /// 在设置里打开一页；原来开着的那页（助手）留在后面
     pub fn sheet(&mut self, mut p: Page) {
         if !self.in_sheet() {
             self.side.leave();
@@ -465,13 +423,15 @@ impl State {
             self.enter_web();
         } else if self.find.open && self.findable() {
             self.close_find();
+        } else if self.on_file() {
+            self.give_keys(false);
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Login { .. } => self.leave_login(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
                 Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
-                Kind::Changes { open, .. } | Kind::Memory { open, .. } if open.is_some() => *open = None,
+                Kind::Memory { open, .. } if open.is_some() => *open = None,
                 Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print => self.back_to_list(),
                 _ => self.close_page(),
             }
@@ -501,6 +461,10 @@ impl State {
         // 点了别处：不搜了、名字不改了
         if !matches!(hit, Some(Hit::Field(SEARCH | RENAME))) {
             self.side.leave();
+        }
+        // 点在文件卡片外面：键盘不归看着的文件了
+        if !self.in_sheet() && !self.files.holds(self.mouse.0, self.mouse.1) {
+            self.give_keys(false);
         }
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
@@ -549,11 +513,6 @@ impl State {
             Hit::Pin(i) => {
                 if let Some((id, pinned)) = self.brain.summaries.get(i).map(|s| (s.id.clone(), s.pinned)) {
                     self.brain.pin(&id, !pinned);
-                }
-            }
-            Hit::WholeFile(i) => {
-                if let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) {
-                    self.view_file(&path);
                 }
             }
             Hit::Rename(i) => {
@@ -636,67 +595,10 @@ impl State {
                 }
             }
             Hit::Web(what) => self.press_web(what),
-            Hit::Changes => {
-                if self.page.as_ref().is_some_and(Page::is_changes) {
-                    self.page = None;
-                } else {
-                    self.open_files();
-                }
-            }
-            Hit::File(i) => {
-                let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) else { return true };
-                if let Some(Page { kind: Kind::Changes { open, .. }, .. }) = self.page.as_mut() {
-                    if open.as_ref() == Some(&path) {
-                        *open = None;
-                    } else {
-                        self.open_diff(path, false);
-                    }
-                }
-            }
-            Hit::CopyDiff(i) => {
-                let Some(path) = self.brain.changes.get(i).map(|c| c.path.clone()) else { return true };
-                match self.page.as_ref().map(|p| &p.kind) {
-                    Some(Kind::Changes { open, rows, .. }) if open.as_ref() == Some(&path) && !rows.is_empty() => self.copy_diff(),
-                    Some(Kind::Changes { .. }) => self.open_diff(path, true),
-                    _ => {}
-                }
-            }
-            Hit::Unfold(i) => {
-                if let Some(Page { kind: Kind::Changes { rows, texts, laid, .. }, .. }) = self.page.as_mut() {
-                    diff::unfold(rows, i, &texts.1);
-                    *laid = Default::default();
-                }
-            }
-            Hit::Revert(_) | Hit::RevertAll if self.brain.generating() => {}
-            Hit::Revert(_) | Hit::RevertAll => {
-                let path = if let Hit::Revert(i) = hit { self.brain.changes.get(i).map(|c| c.path.clone()) } else { None };
-                if path.is_some() || hit == Hit::RevertAll {
-                    self.brain.revert(path.as_deref());
-                }
-                if let Some(Page { kind: Kind::Changes { open, .. }, .. }) = self.page.as_mut() {
-                    *open = None;
-                }
-            }
             hit if self.press_files(hit) => {}
             hit => return self.press_settings(hit),
         }
         true
-    }
-
-    /// 点开一个改过的文件；copy：读到了就把改动复制走
-    fn open_diff(&mut self, path: String, then: bool) {
-        self.brain.look_diff(&path);
-        if let Some(Page { kind: Kind::Changes { open, rows, note, laid, copy, .. }, .. }) = self.page.as_mut() {
-            (*rows, *note, *laid, *copy) = (Vec::new(), "正在读…".into(), Default::default(), then);
-            *open = Some(path);
-        }
-    }
-
-    /// 点开着的那个的改动
-    fn copy_diff(&mut self) {
-        let Some(Kind::Changes { open: Some(path), texts, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let status = self.brain.changes.iter().find(|c| c.path == *path).map_or("", |c| &c.status);
-        self.copy(diff::patch(self.brain.short(path), status, &texts.0, &texts.1));
     }
 
     /// 文件在这台上就在访达里指出来，在别的机器上就复制路径
@@ -742,34 +644,7 @@ impl State {
             self.asked_model = true;
             self.open_models();
         }
-        if let Some((path, got)) = self.brain.diff.take()
-            && let Some(Page { kind: Kind::Changes { open, rows, texts, copy, note, laid, .. }, .. }) = self.page.as_mut()
-            && open.as_ref() == Some(&path)
-        {
-            let copy = std::mem::take(copy);
-            *laid = Default::default();
-            note.clear();
-            match got {
-                Err(e) => *note = format!("看不了：{e}"),
-                Ok(d) if d["binary"] == true => *note = "不是文字文件".into(),
-                Ok(d) if d["tooLarge"] == true => *note = "太大了，不显示差异".into(),
-                Ok(d) if d["known"] == false => *note = "不知道原来是什么样，看不了差异".into(),
-                Ok(d) => {
-                    let text = |key: &str| d[key].as_str().unwrap_or("").to_string();
-                    *texts = (text("old"), text("new"));
-                    *rows = diff::rows(&texts.0, &texts.1);
-                    if rows.is_empty() {
-                        *note = "和原来一样".into();
-                    }
-                }
-            }
-            let nothing = note.clone();
-            if copy && nothing.is_empty() {
-                self.copy_diff();
-            } else if copy {
-                self.say(format!("没有能复制的：{nothing}"));
-            }
-        }
+        self.follow_diff();
         for (path, got) in std::mem::take(&mut self.brain.read) {
             let Some(got) = self.viewer_takes(&path, got) else { continue };
             if let Err(e) = &got {
@@ -858,7 +733,7 @@ impl State {
         let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
         self.words(title, 21.0, true, x, y, w - 60.0, NO_CLIP, look::INK);
         if self.place.is_some() {
-            self.button(x + w - 28.0, y, "关闭", look::FILL2, look::SOFT, Hit::ClosePicker, quads);
+            self.corner(x + w, y, "关闭", Hit::ClosePicker, look::SOFT, quads);
         }
         self.words(note, 12.5, false, x, y + 34.0, w, NO_CLIP, look::DIM);
         (x, w, y + 72.0)
@@ -890,7 +765,6 @@ impl State {
             Some(Kind::Login { .. }) => self.draw_login(area, quads),
             Some(Kind::Models { editing: true, .. }) => self.draw_model_form(area, quads),
             Some(Kind::Models { .. }) => self.draw_models(area, quads),
-            Some(Kind::Changes { .. }) => self.draw_changes(area, quads),
             Some(Kind::File(_)) => self.draw_viewer(area, quads),
             Some(Kind::Agents) => self.draw_agents(area, quads),
             Some(Kind::Def { .. }) => self.draw_def_form(area, quads),
@@ -1308,125 +1182,6 @@ impl State {
             }
             self.words(name, 13.0, false, bx + 10.0, ry + 5.0, r[2] - 20.0, clip, look::SOFT);
             self.hit_in(r, clip, Hit::Offer(*i));
-        }
-    }
-
-    // ---------------- 文件改动 ----------------
-
-    fn draw_changes(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let changes = self.brain.changes.clone();
-        let sum = |f: fn(&Change) -> u64| changes.iter().map(f).sum::<u64>();
-        let root = self.brain.root();
-        let (x, w, y) = self.draw_head(area, 980.0, "文件", &root, quads);
-        let can = !self.brain.generating();
-        let tall = self.lay_files();
-        let part = if changes.is_empty() { 0.0 } else { PART };
-        const FILE_H: f32 = 36.0;
-        const LINE_H: f32 = 18.0;
-        const SIZE: f32 = 12.0;
-        const NUMBER_W: f32 = 58.0;
-        let text_w = w - NUMBER_W - 26.0;
-        // 点开的那个：按现在的宽度折好
-        let (mut open, mut note, mut lines) = (None, String::new(), Vec::new());
-        if let Some(Page { kind: Kind::Changes { open: at, rows, note: why, laid, .. }, .. }) = self.page.as_mut() {
-            if laid.0 != text_w {
-                *laid = (text_w, lay(rows, (text_w / (SIZE * 0.602)).floor().max(10.0) as usize));
-            }
-            open = at.as_ref().and_then(|path| changes.iter().position(|c| c.path == *path));
-            note = why.clone();
-            lines = std::mem::take(&mut laid.1);
-        }
-        let body = if open.is_none() { 0.0 } else { (lines.len().max(1)) as f32 * LINE_H + 16.0 };
-        let (top, bottom) = (y, area[1] + area[3]);
-        let clip = [area[0], top, area[0] + area[2], bottom];
-        let scroll = self.scrolled(top, bottom, part + changes.len() as f32 * FILE_H + body + part / 4.0 + tall + 20.0);
-        let mut ry = top - scroll;
-        if part > 0.0 {
-            let title = format!("这段会话改了 {} 个，+{} −{}", changes.len(), sum(|c| c.added), sum(|c| c.removed));
-            self.words(&title, 13.0, true, x, ry + 12.0, w, clip, look::SOFT);
-            if can && changes.iter().filter(|c| c.known).count() > 1 {
-                self.buttons(x + w, ry + 5.0, &[("全部撤回…", look::FILL2, Hit::RevertAll)], clip, quads);
-            }
-            ry += part;
-        }
-        for (i, c) in changes.iter().enumerate() {
-            if ry + FILE_H > top && ry < bottom {
-                let r = [x - 10.0, ry, w + 20.0, FILE_H - 2.0];
-                let over = self.over(r) && self.mouse.1 > top;
-                if over || open == Some(i) {
-                    quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
-                }
-                self.hit_in(r, clip, Hit::File(i));
-                let all = [(c.known, "复制改动", Hit::CopyDiff(i)), (c.status != "D", "看全文", Hit::WholeFile(i)), (can && c.known, "撤回…", Hit::Revert(i))];
-                let all: Vec<_> = all.into_iter().filter(|b| b.0).map(|b| (b.1, look::FILL3, b.2)).collect();
-                let left = if over || open == Some(i) || self.ring.is_some() {
-                    self.buttons(x + w, ry + 3.0, &all, clip, quads)
-                } else {
-                    if self.heard() {
-                        self.unseen(x + w, ry + 3.0, &all, clip);
-                    }
-                    x + w
-                };
-                let what = match c.status.as_str() {
-                    "A" => "新建",
-                    "D" => "删了",
-                    _ => "改了",
-                };
-                self.words(what, 12.0, false, x, ry + 9.0, 40.0, clip, look::DIM);
-                let counts = [(format!("+{}", c.added), look::GREEN), (format!("−{}", c.removed), look::RED)];
-                let room = left - x - 160.0;
-                let lw = self.words(self.brain.short(&c.path).to_string().as_str(), 13.5, false, x + 38.0, ry + 7.0, room, clip, look::INK);
-                let mut cx = x + 38.0 + lw + 12.0;
-                for (text, color) in counts.iter().filter(|_| c.known) {
-                    cx += self.words(text, 12.0, false, cx, ry + 9.0, 60.0, clip, *color) + 6.0;
-                }
-            }
-            ry += FILE_H;
-            if open != Some(i) {
-                continue;
-            }
-            if lines.is_empty() {
-                self.words(&note, 12.5, false, x + 38.0, ry + 8.0, w - 40.0, clip, look::DIM);
-            } else {
-                quads.push(Quad::new(x, ry + 2.0, w, body - 8.0, rgba(look::FILL1, 1.0), 6.0, clip));
-            }
-            let from = ((top - ry - 8.0) / LINE_H).floor().max(0.0) as usize;
-            let count = ((bottom - top) / LINE_H).ceil() as usize + 1;
-            for (n, (mark, at, text)) in lines.iter().enumerate().skip(from).take(count) {
-                let ly = ry + 6.0 + n as f32 * LINE_H;
-                let (bg, color) = match mark {
-                    '+' => (Some(look::GREEN_LINE), look::GREEN),
-                    '−' => (Some(look::RED_LINE), look::RED),
-                    '…' => (None, look::FAINT),
-                    _ => (None, look::SOFT),
-                };
-                if let Some(bg) = bg {
-                    quads.push(Quad::new(x, ly, w, LINE_H, rgba(bg, 1.0), 0.0, clip));
-                }
-                if *mark == '…' {
-                    let r = [x, ly, w, LINE_H];
-                    let over = self.over(r) && self.mouse.1 > top;
-                    if over {
-                        quads.push(Quad::new(x, ly, w, LINE_H, rgba(look::FILL2, 1.0), 0.0, clip));
-                    }
-                    self.hit_in(r, clip, Hit::Unfold(*at));
-                    self.words(&format!("… {text}"), 11.5, false, x + NUMBER_W, ly + 1.0, 200.0, clip, if over { look::INK } else { color });
-                    continue;
-                }
-                if *at > 0 {
-                    let (k, lw, lh) = self.text.mono(&at.to_string(), 11.0);
-                    self.text.push(Src::Label(k), x + NUMBER_W - 18.0 - lw, ly + (LINE_H - lh) / 2.0, clip, look::FAINT);
-                    let (k, _, lh) = self.text.mono(&mark.to_string(), SIZE);
-                    self.text.push(Src::Label(k), x + NUMBER_W - 10.0, ly + (LINE_H - lh) / 2.0, clip, color);
-                }
-                let (k, _, lh) = self.text.mono(text, SIZE);
-                self.text.push(Src::Label(k), x + NUMBER_W + 8.0, ly + (LINE_H - lh) / 2.0, clip, color);
-            }
-            ry += body;
-        }
-        self.draw_files(x, ry + part / 4.0, w, clip, quads);
-        if let Some(Page { kind: Kind::Changes { laid, .. }, .. }) = self.page.as_mut() {
-            laid.1 = lines;
         }
     }
 
@@ -1935,7 +1690,10 @@ impl State {
         } else {
             "看它在哪"
         };
-        self.buttons(w - side.max(crate::frame::right() + 12.0), HEAD_Y, &[("复制图片", look::FILL3, Hit::CopyView), (label, look::FILL3, Hit::RevealView), ("关闭", look::FILL3, Hit::CloseView)], NO_CLIP, over);
+        let mut x = w - side.max(crate::frame::right() + 12.0);
+        for (label, hit) in [("关闭", Hit::CloseView), (label, Hit::RevealView), ("复制图片", Hit::CopyView)] {
+            x = self.corner(x, HEAD_Y, label, hit, look::SOFT, over);
+        }
         self.text.top = false;
     }
 }
@@ -1964,12 +1722,7 @@ mod tests {
     }
 
     #[test]
-    fn long_lines_fold_and_keep_one_number() {
-        let rows = [Row::Gap(7, 4), Row::Add(12, "abcdef汉字".into()), Row::Same(13, String::new())];
-        assert_eq!(
-            lay(&rows, 7),
-            [('…', 0, "展开 4 行没变的".into()), ('+', 12, "abcdef".into()), ('+', 0, "汉字".into()), (' ', 13, String::new())]
-        );
+    fn pictures_fit_without_growing() {
         assert_eq!(fit(1000.0, 500.0, 200.0, 200.0), (200.0, 100.0));
         assert_eq!(fit(10.0, 5.0, 200.0, 200.0), (10.0, 5.0));
     }

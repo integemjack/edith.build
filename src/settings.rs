@@ -446,12 +446,7 @@ impl State {
 
         let title = TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.1);
         self.words(title, 16.0, true, split + 24.0, y + (HEAD - 22.0) / 2.0, 200.0, NO_CLIP, look::INK);
-        let r = [x + sw - 42.0, y + 12.0, 28.0, 28.0];
-        if self.over(r) {
-            quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
-        }
-        self.text.push(Src::Icon(Icon::Close, 18), r[0] + 5.0, r[1] + 5.0, NO_CLIP, look::SOFT);
-        self.hits.push((r, Hit::ClosePicker));
+        self.corner(x + sw - 14.0, y + 12.0, "关闭", Hit::ClosePicker, look::SOFT, quads);
 
         let area = [split + 1.0, y + HEAD + 1.0, sw - LEFT - 1.0, sh - HEAD - 2.0];
         if self.tab != Tab::General && !self.reachable() {

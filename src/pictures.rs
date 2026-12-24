@@ -285,6 +285,11 @@ impl Pictures {
         self.cache.remove(&(LIVE.to_string(), false));
     }
 
+    /// 那张换过了：再读一遍
+    pub fn forget(&mut self, path: &str) {
+        self.cache.retain(|k, _| k.0 != path);
+    }
+
     /// 放大看的关掉了：那张大的不留
     pub fn drop_full(&mut self) {
         self.raw = None;

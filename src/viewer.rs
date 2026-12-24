@@ -1,12 +1,14 @@
-//! 看一个文件：点回答里写的文件名、附件、改动列表里的「看全文」、设置里的「看文件」都到这里。
-//! 从大脑那台上读（远程的也一样），上色、带行号，写了第几行就跳过去。只看，不改；能选、能复制、能找。
+//! 看一个文件的内容：从大脑那台上读（远程的也一样），上色、带行号，写了第几行就跳过去。只看，不改；能选、能复制、能找。
+//! 画在右边的文件卡片里（files.rs）；设置里点的「看文件」是设置里的一页。
 
 use std::ops::Range;
 
 use crate::code::{self, Hl, Tok};
 use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::cards::Card;
 use crate::pages::{Kind, Page};
 use crate::places::leaf;
+use crate::ring::Place;
 use crate::text::Src;
 use crate::{Hit, Hold, State, brain, look, opener};
 use winit::keyboard::NamedKey;
@@ -36,7 +38,7 @@ pub struct Viewer {
     line: usize,
     lines: Vec<(String, Colors)>,
     /// 还没读到、看不成的时候说什么
-    note: String,
+    pub note: String,
     laid: (f32, Vec<Laid>),
     /// 画在哪、折好的第一行画在多高；每行的字从哪开始
     rect: [f32; 4],
@@ -50,7 +52,16 @@ pub struct Viewer {
     sought: bool,
     missing: bool,
     /// 读到了，是交给系统的程序打开的那几类（opener.rs）
-    opens: bool,
+    pub opens: bool,
+    /// 多大；读到的原样（刷新时没变的不动）
+    size: u64,
+    raw: Vec<u8>,
+    /// 在卡片里滚到哪（设置里的那页归页管）
+    pub scroll: f32,
+    /// 列目录时看到的大小、什么时候改的，看改动的加上增删几行：变了就重读
+    pub stamp: Option<Stamp>,
+    /// 看的是改动，不是内容（files.rs）
+    pub diff: Option<crate::files::Diff>,
     /// 从哪页来的，关掉就回去
     pub from: Option<Box<Page>>,
 }
@@ -108,19 +119,40 @@ fn fold(at: usize, text: &str, colors: &Colors, columns: usize, out: &mut Vec<La
     cut(from, text.len());
 }
 
+type Stamp = (Option<(u64, u64)>, Option<(u64, u64)>);
+
 impl Viewer {
+    pub fn new(path: &str, line: usize) -> Viewer {
+        Viewer { path: path.into(), line, note: "正在读…".into(), ..Default::default() }
+    }
+
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// 几行、多大
+    pub fn count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     fn take(&mut self, got: Result<Vec<u8>, String>, size: u64) {
         let bytes = match got {
             Ok(bytes) => bytes,
             Err(why) => {
-                self.note = why;
+                // 正看着的没了：留着看过的那份不对
+                (self.note, self.lines, self.raw) = (why, Vec::new(), Vec::new());
                 return;
             }
         };
+        self.size = size.max(bytes.len() as u64);
+        if !self.raw.is_empty() && self.raw == bytes {
+            return;
+        }
+        (self.lines, self.found, self.sel, self.laid) = (Vec::new(), Vec::new(), None, (if self.lines.is_empty() { 0.0 } else { -1.0 }, Vec::new()));
         if let Some(what) = opener::kind(&self.path) {
             (self.note, self.opens) = (format!("{what} · {}", crate::files::bytes(size)), true);
             return;
@@ -131,7 +163,8 @@ impl Viewer {
         }
         let name = leaf(&self.path);
         let mut hl = Hl::new(name.rsplit('.').next().unwrap_or(name));
-        self.lines = String::from_utf8_lossy(&bytes)
+        self.raw = bytes;
+        self.lines = String::from_utf8_lossy(&self.raw)
             .lines()
             .map(|line| {
                 let line = line.replace('\t', "    ");
@@ -140,14 +173,14 @@ impl Viewer {
             })
             .collect();
         self.note = if self.lines.is_empty() { "空的".into() } else { String::new() };
-        self.laid.0 = 0.0;
     }
 
-    /// 按这个宽度折好；要跳的那行在折好的第几行（只跳一次）
-    fn lay(&mut self, width: f32) -> Option<usize> {
+    /// 按这个宽度折好；要滚到别处的话滚到哪：打开时跳到要看的那行，宽窄变了留在原来看着的那行
+    fn lay(&mut self, width: f32, tall: f32, scroll: f32) -> Option<f32> {
         if self.laid.0 == width {
             return None;
         }
+        let top = self.laid.1.get((scroll / LINE_H) as usize).filter(|_| scroll >= LINE_H).map(|l| (l.line, l.from));
         let columns = (width / (SIZE * 0.602)).floor().max(10.0) as usize;
         let mut out = Vec::with_capacity(self.lines.len());
         for (i, (text, colors)) in self.lines.iter().enumerate() {
@@ -155,7 +188,8 @@ impl Viewer {
         }
         let first = self.laid.0 == 0.0 && !out.is_empty();
         self.laid = (width, out);
-        self.laid.1.iter().position(|l| l.line + 1 == self.line).filter(|_| first && self.line > 0)
+        let asked = self.laid.1.iter().position(|l| l.line + 1 == self.line).filter(|_| first && self.line > 0);
+        asked.map(|at| at as f32 * LINE_H - tall / 3.0).or_else(|| Some(self.row_of(top?) as f32 * LINE_H + scroll % LINE_H))
     }
 
     /// 选着的从前到后
@@ -189,34 +223,53 @@ impl Viewer {
 }
 
 impl State {
-    /// 看文件；写着第几行就跳过去。图照旧放大看
+    /// 看文件；写着第几行就跳过去。图照旧放大看。设置里点的在设置里看，别的在右边的卡片里看
     pub fn view_file(&mut self, target: &str) {
         let (path, line) = file_ref(target).unwrap_or((target, 0));
         if brain::is_image(path) {
             self.viewing = Some(path.to_string());
             return;
         }
-        // 看着一个又点了一个：回去还是最早那页
-        let from = match self.page.take() {
-            Some(Page { kind: Kind::File(v), .. }) => v.from,
-            page => page.map(Box::new),
-        };
+        if !self.in_sheet() {
+            self.open_file(path, line, false);
+            return self.show_card(Card::Files);
+        }
+        self.close_find();
         self.brain.sought = None;
         self.brain.read_file(path);
-        self.page = Some(Page::new(Kind::File(Box::new(Viewer { path: path.into(), line, note: "正在读…".into(), from, ..Default::default() }))));
-        self.close_find();
+        let mut v = Viewer::new(path, line);
+        v.from = self.page.take().map(Box::new);
+        self.page = Some(Page::new(Kind::File(Box::new(v))));
     }
 
+    /// 键盘说的是哪个文件：设置里看着的，或者点过卡片里的那个
     pub fn viewing_file(&self) -> Option<&Viewer> {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::File(v)) => Some(v),
+            _ if self.on_file() => self.files.file.as_deref(),
             _ => None,
+        }
+    }
+
+    /// 露着的那个（设置盖在上面的时候是设置里的）
+    pub fn viewer(&mut self) -> Option<&mut Viewer> {
+        match self.page.as_mut().map(|p| &mut p.kind) {
+            Some(Kind::File(v)) => Some(v),
+            _ => self.files.file.as_deref_mut(),
+        }
+    }
+
+    /// 它滚到哪了
+    fn viewer_scroll(&mut self) -> &mut f32 {
+        match self.page.as_mut() {
+            Some(p) if matches!(p.kind, Kind::File(_)) => &mut p.scroll,
+            _ => &mut self.files.file.as_mut().unwrap().scroll,
         }
     }
 
     /// 屏上的一点是文件里哪一处（上下出了界的算边上那行）
     fn spot(&mut self, x: f32, y: f32) -> Option<Spot> {
-        let v = self.viewing_file()?;
+        let v = &*self.viewer()?;
         let row = ((y - v.origin.1) / LINE_H).max(0.0) as usize;
         let l = v.laid.1.get(row.min(v.laid.1.len().checked_sub(1)?))?;
         let (line, from, text, colors, x) = (l.line, l.from, l.text.clone(), l.colors.clone(), x - v.origin.0);
@@ -226,6 +279,7 @@ impl State {
 
     /// 在字上按下：拖着选，双击选词，三击选一行，按住 Shift 接着选
     pub fn press_code(&mut self, x: f32, y: f32) {
+        self.give_keys(!self.in_sheet());
         let n = self.clicked(x, y);
         let shift = self.mods.shift_key();
         let Some(at) = self.spot(x, y) else { return };
@@ -252,10 +306,13 @@ impl State {
     /// 拖出了上下边：接着滚
     pub fn drag_code_scroll(&mut self) {
         let (x, y) = self.mouse;
-        let Some(r) = self.viewing_file().map(|v| v.rect).filter(|_| self.hold == Hold::Code) else { return };
+        if self.hold != Hold::Code {
+            return;
+        }
+        let Some(r) = self.viewer().map(|v| v.rect) else { return };
         let over = if y < r[1] { y - r[1] } else { (y - r[1] - r[3]).max(0.0) };
         if over != 0.0 {
-            self.page.as_mut().unwrap().scroll += (over * 0.35).clamp(-40.0, 40.0);
+            *self.viewer_scroll() += (over * 0.35).clamp(-40.0, 40.0);
             self.drag_code(x, y.clamp(r[1] + 1.0, r[1] + r[3] - 1.0));
         }
     }
@@ -290,8 +347,7 @@ impl State {
         if self.focus_id() == Some(crate::find::FIND) {
             return false;
         }
-        let p = self.page.as_mut().unwrap();
-        p.scroll += match key {
+        *self.viewer_scroll() += match key {
             NamedKey::ArrowUp => -LINE_H * 3.0,
             NamedKey::ArrowDown => LINE_H * 3.0,
             NamedKey::PageUp => -(tall - LINE_H * 2.0),
@@ -320,12 +376,13 @@ impl State {
 
     /// 找到的那处不在眼前就滚过去
     fn show_found(&mut self) {
-        let Some(v) = self.viewing_file() else { return };
+        let Some(v) = self.viewer() else { return };
         let Some(&(line, from, _)) = v.found.get(v.here) else { return };
         let (y, tall) = (v.row_of((line, from)) as f32 * LINE_H, v.rect[3]);
-        let p = self.page.as_mut().unwrap();
-        if y < p.scroll + LINE_H || y > p.scroll + tall - LINE_H * 3.0 {
-            p.scroll = y - tall / 3.0;
+        let at = self.viewer_scroll();
+        // 查找那条盖着最上面两行
+        if y < *at + LINE_H * 3.0 || y > *at + tall - LINE_H * 3.0 {
+            *at = y - tall / 3.0;
         }
     }
 
@@ -333,17 +390,24 @@ impl State {
         self.viewing_file().map(|v| (v.here, v.found.len()))
     }
 
-    fn viewer(&mut self) -> Option<&mut Viewer> {
-        match self.page.as_mut().map(|p| &mut p.kind) {
-            Some(Kind::File(v)) => Some(v),
+    /// 等着看这个的（设置里的、卡片里的）
+    fn waiting_for(&mut self, path: &str) -> Vec<&mut Viewer> {
+        let sheet = match self.page.as_mut().map(|p| &mut p.kind) {
+            Some(Kind::File(v)) => Some(&mut **v),
             _ => None,
-        }
+        };
+        let card = self.files.file.as_deref_mut().filter(|v| v.diff.is_none() && !brain::is_image(&v.path));
+        sheet.into_iter().chain(card).filter(|v| v.path == path).collect()
     }
 
     /// 读回来的是不是在等着看的那个；归它的回 None
     pub fn viewer_takes(&mut self, path: &str, got: Result<Vec<u8>, String>) -> Option<Result<Vec<u8>, String>> {
         let size = self.brain.sized;
-        let Some(v) = self.viewer().filter(|v| v.path == path) else { return Some(got) };
+        let mut all = self.waiting_for(path);
+        let Some(v) = all.pop() else { return Some(got) };
+        for v in all {
+            v.take(got.clone(), size);
+        }
         // 那里没有：多半只写了名字、少写了前面的目录，照名字找找
         if got.as_ref().is_err_and(|e| e != brain::TOO_BIG) && !std::mem::replace(&mut v.sought, true) && !path.starts_with('/') {
             v.note = "正在找…".into();
@@ -358,7 +422,7 @@ impl State {
     /// 找到了在哪：读它
     pub fn follow_viewer(&mut self) {
         let Some((asked, found)) = self.brain.sought.take() else { return };
-        let Some(v) = self.viewer().filter(|v| v.path == asked) else { return };
+        let Some(v) = self.waiting_for(&asked).pop() else { return };
         match found {
             Some(path) => {
                 v.path = path.clone();
@@ -389,12 +453,11 @@ impl State {
         true
     }
 
+    /// 设置里的那页：从智能体、插件那几处点的「看文件」
     pub fn draw_viewer(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let sheet = self.in_sheet();
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         let Some(v) = self.viewer() else { return };
-        let path = v.path.clone();
-        let (n, note, line) = (v.lines.len(), v.note.clone(), v.line);
+        let (path, n, note) = (v.path.clone(), v.lines.len(), v.note.clone());
         let (missing, opens) = (v.missing, v.opens);
         let name = leaf(&path).to_string();
         let about = if n > 0 { format!("{path} · {n} 行") } else { path.clone() };
@@ -404,42 +467,53 @@ impl State {
         if let Some(label) = &open {
             all.push((label.as_str(), look::TINT, Hit::OpenFile));
         }
-        // 查找那条占着按钮的位置
-        let finding = self.find.open && !sheet;
-        if finding {
-            self.draw_find([x + w - 390.0, top - 78.0, 350.0, 42.0], quads);
-        } else if n > 0 {
+        if n > 0 {
             all.push(("复制全文", look::FILL2, Hit::CopyFile));
         }
         // 没找到的没处可看
-        if !missing && !finding {
+        if !missing {
             all.push((if !here { "复制路径" } else if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" }, look::FILL2, Hit::RevealFile));
         }
-        let (right, by) = if sheet { (x + w, area[1] + 12.0) } else { (x + w - 34.0, top - 72.0) };
-        if sheet {
-            all.push(("返回", look::FILL2, Hit::ClosePicker));
-        }
-        self.buttons(right, by, &all, NO_CLIP, quads);
+        all.push(("返回", look::FILL2, Hit::ClosePicker));
+        self.buttons(x + w, area[1] + 12.0, &all, NO_CLIP, quads);
         if !note.is_empty() {
             self.words(&note, 13.0, false, x, top + 6.0, w, NO_CLIP, look::DIM);
             return;
         }
-        let bottom = area[1] + area[3] - 16.0;
+        let r = [x, top, w, area[1] + area[3] - 16.0 - top];
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        self.draw_code(r, quads);
+    }
+
+    /// 正文，画在 r 里：行号、颜色，选着的、找到的底下铺颜色
+    pub fn draw_code(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
+        let [x, top, w, h] = r;
+        let bottom = top + h;
+        let sheet = self.in_sheet();
+        let had = *self.viewer_scroll();
         let v = self.viewer().unwrap();
-        let jump = v.lay(w - NUMBER_W - 22.0);
+        let line = v.line;
+        let jump = v.lay(w - NUMBER_W - 22.0, h, had);
         let lines = std::mem::take(&mut v.laid.1);
-        if let (Some(at), Some(p)) = (jump, self.page.as_mut()) {
-            p.scroll = at as f32 * LINE_H - (bottom - top) / 3.0;
+        if let Some(at) = jump {
+            *self.viewer_scroll() = at;
         }
-        let scroll = self.scrolled(top + 8.0, bottom - 8.0, lines.len() as f32 * LINE_H);
-        quads.push(Quad::new(x, top, w, bottom - top, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        let total = lines.len() as f32 * LINE_H;
+        let scroll = if sheet {
+            self.scrolled(top + 8.0, bottom - 8.0, total)
+        } else {
+            let had = *self.viewer_scroll();
+            let at = self.scrolled_in(Place::File, r, total + 16.0, had);
+            *self.viewer_scroll() = at;
+            at
+        };
         let clip = [x, top + 4.0, x + w, bottom - 4.0];
-        self.hits.push(([x, top, w, bottom - top], Hit::Code));
+        self.hits.push((r, Hit::Code));
         let first = (scroll / LINE_H).floor() as usize;
         let v = self.viewer().unwrap();
-        (v.rect, v.origin) = ([x, top, w, bottom - top], (x + NUMBER_W, top + 8.0 - scroll));
+        (v.rect, v.origin) = (r, (x + NUMBER_W, top + 8.0 - scroll));
         let (range, found, here) = (v.range(), std::mem::take(&mut v.found), v.here);
-        for (i, l) in lines.iter().enumerate().skip(first).take(((bottom - top) / LINE_H).ceil() as usize + 1) {
+        for (i, l) in lines.iter().enumerate().skip(first).take((h / LINE_H).ceil() as usize + 1) {
             let ly = top + 8.0 + i as f32 * LINE_H - scroll;
             // 折下来的也算那一行
             if l.line + 1 == line {
@@ -514,7 +588,7 @@ mod tests {
         let t = std::time::Instant::now();
         v.take(Ok(one.repeat(40_000).into()), 0);
         let read = t.elapsed();
-        v.lay(900.0);
+        v.lay(900.0, 0.0, 0.0);
         eprintln!("读 {read:?} 折 {:?}", t.elapsed() - read);
         assert!((t.elapsed() - read).as_millis() < 500);
         assert_eq!(v.laid.1.iter().map(|l| l.text.len()).sum::<usize>(), one.len() * 40_000);
@@ -523,10 +597,13 @@ mod tests {
     #[test]
     fn jumps_to_the_line_once() {
         let mut v = Viewer { path: "a.rs".into(), line: 3, ..Default::default() };
-        assert_eq!(v.lay(500.0), None, "还没读到");
+        assert_eq!(v.lay(500.0, 0.0, 0.0), None, "还没读到");
         v.take(Ok("fn a() {\r\n\tlet x = 1;\n}\n".into()), 0);
         assert_eq!((v.lines.len(), v.lines[1].0.as_str()), (3, "    let x = 1;"));
-        assert_eq!((v.lay(500.0), v.lay(500.0), v.lay(400.0)), (Some(2), None, None));
+        assert_eq!((v.lay(500.0, 0.0, 0.0), v.lay(500.0, 0.0, 0.0), v.lay(400.0, 0.0, 0.0)), (Some(LINE_H * 2.0), None, None));
+        // 看着第 3 行，窄了还是第 3 行
+        let at = v.lay(60.0, 0.0, LINE_H * 2.0 + 5.0).unwrap();
+        assert_eq!((v.laid.1[(at / LINE_H) as usize].line, at % LINE_H), (2, 5.0));
         // 倒着拖也是从前到后；找到的每一处
         v.sel = Some(((2, 1), (0, 3)));
         assert_eq!(v.selected().as_deref(), Some("a() {\n    let x = 1;\n}"));

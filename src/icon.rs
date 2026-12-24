@@ -60,16 +60,18 @@ pub enum Icon {
     Key,
     Image,
     Clock,
+    More,
+    Dock,
 }
 
-pub const ALL: [Icon; 55] = [
+pub const ALL: [Icon; 57] = [
     Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize,
     Icon::Restore, Icon::Up, Icon::Back, Icon::Expand, Icon::Fold, Icon::Left, Icon::Right, Icon::Down, Icon::Mic, Icon::List, Icon::Chat,
     Icon::Terminal, Icon::Folder, Icon::Clip, Icon::Plus, Icon::Pencil, Icon::Trash, Icon::File, Icon::Eye, Icon::Refresh, Icon::Download, Icon::Stop,
     Icon::Pause, Icon::Play, Icon::Out, Icon::Leave, Icon::Power, Icon::Copy, Icon::Link, Icon::Speaker, Icon::Branch, Icon::Undo, Icon::Pin,
     Icon::Star, Icon::Archive, Icon::Search, Icon::Check, Icon::EyeOff, Icon::Unpin,
     Icon::Bolt,
-    Icon::Side, Icon::Globe, Icon::Key, Icon::Image, Icon::Clock,
+    Icon::Side, Icon::Globe, Icon::Key, Icon::Image, Icon::Clock, Icon::More, Icon::Dock,
 ];
 
 impl Icon {
@@ -148,6 +150,8 @@ impl Icon {
             Icon::Key => "M13 15A4 4 0 1 1 5 15A4 4 0 1 1 13 15Z M11.8 12.2L19.5 4.5 M16 8L18.8 10.8",
             Icon::Image => "M5.5 4.5H18.5A2 2 0 0 1 20.5 6.5V17.5A2 2 0 0 1 18.5 19.5H5.5A2 2 0 0 1 3.5 17.5V6.5A2 2 0 0 1 5.5 4.5Z M10 9.3A1.4 1.4 0 1 1 7.2 9.3A1.4 1.4 0 1 1 10 9.3Z M4.5 17.5L9.5 13L12.5 15.8L16 12L20 16",
             Icon::Clock => "M20 12A8 8 0 1 1 4 12A8 8 0 1 1 20 12Z M12 7.5V12L15 14",
+            Icon::More => "M5.6 12A0.6 0.6 0 1 1 4.4 12A0.6 0.6 0 1 1 5.6 12Z M12.6 12A0.6 0.6 0 1 1 11.4 12A0.6 0.6 0 1 1 12.6 12Z M19.6 12A0.6 0.6 0 1 1 18.4 12A0.6 0.6 0 1 1 19.6 12Z",
+            Icon::Dock => "M5.5 5H18.5A2 2 0 0 1 20.5 7V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7A2 2 0 0 1 5.5 5Z M14.5 5V19",
             Icon::Side => "M5.5 5H18.5A2 2 0 0 1 20.5 7V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7A2 2 0 0 1 5.5 5Z M9.5 5V19",
         }
     }

@@ -87,8 +87,8 @@ pub fn changed(changes: &Value, w: f32) -> Vec<Line> {
         // 都补上最后的换行：不然后面加了几行，原来的末行也算改过
         for row in diff::rows(&format!("{}\n", text(c, "before")), &format!("{}\n", text(c, "after"))) {
             match row {
-                Row::Gap(_, n) => put(&mut out, w, '…', &format!("… {n} 行没变")),
-                Row::Same(_, t) => put(&mut out, w, ' ', &t),
+                Row::Gap { n, .. } => put(&mut out, w, '…', &format!("… {n} 行没变")),
+                Row::Same(_, _, t) => put(&mut out, w, ' ', &t),
                 Row::Add(_, t) => put(&mut out, w, '+', &t),
                 Row::Del(_, t) => put(&mut out, w, '−', &t),
             }

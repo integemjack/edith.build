@@ -1,4 +1,4 @@
-//! 右键菜单：会话列表里的一段、对话里的一条、写字的框、看着的文件、终端。
+//! 右键菜单：会话列表里的一段、对话里的一条、写字的框、文件和看着的文件、终端。
 //! 每一项就是一个已经有的按钮（Hit），点中了照点那个按钮走；复制粘贴这几样没有按钮，在这里做。
 
 use winit::event::MouseButton;
@@ -100,6 +100,7 @@ impl State {
         if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::Field(_) | Hit::Composer)) {
             self.pop_field(hit, x, y);
         } else if on.contains(&Hit::Code) {
+            self.give_keys(!self.in_sheet());
             let copy = self.viewing_file().and_then(crate::viewer::Viewer::selected).map(|_| ("复制", Hit::Context(Do::Copy)));
             self.pop(copy.into_iter().chain([("全选", Hit::Context(Do::All))]).collect());
         } else if self.in_sheet() {
@@ -177,14 +178,15 @@ impl State {
         }
     }
 
-    /// 文件页里的一个文件、目录
+    /// 文件卡片里的一个文件、目录
     fn pop_file(&mut self, hit: Hit) {
         let mut all = Vec::new();
         let (path, gone, dir) = match hit {
             Hit::File(i) => {
                 let Some(c) = self.brain.changes.get(i).cloned() else { return };
                 let gone = c.status == "D";
-                all.push((!gone, "看全文", Hit::WholeFile(i)));
+                all.push((true, "看改动", Hit::File(i)));
+                all.push((!gone, "打开", Hit::WholeFile(i)));
                 all.push((c.known, "复制改动", Hit::CopyDiff(i)));
                 all.push((c.known && !self.brain.generating(), "撤回…", Hit::Revert(i)));
                 (c.path, gone, false)
@@ -199,9 +201,14 @@ impl State {
         let reveal = if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" };
         let short = self.brain.short(&path) != path;
         all.extend([(true, "写进话里", Do::Quote), (true, "复制路径", Do::Link), (short, "复制相对路径", Do::Short), (here && !gone && !dir, "用默认程序打开", Do::Outside), (here && !gone, reveal, Do::Reveal)].map(|(on, label, what)| (on, label, Hit::Context(what))));
-        self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
+        self.pop_with(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect(), path, None);
+    }
+
+    /// 说的是这个文件的；at 是摆在哪（没有就在鼠标那儿）
+    pub fn pop_with(&mut self, items: Vec<(&'static str, Hit)>, path: String, at: Option<(f32, f32)>) {
+        self.pop(items);
         if let Some(p) = &mut self.popup {
-            p.link = path;
+            (p.link, p.at) = (path, at.unwrap_or(p.at));
         }
     }
 
@@ -257,7 +264,7 @@ impl State {
             hit = moved(hit, i);
         }
         // 改动列表也会变
-        if let Hit::WholeFile(at) | Hit::Revert(at) | Hit::CopyDiff(at) = &mut hit {
+        if let Hit::File(at) | Hit::WholeFile(at) | Hit::Revert(at) | Hit::CopyDiff(at) = &mut hit {
             let Some(i) = self.brain.changes.iter().position(|c| c.path == p.link) else { return Popped::Done };
             *at = i;
         }
@@ -342,7 +349,8 @@ impl State {
             }
             return;
         }
-        let shown = if self.viewing_file().is_some() { self.viewing_file().and_then(crate::viewer::Viewer::selected) } else { self.chat.selected_text() };
+        let file = self.viewing_file().filter(|_| self.focus_id().is_none()).map(crate::viewer::Viewer::selected);
+        let shown = file.unwrap_or_else(|| self.chat.selected_text());
         if let Some(t) = self.field().selected().map(str::to_string).or(shown) {
             self.copy(t);
         }

@@ -1,4 +1,4 @@
-//! 滚动条：对话、会话列表、各页、助手的会话、终端都是这一根。能拖，点空的地方跳过去。
+//! 滚动条：对话、会话列表、各页、助手的会话、终端、文件卡片都是这一根。能拖，点空的地方跳过去。
 
 use winit::event::MouseButton;
 
@@ -13,6 +13,9 @@ pub enum Of {
     Chat,
     Board,
     Term,
+    /// 文件卡片的单子、看着的文件
+    Files,
+    File,
 }
 
 /// 从右边往左多宽算在它上面
@@ -116,6 +119,7 @@ impl State {
             Of::Chat => self.chat.scroll_to_fraction(part),
             Of::Board => self.aide.board.scroll = to,
             Of::Term => self.scroll_terminal(part),
+            Of::Files | Of::File => self.roll_files(of == Of::Files, |_| to),
         }
     }
 }

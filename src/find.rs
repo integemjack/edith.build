@@ -285,7 +285,8 @@ impl State {
 
     /// 对话变了、要找的变了：重新找
     pub fn refind(&mut self) {
-        if !self.find.open {
+        // 找的是文件里的、上面盖着设置：等设置关了再说
+        if !self.find.open || self.in_sheet() && self.files.file.is_some() {
             return;
         }
         let what = self.find.field.text.trim();
@@ -309,12 +310,9 @@ impl State {
         }
     }
 
-    /// 能找的地方：对话，或者开着的文件
+    /// 能找的地方：对话，或者卡片里看着的文件
     pub fn findable(&self) -> bool {
-        match &self.page {
-            None => self.chat.msg_count() > 0,
-            Some(_) => self.viewing_file().is_some() && !self.in_sheet(),
-        }
+        self.on_file() || self.page.is_none() && self.chat.msg_count() > 0
     }
 
     pub fn seek(&mut self, step: isize) {
@@ -332,7 +330,9 @@ impl State {
         quads.push(Quad::fill(r, look::FILL1, 10.0, NO_CLIP));
         // 点在空处不穿到下面的对话
         self.hits.push((r, Hit::Keep));
-        self.draw_field(FIND, [r[0] + 7.0, r[1] + 6.0, 160.0, 30.0], if self.viewing_file().is_some() { "在这个文件里找" } else { "在这段对话里找" }, NO_CLIP, quads);
+        // 窄的地方写字的格子让一让
+        let field = (r[2] - 190.0).clamp(60.0, 160.0);
+        self.draw_field(FIND, [r[0] + 7.0, r[1] + 6.0, field, 30.0], if self.viewing_file().is_some() { "在这个文件里找" } else { "在这段对话里找" }, NO_CLIP, quads);
         let (at, n, all) = match self.code_found() {
             Some((at, n)) => ((n > 0).then_some(at), n, false),
             None => (self.chat.at_found(), self.chat.found.len(), self.brain.has_older()),
@@ -344,7 +344,7 @@ impl State {
             None => "没有".into(),
         };
         let (k, lw, lh) = self.text.label(&count, 12.0, false, Some(74.0));
-        self.text.push(Src::Label(k), r[0] + 210.0 - lw / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::DIM);
+        self.text.push(Src::Label(k), r[0] + field + 50.0 - lw / 2.0, r[1] + (r[3] - lh) / 2.0, NO_CLIP, look::DIM);
         self.buttons(r[0] + r[2] - 7.0, r[1] + 7.0, &[("↑", look::FILL1, Hit::Seek(-1)), ("↓", look::FILL1, Hit::Seek(1)), ("×", look::FILL1, Hit::CloseFind)], NO_CLIP, quads);
     }
 }
