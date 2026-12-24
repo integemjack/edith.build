@@ -115,6 +115,8 @@ foreach ($step in $args) {
         [U]::keybd_event([byte]$c, $scan, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40; [U]::keybd_event([byte]$c, $scan, 2, [IntPtr]::Zero); Start-Sleep -Milliseconds 80
       }
     }
+    'down' { [U]::keybd_event([byte][char]$what, [U]::MapVirtualKeyW([byte][char]$what, 0), 0, [IntPtr]::Zero) }
+    'up' { [U]::keybd_event([byte][char]$what, [U]::MapVirtualKeyW([byte][char]$what, 0), 2, [IntPtr]::Zero) }
     'taskbar' { [void][U]::PostMessageW($handle, [U]::RegisterWindowMessageW('TaskbarCreated'), [IntPtr]::Zero, [IntPtr]::Zero) }
     'lang' { $l = [U]::LoadKeyboardLayoutW("0000$what", 1); "输入法 $what：$l"; [void][U]::PostMessageW($handle, 0x50, [IntPtr]::Zero, $l) }
     'rect' { $r = $win.Current.BoundingRectangle; $dpi = [U]::GetDpiForWindow($handle); $as = [U]::GetAwarenessFromDpiAwarenessContext([U]::GetWindowDpiAwarenessContext($handle)); '{0:0},{1:0},{2:0},{3:0} {4} dpi={5}/{6}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name, $dpi, $as }

@@ -559,13 +559,18 @@ impl State {
         self.card([x, y, w, row * 2.0], row, clip, quads);
         let version = crate::update::TAG.unwrap_or("开发版");
         let update = self.update.as_ref().map(|u| format!("重启更新到 {}", u.tag));
-        let about = if update.is_some() { "新版本下好了" } else if crate::update::TAG.is_some() { "有新版本会自己下好" } else { "自己编的，不会自动更新" };
+        let about = match (&update, &self.update_failed) {
+            (Some(_), _) => "新版本下好了".into(),
+            (_, Some(why)) => format!("上次看新版本没成功，过一小时再试：{why}"),
+            _ if crate::update::TAG.is_some() => "有新版本会自己下好".into(),
+            _ => "自己编的，不会自动更新".to_string(),
+        };
         let left = match &update {
             Some(label) => self.buttons(x + w - 14.0, y + 12.0, &[(label, look::TINT, Hit::Update)], clip, quads),
             None => x + w - 14.0,
         };
         let brain = if self.brain.connected() { self.brain.server.clone() } else { "没连着".into() };
-        for (i, (name, detail)) in [(format!("EDITH 桌面版 {version}"), about.to_string()), ("连着的大脑".into(), brain)].into_iter().enumerate() {
+        for (i, (name, detail)) in [(format!("EDITH 桌面版 {version}"), about), ("连着的大脑".into(), brain)].into_iter().enumerate() {
             let (ry, room) = (y + i as f32 * row, if i == 0 { left - x - 28.0 } else { w - 28.0 });
             self.words(&name, 14.0, false, x + 14.0, ry + 7.0, room, clip, look::INK);
             self.words(&detail, 11.5, false, x + 14.0, ry + 28.0, room, clip, look::FAINT);

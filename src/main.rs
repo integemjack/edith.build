@@ -83,6 +83,8 @@ mod text;
 mod timbre;
 mod timeline;
 mod toolbox;
+#[cfg(target_os = "macos")]
+mod topbar;
 mod tray;
 mod update;
 mod usage;
@@ -172,7 +174,7 @@ enum UserEvent {
     /// 别的目录里的会话改好了（side.rs）
     Managed(proto::Answer),
     /// 客户端的新版本准备好了
-    Update(update::Ready),
+    Update(Result<update::Ready, String>),
     /// 点了菜单栏图标里的哪条
     Tray(String),
     /// 桌面换成深色 / 浅色了（别的系统走窗口事件）
@@ -904,6 +906,8 @@ struct State {
     refreshed: HashMap<Option<String>, Instant>,
     /// 客户端的新版本：点了就换上重开，没点就退出时换
     update: Option<update::Ready>,
+    /// 上次看新版本为什么没成功（设置里写着）
+    update_failed: Option<String>,
     relaunch: bool,
 }
 
@@ -914,6 +918,8 @@ struct App {
     /// 开过几个
     opened: u32,
     tray: tray::Tray,
+    #[cfg(target_os = "macos")]
+    bar: topbar::Bar,
     /// 再点开时叫的是这个：记在哪个目录
     one: Option<PathBuf>,
 }
@@ -3529,6 +3535,7 @@ impl App {
             upgraded: HashMap::new(),
             refreshed: HashMap::new(),
             update: from.and_then(|i| self.windows[i].update.clone()),
+            update_failed: from.and_then(|i| self.windows[i].update_failed.clone()),
             relaunch: false,
             zoom,
             folded,
@@ -3609,7 +3616,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 Some(UserEvent::Photo(name, None)) => st.say(format!("{name} 打不开")),
                 Some(UserEvent::Voice(file)) => st.new_timbre(file),
                 Some(UserEvent::Update(ready)) => {
-                    st.update = Some(ready.clone());
+                    st.update_failed = ready.as_ref().err().cloned();
+                    st.update = ready.as_ref().ok().cloned();
                     ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
                 }
                 #[cfg(target_os = "linux")]
@@ -4197,6 +4205,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 st.relayout_composer();
             }
+            // 窗口到前面那一刻正按着的键，窗口库补报一次（Windows、X11）：那是在别处按下的，当真就多打一个字，是回车还会把写了一半的发出去
+            WindowEvent::KeyboardInput { event, is_synthetic: true, .. } if event.state == ElementState::Pressed => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     st.let_go(Some(&event));
@@ -4247,7 +4257,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 let act = if st.in_sheet() { None } else { st.shortcut(&event) };
                 // 终端里也要能收起它
                 if act == Some(keys::Act::Terminal) {
-                    st.run(keys::Act::Terminal, &event);
+                    st.run(keys::Act::Terminal, Some(&event));
                     st.window.request_redraw();
                     return;
                 }
@@ -4259,7 +4269,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     return;
                 }
                 if let Some(act) = act {
-                    st.run(act, &event);
+                    st.run(act, Some(&event));
                     st.relayout_composer();
                     st.window.request_redraw();
                     return;
@@ -4372,21 +4382,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         }
     }
 
-    /// 要退了：有准备好的新版本就换上
     fn exiting(&mut self, _el: &ActiveEventLoop) {
-        for st in &mut self.windows {
-            st.keep(!self.o.sized && st.alone.is_none());
-        }
-        if let Some(dir) = &self.one {
-            tray::hush(dir);
-        }
-        let Some(ready) = self.windows.iter_mut().find_map(|s| s.update.take()) else { return };
-        if let Err(e) = ready.apply() {
-            eprintln!("更新没成功：{e}");
-        }
-        if self.windows.iter().any(|s| s.relaunch) {
-            ready.relaunch();
-        }
+        self.leaving();
     }
 
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
@@ -4445,6 +4442,25 @@ fn board() -> Result<arboard::Clipboard, arboard::Error> {
     arboard::Clipboard::new()
 }
 
+impl App {
+    /// 要退了：草稿存下，有准备好的新版本就换上
+    fn leaving(&mut self) {
+        for st in &mut self.windows {
+            st.keep(!self.o.sized && st.alone.is_none());
+        }
+        if let Some(dir) = &self.one {
+            tray::hush(dir);
+        }
+        let Some(ready) = self.windows.iter_mut().find_map(|s| s.update.take()) else { return };
+        if let Err(e) = ready.apply() {
+            eprintln!("更新没成功：{e}");
+        }
+        if self.windows.iter().any(|s| s.relaunch) {
+            ready.relaunch();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 thread_local! {
     static KEPT: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
@@ -4467,7 +4483,11 @@ fn main() {
         return;
     }
     fonts::start();
-    let el = EventLoop::<(u32, UserEvent)>::with_user_event().build().expect("event loop");
+    // 没有桌面（Linux 上从 ssh 里开、DISPLAY 不对）：不是崩了，说一声
+    let el = EventLoop::<(u32, UserEvent)>::with_user_event().build().unwrap_or_else(|e| {
+        eprintln!("连不上桌面，开不了窗口：{e}");
+        std::process::exit(1)
+    });
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
     tray::listen(&proxy);
@@ -4484,8 +4504,13 @@ fn main() {
             eprintln!("再点开时叫不到这个：{e}");
         }
     }
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), one: one.then_some(dir) };
-    el.run_app(&mut app).expect("run");
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
+    if let Err(e) = el.run_app(&mut app) {
+        // Linux 上注销、关机：桌面先走了。不是崩了，该存的照样存
+        eprintln!("桌面断开了：{e}");
+        app.leaving();
+        std::process::exit(0);
+    }
     // 退出前放手：有剪贴板管理的桌面会接过去，关了窗口也还能粘
     #[cfg(target_os = "linux")]
     KEPT.take();

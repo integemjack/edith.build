@@ -52,7 +52,7 @@ tray-icon = { version = "0.28", default-features = false }
 # 系统的窗口按钮挪到标题行中间（frame.rs）；winit、rfd 本来就带着它
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSGraphics", "NSToolbar", "NSView", "NSVisualEffectView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSGraphics", "NSToolbar", "NSView", "NSVisualEffectView", "NSWindow"] }
 
 [target.'cfg(windows)'.dependencies]
 sys-locale = "0.3"

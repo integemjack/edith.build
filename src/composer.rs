@@ -79,6 +79,11 @@ impl Composer {
         (a != self.cursor).then(|| a.min(self.cursor)..a.max(self.cursor))
     }
 
+    /// 选中的另一头、光标（没选中就是同一处）
+    pub fn ends(&self) -> [usize; 2] {
+        [self.anchor.unwrap_or(self.cursor), self.cursor]
+    }
+
     pub fn selected(&self) -> Option<&str> {
         self.selection().filter(|_| !self.secret).map(|r| &self.text[r])
     }

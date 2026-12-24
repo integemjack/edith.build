@@ -237,6 +237,13 @@ impl State {
             self.text.push(Src::Icon(icon, 16), r[0] + (WIDE - 16.0) / 2.0, r[1] + (r[3] - 16.0) / 2.0, NO_CLIP, if over { look::INK } else { look::SOFT });
             self.hits.push((r, hit));
         }
+        // Linux 的桌面不给没边框的窗口画影子：自己描一圈细边，不然白窗口叠着白窗口分不出边
+        if !cfg!(any(windows, target_os = "macos")) && !self.window.is_maximized() {
+            let ((w, h), e) = (self.logical(), crate::gfx::hair(self.scale()));
+            for r in [[0.0, 0.0, w, e], [0.0, h - e, w, e], [0.0, 0.0, e, h], [w - e, 0.0, e, h]] {
+                quads.push(Quad::fill(r, look::FILL3, 0.0, NO_CLIP));
+            }
+        }
     }
 }
 

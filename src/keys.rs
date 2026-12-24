@@ -46,6 +46,21 @@ const ACTS: [(Act, &str, &str, &str); 11] = [
     (Act::Settings, "settings", "设置", "cmd+,"),
 ];
 
+/// 排第几、写给人看的（顶上的菜单用）
+#[cfg(target_os = "macos")]
+pub fn index(act: Act) -> usize {
+    ACTS.iter().position(|a| a.0 == act).unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn name(i: usize) -> &'static str {
+    ACTS[i].2
+}
+
+pub fn act(i: usize) -> Option<Act> {
+    ACTS.get(i).map(|a| a.0)
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Combo {
     cmd: bool,
@@ -92,7 +107,7 @@ impl Combo {
         if !(self.cmd || self.ctrl || self.alt || self.key.len() > 1) {
             return Err(format!("要带上 {}", if MAC { "⌘、⌃ 或 ⌥" } else { "Ctrl 或 Alt" }));
         }
-        let fixed = self.cmd && !self.ctrl && !self.alt && "vcxazyqwg0123456789-_=".contains(&self.key);
+        let fixed = self.cmd && !self.ctrl && !self.alt && (if MAC { "vcxazyqwghm0123456789-_=" } else { "vcxazyqwg0123456789-_=" }).contains(&self.key);
         if fixed || self.key == "`" {
             return Err(format!("{self} 有固定的用处，换一个"));
         }
@@ -123,6 +138,12 @@ impl State {
         Combo::parse(self.kept.borrow().key(ACTS[i].1).unwrap_or(ACTS[i].3))
     }
 
+    /// 每样现在是什么键
+    #[cfg(target_os = "macos")]
+    pub fn keys(&self) -> Vec<String> {
+        (0..ACTS.len()).map(|i| self.combo(i).stored()).collect()
+    }
+
     /// 这一下是哪个快捷键
     pub fn shortcut(&self, event: &KeyEvent) -> Option<Act> {
         let pressed = Combo::pressed(self.mods, &event.key_without_modifiers())?;
@@ -134,8 +155,9 @@ impl State {
         found.or_else(|| (self.mods.control_key() && pressed.key == "`").then_some(Act::Terminal))
     }
 
-    pub fn run(&mut self, act: Act, event: &KeyEvent) {
-        if event.repeat {
+    /// event：按键来的；从顶上的菜单点的没有
+    pub fn run(&mut self, act: Act, event: Option<&KeyEvent>) {
+        if event.is_some_and(|e| e.repeat) {
             return;
         }
         let whole = self.place.is_some() && self.alone.is_none();
@@ -149,7 +171,7 @@ impl State {
             Act::Dictate if self.writing() => {
                 self.dictate();
                 if self.dictation.is_some() {
-                    self.talking = Combo::pressed(self.mods, &event.key_without_modifiers()).map(|combo| Talking { since: Instant::now(), combo });
+                    self.talking = event.and_then(|e| Combo::pressed(self.mods, &e.key_without_modifiers())).map(|combo| Talking { since: Instant::now(), combo });
                     let soon = Instant::now() + HOLD;
                     self.wake_by(soon);
                 }

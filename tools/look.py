@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""在 Windows 上把真窗口开起来走一遍，一步一张截图。用法：win_look.py <客户端.exe> <edith.exe> <放截图的目录>
-模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，用 win.ps1 按按钮、填字。"""
+"""在 Windows、Linux（GNOME）上把真窗口开起来走一遍，一步一张截图。用法：look.py <客户端> <edith> <放截图的目录>
+模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，按按钮、填字用 win.ps1 / gnome.py。
+步骤：两边一样的在 look_steps.py，各自的在 win_steps.py、gnome_steps.py；只走别的几份：STEPS="几份的名字"。"""
 import json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP, BRAIN, OUT = (os.path.abspath(p) for p in sys.argv[1:4])
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(OUT, "家")
+WIN = os.name == "nt"
+if not WIN:
+    import gnome
 WORK = os.path.join(ROOT, "小店")
 SAMPLE = open(os.path.join(HERE, "sample.md"), encoding="utf-8").read()
 
@@ -34,18 +38,18 @@ class Model(BaseHTTPRequestHandler):
         steps = []
         if "干活" in said:
             steps = [
-                call("run_shell", command="Get-ChildItem | Select-Object Name; Write-Output '中文也对'"),
+                call("run_shell", command="Get-ChildItem | Select-Object Name; Write-Output '中文也对'" if WIN else "ls; echo 中文也对"),
                 call("write_file", path="新的.md", content="# 新的\n\n一段\n"),
                 call("run_shell", command="exit 3"),
             ]
         elif "慢慢跑" in said:
-            steps = [call("run_shell", command="1..8 | ForEach-Object { \"第 $_ 下\"; Start-Sleep 1 }")]
+            steps = [call("run_shell", command="1..8 | ForEach-Object { \"第 $_ 下\"; Start-Sleep 1 }" if WIN else "for i in 1 2 3 4 5 6 7 8; do echo 第 $i 下; sleep 1; done")]
         elif "问我" in said:
             place = [{"label": "SQLite（推荐）", "description": "一个文件，不用另装服务；备份就是把这个文件拷走"}, {"label": "PostgreSQL", "description": "要另外装一个服务"}]
             first = [{"label": "进货", "description": "扫码录入"}, {"label": "盘点"}]
             steps = [call("ask_user", questions=[{"question": "库存存在哪里？", "options": place}, {"question": "先做哪几样？", "multiple": True, "options": first}])]
         elif "清一下" in said:
-            steps = [call("run_shell", command="\n".join(f"Write-Output '第 {i} 行'" for i in range(1, 41)) + "\nRemove-Item -Recurse -Force build")]
+            steps = [call("run_shell", command="\n".join(f"{'Write-Output' if WIN else 'echo'} '第 {i} 行'" for i in range(1, 41)) + ("\nRemove-Item -Recurse -Force build" if WIN else "\nrm -rf build"))]
         elif "要密钥" in said:
             steps = [call("request_secret", name="SHOP_KEY", reason="要读商店后台今天的订单")]
         done = used >= len(steps)
@@ -80,8 +84,11 @@ stuck = False
 
 
 def do(*steps, quiet=False):
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "win.ps1"), str(app.pid if app else 0), *steps], capture_output=True)
-    said = (out.stdout + out.stderr).decode("utf-8", "replace").strip()
+    if WIN:
+        out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "win.ps1"), str(app.pid if app else 0), *steps], capture_output=True)
+        said = (out.stdout + out.stderr).decode("utf-8", "replace").strip()
+    else:
+        said = gnome.run(app.pid if app else 0, steps)
     global stuck
     if "窗口没反应了" in said and not stuck:
         stuck = True
@@ -94,7 +101,7 @@ def do(*steps, quiet=False):
 def start(*more, size="1000x690", env={}):
     """起客户端，等到窗口出来、大脑连上。size 空着就是客户端自己定多大"""
     global app
-    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **env})
+    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EDITH_IME_LOG": "1", **env})
     for _ in range(60):
         if app.poll() is not None or "EDITH " in do("tree", quiet=True):
             return
@@ -142,7 +149,8 @@ def say(text, wait):
 
 
 try:
-    exec(open(os.path.join(HERE, "win_steps.py"), encoding="utf-8").read())
+    for part in os.environ.get("STEPS", "look_steps.py " + ("win_steps.py" if WIN else "gnome_steps.py")).split():
+        exec(open(os.path.join(HERE, part), encoding="utf-8").read())
 finally:
     print("客户端还在" if app.poll() is None else f"客户端没了：{app.poll()}")
     app.kill()

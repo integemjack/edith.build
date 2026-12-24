@@ -41,7 +41,7 @@ tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package
 
 `--config 目录`、`--home 目录` 换成隔离的配置和 `EDITH_HOME`；`--shot 图.png --quit-after 秒` 截图后退出；`--click x,y,秒`、`--right x,y,秒`（右键）、`--type "秒,字"`、`--drag`、`--roll` 模拟操作；`--bench scroll|scrollslow|jump|resize|stream` 量帧耗时。环境变量 `EDITH_OPEN`、`EDITH_SSH`、`EDITH_MIC` 换掉打开程序、ssh、麦克风，`EDITH_NO_CLIPBOARD=1` 不碰剪贴板（复制的只在这个程序里能粘）。
 
-推到 `look` 分支：在 GitHub 的真 Windows 机器上把窗口开起来走一遍（`tools/win_look.py`、`win_steps.py`），截图在那一轮的附件里。
+推到 `look` 分支：在 GitHub 的真 Windows 和 GNOME 上把窗口开起来走一遍（`tools/look.py`、`look_steps.py`），再真的自动更新一次（`tools/update_look.py`），截图在那一轮的附件里。
 
 每一步做了什么、怎么试的、没试什么：`docs/FINDINGS-*.md`。里面提到的截图只在开发的机器上。
 

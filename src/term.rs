@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -128,6 +128,8 @@ pub struct Terminal {
     parser: Processor<StdSyncHandler>,
     early: Option<Vec<u8>>,
     size: Size,
+    /// 要改成多大、什么时候开始要的；头一回要多大马上给
+    asked: Option<(Size, Instant)>,
     title: String,
     /// 里面的 shell 退了
     pub ended: bool,
@@ -182,7 +184,7 @@ impl Terminal {
         let tx = run.channel();
         let _ = ears.back.set(Out::Own(tx.clone()));
         run.spawn();
-        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 })
+        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, asked: None, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 })
     }
 
     /// 接着看别处开的一个：字从 feed 来
@@ -191,7 +193,7 @@ impl Terminal {
         let ears = Ears { said: Default::default(), wake: Arc::new(|| {}), back: Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         let out = Out::Far(id.to_string(), Default::default());
-        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 }
+        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, asked: None, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -236,6 +238,21 @@ impl Terminal {
             self.term.lock().resize(size);
             self.out.resize(size);
         }
+    }
+
+    /// 画的时候大小变了：还在变（拖着边、动着）就先等等，停下来再改，不然命令行每改一次重画一遍提示符，一路留下好几份。回：过会儿还要再来
+    fn settle(&mut self, cols: usize, rows: usize) -> bool {
+        let size = Size { cols: cols.clamp(10, 500), rows: rows.clamp(2, 200) };
+        match self.asked {
+            Some((want, _)) if want != size => self.asked = Some((size, Instant::now())),
+            Some((_, since)) if size == self.size || since.elapsed() >= SETTLE => self.resize(cols, rows),
+            Some(_) => {}
+            None => {
+                self.asked = Some((size, Instant::now()));
+                self.resize(cols, rows);
+            }
+        }
+        size != self.size && self.early.is_none()
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
@@ -521,6 +538,8 @@ fn tab_name(title: &str) -> &str {
 
 /// 标签上的字最宽
 const TAB: f32 = 140.0;
+/// 大小停了多久才算定下
+const SETTLE: Duration = Duration::from_millis(150);
 
 /// 窗口里的终端们
 #[derive(Default)]
@@ -919,7 +938,7 @@ impl State {
             None => own_at.map(|at| &mut self.terms.all[at].t),
         };
         if let Some(t) = found {
-            t.resize((body[2] / cw) as usize, (body[3] / CELL_H) as usize);
+            let more = t.settle((body[2] / cw) as usize, (body[3] / CELL_H) as usize);
             self.terms.cursor = t.draw(body, cw, focused, &mut self.text, quads);
             let (past, back) = {
                 let term = t.term.lock();
@@ -928,6 +947,9 @@ impl State {
             let rails = self.rail_count();
             self.rail(Of::Term, [r[1] + bar, r[1] + r[3] - 12.0, r[0] + r[2] - 2.0], body[3], past * CELL_H + body[3], (past - back) * CELL_H);
             self.draw_rails(rails, quads);
+            if more {
+                self.wake_by(Instant::now() + SETTLE);
+            }
         }
     }
 
@@ -1154,6 +1176,21 @@ mod tests {
         assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), ["term.write", "term.write", "term.resize"]);
         assert_eq!(sent[1].1, json!({ "id": "T1", "data": "eQ==" }));
         assert_eq!(sent[2].1, json!({ "id": "T1", "cols": 50, "rows": 8 }));
+    }
+
+    #[test]
+    fn waits_until_the_size_settles() {
+        let mut t = Terminal::far("T1");
+        t.replay(80, 24, b"");
+        // 头一回要多大马上给；之后一路变着的只算最后停下的
+        assert!(!t.settle(100, 30));
+        assert_eq!(t.sending().len(), 1);
+        assert!((60..100).rev().all(|w| t.settle(w, 30)) && t.sending().is_empty());
+        std::thread::sleep(SETTLE);
+        assert!(!t.settle(60, 30));
+        assert_eq!(t.sending(), [("term.resize", json!({ "id": "T1", "cols": 60, "rows": 30 }))]);
+        // 变了又变回去：不用改
+        assert!(t.settle(50, 30) && !t.settle(60, 30) && t.sending().is_empty());
     }
 
     #[test]

@@ -30,7 +30,8 @@ pub struct Ready {
 }
 
 fn root() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
+    // Windows 上 canonicalize 出来的带 \\?\ 前缀，它的 tar 在那样写的目录里解不开
+    let exe = std::env::current_exe().and_then(|p| if cfg!(windows) { Ok(p) } else { p.canonicalize() }).map_err(|e| e.to_string())?;
     let root = if cfg!(target_os = "macos") { exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")) } else { exe.parent() };
     let root = root.ok_or("不是从安装包里跑的")?;
     if root.components().any(|c| c.as_os_str() == "AppTranslocation") {
@@ -92,17 +93,20 @@ fn same_signer(old: &Path, new: &Path) -> Result<(), String> {
     }
 }
 
-/// 开着时一直看：头一次等一会儿，之后每小时；准备好了告诉界面就不再看
-pub fn watch(cache: PathBuf, ready: impl Fn(Ready) + Send + 'static) {
+/// 开着时一直看：头一次等一会儿，之后每小时；准备好了、没成功都告诉界面，准备好了就不再看
+pub fn watch(cache: PathBuf, tell: impl Fn(Result<Ready, String>) + Send + 'static) {
     let Some(current) = TAG else { return };
     clean();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         loop {
             match check(current, &cache) {
-                Ok(Some(r)) => return ready(r),
+                Ok(Some(r)) => return tell(Ok(r)),
                 Ok(None) => {}
-                Err(e) => eprintln!("看有没有新版本没成功：{e}"),
+                Err(e) => {
+                    eprintln!("看有没有新版本没成功：{e}");
+                    tell(Err(e));
+                }
             }
             std::thread::sleep(Duration::from_secs(3600));
         }

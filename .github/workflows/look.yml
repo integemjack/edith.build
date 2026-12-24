@@ -1,4 +1,5 @@
-# 在真的 Windows 上把窗口开起来走一遍（tools/win_look.py），截图放在这一轮的附件里。推到 look 分支时跑，不打包。
+# 在真的 Windows、GNOME 上把窗口开起来走一遍（tools/look.py），再真的自动更新一次（tools/update_look.py），截图放在这一轮的附件里。
+# 推到 look 分支时跑，不打包。
 name: look
 
 on:
@@ -23,9 +24,12 @@ jobs:
         include:
           - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
           - { key: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { key: linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
     env:
       TARGET: ${{ matrix.target }}
       PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+      EXE: ${{ startsWith(matrix.key, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust target
@@ -50,13 +54,19 @@ jobs:
         run: cargo build --locked --release --target "$TARGET"
       - name: EDITH
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -D brain
-          cd brain && 7z x -y *.zip > /dev/null && find . -name edith.exe -exec cp {} . \; ; ls
+          gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -p "edith-*-${{ matrix.key }}.tar.gz" -D brain
+          cd brain && if [ -n "$EXE" ]; then 7z x -y *.zip > /dev/null; else tar -xzf *.tar.gz; fi
+          find . -mindepth 2 -name "edith$EXE" -exec cp {} . \; ; ls
+      - name: GNOME
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland gsettings-desktop-schemas adwaita-icon-theme dbus-x11 > /dev/null
+          mkdir -m 700 "$RUNNER_TEMP/run"; echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/run" >> "$GITHUB_ENV"
       # arm64 那台头一次登录的「隐私设置」、催更新 WSL 的窗口、开始菜单盖着桌面
       - name: Clear the desktop
+        if: runner.os == 'Windows'
         shell: powershell
         run: |
           Get-Process | Where-Object MainWindowTitle | Format-Table -AutoSize Name, MainWindowTitle | Out-String -Width 200
@@ -65,6 +75,7 @@ jobs:
           (New-Object -ComObject WScript.Shell).SendKeys('{ESC}')
       # 微软拼音要单独下；下不来就不试打字
       - name: Pinyin
+        if: runner.os == 'Windows'
         shell: powershell
         continue-on-error: true
         timeout-minutes: 15
@@ -76,7 +87,17 @@ jobs:
         shell: bash
         run: |
           mkdir -p shots
-          python tools/win_look.py "target/$TARGET/release/edith-desktop.exe" brain/edith.exe shots
+          go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
+          "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots
+      # 这份代码标成很旧的版本，装在带中文和空格的目录里，看它自己换成最新发布的
+      - name: Update
+        if: always()
+        shell: bash
+        run: |
+          EDITH_DESKTOP_TAG=v0.0.1 cargo build --locked --release --target "$TARGET"
+          gh release download -p "EDITH-*-${{ matrix.key }}.zip" -p "EDITH-*-${{ matrix.key }}.tar.gz" -D package; mkdir -p shots/update
+          go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
+          "${go[@]}" tools/update_look.py package/EDITH-* shots/update "target/$TARGET/release/edith-desktop$EXE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -84,3 +105,5 @@ jobs:
           path: |
             shots/*.png
             shots/*.txt
+            shots/update/*.png
+            shots/update/*.txt

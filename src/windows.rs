@@ -280,6 +280,8 @@ impl App {
             }
         }
         self.follow_tray();
+        #[cfg(target_os = "macos")]
+        self.follow_bar();
         // 哪些会话单独开着：列表里点它是叫到前面；做完了也不算没看过
         for i in 0..self.windows.len() {
             let place = self.windows[i].place.clone();

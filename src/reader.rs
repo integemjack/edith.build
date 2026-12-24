@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use accesskit_winit::Adapter;
 use accesskit::{
-    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Affine, DeactivationHandler, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Affine, DeactivationHandler, Live, Node, NodeId, Rect, Role, TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
@@ -131,6 +131,35 @@ const ROLLS: [(Place, bool, &str); 12] = [
 const ROLL: u64 = 3 + GROUPS.len() as u64;
 const FIRST: u64 = 1000;
 const _: () = assert!(ROLL + (ROLLS.len() as u64) < FIRST);
+
+/// 填字的格子里写着什么、光标在哪（ends：选中的另一头、光标，按字节），一行一份：没有这个，Linux 上读不出也填不了，别处念不出光标走到哪个字
+fn write_out(field: &mut Node, key: NodeId, text: &str, ends: [usize; 2], out: &mut Vec<(NodeId, Node)>) {
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if text.is_empty() || text.ends_with('\n') {
+        lines.push("");
+    }
+    let (mut start, mut spots, mut kids) = (0, [None; 2], Vec::with_capacity(lines.len()));
+    for (i, line) in lines.iter().enumerate() {
+        let run = id(("行", key.0, i), &mut HashMap::new());
+        let last = i + 1 == lines.len();
+        for (spot, end) in spots.iter_mut().zip(ends) {
+            if spot.is_none() && (end < start + line.len() || last) {
+                let before = end.saturating_sub(start).min(line.len());
+                *spot = Some(TextPosition { node: run, character_index: line.char_indices().take_while(|c| c.0 < before).count() });
+            }
+        }
+        let mut n = Node::new(Role::TextRun);
+        n.set_value(*line);
+        n.set_character_lengths(line.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+        out.push((run, n));
+        kids.push(run);
+        start += line.len();
+    }
+    if let [Some(anchor), Some(focus)] = spots {
+        field.set_text_selection(TextSelection { anchor, focus });
+    }
+    field.set_children(kids);
+}
 
 fn rect(r: [f32; 4]) -> Rect {
     Rect { x0: r[0] as f64, y0: r[1] as f64, x1: (r[0] + r[2]) as f64, y1: (r[1] + r[3]) as f64 }
@@ -286,6 +315,7 @@ impl State {
         let (ring, field) = (self.ring_at(), self.focus_id().map(Hit::Field).or(self.writing().then_some(Hit::Composer)));
         // 菜单开着时走到的那项
         let lit = self.menu_at();
+        let mut runs = Vec::new();
         for (i, &(r, hit)) in stops.iter().enumerate() {
             let key = id(hit, &mut seen);
             words[i].sort();
@@ -316,6 +346,8 @@ impl State {
                     let mut n = Node::new(if secret { Role::PasswordInput } else if many { Role::MultilineTextInput } else { Role::TextInput });
                     let text = f.map_or(String::new(), |f| if secret { "•".repeat(f.text.chars().count()) } else { f.text.clone() });
                     let hint = if text.is_empty() { written } else { String::new() };
+                    let at = f.map_or([0; 2], |f| f.ends());
+                    write_out(&mut n, key, &text, at.map(|b| if secret { f.map_or(0, |f| f.text[..b].chars().count() * "•".len()) } else { b }), &mut runs);
                     n.set_value(text);
                     n.set_label(Some(plain(hit).to_string()).filter(|s| !s.is_empty()).or_else(|| beside(r, group).filter(|_| hit != Hit::Field(crate::find::FIND))).unwrap_or_else(|| if hint.is_empty() { "填字的格子".into() } else { hint.clone() }));
                     if !hint.is_empty() {
@@ -401,7 +433,8 @@ impl State {
         }
         // ---- 分组，从上往下、从左往右 ----
         bits.sort_by_key(|b| (((b.r[1] + b.r[3] / 2.0) / 10.0).round() as i32, b.r[0] as i32));
-        let mut nodes = Vec::with_capacity(bits.len() + 24);
+        let mut nodes = Vec::with_capacity(bits.len() + runs.len() + 24);
+        nodes.append(&mut runs);
         let mut groups: [Vec<NodeId>; 9] = Default::default();
         let mut talks: Vec<(NodeId, Node, Vec<NodeId>)> = Vec::new();
         let (msgs, _) = self.brain.messages();
@@ -538,6 +571,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spells_out_a_field() {
+        let made = |text: &str, ends| {
+            let (mut n, mut runs) = (Node::new(Role::TextInput), Vec::new());
+            write_out(&mut n, NodeId(7), text, ends, &mut runs);
+            assert_eq!(n.children().len(), runs.len());
+            let sel = *n.text_selection().unwrap();
+            let at = [sel.anchor, sel.focus].map(|p| (runs.iter().position(|r| r.0 == p.node).unwrap(), p.character_index));
+            (runs.iter().map(|r| r.1.value().unwrap().to_string()).collect::<Vec<_>>(), at)
+        };
+        assert_eq!(made("", [0, 0]), (vec!["".into()], [(0, 0), (0, 0)]));
+        assert_eq!(made("你好a", [6, 6]), (vec!["你好a".into()], [(0, 2), (0, 2)]));
+        assert_eq!(made("你好a", [7, 0]), (vec!["你好a".into()], [(0, 3), (0, 0)]));
+        // 换行后面是下一行的开头
+        assert_eq!(made("一\n二\n", [4, 8]), (vec!["一\n".into(), "二\n".into(), "".into()], [(1, 0), (2, 0)]));
+    }
 
     #[test]
     fn names_and_numbers() {

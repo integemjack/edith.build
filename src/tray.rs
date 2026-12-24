@@ -251,6 +251,7 @@ impl App {
     /// 点了菜单里的一条
     pub fn picked_tray(&mut self, el: &ActiveEventLoop, id: &str) {
         let full = self.windows.iter().position(|s| s.alone.is_none());
+        let now = self.windows.iter().position(|s| s.focused);
         match id {
             "quit" => el.exit(),
             "update" => {
@@ -258,6 +259,22 @@ impl App {
                 el.exit();
             }
             "show" => self.windows[full.unwrap_or(0)].come_back(),
+            "close" => {
+                if let Some(i) = now {
+                    self.windows[i].closing = true;
+                }
+            }
+            _ if id.starts_with("act:") => {
+                let Some(act) = id[4..].parse().ok().and_then(crate::keys::act) else { return };
+                let st = &mut self.windows[now.or(full).unwrap_or(0)];
+                if now.is_none() {
+                    st.come_back();
+                }
+                if !st.in_sheet() {
+                    st.run(act, None);
+                    st.window.request_redraw();
+                }
+            }
             "new" => {
                 let st = &mut self.windows[full.unwrap_or(0)];
                 st.come_back();
