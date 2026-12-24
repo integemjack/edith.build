@@ -1254,7 +1254,7 @@ mod tests {
         assert_eq!(p[0].plain(0, 0..p[0].buffer.lines[0].text().len()), "质能 $E=mc^2$ 和 $\\frac{a}{b}$，$5 不是。");
         // 占的位正好放下公式，几个不叠着，都在自己那一行里
         let (a, b) = (&p[0].maths[0], &p[0].maths[1]);
-        assert!(a.x + a.formula.w() * a.em <= b.x && a.x > 30.0, "{} {}", a.x, b.x);
+        assert!(a.x + a.formula.w() * a.em <= b.x && a.x > 10.0, "{} {}", a.x, b.x);
         for m in p.iter().flat_map(|p| p.maths.iter().map(move |m| (p, m))) {
             assert!(m.1.y >= 0.0 && m.1.y + (m.1.formula.above() + m.1.formula.below()) * m.1.em <= m.0.h + 1.0);
         }

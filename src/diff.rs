@@ -129,7 +129,7 @@ mod tests {
                 std::fs::write(&file, &old).unwrap();
             }
             std::fs::write(dir.join("p"), patch(path, status, &old, &new)).unwrap();
-            let out = std::process::Command::new("git").args(["apply", "--whitespace=nowarn", "p"]).current_dir(&dir).env("GIT_CEILING_DIRECTORIES", std::env::temp_dir()).output().unwrap();
+            let out = std::process::Command::new("git").args(["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "p"]).current_dir(&dir).env("GIT_CEILING_DIRECTORIES", std::env::temp_dir()).output().unwrap();
             assert!(out.status.success(), "{path}：{}\n{}", String::from_utf8_lossy(&out.stderr), patch(path, status, &old, &new));
             assert_eq!(std::fs::read_to_string(&file).ok(), (status != "D").then_some(new), "{path}");
         }

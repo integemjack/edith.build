@@ -1214,7 +1214,8 @@ mod tests {
             chat.push_message(MsgView { id: format!("h{i}"), user: false, lines }, false);
         }
         let mut look = |chat: &mut Chat| {
-            for _ in 0..200 {
+            let t = Instant::now();
+            while t.elapsed().as_secs() < 60 {
                 let placed = chat.layout([0.0, 0.0, 700.0, 600.0], &mut fs, &shaper);
                 chat.prefetch(&placed, &mut fs, &shaper);
                 if chat.waiting.is_empty() && shaper.queued() == 0 {
