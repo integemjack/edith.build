@@ -606,6 +606,12 @@ impl State {
                     self.brain.default_model(&id);
                 }
             }
+            Hit::Console(i) => {
+                if let Some(m) = self.brain.models.get(i).cloned() {
+                    self.sign_in_console(&m);
+                }
+            }
+            Hit::LeaveConsole => self.leave_console(),
             Hit::RemoveModel(i) => {
                 if let Some(id) = model(self, i) {
                     self.brain.remove_model(&id);
@@ -959,6 +965,7 @@ impl State {
     pub fn open_models(&mut self) {
         self.tab = crate::settings::Tab::Models;
         self.brain.look_models();
+        self.aide.usage.refresh();
         self.list_models();
         if self.brain.models.is_empty() && self.reachable() {
             self.edit_model(None);
@@ -1068,16 +1075,25 @@ impl State {
             }
             let default = m.id == self.brain.default_model;
             let (right, by) = (x + w, ry + 10.0);
-            let left = if over && (!m.fixed || m.url.starts_with("power://")) {
-                // 本地能力带来的在下面删
-                let mut all = if m.fixed { Vec::new() } else { vec![("删掉…", look::FILL3, Hit::RemoveModel(i))] };
+            let mut all = Vec::new();
+            if over && (!m.fixed || m.url.starts_with("power://")) {
                 if !default {
-                    all.insert(0, ("设为默认", look::FILL3, Hit::DefaultModel(i)));
+                    all.push(("设为默认", look::FILL3, Hit::DefaultModel(i)));
                 }
-                self.buttons(right, by, &all, clip, quads)
-            } else {
-                right
-            };
+                // 本地能力带来的在下面删
+                if !m.fixed {
+                    all.push(("删掉…", look::FILL3, Hit::RemoveModel(i)));
+                }
+            }
+            // 要登录才看得到还剩多少的：同一家的摆在头一个上
+            if over || !models[..i].iter().any(|o| crate::usage::same(o, m)) {
+                if self.aide.usage.signing(m) {
+                    all.push(("不等了", look::FILL3, Hit::LeaveConsole));
+                } else if let Some(label) = self.aide.usage.sign_in(m) {
+                    all.push((label, look::FILL3, Hit::Console(i)));
+                }
+            }
+            let left = if all.is_empty() { right } else { self.buttons(right, by, &all, clip, quads) };
             let room = left - x - 12.0;
             let lw = self.words(&m.title, 14.0, false, x, ry + 6.0, room - 40.0, clip, look::INK);
             if default {
@@ -1091,7 +1107,14 @@ impl State {
             } else if !m.key {
                 detail.push_str(" · 没有密钥");
             }
-            self.words(&detail, 11.5, false, x, ry + 27.0, room, clip, look::FAINT);
+            let (said, warn) = self.aide.usage.says(m);
+            if !said.is_empty() {
+                detail.push_str(" · ");
+            }
+            let dw = self.words(&detail, 11.5, false, x, ry + 27.0, room, clip, look::FAINT);
+            if room - dw > 24.0 {
+                self.words(&said, 11.5, false, x + dw, ry + 27.0, room - dw, clip, if warn { look::AMBER } else { look::SOFT });
+            }
         }
     }
 

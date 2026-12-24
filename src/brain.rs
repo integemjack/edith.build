@@ -2480,7 +2480,8 @@ impl Brain {
             Req::Secrets => {
                 let users = |s: &Value| s["users"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).collect::<Vec<_>>().join("、");
                 let one = |s: &Value| Secret { name: s["name"].as_str().unwrap_or("").into(), users: users(s), from: s["from"].as_str().map(|from| (from.to_string(), s["at"].as_i64().unwrap_or(0))) };
-                self.secrets = Some(r["secrets"].as_array().into_iter().flatten().map(one).collect());
+                // 控制台的登录在模型那里管，不混在密钥里
+                self.secrets = Some(r["secrets"].as_array().into_iter().flatten().map(one).filter(|s| !s.name.contains("CONSOLE_TOKEN")).collect());
             }
             Req::Memos { what } => {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();

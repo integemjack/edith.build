@@ -139,6 +139,8 @@ const TEXT_X: f32 = 9.0 + KEY + 7.0;
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
 const MANAGE: &str = "+";
+/// 「登录百炼控制台…」
+const CONSOLE: &str = "+登录";
 /// 多久看一次大脑有没有新版
 const UPGRADE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -397,6 +399,9 @@ enum Hit {
     SaveModel,
     BackToModels,
     DefaultModel(usize),
+    /// 登录这个模型那家的控制台、不等了
+    Console(usize),
+    LeaveConsole,
     /// 弹窗里（ask.rs）：做（连下面的子会话）、不做
     Sure(bool),
     Unsure,
@@ -1548,6 +1553,9 @@ impl State {
             Pref::Team => (fixed(&[("default", "需要时派", "自己做，活多时派子智能体"), ("workflow", "工作流", "先定流程交给子智能体，回来验收")]), prefs.team),
             Pref::Engine => {
                 let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m))).collect();
+                if let Some(label) = model.filter(|m| !self.aide.usage.signing(m)).and_then(|m| self.aide.usage.sign_in(m)) {
+                    all.push((CONSOLE.into(), format!("{label}…"), String::new()));
+                }
                 if self.brain.manage && self.alone.is_none() {
                     all.push((MANAGE.into(), "加、改模型…".into(), String::new()));
                 }
@@ -1600,6 +1608,10 @@ impl State {
         let (list, now) = self.choices(pref);
         if list.get(i).is_some_and(|c| c.0 == MANAGE) {
             return self.open_models();
+        }
+        if list.get(i).is_some_and(|c| c.0 == CONSOLE) {
+            let m = self.brain.model().cloned().unwrap_or_default();
+            return self.sign_in_console(&m);
         }
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
         match pref {

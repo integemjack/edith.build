@@ -1,7 +1,9 @@
 //! 模型那家服务还剩多少（同 Friday）：选模型的那个外框上，用掉的部分从左往右描实；停上去浮出额度、余额的进度条；菜单里写在模型名字下面。
 //! 查的是 edith-friday（`services.usage`，密钥不出那台），没装助手的不显示。怎么写、哪些算用完和 Friday 一样。
+//! 百炼的套餐用密钥查不了，要登录它的控制台：在这台的浏览器里确认，令牌存进那台的密钥库。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -9,6 +11,7 @@ use serde_json::{Value, json};
 use crate::aide::Ask;
 use crate::brain::{Model, parse_iso};
 use crate::gfx::{NO_CLIP, Quad, rgba, rim};
+use crate::pages::Kind;
 use crate::text::Src;
 use crate::{Opts, Pref, State, look, when};
 
@@ -39,6 +42,10 @@ pub struct Usage {
     was: (Option<Key>, bool),
     /// 鼠标停在哪个模型上：哪家、模型名、服务的地址
     over: Option<(Key, String, String)>,
+    /// 在浏览器里登录控制台：哪家、令牌存成什么名字、等着的令牌
+    signing: Option<(Key, String, Receiver<Result<String, String>>)>,
+    /// 刚登录好的：马上再问
+    again: Option<Key>,
 }
 
 /// 外框上画的
@@ -84,10 +91,26 @@ impl Usage {
 
     pub fn told(&mut self, k: Key, v: Option<&Value>) {
         self.asking.remove(&k);
-        // 这一次没查成：上次的还算数
-        if let Some(v) = v.filter(|v| !v["error"].is_string() || !v["report"].is_null() || !self.seen.contains_key(&k)) {
-            self.seen.insert(k, v.clone());
+        let Some(mut v) = v.cloned() else { return };
+        // 这一次没查成、要登录：上次查到的还算数
+        if v["report"].is_null() && (v["error"].is_string() || v["consoleLogin"].is_string()) && let Some(old) = self.seen.get(&k) {
+            v["report"] = old["report"].clone();
         }
+        self.seen.insert(k, v);
+    }
+
+    /// 令牌存好了（没存成也一样）：再问一次
+    pub fn signed_in(&mut self, k: Key) {
+        // 用同一把密钥的别的套餐，用的也是这个令牌
+        let seen = &self.seen;
+        self.asked.retain(|a, _| *a != k && !seen.get(a).is_some_and(|v| v["consoleLogin"].is_string()));
+        self.asking.remove(&k);
+        self.again = Some(k);
+    }
+
+    /// 打开了设置里的模型：刚才没问过的都再问一次
+    pub fn refresh(&mut self) {
+        self.asked.retain(|_, at| at.elapsed() < NOW);
     }
 
     /// 连接断了：在问的不会回了
@@ -99,9 +122,29 @@ impl Usage {
         self.seen.get(&key(m)?)
     }
 
-    /// 菜单里名字下面那一句
+    /// 名字下面那一句（菜单、设置里的模型）、该不该提醒
+    pub fn says(&self, m: &Model) -> (String, bool) {
+        let Some(v) = self.get(m) else { return Default::default() };
+        let why = if self.signing(m) { Some("等浏览器里确认…".into()) } else { trouble(v) };
+        match (line(v, now()), why) {
+            // 上次查到的还写着，要登录的另外说一句
+            (Some((l, warn)), Some(why)) if v["consoleLogin"].is_string() => (format!("{l} · {why}"), warn),
+            (l, why) => l.or(why.map(|w| (w, false))).unwrap_or_default(),
+        }
+    }
+
     pub fn of(&self, m: &Model) -> String {
-        self.get(m).and_then(|v| line(v, now())).map_or(String::new(), |l| l.0)
+        self.says(m).0
+    }
+
+    pub fn signing(&self, m: &Model) -> bool {
+        self.signing.as_ref().is_some_and(|(k, ..)| key(m).as_ref() == Some(k))
+    }
+
+    /// 要登录控制台才查得到的：按钮上的字
+    pub fn sign_in(&self, m: &Model) -> Option<&'static str> {
+        let v = self.get(m).filter(|v| v["console"]["origin"].is_string())?;
+        Some(if v["consoleLogin"].as_str()? == "expired" { "重新登录百炼控制台" } else { "登录百炼控制台" })
     }
 
     pub fn meter(&self, m: &Model) -> Option<Meter> {
@@ -111,6 +154,11 @@ impl Usage {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// 两个模型是不是同一家
+pub fn same(a: &Model, b: &Model) -> bool {
+    key(a) == key(b)
 }
 
 /// 接口地址里的那台：「api.deepseek.com」
@@ -128,7 +176,8 @@ impl State {
         if !self.brain.manage {
             return;
         }
-        let menu = self.menu.as_ref().is_some_and(|m| m.pref == Pref::Engine);
+        let listed = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models { editing: false, .. }));
+        let menu = listed || self.menu.as_ref().is_some_and(|m| m.pref == Pref::Engine);
         if !self.aide.connected() {
             self.aide.usage.hang_up();
             if menu && self.aide.status.is_empty() {
@@ -136,11 +185,13 @@ impl State {
             }
             return;
         }
+        self.follow_console();
         let busy = self.brain.current().is_some_and(|id| self.brain.busy(id));
         let usage = &mut self.aide.usage;
         let mine = usage.shown.clone();
         let (was, was_busy) = std::mem::replace(&mut usage.was, (mine.clone(), busy));
-        let mut due = Vec::new();
+        let again = usage.again.take();
+        let mut due = usage.due(again.into_iter(), FRESH);
         if was != mine {
             due.extend(usage.due(mine.into_iter(), FRESH));
         } else if busy || was_busy {
@@ -156,6 +207,44 @@ impl State {
             // 不认得的地址当中转服务问问看（多半是 one-api 那类），不认就没有
             let params = json!({ "baseURL": url, "secretName": secret, "custom": true });
             self.aide.ask("services.usage", params, Ask::Usage(url, secret));
+        }
+    }
+
+    /// 登录那家的控制台：这台的浏览器里打开，等它把令牌发回来
+    pub fn sign_in_console(&mut self, m: &Model) {
+        let Some((k, v)) = key(m).and_then(|k| Some((k.clone(), &self.aide.usage.seen.get(&k)?["console"]))) else { return };
+        let (Some(origin), Some(name)) = (v["origin"].as_str(), v["secret"].as_str()) else { return };
+        match crate::signin::console(origin) {
+            Ok((page, rx)) => {
+                self.aide.usage.signing = Some((k, name.to_string(), rx));
+                crate::open_url(&page);
+            }
+            Err(e) => self.say(format!("没登录成：{e}")),
+        }
+    }
+
+    /// 不等了
+    pub fn leave_console(&mut self) {
+        self.aide.usage.signing = None;
+    }
+
+    /// 令牌来了就存进那台的密钥库（助手的程序存，也是它查）
+    fn follow_console(&mut self) {
+        let Some((k, name, rx)) = &self.aide.usage.signing else { return };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => self.wake_by(Instant::now() + Duration::from_millis(250)),
+            Ok(Ok(token)) => {
+                let (k, params) = (k.clone(), json!({ "name": name, "value": token }));
+                self.aide.usage.signing = None;
+                self.aide.usage.asking.insert(k.clone());
+                self.aide.ask("secrets.set", params, Ask::Console(k.0, k.1));
+            }
+            end => {
+                self.aide.usage.signing = None;
+                if let Ok(Err(e)) = end {
+                    self.say(e);
+                }
+            }
         }
     }
 
@@ -190,16 +279,19 @@ impl State {
         let (at, asking, v) = (now(), self.aide.usage.asking.contains(&k), self.aide.usage.seen.get(&k).cloned().unwrap_or_default());
         let all = bars(&v, at);
         // 画成条的不再写一遍
-        let said = line(&v, at).filter(|_| all.is_empty() || ran_out(&v, at).is_some());
+        let mut below: Vec<(String, bool)> = line(&v, at).filter(|_| all.is_empty() || ran_out(&v, at).is_some()).into_iter().collect();
         let fetched = time(&v["report"]["fetchedAt"]).map(|t| format!("{} 查的", clock(t)));
-        let below = match (asking, said, fetched) {
-            (true, said, _) => [said, Some(("正在查…".into(), false))],
-            (false, None, None) if all.is_empty() => [None, Some(("这家查不到余额和用量".into(), false))],
-            (false, said, fetched) => [said, fetched.map(|t| (t, false))],
-        };
+        let more = if v["consoleLogin"] == "expired" { "。密钥里存上阿里云的 ALIBABA_CLOUD_ACCESS_KEY_ID、ALIBABA_CLOUD_ACCESS_KEY_SECRET 就自动续上" } else { "" };
+        match (asking, trouble(&v)) {
+            (true, _) => below.push(("正在查…".into(), false)),
+            (false, why) => below.extend(why.map(|t| t + more).into_iter().chain(fetched).map(|t| (t, false))),
+        }
+        if below.is_empty() && all.is_empty() {
+            below.push(("这家查不到余额和用量".into(), false));
+        }
         let room = WIDE - 28.0;
         let heads = [(self.text.label(&name, 13.0, true, Some(room)), look::INK), (self.text.label(&host, 11.5, false, Some(room)), look::DIM)];
-        let low = below.into_iter().flatten().flat_map(|(t, warn)| crate::wrap(&t, 11.5, room).into_iter().map(move |t| (t, warn))).collect::<Vec<_>>();
+        let low = below.into_iter().flat_map(|(t, warn)| crate::wrap(&t, 11.5, room).into_iter().map(move |t| (t, warn))).collect::<Vec<_>>();
         let tall = |b: &Bar| 32.0 + if b.below.is_empty() { 0.0 } else { 17.0 };
         let h = 58.0 + all.iter().map(tall).sum::<f32>() + low.len() as f32 * 17.0 + if low.is_empty() { 0.0 } else { 4.0 };
         // 浮在上面；上面放不下时往下
@@ -365,6 +457,18 @@ fn bars(v: &Value, now: i64) -> Vec<Bar> {
     all
 }
 
+/// 没查成是怎么回事
+fn trouble(v: &Value) -> Option<String> {
+    match v["consoleLogin"].as_str() {
+        Some("expired") => Some("百炼控制台的登录过期了（两天一过期）".into()),
+        Some(_) => Some("登录百炼控制台才看得到还剩多少".into()),
+        None => {
+            let e = v["error"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(format!("查不到余额和用量：{}", if e.chars().count() > 80 { e.chars().take(80).chain(['…']).collect() } else { e }))
+        }
+    }
+}
+
 /// 菜单里那一句、是不是该提醒
 fn line(v: &Value, now: i64) -> Option<(String, bool)> {
     let report = &v["report"];
@@ -472,5 +576,33 @@ mod tests {
         u.told(("https://a".into(), "A".into()), Some(&json!({ "error": "超时" })));
         u.told(("https://a".into(), "A".into()), None);
         assert_eq!(u.of(&models[0]), "余额 ¥1.00");
+        // 从没查成过的写原因
+        u.told(("power://claudecode".into(), String::new()), Some(&json!({ "error": "连不上\n 它" })));
+        assert_eq!(u.of(&models[3]), "查不到余额和用量：连不上 它");
+    }
+
+    #[test]
+    fn asks_to_sign_in() {
+        let m = Model { url: "https://coding.dashscope.aliyuncs.com/v1".into(), secret: "K".into(), ..Default::default() };
+        let (mut u, k) = (Usage::default(), key(&m).unwrap());
+        let console = json!({ "origin": "https://bailian.console.aliyun.com", "secret": "K_CONSOLE_TOKEN" });
+        let told = |u: &mut Usage, v: Value| u.told(k.clone(), Some(&v));
+        assert_eq!(u.sign_in(&m), None);
+        told(&mut u, json!({ "consoleLogin": "missing", "console": console }));
+        assert_eq!((u.sign_in(&m), u.of(&m).as_str()), (Some("登录百炼控制台"), "登录百炼控制台才看得到还剩多少"));
+        // 旧的网关没说去哪登录：只写一句
+        told(&mut u, json!({ "consoleLogin": "missing" }));
+        assert_eq!((u.sign_in(&m), u.of(&m).is_empty()), (None, false));
+        told(&mut u, json!({ "report": { "windows": [{ "title": "每月", "remainingPercent": 70 }] } }));
+        assert_eq!((u.sign_in(&m), u.of(&m).as_str()), (None, "每月剩 70%"));
+        // 过期了：上次查到的留着
+        told(&mut u, json!({ "consoleLogin": "expired", "console": console }));
+        assert_eq!((u.sign_in(&m), u.of(&m).as_str()), (Some("重新登录百炼控制台"), "每月剩 70% · 百炼控制台的登录过期了（两天一过期）"));
+        assert!(u.meter(&m).is_some());
+        // 登录好了：刚问过也马上再问
+        assert_eq!((u.due([k.clone()].into_iter(), FRESH).len(), u.due([k.clone()].into_iter(), FRESH).len()), (1, 0));
+        u.signed_in(k.clone());
+        let again = u.again.take();
+        assert_eq!(u.due(again.into_iter(), FRESH), [k]);
     }
 }

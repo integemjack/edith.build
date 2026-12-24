@@ -179,6 +179,8 @@ pub enum Ask {
     Attach(String),
     /// 哪家的额度：地址、密钥名
     Usage(String, String),
+    /// 存哪家的控制台登录
+    Console(String, String),
     Hello,
     Subscribe,
     History,
@@ -610,6 +612,10 @@ impl Aide {
             // 旧的网关没有：不弹单子
             (Ask::Commands, Err(_)) => {}
             (Ask::Usage(url, secret), r) => self.usage.told((url, secret), r.ok().as_ref()),
+            (Ask::Console(url, secret), r) => {
+                self.usage.signed_in((url, secret));
+                self.note = r.err().map(|(_, e)| format!("没存下来：{e}")).or(self.note.take());
+            }
             // 旧的网关不会：菜单里不写就是了
             (Ask::Attach(id), Ok(v)) => self.streams.push((id, v)),
             // 刚好没了：列表马上会来
