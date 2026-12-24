@@ -742,7 +742,7 @@ impl Chat {
                 draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, found, self.here.map(|h| h.1), text, quads);
                 for p in &seg.pieces {
                     if let (Some(sign), Some(key)) = (p.sign, &p.action) {
-                        self.signs.push((key.clone(), sign, [tx - 1.0, body_y + p.y + (doc::SMALL_LINE - doc::SIGN) / 2.0, doc::SIGN, doc::SIGN]));
+                        self.signs.push((key.clone(), sign, [tx - doc::SIGN - 3.0, body_y + p.y + (doc::SMALL_LINE - doc::SIGN) / 2.0, doc::SIGN, doc::SIGN]));
                     }
                     let y = body_y + p.y - doc::PIC_H - 6.0;
                     if let Kind::Picture(path) = &p.kind

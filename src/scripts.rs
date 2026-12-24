@@ -9,8 +9,6 @@ use crate::gfx::{NO_CLIP, Quad};
 use crate::pages::{Kind, Page};
 use crate::{Hit, State, look, wrap};
 
-/// 「删掉…」问着的时候 confirm 里从这里数
-pub const SCRIPTS: usize = 1 << 22;
 const ROW: f32 = crate::settings::ROW;
 const PART: f32 = 46.0;
 /// 填的那几项。名字放最后：改的时候没有它
@@ -78,7 +76,7 @@ impl State {
         tool.strip_prefix("friday__").is_some_and(|name| self.aide.scripts.iter().flatten().any(|t| t["name"] == name))
     }
 
-    pub fn draw_scripts(&mut self, x: f32, mut y: f32, w: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_scripts(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let Some(all) = self.aide.scripts.clone() else { return };
         self.words("脚本工具", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         self.buttons(x + w, y + 8.0, &[("写一个", look::TINT, Hit::NewScript)], clip, quads);
@@ -93,17 +91,14 @@ impl State {
                 continue;
             }
             let (tag, note, failed) = about(t);
-            let (off, sure) = (t["enabled"] == false, confirm == Some(SCRIPTS + i));
+            let off = t["enabled"] == false;
             let turn = if off { "打开" } else { "关掉" };
-            let buttons = if sure {
-                vec![("删掉", look::RED_BG, Hit::RemoveScript(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-            } else if t["plugin"].as_str().is_some_and(|p| !p.is_empty()) {
+            let buttons = if t["plugin"].as_str().is_some_and(|p| !p.is_empty()) {
                 vec![("看文件", look::FILL3, Hit::ScriptFile(i))]
             } else {
-                vec![("改", look::FILL3, Hit::EditScript(i)), (turn, look::FILL3, Hit::SwitchScript(i)), ("删掉…", look::FILL3, Hit::Confirm(SCRIPTS + i))]
+                vec![("改", look::FILL3, Hit::EditScript(i)), (turn, look::FILL3, Hit::SwitchScript(i)), ("删掉…", look::FILL3, Hit::RemoveScript(i))]
             };
-            let note = if sure { "会挪到那台工具文件夹的 .trash 里，还能找回来".to_string() } else { note };
-            self.draw_row(x, ry, w, t["name"].as_str().unwrap_or(""), (&tag, if failed { look::AMBER } else { look::DIM }), (&note, look::FAINT), off, sure, &buttons, clip, quads);
+            self.draw_row(x, ry, w, t["name"].as_str().unwrap_or(""), (&tag, if failed { look::AMBER } else { look::DIM }), (&note, look::FAINT), off, false, &buttons, clip, quads);
         }
     }
 
@@ -223,7 +218,6 @@ impl State {
                 if let Some(t) = nth(self, i) {
                     self.aide.ask("tools.deleteScript", json!({ "name": t["name"] }), Ask::Do("删"));
                 }
-                self.unconfirm();
             }
             Hit::ScriptIn(to) | Hit::ScriptMay(to) => {
                 if let Some(Kind::Script(script)) = self.page.as_mut().map(|p| &mut p.kind) {

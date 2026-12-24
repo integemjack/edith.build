@@ -16,9 +16,6 @@ const PICK: f32 = 36.0;
 const PART: f32 = 46.0;
 pub const LINE: f32 = 20.0;
 const SIZE: f32 = 12.5;
-/// 问「推送」「丢掉」时从这里数第几条
-const PUSH: usize = 1 << 20;
-const DROP: usize = 1 << 21;
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Do {
@@ -129,12 +126,6 @@ impl State {
         }
     }
 
-    /// 第几条建议是谁（问着「推送」的时候列表变了就不算）
-    pub fn proposal(&self, i: usize) -> Option<String> {
-        let i = if i >= DROP { i - DROP } else { i.checked_sub(PUSH)? };
-        self.aide.improve["proposals"].get(i).map(|p| text(p, "id").to_string())
-    }
-
     pub fn press_improve(&mut self, hit: Hit) -> bool {
         let Hit::Improve(what) = hit else { return false };
         let id = |st: &State, i: usize| json!({ "id": st.aide.improve["proposals"][i]["id"] });
@@ -178,7 +169,6 @@ impl State {
         };
         self.brain.page_error.clear();
         self.aide.ask(method, params, Ask::Improve);
-        self.unconfirm();
         true
     }
 
@@ -225,7 +215,6 @@ impl State {
             self.words(&note, 13.0, false, x, top, w, clip, look::FAINT);
             return;
         }
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let all = proposals(&state);
         let models = state["models"].as_array().cloned().unwrap_or_default();
         let now = models.iter().position(|m| m["id"] == state["engine"]).unwrap_or(0);
@@ -316,7 +305,7 @@ impl State {
                 }
                 let more = body(p);
                 if y + ROW > top && y < bottom {
-                    self.draw_proposal(*i, p, more > 0.0, [x, y, w], confirm, clip, quads);
+                    self.draw_proposal(*i, p, more > 0.0, [x, y, w], clip, quads);
                 }
                 y += ROW;
                 if more > 0.0 {
@@ -330,24 +319,17 @@ impl State {
         }
     }
 
-    fn draw_proposal(&mut self, i: usize, p: &Value, open: bool, [x, y, w]: [f32; 3], confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    fn draw_proposal(&mut self, i: usize, p: &Value, open: bool, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) {
         let hit = |what: Do| Hit::Improve(what);
-        let (asked, all) = match confirm {
-            Some(n) if n == PUSH + i => (true, vec![("推送", look::TINT, hit(Do::Push(i))), ("先不", look::FILL3, Hit::Unconfirm)]),
-            Some(n) if n == DROP + i => (true, vec![("丢掉", look::RED_BG, hit(Do::Discard(i))), ("留着", look::FILL3, Hit::Unconfirm)]),
-            _ => {
-                let mut all = vec![(if open { "收起" } else { "看改动" }, look::FILL3, hit(Do::Show(i)))];
-                match text(p, "status") {
-                    "pending" => all.extend([(if text(p, "kind") == "code" { "让它改" } else { "采用" }, look::TINT, hit(Do::Accept(i))), ("不用", look::FILL3, hit(Do::Dismiss(i)))]),
-                    "branch" => all.extend([("推送…", look::TINT, Hit::Confirm(PUSH + i)), ("丢掉…", look::FILL3, Hit::Confirm(DROP + i))]),
-                    "blocked" => all.push(("丢掉…", look::FILL3, Hit::Confirm(DROP + i))),
-                    _ => {}
-                }
-                (false, all)
-            }
-        };
+        let mut all = vec![(if open { "收起" } else { "看改动" }, look::FILL3, hit(Do::Show(i)))];
+        match text(p, "status") {
+            "pending" => all.extend([(if text(p, "kind") == "code" { "让它改" } else { "采用" }, look::TINT, hit(Do::Accept(i))), ("不用", look::FILL3, hit(Do::Dismiss(i)))]),
+            "branch" => all.extend([("推送…", look::TINT, hit(Do::Push(i))), ("丢掉…", look::FILL3, hit(Do::Discard(i)))]),
+            "blocked" => all.push(("丢掉…", look::FILL3, hit(Do::Discard(i)))),
+            _ => {}
+        }
         let warn = ["blocked", "failed", "reverted"].contains(&text(p, "status"));
-        self.draw_row(x, y, w, text(p, "summary"), (&tag(p), if warn { look::AMBER } else { look::DIM }), (&detail(p), look::FAINT), !active(p), asked || open || active(p), &all, clip, quads);
+        self.draw_row(x, y, w, text(p, "summary"), (&tag(p), if warn { look::AMBER } else { look::DIM }), (&detail(p), look::FAINT), !active(p), open || active(p), &all, clip, quads);
     }
 
     pub fn draw_lines(&mut self, laid: &[Line], x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {

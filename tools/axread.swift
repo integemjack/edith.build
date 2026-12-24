@@ -1,5 +1,5 @@
 // 像读屏软件那样读一个进程的界面。
-// 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字 / set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / watch:毫秒（听它主动念什么）
+// 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字（同名的几个：press:名字@补的字）/ set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / watch:毫秒（听它主动念什么）
 import AppKit
 import ApplicationServices
 
@@ -27,8 +27,10 @@ func show(_ e: AXUIElement, _ depth: Int = 0) {
     for k in kids(e) { show(k, depth + 1) }
 }
 func all(_ e: AXUIElement) -> [AXUIElement] { [e] + kids(e).flatMap(all) }
-func find(_ name: String) -> AXUIElement? {
-    let list = all(app)
+func find(_ what: String) -> AXUIElement? {
+    let parts = what.split(separator: "@", maxSplits: 1).map(String.init)
+    let name = parts[0]
+    let list = all(app).filter { e in parts.count < 2 || text(e, kAXHelpAttribute).contains(parts[1]) }
     let named = { (e: AXUIElement) in [kAXTitleAttribute, kAXDescriptionAttribute].map { text(e, $0) } }
     return list.first { named($0).contains(name) } ?? list.first { named($0).contains { $0.contains(name) } }
 }

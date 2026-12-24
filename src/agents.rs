@@ -68,12 +68,10 @@ impl Agent {
         let s = &self.steps[self.step_index(t)?];
         if t < s.t + s.d { Some(s) } else { None }
     }
-    /// 那时候在干什么；没轮到、闲着的没有
+    /// 那时候在干什么；没轮到、干完了的没有
     fn shape(&self, t: f32, st: St) -> Option<Shape> {
         match st {
             St::Run => Some(self.step_at(t).map_or(Shape::Think, |s| s.shape)),
-            St::Done => Some(Shape::Done),
-            St::Fail => Some(Shape::Fail),
             St::Idle if self.wait => Some(Shape::Clock),
             _ => None,
         }

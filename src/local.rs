@@ -9,9 +9,6 @@ use crate::gfx::{NO_CLIP, Quad};
 use crate::pages::{Kind, Page};
 use crate::{Hit, Opts, State, look, wrap};
 
-/// 「删掉…」问着的时候 confirm 里从这里数：本地模型、本地能力（前面的是在线模型）
-pub const LOCAL: usize = 1 << 20;
-pub const POWERS: usize = 1 << 21;
 const ROW: f32 = crate::settings::ROW;
 const PART: f32 = 46.0;
 
@@ -382,7 +379,6 @@ impl State {
                 ("models.use", json!({ "id": m["id"], "kind": m["kind"] }), "换模型")
             }
             Hit::DropLocal(i) => {
-                self.unconfirm();
                 let Some(m) = self.local_list("local").get(i).cloned() else { return true };
                 ("models.delete", json!({ "id": m["id"], "source": m["source"] }), "删模型")
             }
@@ -393,7 +389,6 @@ impl State {
                     Hit::GetPower(_) => ("powers.install", params, "装能力"),
                     Hit::StopPower(_) => ("powers.cancel", params, "取消"),
                     Hit::DropPower(_) => {
-                        self.unconfirm();
                         ("powers.uninstall", params, "删能力")
                     }
                     _ => {
@@ -414,7 +409,7 @@ impl State {
         PART * 2.0 + tall(self.local_list("downloads").len() + self.local_list("local").len()) + tall(self.local_list("powers").len()) + 20.0
     }
 
-    pub fn draw_local(&mut self, x: f32, mut y: f32, w: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_local(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
         let (downloads, local, powers) = (self.local_list("downloads"), self.local_list("local"), self.local_list("powers"));
         let asked = !self.aide.stock.is_null();
@@ -444,14 +439,10 @@ impl State {
         for (i, m) in local.iter().enumerate() {
             if shown(y) {
                 let (tag, line, big, make) = about(m, room);
-                let sure = confirm == Some(LOCAL + i);
-                let mut all = vec![(make, look::FILL3, Hit::UseLocal(i)), ("删掉…", look::FILL3, Hit::Confirm(LOCAL + i))];
+                let mut all = vec![(make, look::FILL3, Hit::UseLocal(i)), ("删掉…", look::FILL3, Hit::DropLocal(i))];
                 all.retain(|b| !b.0.is_empty());
-                if sure {
-                    all = vec![("删掉文件", look::RED_BG, Hit::DropLocal(i)), ("留着", look::FILL3, Hit::Unconfirm)];
-                }
                 let name = m["name"].as_str().unwrap_or("").to_string();
-                self.draw_row(x, y, w, &name, (tag, look::DIM), (&line, if big { look::AMBER } else { look::FAINT }), false, sure, &all, clip, quads);
+                self.draw_row(x, y, w, &name, (tag, look::DIM), (&line, if big { look::AMBER } else { look::FAINT }), false, false, &all, clip, quads);
             }
             y += ROW;
         }
@@ -476,11 +467,9 @@ impl State {
             if shown(y) {
                 let (tag, line, bad) = power(p);
                 let installed = p["installedVersion"].as_str().is_some_and(|v| !v.is_empty());
-                let (off, sure, getting) = (p["enabled"] == false, confirm == Some(POWERS + i), p["status"] == "downloading");
+                let (off, getting) = (p["enabled"] == false, p["status"] == "downloading");
                 let mut all = Vec::new();
-                if sure {
-                    all.extend([("删掉", look::RED_BG, Hit::DropPower(i)), ("留着", look::FILL3, Hit::Unconfirm)]);
-                } else if getting {
+                if getting {
                     all.push(("取消", look::FILL3, Hit::StopPower(i)));
                 } else if !installed {
                     all.push((if bad { "再试" } else { "装上" }, look::TINT, Hit::GetPower(i)));
@@ -491,10 +480,10 @@ impl State {
                     if !off && !list(p, "options").is_empty() {
                         all.push(("选项", look::FILL3, Hit::TunePower(i)));
                     }
-                    all.extend([(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPower(i)), ("删掉…", look::FILL3, Hit::Confirm(POWERS + i))]);
+                    all.extend([(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPower(i)), ("删掉…", look::FILL3, Hit::DropPower(i))]);
                 }
                 let name = p["title"].as_str().unwrap_or("").to_string();
-                self.draw_row(x, y, w, &name, (&tag, look::DIM), (&line, if bad { look::RED } else { look::FAINT }), off, sure || getting || !installed, &all, clip, quads);
+                self.draw_row(x, y, w, &name, (&tag, look::DIM), (&line, if bad { look::RED } else { look::FAINT }), off, getting || !installed, &all, clip, quads);
             }
             y += ROW;
         }

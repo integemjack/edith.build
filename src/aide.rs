@@ -1431,11 +1431,10 @@ impl State {
         let left = if install { self.buttons(x + w, ry - 2.0, &[("装上", look::TINT, Hit::AideSpeech)], clip, quads) } else { x + w };
         self.words(&line, 12.5, false, x, ry + 4.0, left - x - 12.0, clip, look::DIM);
         ry += 34.0;
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
-        ry = self.draw_voices(x, ry, w, confirm, clip, quads);
+        ry = self.draw_voices(x, ry, w, clip, quads);
 
         ry = self.draw_speed([x, ry, w], clip, quads);
-        ry = self.draw_print([x, ry, w], confirm, clip, quads);
+        ry = self.draw_print([x, ry, w], clip, quads);
         ry = self.draw_channels([x, ry, w], clip, quads) + 14.0;
         self.button_in(x, ry, "更多：名字、另用的模型、放宽权限…", look::FILL2, look::INK, Hit::AideMore, clip, quads);
         ry += 44.0;

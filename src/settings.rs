@@ -18,10 +18,6 @@ use crate::{chat, wrap, Hit, MODES, State};
 /// 补一句的输入框（和 find.rs 的接着编号）
 pub const TELL: usize = 103;
 pub const ROW: f32 = 50.0;
-/// 问「删掉」时，密钥从这里数（plugins.rs 的插件也接着服务数）
-pub const SECRETS: usize = 5000;
-/// 技能从这里数
-pub const SKILLS: usize = 10000;
 /// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
 const SIGN_IN: &str = "要登录";
 
@@ -44,7 +40,7 @@ const LEFT: f32 = 200.0;
 const HEAD: f32 = 52.0;
 
 /// 一行右边的按钮
-type Buttons<'a> = &'a [(&'a str, u32, Hit)];
+pub type Buttons<'a> = &'a [(&'a str, u32, Hit)];
 
 impl State {
     /// 打开设置，停在上次那页
@@ -274,13 +270,18 @@ impl State {
         }
     }
 
-    /// 这两页上点了什么；归这里管的回 true
-    pub fn press_settings(&mut self, hit: Hit) -> bool {
-        let server = |st: &State, i: usize| st.brain.servers.get(i).map(|s| (s.name.clone(), s.off));
-        let opened = match self.page.as_ref().map(|p| &p.kind) {
+    /// 点开的那条记忆
+    pub fn open_memo(&self) -> Option<String> {
+        match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::Memory { open, .. }) => open.clone(),
             _ => None,
-        };
+        }
+    }
+
+    /// 这几页上点了什么；归这里管的回 true
+    pub fn press_settings(&mut self, hit: Hit) -> bool {
+        let server = |st: &State, i: usize| st.brain.servers.get(i).map(|s| (s.name.clone(), s.off));
+        let opened = self.open_memo();
         match hit {
             Hit::Sheet => {}
             Hit::OpenSettings => self.open_settings(),
@@ -322,13 +323,11 @@ impl State {
                 if let Some((name, _)) = server(self, i) {
                     self.brain.remove_server(&name);
                 }
-                self.unconfirm();
             }
             Hit::Clear(i) => {
                 if let Some(id) = self.brain.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()) {
                     self.brain.clear_space(&id);
                 }
-                self.unconfirm();
             }
             Hit::NewSecret => self.edit_secret(String::new()),
             Hit::SwapSecret(i) | Hit::RemoveSecret(i) | Hit::ReleaseSecret(i) => {
@@ -338,7 +337,6 @@ impl State {
                         Hit::SwapSecret(_) => self.edit_secret(name),
                         _ => {
                             self.brain.remove_secret(&name);
-                            self.unconfirm();
                         }
                     }
                 }
@@ -352,7 +350,6 @@ impl State {
                 if let Some(name) = self.brain.skills.get(i).map(|s| s.name.clone()) {
                     if matches!(hit, Hit::RemoveSkill(_)) {
                         self.brain.remove_def(Made::Skill, &name);
-                        self.unconfirm();
                     } else if !self.brain.waiting {
                         self.brain.read_def(Made::Skill, &name);
                     }
@@ -383,7 +380,6 @@ impl State {
                         Hit::DefFile(_) => self.view_file(&d.file),
                         _ => {
                             self.brain.remove_def(made, &d.name);
-                            self.unconfirm();
                         }
                     }
                 }
@@ -402,8 +398,8 @@ impl State {
                 }
             }
             Hit::AwayMemos => {
-                if let Some(Page { kind: Kind::Memory { open, away, .. }, scroll, confirm, .. }) = self.page.as_mut() {
-                    (*open, *away, *scroll, *confirm) = (None, !*away, 0.0, None);
+                if let Some(Page { kind: Kind::Memory { open, away, .. }, scroll, .. }) = self.page.as_mut() {
+                    (*open, *away, *scroll) = (None, !*away, 0.0);
                 }
             }
             Hit::PutMemo => {
@@ -416,7 +412,6 @@ impl State {
                 if let Some(id) = opened {
                     self.brain.remove_memo(&id);
                 }
-                self.unconfirm();
             }
             _ => return false,
         }
@@ -606,7 +601,6 @@ impl State {
         }
         y += 40.0;
         self.card([x, y, w, (rows.len() + 1) as f32 * row], row, clip, quads);
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         for (n, (i, (id, size, spare))) in rows.iter().enumerate() {
             let ry = y + n as f32 * row;
             let (name, about, clears) = match id.as_str() {
@@ -618,14 +612,10 @@ impl State {
                 _ => ("别的", "记忆、配置、助手的记录", ""),
             };
             let mut right = x + w - 14.0;
-            if confirm == Some(*i) {
-                right = self.buttons(right, ry + 12.0, &[("清掉", look::RED_BG, Hit::Clear(*i)), ("留着", look::FILL3, Hit::Unconfirm)], clip, quads);
-            } else {
-                self.text_right(&bytes(*size), right, ry + 18.0, clip, look::SOFT);
-                right -= 78.0;
-                if *spare > 0 && !clears.is_empty() {
-                    right = self.buttons(right, ry + 12.0, &[(&format!("{clears} {}", bytes(*spare)), look::FILL3, Hit::Confirm(*i))], clip, quads);
-                }
+            self.text_right(&bytes(*size), right, ry + 18.0, clip, look::SOFT);
+            right -= 78.0;
+            if *spare > 0 && !clears.is_empty() {
+                right = self.buttons(right, ry + 12.0, &[(&format!("{clears} {}…", bytes(*spare)), look::FILL3, Hit::Clear(*i))], clip, quads);
             }
             self.words(name, 14.0, false, x + 14.0, ry + 7.0, right - x - 28.0, clip, look::INK);
             self.words(about, 11.5, false, x + 14.0, ry + 28.0, right - x - 28.0, clip, look::FAINT);
@@ -672,7 +662,6 @@ impl State {
         let secrets = self.brain.secrets.clone();
         let total = secrets.as_ref().map_or(0.0, |all| part + none(all.len())) + part * 3.0 + none(servers.len()) + none(skills.len()) + none(tools.len()) + self.scripts_height() + self.plugins_height() + 20.0;
         let mut ry = top - self.scrolled(top, bottom, total);
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let shown = |y: f32| y + ROW > top && y < bottom;
 
         self.words("MCP 服务", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
@@ -696,23 +685,18 @@ impl State {
             let detail = if failed || state.is_empty() { state.clone() } else { format!("{state} · {}", s.what) };
             let detail = if detail.is_empty() { s.what.clone() } else { detail };
             let turn = if s.off { "打开" } else { "关掉" };
-            let asked = confirm == Some(i);
             let mut all: Vec<(&str, u32, Hit)> = Vec::new();
-            if asked {
-                all.extend([("删掉", look::RED_BG, Hit::RemoveServer(i)), ("留着", look::FILL3, Hit::Unconfirm)]);
-            } else {
-                if sign && !s.off {
-                    all.push(("登录", look::TINT, Hit::SignIn(i)));
-                } else if !s.off {
-                    all.push(("连一下", look::FILL3, Hit::CheckServer(i)));
-                }
-                if !s.config.is_empty() {
-                    all.push(("改", look::FILL3, Hit::EditServer(i)));
-                }
-                all.extend([(turn, look::FILL3, Hit::SwitchServer(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]);
+            if sign && !s.off {
+                all.push(("登录", look::TINT, Hit::SignIn(i)));
+            } else if !s.off {
+                all.push(("连一下", look::FILL3, Hit::CheckServer(i)));
             }
+            if !s.config.is_empty() {
+                all.push(("改", look::FILL3, Hit::EditServer(i)));
+            }
+            all.extend([(turn, look::FILL3, Hit::SwitchServer(i)), ("删掉…", look::FILL3, Hit::RemoveServer(i))]);
             let tag = if s.off { "关着" } else if s.project { "这个项目的" } else { "" };
-            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (tag, look::DIM), (&detail, if failed { look::RED } else { look::FAINT }), s.off, asked || sign, &all, clip, quads);
+            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (tag, look::DIM), (&detail, if failed { look::RED } else { look::FAINT }), s.off, sign, &all, clip, quads);
         }
         ry += none(servers.len());
 
@@ -725,21 +709,16 @@ impl State {
             }
             self.card([x, ry, w, secrets.len() as f32 * ROW], ROW, clip, quads);
             for (i, Secret { name, users, from }) in secrets.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
-                let asked = confirm == Some(SECRETS + i);
                 let detail = match from {
                     Some((from, at)) if users.is_empty() => format!("自动收进来的 · {from} · {}", when::clock(*at / 1000, when::today())),
                     _ if users.is_empty() => "没看到模型、服务在用；命令、脚本里可能写着它".to_string(),
-                    _ if asked => format!("删了，{users} 就连不上了"),
                     _ => format!("用在 {users}"),
                 };
-                let mut all = vec![("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::Confirm(SECRETS + i))];
-                if asked {
-                    all = vec![("删掉", look::RED_BG, Hit::RemoveSecret(i)), ("留着", look::FILL3, Hit::Unconfirm)];
-                } else if from.is_some() {
+                let mut all = vec![("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::RemoveSecret(i))];
+                if from.is_some() {
                     all.insert(0, ("不是密钥", look::FILL3, Hit::ReleaseSecret(i)));
                 }
-                let color = if asked && !users.is_empty() { look::RED } else { look::FAINT };
-                self.draw_row(x, ry + i as f32 * ROW, w, name, ("", look::DIM), (&detail, color), false, asked, &all, clip, quads);
+                self.draw_row(x, ry + i as f32 * ROW, w, name, ("", look::DIM), (&detail, look::FAINT), false, false, &all, clip, quads);
             }
             ry += none(secrets.len());
         }
@@ -756,22 +735,19 @@ impl State {
         }
         self.card([x, ry, w, skills.len() as f32 * ROW], ROW, clip, quads);
         for (i, s) in skills.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
-            let asked = confirm == Some(SKILLS + i);
-            let all: &[(&str, u32, Hit)] = if asked {
-                &[("删掉", look::RED_BG, Hit::RemoveSkill(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-            } else if s.source == "EDITH" {
-                &[("改", look::FILL3, Hit::EditSkill(i)), ("看文件", look::FILL3, Hit::Skill(i)), ("删掉…", look::FILL3, Hit::Confirm(SKILLS + i))]
+            let all: &[(&str, u32, Hit)] = if s.source == "EDITH" {
+                &[("改", look::FILL3, Hit::EditSkill(i)), ("看文件", look::FILL3, Hit::Skill(i)), ("删掉…", look::FILL3, Hit::RemoveSkill(i))]
             } else {
                 &[("看文件", look::FILL3, Hit::Skill(i))]
             };
-            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, asked, all, clip, quads);
+            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, false, all, clip, quads);
         }
         ry += none(skills.len());
 
-        self.draw_scripts(x, ry, w, confirm, clip, quads);
+        self.draw_scripts(x, ry, w, clip, quads);
         ry += self.scripts_height();
 
-        self.draw_plugins(x, ry, w, confirm, clip, quads);
+        self.draw_plugins(x, ry, w, clip, quads);
         ry += self.plugins_height();
 
         self.words("别的工具", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
@@ -797,7 +773,6 @@ impl State {
         // 定时任务要助手那头的本事（那台的 edith 旧了、管不了设置的就不列）
         let loops = self.loop_count();
         let mut ry = top - self.scrolled(top, bottom, part * 4.0 + tall(agents) + tall(defs.len() - agents) + tall(loops) + ROW * 2.0 + 20.0 + if usual.is_some() { part + ROW } else { 0.0 } + if own.is_some() { part + ROW } else { 0.0 } + if self.brain.stops.is_empty() { 0.0 } else { part + ROW });
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         if let Some(now) = usual {
             self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
             self.text_right("以前没选过权限的会话也跟着变", x + w, ry + 15.0, clip, look::FAINT);
@@ -840,16 +815,13 @@ impl State {
             self.card([x, ry, w, n as f32 * ROW], ROW, clip, quads);
             for i in (from..from + n).filter(|i| ry + (*i - from + 1) as f32 * ROW > top && ry + ((*i - from) as f32) * ROW < bottom) {
                 let d = &defs[i];
-                let asked = confirm == Some(i);
-                let all: &[(&str, u32, Hit)] = if asked {
-                    &[("删掉", look::RED_BG, Hit::RemoveDef(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-                } else if d.fixed {
+                let all: &[(&str, u32, Hit)] = if d.fixed {
                     &[("看文件", look::FILL3, Hit::DefFile(i))]
                 } else {
-                    &[("改", look::FILL3, Hit::EditDef(i)), ("看文件", look::FILL3, Hit::DefFile(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]
+                    &[("改", look::FILL3, Hit::EditDef(i)), ("看文件", look::FILL3, Hit::DefFile(i)), ("删掉…", look::FILL3, Hit::RemoveDef(i))]
                 };
                 let name = if made == Made::Agent { d.name.clone() } else { format!("/{}", d.name) };
-                self.draw_row(x, ry + (i - from) as f32 * ROW, w, &name, (&d.source, look::DIM), (&d.about, look::FAINT), false, asked, all, clip, quads);
+                self.draw_row(x, ry + (i - from) as f32 * ROW, w, &name, (&d.source, look::DIM), (&d.about, look::FAINT), false, false, all, clip, quads);
             }
             ry += tall(n);
         }
@@ -864,7 +836,7 @@ impl State {
             self.words(&note, 12.5, false, x, ry, w, clip, look::FAINT);
         }
         self.card([x, ry, w, loops as f32 * ROW], ROW, clip, quads);
-        self.draw_loops(x, ry, w, ROW, confirm, clip, quads);
+        self.draw_loops(x, ry, w, ROW, clip, quads);
         ry += tall(loops);
         self.words("自我改进", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += part;
@@ -1021,7 +993,6 @@ impl State {
             let none = if self.brain.asking_memos() { "正在读…" } else if self.page.as_ref().is_some_and(|p| !p.fields[0].text.trim().is_empty()) { "没有搜到" } else if away { "没有归档的" } else { "还没有。对它说「记住……」，或者自己记一条" };
             self.words(none, 12.5, false, x, ry + 8.0, w, clip, look::FAINT);
         }
-        let confirm = self.page.as_ref().is_some_and(|p| p.confirm.is_some());
         let all = memos.len() as f32 * ROW + if lines.is_empty() { 0.0 } else { tall };
         self.card([x, ry, w, all], f32::INFINITY, clip, quads);
         let (x, w) = (x + 14.0, w - 28.0);
@@ -1054,14 +1025,12 @@ impl State {
                 self.words(&note, 11.5, false, x, ty - 1.0, w, clip, if pinned { look::ACCENT } else { look::FAINT });
                 if on {
                     let pin = if m.pinned { "不常驻" } else { "设为常驻" };
-                    let all: &[(&str, u32, Hit)] = if confirm {
-                        &[("删掉", look::RED_BG, Hit::RemoveMemo), ("留着", look::FILL3, Hit::Unconfirm)]
-                    } else if away {
-                        &[("恢复", look::FILL3, Hit::PutMemo), ("删掉…", look::FILL3, Hit::Confirm(0))]
+                    let all: &[(&str, u32, Hit)] = if away {
+                        &[("恢复", look::FILL3, Hit::PutMemo), ("删掉…", look::FILL3, Hit::RemoveMemo)]
                     } else if self.brain.memo_away.is_some() {
-                        &[("改", look::FILL3, Hit::EditMemo), (pin, look::FILL3, Hit::PinMemo), ("归档", look::FILL3, Hit::PutMemo), ("删掉…", look::FILL3, Hit::Confirm(0))]
+                        &[("改", look::FILL3, Hit::EditMemo), (pin, look::FILL3, Hit::PinMemo), ("归档", look::FILL3, Hit::PutMemo), ("删掉…", look::FILL3, Hit::RemoveMemo)]
                     } else {
-                        &[("改", look::FILL3, Hit::EditMemo), (pin, look::FILL3, Hit::PinMemo), ("删掉…", look::FILL3, Hit::Confirm(0))]
+                        &[("改", look::FILL3, Hit::EditMemo), (pin, look::FILL3, Hit::PinMemo), ("删掉…", look::FILL3, Hit::RemoveMemo)]
                     };
                     self.buttons(x + w, ty + 16.0, all, clip, quads);
                 }

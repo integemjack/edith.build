@@ -62,6 +62,8 @@ pub enum Line {
 
 /// 工具、思考那行前面的立体图标多大
 pub const SIGN: f32 = 20.0;
+/// 展开的内容往里缩多少：对齐 ▸ 后面的字
+const FOLD: f32 = 16.0;
 
 /// 附件那行的键（Piece::action）
 pub const FILE: &str = "file:";
@@ -852,7 +854,7 @@ impl<'a> Builder<'a> {
             Line::Head { key, text, open, sign } => {
                 let base = sans(SMALL, SMALL_LINE, if sign.shape == Shape::Think { look::DIM } else { look::HEAD });
                 let shown = format!("{} {text}", if *open { "▾" } else { "▸" });
-                let d = self.start(Kind::Flow { indent: SIGN + 6.0 }, 0.0, 0);
+                let d = self.start(Kind::Flow { indent: 0.0 }, 0.0, 0);
                 d.sign = Some(*sign);
                 d.action = Some(key.clone());
                 Self::plain(d, &shown, &base);
@@ -885,7 +887,7 @@ impl<'a> Builder<'a> {
                     Tone::Add => mono(12.0, 18.0, look::GREEN),
                     Tone::Del => mono(12.0, 18.0, look::RED),
                 };
-                self.flow(SIGN + 6.0, 0).lines.push((text.clone(), AttrsList::new(&base), None));
+                self.flow(FOLD, 0).lines.push((text.clone(), AttrsList::new(&base), None));
                 Ctx::None
             }
             Line::Body(t) => self.markdown(i, t.trim_end_matches('\r'), ctx),

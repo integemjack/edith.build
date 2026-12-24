@@ -8,6 +8,7 @@ use crate::gfx::{Quad, rgba};
 use crate::improve::{LINE, Line, changed};
 use crate::proto::text;
 use crate::pages::{Kind, Page};
+use crate::settings::Buttons;
 use crate::{Hit, State, look};
 
 const ROW: f32 = crate::settings::ROW;
@@ -79,14 +80,6 @@ impl State {
         }
     }
 
-    /// 问着「退回」的是哪一版（0 是恢复自带的）
-    pub fn prompt_version(&self, i: usize) -> Option<String> {
-        match i {
-            0 => Some("自带的".into()),
-            i => self.aide.prompts["history"].get(i - 1).map(|v| text(v, "id").to_string()),
-        }
-    }
-
     pub fn press_prompts(&mut self, hit: Hit) -> bool {
         let Hit::Prompts(what) = hit else { return false };
         let id = |st: &State, i: usize| text(&st.aide.prompts["history"][i], "id").to_string();
@@ -120,7 +113,6 @@ impl State {
         };
         self.brain.page_error.clear();
         self.aide.ask(method, params, Ask::Prompts);
-        self.unconfirm();
         true
     }
 
@@ -143,7 +135,6 @@ impl State {
         let state = self.aide.prompts.clone();
         let versions = history(&state);
         let (git, busy) = (state["gitAvailable"] != false, state["busy"] == true);
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let got = self.aide.prompt_changes.take();
         let Some(shown) = self.prompted() else { return };
         if let Some((id, changes)) = got
@@ -178,18 +169,9 @@ impl State {
         let mut y = top - self.scrolled(top, bottom, total);
 
         self.card([x, y, w, ROW * 3.0], ROW, clip, quads);
-        let (asked, all_buttons): (bool, Vec<(&str, u32, Hit)>) = match confirm {
-            Some(0) => (true, vec![("都换成自带的", look::RED_BG, Hit::Prompts(Do::Bundled)), ("不了", look::FILL3, Hit::Unconfirm)]),
-            _ if busy || versions.len() < 2 && git => (false, vec![]),
-            _ => (false, vec![("恢复成自带的…", look::FILL3, Hit::Confirm(0))]),
-        };
-        // 没有 git 就没留底
-        let about = match (asked, git) {
-            (true, true) => ("现在的会留着一版，还退得回来", look::SOFT),
-            (true, false) => ("没有 git，改过的都没了，找不回来", look::AMBER),
-            _ => (text(&state, "directory"), look::FAINT),
-        };
-        self.draw_row(x, y, w, "放在哪", (if busy { "正在换" } else { "" }, look::DIM), about, false, asked || !busy, &all_buttons, clip, quads);
+        let bundled = [("恢复成自带的…", look::FILL3, Hit::Prompts(Do::Bundled))];
+        let bundled: Buttons = if busy || versions.len() < 2 && git { &[] } else { &bundled };
+        self.draw_row(x, y, w, "放在哪", (if busy { "正在换" } else { "" }, look::DIM), (text(&state, "directory"), look::FAINT), false, !busy, bundled, clip, quads);
         y += ROW;
         let auto = state["autoRollback"] == true;
         let note = text(&state, "autoRollbackNote");
@@ -226,23 +208,18 @@ impl State {
             if y + ROW > top && y < bottom {
                 // 最早的那版没有上一版可比
                 let first = i + 1 == versions.len();
-                let asked = confirm == Some(i + 1);
                 let mut act = Vec::new();
-                if asked {
-                    act.extend([("退回去", look::TINT, Hit::Prompts(Do::Back(i))), ("不了", look::FILL3, Hit::Unconfirm)]);
-                } else {
-                    if !first {
-                        act.push((if more > 0.0 { "收起" } else { "看改动" }, look::FILL3, Hit::Prompts(Do::Show(i))));
-                    }
-                    if i > 0 && !busy {
-                        act.push(("退回这版…", look::FILL3, Hit::Confirm(i + 1)));
-                    }
+                if !first {
+                    act.push((if more > 0.0 { "收起" } else { "看改动" }, look::FILL3, Hit::Prompts(Do::Show(i))));
+                }
+                if i > 0 && !busy {
+                    act.push(("退回这版…", look::FILL3, Hit::Prompts(Do::Back(i))));
                 }
                 let mut about = format!("{} · {}", text(v, "time"), text(v, "shortID"));
                 if let Some(score) = crate::marks::of(&self.aide.marks, text(v, "shortID")) {
                     about += &format!(" · 30 天 {score}");
                 }
-                self.draw_row(x, y, w, text(v, "message"), (if i == 0 { "现在用的" } else { "" }, look::DIM), (&about, look::FAINT), false, asked || more > 0.0, &act, clip, quads);
+                self.draw_row(x, y, w, text(v, "message"), (if i == 0 { "现在用的" } else { "" }, look::DIM), (&about, look::FAINT), false, more > 0.0, &act, clip, quads);
             }
             y += ROW;
             if more > 0.0 {

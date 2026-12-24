@@ -2572,6 +2572,7 @@ impl Brain {
                 }
             }
             Req::Revert { id } => {
+                self.stale = true;
                 let mut failed = Vec::new();
                 for f in r["failed"].as_array().into_iter().flatten() {
                     let path = f["path"].as_str().unwrap_or("");
@@ -2738,7 +2739,10 @@ impl Brain {
                         self.reload(&id);
                         self.look_changes(&id);
                     }
-                    "files" => self.look_changes(&id),
+                    "files" => {
+                        self.stale = true;
+                        self.look_changes(&id);
+                    }
                     _ => {}
                 }
                 self.list();

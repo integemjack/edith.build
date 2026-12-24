@@ -18,8 +18,6 @@ use crate::text::Src;
 use crate::voice::{self, Talk, Told};
 use crate::{Hit, State, UserEvent, look, proto};
 
-/// 「删掉…」问着的时候 confirm 里从这里数（前面的是聊天工具）
-pub const VOICES: usize = 1 << 20;
 const KINDS: [&str; 14] = ["gguf", "wav", "mp3", "m4a", "m4b", "aac", "flac", "ogg", "aif", "aiff", "caf", "mp4", "mov", "mkv"];
 /// 留多长、至少多长、最多往下找多长（秒）
 const KEEP: usize = 15;
@@ -360,7 +358,6 @@ impl State {
             }
             Hit::PickVoice(i) => {
                 let name = i.checked_sub(1).and_then(|i| voices(self.aide.speech()).get(i).cloned()).unwrap_or_default();
-                self.unconfirm();
                 self.aide.ask("assistant.settings.update", json!({ "voice": name }), Ask::Do("换声音"));
             }
             Hit::TryVoice(i) => {
@@ -368,7 +365,6 @@ impl State {
                 self.try_voice("powers.tryVoice", "name", name);
             }
             Hit::DropVoice(i) => {
-                self.unconfirm();
                 if let Some(name) = voices(self.aide.speech()).get(i).filter(|n| self.aide.mine(n)).cloned() {
                     self.aide.ask("powers.deleteVoice", json!({ "name": name }), Ask::Do("删声音"));
                     self.aide.ask("assistant.settings.update", json!({ "voice": "" }), Ask::Do("换声音"));
@@ -380,7 +376,7 @@ impl State {
     }
 
     /// 语音那段下面：用哪个声音念。回画到哪了
-    pub fn draw_voices(&mut self, x: f32, mut y: f32, w: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+    pub fn draw_voices(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         if !self.aide.has_speech() {
             return y;
         }
@@ -389,11 +385,7 @@ impl State {
         let at = all.iter().position(|v| *v == now);
         let mut buttons = vec![("加一个", look::FILL2, Hit::AddVoice)];
         if let Some(i) = at.filter(|_| self.aide.mine(&now)) {
-            if confirm == Some(VOICES + i) {
-                buttons = vec![("删掉", look::RED_BG, Hit::DropVoice(i)), ("留着", look::FILL3, Hit::Unconfirm)];
-            } else {
-                buttons.insert(0, ("删掉选着的…", look::FILL2, Hit::Confirm(VOICES + i)));
-            }
+            buttons.insert(0, ("删掉选着的…", look::FILL2, Hit::DropVoice(i)));
         }
         let left = self.buttons(x + w, y, &buttons, clip, quads);
         self.words("用哪个声音念，点小三角先听听。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);

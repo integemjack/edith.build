@@ -63,9 +63,9 @@ impl State {
         self.aide.channels.iter().find(|c| c["id"] == json!(id))
     }
 
-    /// 绑着的第几个是谁：确认解绑时对得上人
-    pub fn bound_name(&self, i: usize) -> Option<String> {
-        bound(self.room()?).get(i).map(|b| b.1.clone())
+    /// 绑着的第几个：是不是群、认它的、叫什么
+    pub fn bound_to(&self, i: usize) -> Option<(bool, String, String)> {
+        bound(self.room()?).get(i).cloned()
     }
 
     /// 这几样上点了一下；归这里管的回 true
@@ -93,7 +93,6 @@ impl State {
                 if let Some(id) = id(self, i) {
                     self.aide.tell("删掉", "assistant.channels.remove", json!({ "id": id }));
                 }
-                self.unconfirm();
             }
             Hit::ChannelAdd(kind) => {
                 let mut p = Page::new(Kind::Channel(kind));
@@ -132,7 +131,6 @@ impl State {
                             let (method, key) = if *group { ("assistant.channels.removeGroup", "chatKey") } else { ("assistant.channels.removeOwner", "senderID") };
                             self.aide.tell("解绑", method, json!({ "id": c["id"], key: who }));
                         }
-                        self.unconfirm();
                     }
                     _ => {}
                 }
@@ -243,7 +241,6 @@ impl State {
             self.words("还没有。加上后不在电脑前也能在手机上跟它说话、批准", 12.5, false, x, y, w, clip, look::FAINT);
             return y + 30.0;
         }
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         self.card([x, y, w, channels.len() as f32 * 50.0], 50.0, clip, quads);
         for (i, c) in channels.iter().enumerate() {
             let off = c["enabled"] == false;
@@ -253,13 +250,8 @@ impl State {
                 quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
             }
             self.hit_in(r, clip, Hit::ChannelOpen(i));
-            let asked = confirm == Some(i);
-            let all: &[(&str, u32, Hit)] = if asked {
-                &[("删掉", look::RED_BG, Hit::ChannelRemove(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-            } else {
-                &[("设置", look::FILL3, Hit::ChannelOpen(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i)), ("删掉…", look::FILL3, Hit::Confirm(i))]
-            };
-            let left = if over || asked { self.buttons(x + w - 14.0, y + 10.0, all, clip, quads) } else { x + w - 14.0 };
+            let all = [("设置", look::FILL3, Hit::ChannelOpen(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i)), ("删掉…", look::FILL3, Hit::ChannelRemove(i))];
+            let left = if over { self.buttons(x + w - 14.0, y + 10.0, &all, clip, quads) } else { x + w - 14.0 };
             let who: Vec<String> = bound(c).into_iter().map(|b| b.2).collect();
             let detail = if who.is_empty() { "还没绑人：点「设置」出绑定码".into() } else { format!("绑了 {}", who.join("、")) };
             let detail = [text(c, "statusText"), &detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -320,7 +312,6 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let high = self.page.as_ref().map_or(0.0, |p| p.high);
         let from = top - self.scrolled(top, bottom, high);
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
 
         // 绑着的人和群
         let all = bound(&c);
@@ -339,12 +330,7 @@ impl State {
         }
         self.card([x, y, w, all.len() as f32 * 44.0], 44.0, clip, quads);
         for (i, (group, _, name)) in all.iter().enumerate() {
-            let buttons: &[(&str, u32, Hit)] = if confirm == Some(i) {
-                &[("解绑", look::RED_BG, Hit::Unbind(i)), ("留着", look::FILL3, Hit::Unconfirm)]
-            } else {
-                &[("解绑…", look::FILL3, Hit::Confirm(i))]
-            };
-            let left = self.buttons(x + w - 14.0, y + 8.0, buttons, clip, quads);
+            let left = self.buttons(x + w - 14.0, y + 8.0, &[("解绑…", look::FILL3, Hit::Unbind(i))], clip, quads);
             let name = if *group { format!("{name} · 群") } else { name.clone() };
             self.words(&name, 14.0, false, x + 14.0, y + 11.0, left - x - 26.0, clip, look::INK);
             y += 44.0;

@@ -20,8 +20,6 @@ const LINES: [&str; 3] = [
     "帮我看一下各个会话现在怎么样了，有问题马上告诉我。",
     "明天上午十点提醒我开会，记得把昨天的进度整理一下。",
 ];
-/// 等着再点一下确认的是「删掉」
-const DROP: usize = 9000;
 
 /// 正在登记的这一回
 #[derive(Default)]
@@ -79,7 +77,6 @@ impl State {
                     return true;
                 }
                 self.stop_enroll();
-                self.unconfirm();
                 if !matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Print)) {
                     self.sheet(Page::new(Kind::Print));
                 }
@@ -93,7 +90,6 @@ impl State {
                 self.aide.enroll = Some(e);
             }
             Hit::PrintDo(what) => {
-                self.unconfirm();
                 self.aide.ask("voice.print", json!({ "do": what }), Ask::Print);
             }
             _ => return false,
@@ -137,7 +133,7 @@ impl State {
     }
 
     /// 语音那段下面：你的声纹。那台算不了、网关太旧的不列；回画到哪了
-    pub fn draw_print(&mut self, [x, mut y, w]: [f32; 3], confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+    pub fn draw_print(&mut self, [x, mut y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let config = self.aide.state["config"].clone();
         if self.aide.has_speech() {
             self.words("你说完停多久算一句说完", 12.5, false, x, y + 4.0, w, clip, look::DIM);
@@ -151,10 +147,8 @@ impl State {
         }
         self.words("你的声纹", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         let any = print["enrolled"] == true;
-        let buttons = if confirm == Some(DROP) {
-            vec![("删掉", look::RED_BG, Hit::PrintDo("clear")), ("留着", look::FILL3, Hit::Unconfirm)]
-        } else if any {
-            let mut all = vec![("重新登记", look::FILL2, Hit::PrintStart), ("删掉…", look::FILL2, Hit::Confirm(DROP))];
+        let buttons = if any {
+            let mut all = vec![("重新登记", look::FILL2, Hit::PrintStart), ("删掉…", look::FILL2, Hit::PrintDo("clear"))];
             if print["adapted"] == true {
                 all.insert(0, ("恢复成登记时的", look::FILL2, Hit::PrintDo("reset")));
             }

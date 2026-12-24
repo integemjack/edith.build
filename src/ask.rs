@@ -1,17 +1,49 @@
-//! 删会话之前弹出来问一句：盖住整个窗口（设置开着也盖），答了才接着用。
+//! 要问一声再做的（删掉、撤回、推送……）：点了先弹出来问，盖住整个窗口（设置开着也盖），答应了才做。
+//! 各页的按钮带的就是要做的那件事；哪些要问、问什么都在这里。
 
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::text::Src;
-use crate::{Hit, State, kin, look, wrap};
+use crate::files::bytes;
+use crate::{Hit, State, improve, kin, look, prompts, wrap};
 
 const PAD: f32 = 22.0;
 /// 名字太长的只写这么多字
 const NAME: usize = 60;
+/// 技能、子智能体、命令删了去哪
+const ASIDE: &str = "文件先挪到一边，在「设置 › 通用 › 存储」里清掉之前还找得回来。";
 
-/// 写的那几句、有哪几个按钮。kids：下面有几段子会话
-fn words(title: &str, kids: usize, busy: bool) -> (String, String, Vec<(&'static str, u32, Hit)>) {
-    let name: String = title.chars().take(NAME).collect();
-    let more = if title.chars().count() > NAME { "…" } else { "" };
+/// 问的一句。who 认的是哪一个：列表自己会变，第几个对不上人就不问了
+pub struct Question {
+    who: String,
+    pub title: String,
+    said: String,
+    buttons: Vec<(&'static str, u32, Hit)>,
+}
+
+/// 这些不能一点就做
+pub fn asks(hit: Hit) -> bool {
+    match hit {
+        Hit::Remove(_) | Hit::RemoveModel(_) | Hit::DropLocal(_) | Hit::DropPower(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) => true,
+        Hit::RemoveSkill(_) | Hit::RemoveDef(_) | Hit::RemoveScript(_) | Hit::RemovePlugin(_) | Hit::LoopRemove(_) | Hit::RemoveMemo => true,
+        Hit::Clear(_) | Hit::ChannelRemove(_) | Hit::Unbind(_) | Hit::AideClear | Hit::DropVoice(_) | Hit::PrintDo("clear") => true,
+        Hit::Revert(_) | Hit::RevertAll => true,
+        Hit::Improve(improve::Do::Push(_) | improve::Do::Discard(_)) | Hit::Prompts(prompts::Do::Bundled | prompts::Do::Back(_)) => true,
+        _ => false,
+    }
+}
+
+fn short(name: &str) -> String {
+    let line = name.trim().lines().next().unwrap_or("");
+    let cut: String = line.chars().take(NAME).collect();
+    if cut.len() < name.trim().len() { cut + "…" } else { cut }
+}
+
+fn question(who: impl Into<String>, title: String, said: impl Into<String>, does: &'static str) -> Question {
+    Question { who: who.into(), title, said: said.into(), buttons: vec![("取消", look::FILL3, Hit::Unsure), (does, look::RED_BG, Hit::Sure(false))] }
+}
+
+/// 删一段会话。kids：下面有几段子会话
+fn session(id: &str, title: &str, kids: usize, busy: bool) -> Question {
     let mut said = Vec::new();
     if kids > 0 {
         said.push(format!("它下面有 {kids} 段子会话，可以一起删，也可以留着。"));
@@ -20,55 +52,188 @@ fn words(title: &str, kids: usize, busy: bool) -> (String, String, Vec<(&'static
         said.push("还在干活的会先停下。".into());
     }
     said.push("删掉不能恢复。".into());
-    let mut all = vec![("取消", look::FILL3, Hit::Unconfirm)];
+    let mut q = question(id, format!("删除「{}」？", short(title)), said.join("\n"), "删除");
     if kids > 0 {
-        all.extend([("只删它", look::RED_BG, Hit::Remove(false)), ("一起删", look::RED_BG, Hit::Remove(true))]);
-    } else {
-        all.push(("删除", look::RED_BG, Hit::Remove(false)));
+        q.buttons.truncate(1);
+        q.buttons.extend([("只删它", look::RED_BG, Hit::Sure(false)), ("一起删", look::RED_BG, Hit::Sure(true))]);
     }
-    (format!("删除「{name}{more}」？"), said.join("\n"), all)
+    q
 }
 
 impl State {
+    /// 这件事该怎么问；没有那一项了是 None
+    fn question(&self, hit: Hit) -> Option<Question> {
+        let b = &self.brain;
+        let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or("").to_string();
+        Some(match hit {
+            Hit::Remove(i) => {
+                let s = b.summaries.get(i)?;
+                let kids = kin::tree(&b.summaries, &Default::default(), None).iter().find(|k| k.at == i).map_or(0, |k| k.kids);
+                let busy = b.busy(&s.id) || kids > 0 && b.summaries.iter().any(|k| b.busy(&k.id) && b.below(&k.id, &s.id));
+                session(&s.id, &s.title, kids, busy)
+            }
+            Hit::RemoveModel(i) => {
+                let m = b.models.get(i)?;
+                question(&m.id, format!("删掉模型「{}」？", short(&m.title)), "", "删掉")
+            }
+            Hit::DropLocal(i) => {
+                let m = self.local_list("local").get(i)?.clone();
+                question(text(&m, "id"), format!("删掉「{}」？", short(&text(&m, "name"))), "那台机器上下好的文件会删掉，要用得重新下。", "删掉文件")
+            }
+            Hit::DropPower(i) => {
+                let p = self.local_list("powers").get(i)?.clone();
+                question(text(&p, "id"), format!("删掉「{}」？", short(&text(&p, "title"))), "要用得重新装。", "删掉")
+            }
+            Hit::RemoveServer(i) => {
+                let name = &b.servers.get(i)?.name;
+                question(name, format!("删掉 MCP 服务「{}」？", short(name)), "", "删掉")
+            }
+            Hit::RemoveSecret(i) => {
+                let s = b.secrets.as_ref()?.get(i)?;
+                let said = if s.users.is_empty() { "命令、脚本里可能写着它。".into() } else { format!("删了，{} 就连不上了。", s.users) };
+                question(&s.name, format!("删掉密钥「{}」？", short(&s.name)), said, "删掉")
+            }
+            Hit::RemoveSkill(i) => {
+                let s = b.skills.get(i)?;
+                question(&s.file, format!("删掉技能「{}」？", short(&s.name)), ASIDE, "删掉")
+            }
+            Hit::RemoveDef(i) => {
+                let d = b.defs.get(i)?;
+                let title = if d.agent { format!("删掉子智能体「{}」？", short(&d.name)) } else { format!("删掉命令「/{}」？", short(&d.name)) };
+                question(format!("{}{}", d.agent, d.name), title, ASIDE, "删掉")
+            }
+            Hit::RemoveScript(i) => {
+                let name = text(self.aide.scripts.as_ref()?.get(i)?, "name");
+                question(&name, format!("删掉脚本工具「{}」？", short(&name)), "会挪到那台工具文件夹的 .trash 里，还能找回来。", "删掉")
+            }
+            Hit::RemovePlugin(i) => {
+                let p = self.aide.plugins.as_ref()?.get(i)?;
+                let (name, title) = (text(p, "name"), text(&p["contents"], "title"));
+                question(&name, format!("删掉插件「{}」？", short(if title.is_empty() { &name } else { &title })), "它带来的技能、命令、MCP 服务、钩子也跟着没了。", "删掉")
+            }
+            Hit::LoopRemove(i) => {
+                let t = self.aide.loops.as_ref()?.get(i)?;
+                question(t["id"].to_string(), format!("删掉定时任务「{}」？", short(&text(t, "content"))), "", "删掉")
+            }
+            Hit::RemoveMemo => {
+                let id = self.open_memo()?;
+                let m = b.memos.iter().find(|m| m.id == id)?;
+                question(&id, "删掉这条记忆？".into(), format!("「{}」", short(&m.text)), "删掉")
+            }
+            Hit::Clear(i) => {
+                let (id, _, spare) = b.space.as_ref()?.items.get(i)?;
+                let (title, said) = match id.as_str() {
+                    "uploads" => ("清掉没在用的图和附件？", "哪段对话都没在用、放了 7 天的"),
+                    "logs" => ("清掉旧日志？", "7 天没再写的"),
+                    "trash" => ("把挪到一边的都清掉？", "删掉的技能、子智能体，带会话时换掉的旧文件，清掉就找不回来了"),
+                    _ => return None,
+                };
+                question(id, title.into(), format!("{said}，共 {}。", bytes(*spare)), "清掉")
+            }
+            Hit::ChannelRemove(i) => {
+                let c = self.aide.channels.get(i)?;
+                question(c["id"].to_string(), format!("删掉「{}」？", short(&text(c, "title"))), "再用得重新加、重新绑人。", "删掉")
+            }
+            Hit::Unbind(i) => {
+                let (group, who, name) = self.bound_to(i)?;
+                question(who, format!("解绑「{}」？", short(&name)), if group { "这个群里说的话它就不听了。" } else { "这个人说的话它就不听了。" }, "解绑")
+            }
+            Hit::AideClear => question("", "清空跟它说过的话？".into(), "说过的话、收到的回执都删掉，找不回来；记忆和各段会话不动。", "都删掉"),
+            Hit::DropVoice(i) => {
+                let name = self.voice_name(i)?;
+                question(&name, format!("删掉声音「{}」？", short(&name)), "念话换回默认的声音。", "删掉")
+            }
+            Hit::PrintDo("clear") => question("", "删掉你的声纹？".into(), "再用得重新念三句话登记。", "删掉"),
+            Hit::Revert(i) => {
+                let c = b.changes.get(i).filter(|_| !b.generating())?;
+                let said = match c.status.as_str() {
+                    _ if b.is_mixed(&c.path) => "后来别人也改了同一处，分不开：整份换回去，后来改的也会没。",
+                    "A" => "它是这段会话新建的，撤回就是删掉。",
+                    _ => "这段会话改的退回去，别人后来改的留着。",
+                };
+                question(format!("{}{said}", c.path), format!("撤回「{}」？", short(b.short(&c.path))), said, "撤回")
+            }
+            Hit::RevertAll => {
+                let n = b.changes.iter().filter(|c| c.known).count();
+                let id = b.current().filter(|_| !b.generating() && n > 0)?;
+                question(id, format!("撤回这段会话改的 {n} 个文件？"), "都回到这段会话改之前的样子，别人后来改的留着。", "撤回")
+            }
+            Hit::Improve(improve::Do::Push(i)) => {
+                let p = self.aide.improve["proposals"].get(i)?;
+                let mut q = question(text(p, "id"), format!("推送「{}」？", short(&text(p, "summary"))), format!("把分支 {} 推到远程仓库；合并由你决定。", text(p, "branch")), "推送");
+                q.buttons[1].1 = look::TINT;
+                q
+            }
+            Hit::Improve(improve::Do::Discard(i)) => {
+                let p = self.aide.improve["proposals"].get(i)?;
+                question(text(p, "id"), format!("丢掉「{}」？", short(&text(p, "summary"))), "改好的那个分支一起删掉。", "丢掉")
+            }
+            Hit::Prompts(prompts::Do::Bundled) => {
+                let kept = self.aide.prompts["gitAvailable"] != false;
+                question("", "都恢复成自带的？".into(), if kept { "现在的会留着一版，还退得回来。" } else { "那台没有 git：改过的都没了，找不回来。" }, "都换成自带的")
+            }
+            Hit::Prompts(prompts::Do::Back(i)) => {
+                let v = self.aide.prompts["history"].get(i)?;
+                let mut q = question(text(v, "id"), format!("退回「{}」？", short(&text(v, "message"))), "现在的也留着一版，还换得回来。", "退回去");
+                q.buttons[1].1 = look::TINT;
+                q
+            }
+            _ => return None,
+        })
+    }
+
     /// 前面有弹窗挡着：设置，或者正问着
     pub fn covered(&self) -> bool {
         self.in_sheet() || self.asking.is_some()
     }
 
-    /// 问着的那段在别处删掉了就不问了
-    pub fn still_asked(&mut self) -> bool {
-        let there = self.asking.as_ref().is_some_and(|id| self.brain.summaries.iter().any(|s| s.id == *id));
-        if !there {
-            self.asking = None;
-        }
-        there
+    pub fn ask(&mut self, hit: Hit) {
+        self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 
-    /// 答了：点在别处不算
-    pub fn answer_remove(&mut self, hit: Option<Hit>) {
-        let kids = match hit {
-            Some(Hit::Remove(kids)) => Some(kids),
-            Some(Hit::Unconfirm) => None,
-            _ => return,
+    /// 正问着什么（给读屏软件念的）
+    pub fn asked(&self) -> Option<String> {
+        self.asking.as_ref().and_then(|a| self.question(a.0)).map(|q| q.title)
+    }
+
+    /// 还问不问：那一项在别处删了、换了人就不问了
+    pub fn still_asked(&mut self) -> bool {
+        let Some((hit, who)) = self.asking.take() else { return false };
+        // 会话的先后常变：还是那一段，看它现在在第几
+        let hit = match hit {
+            Hit::Remove(_) => self.brain.summaries.iter().position(|s| s.id == who).map(Hit::Remove),
+            hit => Some(hit),
         };
-        let (Some(id), Some(kids)) = (self.asking.take(), kids) else { return };
-        if self.brain.current().is_some_and(|now| now == id || kids && self.brain.below(now, &id)) {
+        self.asking = hit.filter(|hit| self.question(*hit).is_some_and(|q| q.who == who)).map(|hit| (hit, who));
+        self.asking.is_some()
+    }
+
+    /// 答了：点在别处不算。答应了的回要做的那件事（删会话在这里就做了）
+    pub fn settle(&mut self, hit: Option<Hit>) -> Option<Hit> {
+        match hit {
+            Some(Hit::Unsure) => self.asking = None,
+            Some(Hit::Sure(kids)) if self.still_asked() => match self.asking.take()? {
+                (Hit::Remove(_), id) => self.remove_session(&id, kids),
+                (hit, _) => return Some(hit),
+            },
+            _ => {}
+        }
+        None
+    }
+
+    fn remove_session(&mut self, id: &str, kids: bool) {
+        if self.brain.current().is_some_and(|now| now == id || kids && self.brain.below(now, id)) {
             self.cancel_edit();
             self.page = None;
         }
-        self.brain.remove(&id, kids);
+        self.brain.remove(id, kids);
     }
 
     pub fn draw_ask(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
-        let all = &self.brain.summaries;
-        let Some(at) = all.iter().position(|s| Some(&s.id) == self.asking.as_ref()) else { return };
-        let kids = kin::tree(all, &Default::default(), None).iter().find(|k| k.at == at).map_or(0, |k| k.kids);
-        let id = &all[at].id;
-        let busy = self.brain.busy(id) || kids > 0 && all.iter().any(|s| self.brain.busy(&s.id) && self.brain.below(&s.id, id));
-        let (title, said, buttons) = words(&all[at].title, kids, busy);
+        let Some(q) = self.asking.as_ref().and_then(|a| self.question(a.0)) else { return };
         let pw = (w - 40.0).min(380.0);
         let mut lines = Vec::new();
-        for (text, size, bold, color) in [(title, 15.0, true, look::INK), (said, 13.0, false, look::SOFT)] {
+        for (text, size, bold, color) in [(q.title, 15.0, true, look::INK), (q.said, 13.0, false, look::SOFT)] {
             // 两截之间空一点
             let gap = if lines.is_empty() { 0.0 } else { 8.0 };
             for (i, l) in wrap(&text, size, pw - PAD * 2.0).iter().enumerate() {
@@ -86,7 +251,7 @@ impl State {
             self.text.push(Src::Label(k), x + PAD, ty + gap, NO_CLIP, color);
             ty += gap + high;
         }
-        self.buttons(x + pw - PAD, y + ph - PAD - 28.0, &buttons, NO_CLIP, quads);
+        self.buttons(x + pw - PAD, y + ph - PAD - 28.0, &q.buttons, NO_CLIP, quads);
     }
 
     /// 弹窗后面压暗、都点不着；窗口边上一圈淡影、一道边
@@ -110,13 +275,13 @@ mod tests {
     #[test]
     fn says_what_goes() {
         let labels = |kids, busy| {
-            let (title, said, all) = words("甲", kids, busy);
-            format!("{title}{said}{}", all.iter().map(|b| b.0).collect::<Vec<_>>().join("/"))
+            let q = session("1", "甲", kids, busy);
+            format!("{}{}{}", q.title, q.said, q.buttons.iter().map(|b| b.0).collect::<Vec<_>>().join("/"))
         };
         assert_eq!(labels(0, false), "删除「甲」？删掉不能恢复。取消/删除");
         assert_eq!(labels(2, true), "删除「甲」？它下面有 2 段子会话，可以一起删，也可以留着。\n还在干活的会先停下。\n删掉不能恢复。取消/只删它/一起删");
         // 一起删的那个才带下面的
-        assert!(words("甲", 2, false).2.iter().all(|b| (b.0 == "一起删") == (b.2 == Hit::Remove(true))));
-        assert_eq!(words(&"长".repeat(80), 0, false).0.chars().filter(|c| *c == '长').count(), NAME);
+        assert!(session("1", "甲", 2, false).buttons.iter().all(|b| (b.0 == "一起删") == (b.2 == Hit::Sure(true))));
+        assert_eq!((short(&"长".repeat(80)), short("看看邮件\n再说"), short(" 短 ")), ("长".repeat(NAME) + "…", "看看邮件…".into(), "短".into()));
     }
 }

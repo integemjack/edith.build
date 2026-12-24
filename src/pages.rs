@@ -1,6 +1,7 @@
 //! 盖在对话上的几页（选目录、模型、文件改动）、会话列表的搜索 / 改名 / 删除、放大看图。
 //! 都是 State 的一部分：画的和点的放在一处，main.rs 只管分派。
 
+use crate::ask::asks;
 use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::look;
@@ -32,8 +33,6 @@ pub const REPLY: usize = 106;
 pub const KEY: usize = 104;
 /// 被设置盖着的那页上的输入框，从这里数
 const BACK: usize = 200;
-/// 问「全部撤回」时 confirm 里写的
-const ALL: usize = usize::MAX;
 /// 会话列表里一段的标题多高
 const PART_H: f32 = 28.0;
 /// 按目录分的时候，一个目录先列几段
@@ -137,14 +136,11 @@ pub struct Page {
     pub scroll: f32,
     /// 上回画了多高（只有助手那几页记）
     pub high: f32,
-    /// 第几项等着再点一下确认、那项是谁（列表会自己变，序号对不上人就不算）
-    pub confirm: Option<usize>,
-    asked: String,
 }
 
 impl Page {
     pub fn new(kind: Kind) -> Page {
-        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, high: 0.0, confirm: None, asked: String::new() }
+        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, high: 0.0 }
     }
 
     /// 设置里的（弹窗），不是占着对话那块的
@@ -261,11 +257,6 @@ fn lay(rows: &[Row], columns: usize) -> Vec<Laid> {
 fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     let k = (max_w / w).min(max_h / h).min(1.0);
     ((w * k).max(1.0), (h * k).max(1.0))
-}
-
-/// 再点一下就真做的那些
-fn removes(hit: Hit) -> bool {
-    matches!(hit, Hit::Clear(_) | Hit::RemoveServer(_) | Hit::RemovePlugin(_) | Hit::RemoveScript(_) | Hit::RemoveSecret(_) | Hit::RemoveDef(_) | Hit::RemoveSkill(_) | Hit::LoopRemove(_) | Hit::RemoveMemo | Hit::RemoveModel(_) | Hit::ChannelRemove(_) | Hit::Revert(_) | Hit::RevertAll)
 }
 
 impl State {
@@ -443,7 +434,6 @@ impl State {
             self.close_find();
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {
-                _ if p.confirm.is_some() => p.confirm = None,
                 Kind::Models { editing, .. } if *editing && !self.brain.models.is_empty() => self.list_models(),
                 Kind::Login { .. } => self.leave_login(),
                 Kind::Place { folders, .. } if folders.is_some() => *folders = None,
@@ -482,17 +472,16 @@ impl State {
         self.find.typing &= matches!(hit, Some(Hit::Field(FIND) | Hit::Seek(_) | Hit::Keep));
         self.telling &= hit == Some(Hit::Field(TELL));
         self.side.keying &= hit == Some(Hit::Field(KEY));
-        if !hit.is_some_and(removes)
-            && let Some(p) = self.page.as_mut()
-        {
-            p.confirm = None;
-        }
         let Some(hit) = hit else { return false };
-        // 点「删掉」的当口列表变了：宁可不动
-        self.check_confirm();
-        if removes(hit) && self.page.as_ref().is_none_or(|p| p.confirm.is_none()) {
+        if asks(hit) {
+            self.ask(hit);
             return true;
         }
+        self.press_hit(hit)
+    }
+
+    /// 真去做（要问的已经答应了）
+    pub fn press_hit(&mut self, hit: Hit) -> bool {
         let model = |st: &State, i: usize| st.brain.models.get(i).map(|m| m.id.clone());
         let session = |st: &State, i: usize| st.brain.summaries.get(i).map(|s| (s.id.clone(), s.title.clone()));
         match hit {
@@ -542,8 +531,7 @@ impl State {
                     self.side.rename = Some((id, name));
                 }
             }
-            Hit::AskRemove(i) => self.asking = session(self, i).map(|s| s.0),
-            Hit::Keep | Hit::Unconfirm => {}
+            Hit::Keep => {}
             Hit::Models => self.open_models(),
             Hit::NewModel => self.edit_model(None),
             Hit::EditModel(i) => {
@@ -597,17 +585,10 @@ impl State {
                     self.brain.default_model(&id);
                 }
             }
-            Hit::Confirm(i) => {
-                let asked = self.nth_name(i);
-                if let Some(p) = self.page.as_mut() {
-                    (p.confirm, p.asked) = (Some(i), asked);
-                }
-            }
             Hit::RemoveModel(i) => {
                 if let Some(id) = model(self, i) {
                     self.brain.remove_model(&id);
                 }
-                self.unconfirm();
             }
             Hit::Web(what) => self.press_web(what),
             Hit::Changes => {
@@ -629,72 +610,20 @@ impl State {
                     }
                 }
             }
-            Hit::Revert(i) => {
-                let path = self.brain.changes.get(i).map(|c| c.path.clone());
-                if let Some(path) = path.filter(|_| !self.brain.generating()) {
-                    self.brain.revert(Some(&path));
+            Hit::Revert(_) | Hit::RevertAll if self.brain.generating() => {}
+            Hit::Revert(_) | Hit::RevertAll => {
+                let path = if let Hit::Revert(i) = hit { self.brain.changes.get(i).map(|c| c.path.clone()) } else { None };
+                if path.is_some() || hit == Hit::RevertAll {
+                    self.brain.revert(path.as_deref());
                 }
-                self.unconfirm();
-            }
-            Hit::RevertAll => {
-                if !self.brain.generating() {
-                    self.brain.revert(None);
+                if let Some(Page { kind: Kind::Changes { open, .. }, .. }) = self.page.as_mut() {
+                    *open = None;
                 }
-                self.unconfirm();
             }
             hit if self.press_files(hit) => {}
             hit => return self.press_settings(hit),
         }
         true
-    }
-
-    /// 这页的第几项是谁
-    fn nth_name(&self, i: usize) -> String {
-        let b = &self.brain;
-        let id = |v: &serde_json::Value| v["id"].to_string();
-        let name = match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Models { .. }) if i >= crate::local::POWERS => self.local_list("powers").get(i - crate::local::POWERS).map(id),
-            Some(Kind::Models { .. }) if i >= crate::local::LOCAL => self.aide.stock["local"].get(i - crate::local::LOCAL).map(id),
-            Some(Kind::Models { .. }) => b.models.get(i).map(|m| m.id.clone()),
-            Some(Kind::Tools { .. }) if i >= crate::scripts::SCRIPTS => {
-                self.aide.scripts.as_ref().and_then(|l| l.get(i - crate::scripts::SCRIPTS)).map(|t| t["name"].to_string())
-            }
-            Some(Kind::Tools { .. }) if i >= crate::plugins::PLUGINS => {
-                self.aide.plugins.as_ref().and_then(|l| l.get(i - crate::plugins::PLUGINS)).map(|p| p["name"].to_string())
-            }
-            Some(Kind::Tools { .. }) if i >= crate::settings::SKILLS => b.skills.get(i - crate::settings::SKILLS).map(|s| s.file.clone()),
-            Some(Kind::Tools { .. }) if i >= crate::settings::SECRETS => b.secrets.as_ref().and_then(|l| l.get(i - crate::settings::SECRETS)).map(|s| s.name.clone()),
-            Some(Kind::Tools { .. }) => b.servers.get(i).map(|s| s.name.clone()),
-            Some(Kind::Agents) if i >= crate::loops::LOOPS => self.aide.loops.as_ref().and_then(|l| l.get(i - crate::loops::LOOPS)).map(id),
-            Some(Kind::Agents) => b.defs.get(i).map(|d| format!("{}{}", d.agent, d.name)),
-            Some(Kind::Improve(_)) => self.proposal(i),
-            Some(Kind::Prompts(_)) => self.prompt_version(i),
-            Some(Kind::AideSettings) if i >= crate::timbre::VOICES => self.voice_name(i - crate::timbre::VOICES),
-            Some(Kind::AideSettings) => self.aide.channels.get(i).map(id),
-            Some(Kind::Room(_)) => self.bound_name(i),
-            Some(Kind::General) => b.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()),
-            Some(Kind::Changes { .. }) if i != ALL => b.changes.get(i).map(|c| c.path.clone()),
-            _ => None,
-        };
-        name.unwrap_or_default()
-    }
-
-    /// 问着的那项还是不是原来那个：不是就不问了
-    pub fn check_confirm(&mut self) {
-        if let Some(i) = self.page.as_ref().and_then(|p| p.confirm)
-            && self.nth_name(i) != self.page.as_ref().unwrap().asked
-        {
-            self.page.as_mut().unwrap().confirm = None;
-        }
-    }
-
-    pub fn unconfirm(&mut self) {
-        if let Some(p) = self.page.as_mut() {
-            p.confirm = None;
-            if let Kind::Changes { open, .. } = &mut p.kind {
-                *open = None;
-            }
-        }
     }
 
     /// 文件在这台上就在访达里指出来，在别的机器上就复制路径
@@ -1100,9 +1029,8 @@ impl State {
         let models = self.brain.models.clone();
         let row = 52.0;
         let scroll = self.scrolled(top, bottom, models.len() as f32 * row + self.local_height());
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         self.card([x, top - scroll, w, models.len() as f32 * row], row, clip, quads);
-        self.draw_local(x, top - scroll + models.len() as f32 * row, w, confirm, clip, quads);
+        self.draw_local(x, top - scroll + models.len() as f32 * row, w, clip, quads);
         let (x, w) = (x + 14.0, w - 28.0);
         for (i, m) in models.iter().enumerate() {
             let ry = top + i as f32 * row - scroll;
@@ -1119,11 +1047,9 @@ impl State {
             }
             let default = m.id == self.brain.default_model;
             let (right, by) = (x + w, ry + 10.0);
-            let left = if confirm == Some(i) {
-                self.buttons(right, by, &[("删掉", look::RED_BG, Hit::RemoveModel(i)), ("留着", look::FILL3, Hit::Unconfirm)], clip, quads)
-            } else if over && (!m.fixed || m.url.starts_with("power://")) {
+            let left = if over && (!m.fixed || m.url.starts_with("power://")) {
                 // 本地能力带来的在下面删
-                let mut all = if m.fixed { Vec::new() } else { vec![("删掉…", look::FILL3, Hit::Confirm(i))] };
+                let mut all = if m.fixed { Vec::new() } else { vec![("删掉…", look::FILL3, Hit::RemoveModel(i))] };
                 if !default {
                     all.insert(0, ("设为默认", look::FILL3, Hit::DefaultModel(i)));
                 }
@@ -1254,7 +1180,6 @@ impl State {
         let sum = |f: fn(&Change) -> u64| changes.iter().map(f).sum::<u64>();
         let root = self.brain.root();
         let (x, w, y) = self.draw_head(area, 980.0, "文件", &root, quads);
-        let confirm = self.page.as_ref().and_then(|p| p.confirm);
         let can = !self.brain.generating();
         let tall = self.lay_files();
         let part = if changes.is_empty() { 0.0 } else { PART };
@@ -1281,11 +1206,8 @@ impl State {
         if part > 0.0 {
             let title = format!("这段会话改了 {} 个，+{} −{}", changes.len(), sum(|c| c.added), sum(|c| c.removed));
             self.words(&title, 13.0, true, x, ry + 12.0, w, clip, look::SOFT);
-            if can && confirm == Some(ALL) {
-                let left = self.buttons(x + w, ry + 5.0, &[("撤回", look::RED_BG, Hit::RevertAll), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads);
-                self.text_right("都回到这段会话改之前的样子？", left - 6.0, ry + 11.0, clip, look::RED);
-            } else if can && changes.iter().filter(|c| c.known).count() > 1 {
-                self.buttons(x + w, ry + 5.0, &[("全部撤回…", look::FILL2, Hit::Confirm(ALL))], clip, quads);
+            if can && changes.iter().filter(|c| c.known).count() > 1 {
+                self.buttons(x + w, ry + 5.0, &[("全部撤回…", look::FILL2, Hit::RevertAll)], clip, quads);
             }
             ry += part;
         }
@@ -1297,15 +1219,8 @@ impl State {
                     quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::File(i));
-                let left = if confirm == Some(i) {
-                    let left = self.buttons(x + w, ry + 3.0, &[("撤回", look::RED_BG, Hit::Revert(i)), ("不了", look::FILL3, Hit::Unconfirm)], clip, quads);
-                    if self.brain.is_mixed(&c.path) {
-                        self.text_right("后来改的也会没，整份换回去？", left - 6.0, ry + 9.0, clip, look::RED) - 6.0
-                    } else {
-                        left
-                    }
-                } else if over {
-                    let mut all = vec![("看全文", look::FILL3, Hit::WholeFile(i)), ("撤回…", look::FILL3, Hit::Confirm(i))];
+                let left = if over {
+                    let mut all = vec![("看全文", look::FILL3, Hit::WholeFile(i)), ("撤回…", look::FILL3, Hit::Revert(i))];
                     all.truncate(if can && c.known { 2 } else { 1 });
                     self.buttons(x + w, ry + 3.0, &all[usize::from(c.status == "D")..], clip, quads)
                 } else {
@@ -1776,7 +1691,7 @@ impl State {
                     (can, if s.pinned { Icon::Unpin } else { Icon::Pin }, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
                     (can && free, Icon::Pencil, "改名", Hit::Rename(i)),
                     (can && free && whole, Icon::Leave, "带走", Hit::Give(crate::give::Do::Open(i))),
-                    (true, Icon::Trash, "删除", Hit::AskRemove(i)),
+                    (true, Icon::Trash, "删除", Hit::Remove(i)),
                 ];
                 links.extend(all.into_iter().filter(|l| l.0).map(|l| (l.1, l.2, l.3)));
             }

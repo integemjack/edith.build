@@ -375,9 +375,8 @@ enum Hit {
     /// 会话那行的：改名、问要不要删、真的删、不删了
     Pin(usize),
     Rename(usize),
-    AskRemove(usize),
     /// 后一个：下面的子会话一起
-    Remove(bool),
+    Remove(usize),
     Keep,
     /// 模型那页：打开、加一个、改第几个、哪家服务、问有哪些、用报的第几个、存、回到列表、设为默认、问要不要删、真的删
     Models,
@@ -393,8 +392,9 @@ enum Hit {
     SaveModel,
     BackToModels,
     DefaultModel(usize),
-    Confirm(usize),
-    Unconfirm,
+    /// 弹窗里（ask.rs）：做（连下面的子会话）、不做
+    Sure(bool),
+    Unsure,
     RemoveModel(usize),
     /// 文件改动那页：打开、展开第几个、撤回第几个、全部撤回
     Changes,
@@ -786,8 +786,8 @@ struct State {
     /// 设置盖着的那页（没有就是对话）；正在画被盖着的
     back: Option<Page>,
     behind: bool,
-    /// 问着要不要删的那段会话（ask.rs 的弹窗）
-    asking: Option<String>,
+    /// 正问着的（ask.rs 的弹窗）：要做哪件事、说的是哪一个
+    asking: Option<(Hit, String)>,
     /// 上回报给输入法的光标位置；在 X11 上；上回在哪个框里打字
     ime_area: Cell<Option<[f32; 4]>>,
     x11: bool,
@@ -1320,7 +1320,6 @@ impl State {
         self.follow_aide(o);
         self.follow_dictation(o);
         self.follow_reading(o);
-        self.check_confirm();
         self.follow_brain();
         if let Some(id) = self.brain.parted.take() {
             self.open(&id);
@@ -3220,11 +3219,15 @@ impl State {
         }
     }
 
-    /// 工具、思考那行前面的
+    /// 工具、思考那行：正在干的，左边有图标；干完了就没了
     fn put_signs(&mut self, list: [f32; 4]) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
         for (key, sign, r) in &self.chat.signs {
-            self.shapes.put(key, *sign, *r, clip, 1.0);
+            if sign.run {
+                self.shapes.put(key, *sign, *r, clip, 1.0);
+            } else {
+                self.shapes.leave(key, sign.shape, *r, clip);
+            }
         }
     }
 
@@ -3805,12 +3808,16 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         if st.recording.is_some() && !matches!(hit, Some(Hit::SetKey(_))) {
                             st.recording = None;
                         }
-                        // 问着要不要删：只有那几个按钮和窗口自己的点得着
+                        // 正问着：只有那几个按钮和窗口自己的点得着
                         if st.asking.is_some() {
                             if hit == Some(Hit::CloseWindow) {
                                 st.closing = true;
-                            } else if !st.press_frame(hit, button, mx, my) && button == MouseButton::Left {
-                                st.answer_remove(hit);
+                            } else if !st.press_frame(hit, button, mx, my)
+                                && button == MouseButton::Left
+                                && let Some(hit) = st.settle(hit)
+                                && !st.press_hit(hit)
+                            {
+                                st.press_aide(hit, &o);
                             }
                             st.window.request_redraw();
                             return;

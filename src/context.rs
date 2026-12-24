@@ -59,7 +59,7 @@ fn moved(hit: Hit, i: usize) -> Hit {
         Hit::Pin(_) => Hit::Pin(i),
         Hit::Rename(_) => Hit::Rename(i),
         Hit::Under(_) => Hit::Under(i),
-        Hit::AskRemove(_) => Hit::AskRemove(i),
+        Hit::Remove(_) => Hit::Remove(i),
         Hit::Give(crate::give::Do::Open(_)) => Hit::Give(crate::give::Do::Open(i)),
         Hit::Context(Do::Alone(_)) => Hit::Context(Do::Alone(i)),
         other => other,
@@ -167,7 +167,7 @@ impl State {
             (can, if s.pinned { "不置顶" } else { "置顶" }, Hit::Pin(i)),
             (can, "改名", Hit::Rename(i)),
             (can && free && whole, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
-            (self.brain.connected(), "删除…", Hit::AskRemove(i)),
+            (self.brain.connected(), "删除…", Hit::Remove(i)),
         ];
         self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
         if let Some(p) = &mut self.popup {
@@ -183,7 +183,7 @@ impl State {
                 let Some(c) = self.brain.changes.get(i).cloned() else { return };
                 let gone = c.status == "D";
                 all.push((!gone, "看全文", Hit::WholeFile(i)));
-                all.push((c.known && !self.brain.generating(), "撤回…", Hit::Confirm(i)));
+                all.push((c.known && !self.brain.generating(), "撤回…", Hit::Revert(i)));
                 (c.path, gone)
             }
             Hit::Leaf(i) => match self.leaf_path(i) {
@@ -254,7 +254,7 @@ impl State {
             hit = moved(hit, i);
         }
         // 改动列表也会变
-        if let Hit::WholeFile(at) | Hit::Confirm(at) = &mut hit {
+        if let Hit::WholeFile(at) | Hit::Revert(at) = &mut hit {
             let Some(i) = self.brain.changes.iter().position(|c| c.path == p.link) else { return Popped::Done };
             *at = i;
         }
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn follows_the_session_when_the_list_moves() {
         assert!(moved(Hit::Pin(3), 5) == Hit::Pin(5));
-        assert!(moved(Hit::AskRemove(0), 2) == Hit::AskRemove(2));
+        assert!(moved(Hit::Remove(0), 2) == Hit::Remove(2));
         assert!(moved(Hit::Context(Do::Alone(1)), 0) == Hit::Context(Do::Alone(0)));
         // 不是说会话的不动
         assert!(moved(Hit::Retry(4), 1) == Hit::Retry(4));

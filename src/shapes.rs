@@ -71,6 +71,8 @@ pub fn of_tool(name: &str) -> Shape {
 
 /// 变过去要多久（动起来、停下来也是）（秒）。和着色器里的一样
 const TURN: f32 = 0.6;
+/// 多不透明写这个：停下来的时候淡出去（着色器里算）
+const FADING: f32 = -1.0;
 /// 列表里停着的：换过一次，这么久以后才再换（秒）
 const REST: f32 = 1.4;
 
@@ -253,13 +255,20 @@ impl Shapes {
         self.place(key, sign, r, clip, solid, false);
     }
 
+    /// 干完了：刚才在动的停下来、淡出去，早就停了的不画
+    pub fn leave(&mut self, key: &str, shape: Shape, r: [f32; 4], clip: [f32; 4]) {
+        if self.poses.get(key).is_some_and(|p| p.to.1 || self.now < p.turned + TURN) {
+            self.place(key, Sign { shape, run: false, bad: false }, r, clip, FADING, false);
+        }
+    }
+
     /// 放一个停着的：换了形状才动那一下。一列好多个、一直有人在干的地方用
     pub fn keep(&mut self, key: &str, shape: Shape, r: [f32; 4], clip: [f32; 4]) {
         self.place(key, Sign { shape, run: false, bad: false }, r, clip, 1.0, true);
     }
 
     fn place(&mut self, key: &str, sign: Sign, r: [f32; 4], clip: [f32; 4], solid: f32, keep: bool) {
-        if r[1] > clip[3] || r[1] + r[3] < clip[1] || solid <= 0.0 {
+        if r[1] > clip[3] || r[1] + r[3] < clip[1] || solid == 0.0 {
             return;
         }
         let now = self.now;
@@ -515,7 +524,7 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
   let shine = smoothstep(0.80, 0.97, dot(bounce, lamp));
   let edge = pow(1.0 - clamp(s.z, 0.0, 1.0), 3.0);
   c = c * (0.34 + 0.95 * soft * soft) + c * edge * 0.55 + (c * 0.5 + vec3<f32>(0.28)) * shine;
-  let alpha = cover * o.look.y;
+  let alpha = cover * select(o.look.y, 1.0 - ease * (1.0 - lb), o.look.y < 0.0);
   return vec4<f32>(min(c, vec3<f32>(1.0)) * alpha, alpha);
 }
 "#;

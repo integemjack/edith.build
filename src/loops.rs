@@ -8,8 +8,6 @@ use crate::brain::parse_iso;
 use crate::gfx::Quad;
 use crate::{Hit, State, look, when};
 
-/// 「删掉…」问着的时候 confirm 里从这里数（前面的是子智能体、命令）
-pub const LOOPS: usize = 1 << 20;
 
 pub fn is_loop(text: &str) -> bool {
     text.trim().strip_prefix("/loop").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -97,7 +95,6 @@ impl State {
             _ => ("loops.remove", json!({ "id": id })),
         };
         self.aide.ask(method, params, Ask::Loops);
-        self.unconfirm();
         true
     }
 
@@ -123,12 +120,11 @@ impl State {
         }
     }
 
-    pub fn draw_loops(&mut self, x: f32, mut y: f32, w: f32, row: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_loops(&mut self, x: f32, mut y: f32, w: f32, row: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         for (i, t) in self.aide.loops.clone().unwrap_or_default().iter().enumerate() {
             if y + row > clip[1] && y < clip[3] {
-                let asked = confirm == Some(LOOPS + i);
                 let (paused, running) = (t["paused"] == true, t["runStartedAt"].is_string());
-                let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉…", look::FILL3, Hit::Confirm(LOOPS + i))];
+                let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉…", look::FILL3, Hit::LoopRemove(i))];
                 // 没做成的一次：要么马上跑、要么删
                 if failed(t) {
                     all.remove(0);
@@ -136,11 +132,8 @@ impl State {
                 if !running {
                     all.insert(0, ("马上跑", look::FILL3, Hit::LoopRun(i)));
                 }
-                if asked {
-                    all = vec![("删掉", look::RED_BG, Hit::LoopRemove(i)), ("留着", look::FILL3, Hit::Unconfirm)];
-                }
                 let name = t["content"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
-                self.draw_row(x, y, w, &name, (&schedule(&t["trigger"]), look::DIM), (&detail(t), look::FAINT), paused, asked, &all, clip, quads);
+                self.draw_row(x, y, w, &name, (&schedule(&t["trigger"]), look::DIM), (&detail(t), look::FAINT), paused, false, &all, clip, quads);
             }
             y += row;
         }

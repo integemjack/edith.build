@@ -152,18 +152,13 @@ impl State {
                 true
             }
             // 刚按的那个没了（换成了「真的删」）：再按一下不能落到输入框里，把写着的发出去
-            Key::Named(NamedKey::Enter | NamedKey::Space) if self.ring.as_ref().is_some_and(|r| !r.live) && (self.asked() || self.focus_id().is_none()) => true,
+            Key::Named(NamedKey::Enter | NamedKey::Space) if self.ring.as_ref().is_some_and(|r| !r.live) && (self.asking.is_some() || self.focus_id().is_none()) => true,
             Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::CapsLock) => false,
             _ => {
                 self.drop_ring();
                 false
             }
         }
-    }
-
-    /// 正问着要不要删
-    fn asked(&self) -> bool {
-        self.asking.is_some() || self.page.as_ref().is_some_and(|p| p.confirm.is_some())
     }
 
     /// 鼠标还是它自己的
@@ -226,10 +221,11 @@ impl State {
         }
         let field = self.focus_id().map(Hit::Field).or(self.writing().then_some(Hit::Composer));
         let find = |hit| nearest(&hits, &stops, self.mouse, Some(hit));
-        let at = match &self.ring {
+        // 弹窗刚出来：从它的第一个按钮（取消）走起
+        let at = match self.ring.as_ref().filter(|r| r.live || self.asking.is_none()) {
             Some(r) if r.live => find(r.hit),
-            // 点完那个按钮没了：要不要删换成了确认，就停在确认上；换了一页就从填字的地方开始
-            Some(r) => match field.and_then(find).filter(|_| !self.asked()) {
+            // 点完那个按钮没了、换了一页：从填字的地方开始
+            Some(r) => match field.and_then(find) {
                 Some(k) => Some(k),
                 None => return self.land(&hits, &zones, stops[nearest(&hits, &stops, r.at, None).unwrap()]),
             },

@@ -412,8 +412,8 @@ impl State {
         let mut news = Node::new(Role::Label);
         news.set_live(Live::Polite);
         let (line, fine) = self.state_line();
-        let news_text = if let Some(title) = self.asking.as_ref().and_then(|id| self.title_of(id)) {
-            format!("要删除「{title}」吗")
+        let news_text = if let Some(title) = self.asked() {
+            title
         } else if let Some((t, _)) = &self.toast {
             t.clone()
         } else if let Some(a) = self.brain.asking() {
@@ -449,7 +449,7 @@ impl State {
             });
             n.set_label(match i {
                 2 if self.page.is_some() => "这一页",
-                5 if self.asking.is_some() => "要不要删",
+                5 if self.asking.is_some() => "要你确认",
                 _ => GROUPS[i],
             });
             n.set_children(kids);

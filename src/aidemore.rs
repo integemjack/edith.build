@@ -7,8 +7,6 @@ use crate::pages::{Kind, Page};
 use crate::{look, Hit, State};
 use serde_json::{json, Value};
 
-/// 清空那一项在问要不要时的序号
-pub const CLEAR: usize = 0;
 
 /// 能另挑模型的几样活：存成什么、叫什么、一句说明、没挑时用什么
 const JOBS: [(&str, &str, &str, &str); 3] = [
@@ -53,7 +51,6 @@ impl State {
             Hit::AidePick(key, value) => self.aide.tell("改设置", "assistant.settings.update", json!({ key: value })),
             Hit::AideClear => {
                 self.aide.tell("清空", "assistant.clear", json!({}));
-                self.unconfirm();
             }
             _ => return false,
         }
@@ -118,8 +115,8 @@ impl State {
         }
         let bottom = area[1] + area[3] - 12.0;
         let clip = [area[0], top, area[0] + area[2], bottom];
-        let Some(Page { kind: Kind::AideMore(open), high, confirm, fields, .. }) = self.page.as_ref() else { return };
-        let (open, high, asked, typed) = (*open, *high, *confirm == Some(CLEAR), fields[0].text.trim().to_string());
+        let Some(Page { kind: Kind::AideMore(open), high, fields, .. }) = self.page.as_ref() else { return };
+        let (open, high, typed) = (*open, *high, fields[0].text.trim().to_string());
         let from = top - self.scrolled(top, bottom, high);
         let config = self.aide.state["config"].clone();
 
@@ -178,14 +175,9 @@ impl State {
             y = self.picks(&all, [x, y + 26.0, w], clip, quads) + 8.0;
         }
 
-        let buttons: &[(&str, u32, Hit)] = if asked {
-            &[("都删掉", look::RED_BG, Hit::AideClear), ("留着", look::FILL3, Hit::Unconfirm)]
-        } else {
-            &[("清空…", look::FILL2, Hit::Confirm(CLEAR))]
-        };
-        let left = self.buttons(x + w, y + 8.0, buttons, clip, quads);
+        let left = self.buttons(x + w, y + 8.0, &[("清空…", look::FILL2, Hit::AideClear)], clip, quads);
         self.words("清空跟它说过的话", 13.0, true, x, y + 2.0, left - x - 12.0, clip, look::SOFT);
-        self.words("说过的话、收到的回执都删掉，找不回来；记忆和各段会话不动", 12.0, false, x, y + 22.0, left - x - 12.0, clip, if asked { look::RED } else { look::FAINT });
+        self.words("说过的话、收到的回执都删掉，找不回来；记忆和各段会话不动", 12.0, false, x, y + 22.0, left - x - 12.0, clip, look::FAINT);
         y += 56.0;
         if let Some(p) = self.page.as_mut() {
             p.high = y - from;

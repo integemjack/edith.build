@@ -9,8 +9,6 @@ use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::{Hit, Opts, State, look, wrap};
 
-/// 「删掉…」问着的时候 confirm 里从这里数（前面的是 MCP 服务）
-pub const PLUGINS: usize = 1 << 20;
 const ROW: f32 = crate::settings::ROW;
 const PART: f32 = 46.0;
 /// 钩子有哪几个时机
@@ -180,7 +178,6 @@ impl State {
                 if let Some((name, ..)) = nth(self, i) {
                     self.aide.ask("plugins.uninstall", json!({ "name": name }), Ask::Plugins);
                 }
-                self.unconfirm();
             }
             Hit::EditHooks => {
                 self.brain.page_error.clear();
@@ -235,7 +232,7 @@ impl State {
         all.collect::<Vec<_>>().join("；")
     }
 
-    pub fn draw_plugins(&mut self, x: f32, mut y: f32, w: f32, confirm: Option<usize>, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_plugins(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
         let asked = self.aide.plugins.is_some();
         let plugins = self.aide.plugins.clone().unwrap_or_default();
@@ -252,18 +249,15 @@ impl State {
         self.card([x, y, w, plugins.len() as f32 * ROW], ROW, clip, quads);
         for (i, p) in plugins.iter().enumerate() {
             if shown(y) {
-                let (off, sure) = (p["enabled"] == false, confirm == Some(PLUGINS + i));
-                let mut all = vec![(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPlugin(i)), ("删掉…", look::FILL3, Hit::Confirm(PLUGINS + i))];
+                let off = p["enabled"] == false;
+                let mut all = vec![(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPlugin(i)), ("删掉…", look::FILL3, Hit::RemovePlugin(i))];
                 if p["source"]["type"] == "github" {
                     all.insert(0, ("更新", look::FILL3, Hit::UpdatePlugin(i)));
-                }
-                if sure {
-                    all = vec![("删掉", look::RED_BG, Hit::RemovePlugin(i)), ("留着", look::FILL3, Hit::Unconfirm)];
                 }
                 let name = p["contents"]["title"].as_str().filter(|t| !t.is_empty()).or(p["name"].as_str()).unwrap_or("").to_string();
                 let tag = if off { "关着" } else { p["version"].as_str().unwrap_or("") };
                 let color = if p["missing"] == true { look::RED } else { look::FAINT };
-                self.draw_row(x, y, w, &name, (tag, look::DIM), (&about(p), color), off, sure, &all, clip, quads);
+                self.draw_row(x, y, w, &name, (tag, look::DIM), (&about(p), color), off, false, &all, clip, quads);
             }
             y += ROW;
         }
