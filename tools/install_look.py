@@ -29,8 +29,8 @@ elif MAC:
     AT = "/Applications"
     ROOT = "/Applications/EDITH.app"
 else:
-    DEB = shutil.which("apt-get")  # 不是 deb 的发行版：解开 .tar.gz，用里面的 install.sh 装到家目录
-    ROOT = "/opt/edith-desktop" if DEB else os.path.expanduser("~/.local/share/edith-desktop")
+    DEB = shutil.which("apt-get")  # 不是的就用 .rpm
+    ROOT = "/opt/edith-desktop"
 EXE = os.path.join(ROOT, "Contents/MacOS/edith-desktop" if MAC else "edith-desktop" + (".exe" if WIN else ""))
 
 
@@ -38,8 +38,8 @@ def about(when):
     print(f"{when}：{said(EXE, '--version')}，目录里 {sorted(f for f in os.listdir(AT if MAC else ROOT) if 'EDITH' in f or not MAC)}", flush=True)
     if WIN:
         print(said("reg", "query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1", "/v", "DisplayVersion"))
-    elif not MAC and DEB:
-        print(said("dpkg-query", "-W", "edith-desktop"))
+    elif not MAC:
+        print(said("dpkg-query", "-W", "edith-desktop") if DEB else said("rpm", "-q", "edith-desktop"))
 
 
 def running():
@@ -134,7 +134,12 @@ elif MAC:
     wait("映像推出了", 20, lambda: not os.path.exists("/Volumes/EDITH/EDITH.app"))
 elif not DEB:
     subprocess.run(["tar", "-xzf", package(".tar.gz"), "-C", OUT], check=True)
+    # 两种包都不认的发行版：装到家目录
     print(said(glob.glob(os.path.join(OUT, "EDITH*", "install.sh"))[0]))
+    home = os.path.expanduser("~/.local/share/edith-desktop")
+    print(said(os.path.join(home, "edith-desktop"), "--version"), said(os.path.join(home, "install.sh"), "--remove"), "目录：", os.path.exists(home))
+    done = subprocess.run(["sudo", "dnf", "install", "-y", package(".rpm")], capture_output=True, text=True)
+    print(done.stdout[-1500:], done.stderr[-800:])
     # 从应用菜单里开：按一下 Meta，打名字，回车
     time.sleep(3)
     linux.tap(125)
@@ -148,7 +153,7 @@ else:
     print(done.stdout[-1500:], done.stderr[-800:])
     subprocess.Popen(["edith-desktop"], stdout=open(os.path.join(OUT, "said.txt"), "w"), stderr=subprocess.STDOUT, cwd=os.path.expanduser("~"))
 about("装好以后")
-if not WIN and not MAC and DEB:
+if not WIN and not MAC:
     # 问不到密码（这台机器没有密码框）：旧的又打开，说一声为什么
     update("没给密码")
     rule = 'polkit.addRule(function(a, s) { if (a.id == "org.freedesktop.policykit.exec") return polkit.Result.YES; });'
@@ -165,10 +170,9 @@ if WIN:
     setup("卸", [EXE, "--uninstall"], ("只删程序", "卸载"), ("已卸载", "完成"))
     wait("卸干净了", 30, lambda: not os.path.exists(ROOT))
     print("还在跑的：", running(), "图标：", links(), "目录里：", os.listdir(ROOT) if os.path.exists(ROOT) else "没了", "数据：", os.path.exists(os.path.expanduser("~/.edith")))
-elif not MAC and not DEB:
-    print(said(os.path.join(ROOT, "install.sh"), "--remove"), "目录：", os.path.exists(ROOT))
 elif not MAC:
-    linux.desk.shell("Main.overview.show(); 0")
-    shot("应用菜单里的图标")
-    print(said("sudo", "apt-get", "remove", "-y", "edith-desktop")[-600:])
+    if not linux.KDE:
+        linux.desk.shell("Main.overview.show(); 0")
+        shot("应用菜单里的图标")
+    print(said("sudo", "apt-get" if DEB else "dnf", "remove", "-y", "edith-desktop")[-600:])
     print("目录：", os.path.exists(ROOT), "命令：", shutil.which("edith-desktop"))

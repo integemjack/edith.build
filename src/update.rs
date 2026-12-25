@@ -3,7 +3,7 @@
 //! 设置里关了自动下载的，有新的只提一句，点了才下，下好马上换。到哪一步了写在会话列表下面和设置 › 通用 › 关于。
 //! 只有打包出来的（编的时候给了 EDITH_DESKTOP_TAG）才查；开发时编的不查。
 //! 核对：下载走 HTTPS，对发布里的 SHA-256；macOS 再要求签名完好、和正在跑的是同一个开发者签的；新程序先试跑 --version。
-//! 用 .deb 装的在系统目录里，自己写不了：下新的 .deb，点了「点击更新」才装，密码由系统来问。
+//! 用 .deb、.rpm 装的在系统目录里，自己写不了：下新的那种包，点了「点击更新」才装，密码由系统来问。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,8 +34,8 @@ pub struct Ready {
     /// 解在旁边的临时目录、里面新的那份
     stage: PathBuf,
     fresh: PathBuf,
-    /// 用 .deb 装的：新的那个 .deb
-    deb: Option<PathBuf>,
+    /// 用 .deb、.rpm 装的：新的那个包
+    package: Option<PathBuf>,
     /// 点了「下载并更新」等着的：下好就换
     pub now: bool,
     /// 上次为什么没换成
@@ -98,7 +98,7 @@ impl Step {
             Step::Found(tag) => format!("有新版本 {tag}"),
             Step::Ready(r) => match &r.last {
                 Some(why) => format!("{} 下好了。上次没换成：{why}", r.tag),
-                None if r.deb.is_some() => format!("{} 下好了，更新时要管理员的密码", r.tag),
+                None if r.package.is_some() => format!("{} 下好了，更新时要管理员的密码", r.tag),
                 None => format!("{} 下好了，不点的话退出时换上", r.tag),
             },
             Step::Failed(why) => format!("失败：{why}"),
@@ -143,9 +143,15 @@ fn writable(_: &Path) -> bool {
     true
 }
 
-/// 是用 .deb 装的（tools/package.sh 装在这里）
-fn by_dpkg(root: &Path) -> bool {
-    cfg!(target_os = "linux") && root == Path::new("/opt/edith-desktop") && Path::new("/var/lib/dpkg/info/edith-desktop.list").exists()
+/// 是用哪种系统的包装的（tools/linux-packages.sh 装在这里）；自己解开的没有
+fn packaged(root: &Path) -> Option<&'static str> {
+    if !cfg!(target_os = "linux") || root != Path::new("/opt/edith-desktop") {
+        return None;
+    }
+    if Path::new("/var/lib/dpkg/info/edith-desktop.list").exists() {
+        return Some(".deb");
+    }
+    net::command("rpm").args(["-q", "edith-desktop"]).output().is_ok_and(|o| o.status.success()).then_some(".rpm")
 }
 
 fn stage_of(root: &Path, tag: &str) -> PathBuf {
@@ -162,20 +168,23 @@ fn releases() -> String {
 fn check(current: &str) -> Result<Option<net::Package>, String> {
     let sums = net::text(&format!("{}/latest/download/SHA256SUMS", releases()))?;
     let platform = net::here().ok_or("没有给这种机器的包")?;
-    let kinds: &[&str] = if by_dpkg(&root()?) { &[".deb"] } else { &[".tar.gz", ".zip"] };
-    Ok(net::pick_as(&sums, "EDITH", &platform, kinds).filter(|p| net::older(current, &p.tag)))
+    let kind = packaged(&root()?);
+    Ok(net::pick_as(&sums, "EDITH", &platform, kind.as_ref().map_or(&[".tar.gz", ".zip"], std::slice::from_ref)).filter(|p| net::older(current, &p.tag)))
 }
 
 /// 下好、核对好、解在旁边
 fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Result<Ready, String> {
     let root = root()?;
-    let by_dpkg = by_dpkg(&root);
-    let stage = if by_dpkg { cache.join(format!(".update-{}", std::process::id())) } else { stage_of(&root, &package.tag) };
+    let kind = packaged(&root);
+    let stage = if kind.is_some() { cache.join(format!(".update-{}", std::process::id())) } else { stage_of(&root, &package.tag) };
     std::fs::create_dir_all(&stage).map_err(|e| format!("{} 写不了，自动更新不了：{e}", stage.parent().unwrap_or(&root).display()))?;
     let done = (|| {
         let file = cache.join(&package.file);
         net::download(&format!("{}/download/{}/{}", releases(), package.tag, package.file), &file, &package.sha256, progress)?;
-        let fresh = if by_dpkg {
+        let ready = |fresh| Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh, package: kind.map(|_| file.clone()), now: false, last: None };
+        let fresh = if kind == Some(".rpm") {
+            return Ok(ready(stage.clone())); // 不一定有解它的工具；跑不跑得起来，装的时候系统会按里面写的看
+        } else if kind.is_some() {
             unpack_deb(&file, &stage)?
         } else {
             net::extract(&file, &stage)?;
@@ -190,10 +199,10 @@ fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Res
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != package.tag {
             return Err(format!("新版本跑不起来：{}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh, deb: by_dpkg.then_some(file), now: false, last: None })
+        Ok(ready(fresh))
     })();
     // .deb 解开只是为了试跑
-    if done.is_err() || by_dpkg {
+    if done.is_err() || kind.is_some() {
         let _ = std::fs::remove_dir_all(&stage);
     }
     done
@@ -205,16 +214,23 @@ fn unpack_deb(deb: &Path, stage: &Path) -> Result<PathBuf, String> {
     if out.status.success() { Ok(stage.join("opt/edith-desktop")) } else { Err(format!("解不开 {}：{}", deb.display(), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
-/// 装 .deb：要管理员，密码框是系统弹的。别的程序正装着东西就等它一会儿
-fn install_deb(deb: &Path) -> Result<(), String> {
+/// 装 .deb、.rpm：要管理员，密码框是系统弹的。别的程序正装着东西就等它一会儿
+fn install(package: &Path) -> Result<(), String> {
+    let (how, by_hand): (&[&str], _) = if package.extension().is_some_and(|e| e == "deb") {
+        (&["apt-get", "-o", "DPkg::Lock::Timeout=120", "install", "-y"], "apt install")
+    } else {
+        // 不用 dnf、zypper：它们先刷新软件源，源慢的地方要等很久，这时窗口已经关了。
+        // 包没有签名，新的 rpm（Fedora）不说一声就不收；下的时候对过发布里的 SHA-256
+        (&["rpm", "-U", "--nosignature"], "rpm -U --nosignature")
+    };
     let mut c = net::command("pkexec");
-    c.args(["apt-get", "-o", "DPkg::Lock::Timeout=120", "install", "-y"]).arg(deb).stdin(Stdio::null());
+    c.args(how).arg(package).stdin(Stdio::null());
     let out = c.output().map_err(|e| format!("要管理员的密码，但是跑不了 pkexec：{e}"))?;
     match out.status.code() {
         Some(0) => Ok(()),
         Some(126) => Err("没有给密码".into()),
-        Some(127) => Err(format!("没有问到管理员的密码。也可以自己装：sudo apt install {}", deb.display())),
-        _ => Err(String::from_utf8_lossy(&out.stderr).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("apt 没说原因").trim().to_string()),
+        Some(127) => Err(format!("没有问到管理员的密码。也可以自己装：sudo {by_hand} {}", package.display())),
+        _ => Err(String::from_utf8_lossy(&out.stderr).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("没说原因").trim().to_string()),
     }
 }
 
@@ -315,7 +331,7 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
                     tell(Step::Ready(r.clone()));
                     if let Some(old) = held.replace(r) {
                         let _ = std::fs::remove_dir_all(old.stage);
-                        let _ = old.deb.map(std::fs::remove_file);
+                        let _ = old.package.map(std::fs::remove_file);
                     }
                     found = None;
                 }
@@ -394,12 +410,12 @@ pub fn put(fresh: &Path, root: &Path) -> Result<(), String> {
 impl Ready {
     /// 换上；没换成的恢复原样。asked：是点了更新，不是只退出
     pub fn apply(&self, asked: bool) -> Result<(), String> {
-        if let Some(deb) = &self.deb {
+        if let Some(package) = &self.package {
             if !asked {
                 return Ok(()); // 只是退出，不弹密码框：下次开时下好的还在
             }
-            install_deb(deb)?;
-            let _ = std::fs::remove_file(deb);
+            install(package)?;
+            let _ = std::fs::remove_file(package);
             return Ok(());
         }
         let done = if cfg!(target_os = "macos") { swap(&self.fresh, &self.root, &self.stage.join("old")) } else { put(&self.fresh, &self.root) };
@@ -521,7 +537,7 @@ mod tests {
     fn says_where_it_is() {
         let ready = |last: Option<&str>| {
             let p = PathBuf::from("/x");
-            Step::Ready(Ready { tag: "v0.0.2".into(), root: p.clone(), stage: p.clone(), fresh: p, deb: None, now: false, last: last.map(str::to_string) })
+            Step::Ready(Ready { tag: "v0.0.2".into(), root: p.clone(), stage: p.clone(), fresh: p, package: None, now: false, last: last.map(str::to_string) })
         };
         let news = |s: &Step| s.news().unwrap_or_default();
         assert_eq!((news(&Step::Idle), news(&Step::Checking), news(&Step::Latest(0))), Default::default(), "没有要说的不占地方");

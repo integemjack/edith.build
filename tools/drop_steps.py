@@ -30,6 +30,12 @@ def attached():
     return [l.strip() for l in do("tree", quiet=True).splitlines() if any(n in l for n in ("店 铺", "图.png", "账本"))]
 
 
+def still():
+    """原来的都还在：附上只是抄个地址，不该挪走、删掉"""
+    there = sorted(os.path.relpath(os.path.join(d, f), HERE_IS) for d, dirs, files in os.walk(HERE_IS) for f in dirs + files)
+    return "原来的都在" if there == ["图.png", "店 铺+100%.txt", "账本"] else f"原来的变了：{there}"
+
+
 def pid_of(name):
     return int(subprocess.run(["pgrep", "-n", "-x", name], capture_output=True, text=True).stdout or 0)
 
@@ -59,26 +65,34 @@ for way in ["Wayland", "X11"]:
         carry(x, y, 1500, 350, f"{way} 拖着{name}" if name == "店 铺" else None)
         print(f"放下了「{name}」：", attached())
     shot(way + " 都放下了")
+    # 三个一起
+    for _ in range(3):
+        do("press:去掉", quiet=True)
+    desk.front(them)
+    linux.tap(linux.CODES["a"], linux.CTRL)
+    time.sleep(0.5)
+    carry(x, y, 1500, 350, f"{way} 三个一起拖")
+    print("三个一起：", attached(), still())
     if way == "X11":  # 多拖几遍：有的桌面隔三差五给空的
         for i in range(6):
             do("press:去掉", quiet=True)
             carry(x, y, 1500, 350)
             if not any("账本" in a for a in attached()):
                 print("第", i + 1, "遍没附上：", attached())
-    # 拖过去又拖回来：不附
+    # 拖过去又拖回来：不附。松在空白的地方：松在文件夹上，文件管理器会把选中的挪进去
     before = attached()
     if node:
         desk.move(x, y)
         desk.button("left", True)
-        for d in (1, -1):
+        for tx, ty in ((1500 - x, 350 - y), (x - 1500, 650 - 350)):
             for i in range(20):
-                desk.nudge(d * (1500 - x) / 20, d * (350 - y) / 20)
+                desk.nudge(tx / 20, ty / 20)
                 time.sleep(0.03)
             time.sleep(0.5)
         shot(way + " 又拖回来")
         desk.button("left", False)
         time.sleep(1)
-    print("又拖回来：", "没变" if attached() == before else attached())
+    print("又拖回来：", "没变" if attached() == before else attached(), still())
     subprocess.run(["pkill", "-x", MANAGER])
     time.sleep(1)
     # 换一个新的对话，附着的清掉

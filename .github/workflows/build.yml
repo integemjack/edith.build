@@ -173,6 +173,7 @@ jobs:
           - macOS（12 起，arm64、x64）：**.dmg**，双击里面的 EDITH，它会问要不要移到「应用程序」${unsigned:-}
           - Windows（x64、x86、arm64）：**-setup.exe**，双击装，不要管理员
           - Debian、Ubuntu、统信、deepin 这些（x64、arm64、x86、armv7、riscv64、loong64）：**.deb**，双击或者 sudo apt install ./文件名
+          - Fedora、RHEL 8 起、openEuler、openSUSE 这些（x64、arm64、riscv64、loong64）：**.rpm**，双击或者 sudo dnf install ./文件名（openSUSE：sudo zypper install --allow-unsigned-rpm ./文件名）
           - 别的 Linux（glibc ≥ 2.28；loong64 要 ≥ 2.36）：.tar.gz，解开跑 ./install.sh
 
           .zip 和 .tar.gz 也是自动更新用的，装好以后不用管。"
