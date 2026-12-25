@@ -54,9 +54,9 @@ pub enum Kind {
     /// 改哪个模型的选项：能不能看图、思考怎么开；从哪页来的
     Fine { id: String, vision: &'static str, thinking: &'static str, from: Option<Box<Page>> },
     /// 找一个本地模型来下（local.rs）
-    Fetch(crate::local::Hunt),
+    Fetch(crate::hunt::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
-    Tune(String, f32),
+    Tune(String),
     /// 看图、画图、语音用哪个：展开着第几项、在填什么（abilities.rs）
     Abilities { open: Option<usize>, fill: crate::abilities::Fill },
     /// 自我改进（improve.rs）
@@ -350,7 +350,7 @@ impl State {
                     *shown = Default::default();
                     p.fields.clear();
                 }
-                Kind::Tools { form: Some(_) } | Kind::Server(_) | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Server(_) | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(_) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -555,6 +555,9 @@ impl State {
             URL | REPLY => &mut web.fields[i - URL],
             _ => &mut page.as_mut().unwrap().fields[i],
         };
+        if field.hint != hint {
+            field.hint = hint.into();
+        }
         if field.wide.is_some() {
             field.draw(Src::Field(source), r[0] + pad, r[1] + 8.0, r[3] - 16.0, inner, text, quads, hint, on);
             return;
@@ -650,7 +653,7 @@ impl State {
             Some(Kind::Plugin { .. }) => self.draw_plugin_form(area, quads),
             Some(Kind::Hooks) => self.draw_hooks_form(area, quads),
             Some(Kind::Fetch(_)) => self.draw_fetch(area, quads),
-            Some(Kind::Tune(..)) => self.draw_tune(area, quads),
+            Some(Kind::Tune(_)) => self.draw_tune(area, quads),
             Some(Kind::Abilities { .. }) => self.draw_abilities(area, quads),
             Some(Kind::Improve(_)) => self.draw_improve(area, quads),
             Some(Kind::Prompts(_)) => self.draw_prompts(area, quads),

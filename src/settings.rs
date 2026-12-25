@@ -215,7 +215,7 @@ impl State {
             }
             Some(Kind::Own | Kind::Stops | Kind::Improve(_) | Kind::Prompts(_)) => self.list_agents(),
             Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Print) => self.list_aide(),
-            Some(Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Service(_)) => self.list_models(),
+            Some(Kind::Fetch(_) | Kind::Tune(_) | Kind::Abilities { .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Service(_)) => self.list_models(),
             Some(Kind::Fine { .. }) => self.leave_fine(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
             Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),

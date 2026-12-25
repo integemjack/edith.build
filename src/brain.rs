@@ -349,6 +349,10 @@ pub enum Job {
     Improve,
     /// 看图、画图、语音那几样里的第几样
     Tool(usize),
+    /// 下载模型那页：怎么排（true）、只看哪类
+    Hunt(bool),
+    /// 点开着的那项本地能力装哪一种
+    Platform,
 }
 
 impl Pref {

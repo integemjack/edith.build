@@ -156,7 +156,9 @@ impl State {
         }
         if !marks.is_empty() {
             let lw = self.words("成绩", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-            self.words("一段对话交付 12 小时后判一次；老帮倒忙、没用上的记忆自己归档", 12.0, false, x + lw + 10.0, ry + 15.0, w - lw - 10.0, clip, look::FAINT);
+            // 旧的那头不说有几轮
+            let wait = self.aide.marks["pending"].as_u64().filter(|n| *n > 0).map_or(String::new(), |n| format!("{n} 轮在等判。"));
+            self.words(&format!("{wait}一段对话交付 12 小时后判一次；老帮倒忙、没用上的记忆自己归档"), 12.0, false, x + lw + 10.0, ry + 15.0, w - lw - 10.0, clip, look::FAINT);
             ry += PART;
             self.card([x, ry, w, marks.len() as f32 * 36.0], 36.0, clip, quads);
             for (name, score) in marks {

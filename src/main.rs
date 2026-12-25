@@ -52,6 +52,7 @@ mod keys;
 mod local;
 mod login;
 mod hooks;
+mod hunt;
 mod marks;
 mod memories;
 mod menus;
@@ -465,6 +466,11 @@ enum Hit {
     HuntFrom(bool),
     HuntOpen(usize),
     HuntGet(usize),
+    /// 下好就用它、看它的网页；跑不了的也列、接着翻
+    HuntUse(usize),
+    HuntWeb(usize),
+    HuntEvery,
+    HuntOn,
     /// 看图、画图、语音用哪个（abilities.rs）：打开那页、念话的换声音、开关第几家、填豆包语音的密钥
     Abilities,
     AbilityOpen(usize),
@@ -481,6 +487,9 @@ enum Hit {
     Prompts(prompts::Do),
     /// 第几项能力的选项；第几个选项改成第几样
     TunePower(usize),
+    /// 点开着的那项启动、停下；看几项能力有没有新版本
+    RunPower(bool),
+    PowersAgain,
     Tune(usize, usize),
     StopFetch(usize),
     RetryFetch(usize),

@@ -33,6 +33,8 @@ pub struct Composer {
     pub wide: Option<f32>,
     /// 密钥：画成星号、不让复制，只收看得见的 ASCII 字
     pub secret: bool,
+    /// 空着时写的那句：有字了读屏软件还拿它当名字
+    pub hint: String,
 }
 
 /// 光标怎么动
@@ -71,6 +73,7 @@ impl Composer {
             size,
             wide: None,
             secret: false,
+            hint: String::new(),
         }
     }
 

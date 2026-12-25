@@ -81,6 +81,8 @@ impl State {
             }
             Job::Improve => (listed(&self.aide.improve["models"]), text(&self.aide.improve, "engine").to_string()),
             Job::Tool(i) => self.able_offers(i),
+            Job::Hunt(sort) => self.hunt_offers(sort),
+            Job::Platform => self.platform_offers(),
         }
     }
 
@@ -97,6 +99,8 @@ impl State {
                 self.aide.ask("improve.setEngine", json!({ "id": value }), Ask::Improve);
             }
             Job::Tool(i) => self.able_assign(i, value),
+            Job::Hunt(sort) => self.hunt_assign(sort, value),
+            Job::Platform => self.platform_assign(value),
         }
     }
 
