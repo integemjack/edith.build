@@ -469,31 +469,25 @@ impl State {
         let clip = [area[0], top, area[0] + area[2], bottom];
         let (part, row) = (40.0, 52.0);
         let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
-        let mut y = top - self.scrolled(top, bottom, part * 7.0 + Self::keys_height() + row * if far { 11.0 } else { 10.0 } + 30.0 + self.space_height());
+        let mut y = top - self.scrolled(top, bottom, part * 7.0 + Self::keys_height() + row * (10.0 + (far as u8 + crate::update::TAG.is_some() as u8) as f32) + 30.0 + self.space_height());
 
         self.words("关于", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;
-        self.card([x, y, w, row * 2.0], row, clip, quads);
-        let version = crate::update::TAG.unwrap_or("开发版");
-        let update = self.update.as_ref().map(|u| format!("重启更新到 {}", u.tag));
-        let about = match (&update, &self.update_failed) {
-            (Some(_), Some(why)) => format!("新版本下好了。上次没换成：{why}"),
-            (Some(_), _) => "新版本下好了".into(),
-            (_, Some(why)) => format!("上次看新版本没成功，过一小时再试：{why}"),
-            _ if crate::update::TAG.is_some() => "有新版本会自己下好".into(),
-            _ => "自己编的，不会自动更新".to_string(),
-        };
-        let left = match &update {
-            Some(label) => self.buttons(x + w - 14.0, y + 12.0, &[(label, look::TINT, Hit::Update)], clip, quads),
-            None => x + w - 14.0,
-        };
-        let brain = if self.brain.connected() { self.brain.server.clone() } else { "没连着".into() };
-        for (i, (name, detail)) in [(format!("EDITH 桌面版 {version}"), about), ("连着的大脑".into(), brain)].into_iter().enumerate() {
-            let (ry, room) = (y + i as f32 * row, if i == 0 { left - x - 28.0 } else { w - 28.0 });
-            self.words(&name, 14.0, false, x + 14.0, ry + 7.0, room, clip, look::INK);
-            self.words(&detail, 11.5, false, x + 14.0, ry + 28.0, room, clip, look::FAINT);
+        let mine = crate::update::TAG.is_some();
+        self.card([x, y, w, row * if mine { 3.0 } else { 2.0 }], row, clip, quads);
+        self.draw_version([x, y, w], clip, quads);
+        y += row;
+        if mine {
+            self.words("自动下载新版本", 14.0, false, x + 14.0, y + 7.0, w - 90.0, clip, look::INK);
+            self.words("每小时看一次；关着就只提一句，点了才下", 11.5, false, x + 14.0, y + 28.0, w - 90.0, clip, look::FAINT);
+            let on = self.kept.borrow().updates();
+            self.switch(x + w - 14.0, y + 16.0, on, Hit::AutoUpdate, clip, quads);
+            y += row;
         }
-        y += row * 2.0;
+        let brain = if self.brain.connected() { self.brain.server.clone() } else { "没连着".into() };
+        self.words("连着的大脑", 14.0, false, x + 14.0, y + 7.0, w - 28.0, clip, look::INK);
+        self.words(&brain, 11.5, false, x + 14.0, y + 28.0, w - 28.0, clip, look::FAINT);
+        y += row;
 
         self.words("大小", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         y += part;

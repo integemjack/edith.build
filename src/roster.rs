@@ -209,6 +209,11 @@ fn lasted(ms: i64) -> String {
     if ms < 60_000 { format!("{} 秒", ms / 1000) } else { agents::fmt_t(ms as f32 / 1000.0) }
 }
 
+/// 「3 个 · 运行中 1」
+fn count(all: usize, busy: usize, what: &str) -> String {
+    if busy > 0 { format!("{all} 个 · {what} {busy}") } else { format!("{all} 个") }
+}
+
 impl State {
     /// 点开着的那个是第几个
     fn opened_agent(&self) -> Option<usize> {
@@ -543,6 +548,7 @@ impl State {
     fn draw_background(&mut self, jobs: &[crate::term::Job], tasks: &[usize], x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let now = self.brain.now();
         if !jobs.is_empty() {
+            self.text_right(&count(jobs.len(), jobs.iter().filter(|j| j.running).count(), "运行中"), x + w - 4.0, y + 8.0, clip, look::FAINT);
             y = self.section("后台命令", x, y, clip);
         }
         for (i, job) in jobs.iter().enumerate().rev() {
@@ -559,15 +565,18 @@ impl State {
             };
             let took = (job.started > 0).then(|| lasted(now - job.started * 1000));
             let note = match (job.exit, took) {
-                (_, Some(took)) if job.running => format!("在跑 · 跑了 {took}"),
-                _ if job.running => "在跑".into(),
-                (Some(code), _) => format!("结束了，退出码 {code}"),
-                _ => "结束了".into(),
+                (_, Some(took)) if job.running => format!("运行中 · 跑了 {took}"),
+                _ if job.running => "运行中".into(),
+                (Some(code), _) => format!("已结束，退出码 {code}"),
+                _ => "已结束".into(),
             };
             let stop = if job.running { (Icon::Stop, "停掉") } else { (Icon::Close, "收掉") };
+            self.hint(&format!("{}\n点一下在终端里看", job.command.trim_end()), [r[0], r[1], r[2] - 40.0, HIGH], clip);
             self.draw_task(r, Some(state), job.command.lines().next().unwrap_or(""), true, &note, Some((stop, Hit::Agents(Do::EndJob(i)))), Some(Hit::Agents(Do::Job(i))), clip, quads);
         }
         if !tasks.is_empty() {
+            let busy = tasks.iter().filter(|i| self.aide.loops.as_ref().and_then(|l| l.get(**i)).is_some_and(|t| t["runStartedAt"].is_string())).count();
+            self.text_right(&count(tasks.len(), busy, "正在做"), x + w - 4.0, y + 8.0, clip, look::FAINT);
             y = self.section("定时任务", x, y, clip);
         }
         for &i in tasks {
@@ -578,7 +587,8 @@ impl State {
                 continue;
             }
             let (paused, running) = (t["paused"] == true, t["runStartedAt"].is_string());
-            let name = t["content"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
+            let name = format!("#{} {}", t["number"], t["content"].as_str().unwrap_or("").lines().next().unwrap_or(""));
+            self.hint(&loops::whole(&t), [r[0], r[1], r[2] - 40.0, HIGH], clip);
             let key = if paused { (Icon::Play, "恢复") } else { (Icon::Pause, "暂停") };
             self.draw_task(r, running.then_some("running"), &name, false, &loops::note(&t), Some((key, Hit::LoopPause(i))), None, clip, quads);
         }

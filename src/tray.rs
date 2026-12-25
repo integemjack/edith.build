@@ -59,7 +59,7 @@ impl Shown {
         line("show", "打开 EDITH");
         line("new", "新对话");
         if let Some(tag) = &self.update {
-            line("update", &format!("重启更新到 {tag}"));
+            line("update", &format!("更新到 {tag} 并重启"));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("quit", "退出", true, None));
@@ -221,7 +221,7 @@ impl App {
         let mut now = Shown::default();
         let mut places = Vec::new();
         for st in &self.windows {
-            now.update = now.update.or(st.update.as_ref().map(|u| u.tag.clone()));
+            now.update = now.update.or(st.update.ready().map(|u| u.tag.clone()));
             // 几个窗口开着同一个地方：看一个就够（完整的那个知道哪些没看过，先看它）
             if st.alone.is_some() && self.windows.iter().any(|s| s.alone.is_none() && s.place == st.place) || places.contains(&&st.place) {
                 continue;

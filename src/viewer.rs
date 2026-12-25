@@ -31,8 +31,13 @@ struct Laid {
     colors: Colors,
 }
 
+/// 还没读到时的 note：画成灰条，不写出来
+pub const READING: &str = "正在读…";
+
 #[derive(Default)]
 pub struct Viewer {
+    /// 什么时候开始读的
+    since: Option<std::time::Instant>,
     /// 要的那个（可能是相对路径）、跳到第几行
     path: String,
     line: usize,
@@ -123,11 +128,16 @@ type Stamp = (Option<(u64, u64)>, Option<(u64, u64)>);
 
 impl Viewer {
     pub fn new(path: &str, line: usize) -> Viewer {
-        Viewer { path: path.into(), line, note: "正在读…".into(), ..Default::default() }
+        Viewer { since: Some(std::time::Instant::now()), path: path.into(), line, note: READING.into(), ..Default::default() }
     }
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// 还没读到：从什么时候等的
+    pub fn reading(&self) -> Option<std::time::Instant> {
+        self.since.filter(|_| self.diff.as_ref().map_or(self.note.as_str(), |d| d.note()) == READING)
     }
 
     /// 几行、多大

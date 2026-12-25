@@ -6,7 +6,7 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 
 ## 装
 
-到 [Releases](https://github.com/integemjack/edith.build/releases/latest) 下自己平台的安装包。里面带着 EDITH，有新版本自己下好，点「重启更新」就换。
+到 [Releases](https://github.com/integemjack/edith.build/releases/latest) 下自己平台的安装包。里面带着 EDITH，有新版本自己下好，在会话列表下面点一下就换。
 
 | 系统 | 下哪个 | 怎么装、怎么卸 |
 |---|---|---|

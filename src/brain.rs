@@ -138,12 +138,14 @@ pub struct Command {
     pub about: String,
     /// 参数写什么
     pub hint: String,
+    /// 从哪来的：项目、Claude Code、插件……；技能就写技能
+    pub from: String,
 }
 
 impl Command {
     pub fn of(v: &Value) -> Command {
         let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
-        Command { name: s("name"), about: s("description"), hint: s("hint") }
+        Command { name: s("name"), about: s("description"), hint: s("hint"), from: if v["kind"] == "skill" { "技能".into() } else { s("source") } }
     }
 }
 
@@ -1275,7 +1277,7 @@ impl Brain {
     /// /loop 要全权的连接才有；是不是全权、有哪些命令，哪个先到都行
     fn offer_loop(&mut self) {
         if self.manage && self.completes && !self.commands.iter().any(|c| c.name == "loop") {
-            self.commands.push(Command { name: "loop".into(), about: "定时做：到点了自己在这段会话里做".into(), hint: "[多久 / 几点] 要做的事".into() });
+            self.commands.push(Command { name: "loop".into(), about: "定时做：到点了自己在这段会话里做".into(), hint: "[多久 / 几点] 要做的事".into(), from: "内置".into() });
         }
     }
 

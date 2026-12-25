@@ -77,7 +77,7 @@ impl State {
         if self.brain.beyond().flat_map(|o| o.2).any(|s| self.said_of(&s.id).is_some_and(|r| r.asks().is_some())) {
             return Some(look::AMBER);
         }
-        (self.aide.fresh || self.update.is_some()).then_some(look::ACCENT)
+        (self.aide.fresh || self.update.news().is_some()).then_some(look::ACCENT)
     }
 
     /// 列表里的第几段单独开一个窗口

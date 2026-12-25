@@ -112,6 +112,12 @@ pub struct Diff {
     laid: (f32, Vec<Laid>),
 }
 
+impl Diff {
+    pub fn note(&self) -> &str {
+        &self.note
+    }
+}
+
 /// 折好的一行：+ / − / 空格 / …、旧的和新的行号（没有的、折下来的是 0）、字
 type Laid = (char, usize, usize, String);
 
@@ -275,7 +281,7 @@ impl State {
         let full = self.brain.full(path);
         let mut v = Viewer::new(if diff { &full } else { path }, line);
         if diff {
-            v.diff = Some(Diff { note: "正在读…".into(), ..Diff::default() });
+            v.diff = Some(Diff { note: crate::viewer::READING.into(), ..Diff::default() });
             self.brain.look_diff(&full);
         } else if !brain::is_image(path) {
             self.brain.read_file(path);
@@ -861,7 +867,12 @@ impl State {
         self.words(&short, 12.0, false, r[0] + 12.0, y + 9.0, room, clip, look::FAINT);
         quads.push(Quad::new(r[0], r[1] + STRIP, r[2], 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
         let body = [r[0], r[1] + STRIP + 1.0, r[2], r[3] - STRIP - 1.0];
-        if diff {
+        if let Some(since) = self.files.file.as_ref().and_then(|v| v.reading()).filter(|_| !brain::is_image(&path)) {
+            // 一眨眼就读到的不闪一下
+            if self.late(since) {
+                self.bones(crate::bones::Kind::Lines, [body[0] + 12.0, body[1], body[2] - 24.0, body[3]], [body[0], body[1], body[0] + body[2], body[1] + body[3]]);
+            }
+        } else if diff {
             self.draw_diff(body, quads);
         } else if brain::is_image(&path) {
             self.draw_file_picture(&path, body);

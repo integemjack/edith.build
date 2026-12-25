@@ -248,7 +248,11 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
         None => {
             let file = cache.join(&package.file);
             let url = format!("{RELEASES}/download/{}/{}", package.tag, package.file);
-            net::download(&url, &file, &package.sha256, |n| say(format!("正在下载 edith {}（{:.1} MB）…", package.tag, n as f64 / 1048576.0))).map_err(|e| format!("下载 edith 没成功：{e}"))?;
+            net::download(&url, &file, &package.sha256, |got, all| {
+                let much = if all > 0 { format!("{:.0}%", got.min(all) as f64 / all as f64 * 100.0) } else { format!("{:.1} MB", got as f64 / 1048576.0) };
+                say(format!("正在下载 edith {}（{much}）…", package.tag))
+            })
+            .map_err(|e| format!("下载 edith 没成功：{e}"))?;
             file
         }
     };

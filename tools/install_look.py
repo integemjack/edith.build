@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """照人的样子装一遍、自动更新一次、卸掉。用法：install_look.py <放包的目录> <放截图的目录>
-放包的目录里有 v0.0.1、v0.0.2 两版（tools/package.sh、package.ps1 打的）：装旧的，等它自己下好新的，点「重启更新」。
+放包的目录里有 v0.0.1、v0.0.2 两版（tools/package.sh、package.ps1 打的）：装旧的，等它自己下好新的，点「点击更新到…」。
 用的是缺省的数据目录，在一次性的机器上跑。macOS 只试更新，要先编好 tools/axread.swift，放在 AXREAD。"""
 import glob, hashlib, os, pathlib, shutil, subprocess, sys, time
 
@@ -88,12 +88,12 @@ def update(name):
     """等新的下好、点它；回起来的那个"""
     old = wait("打开了", 60, running)[0]
     wait("界面出来了", 60, lambda: "设置" in do(old, "tree"))
-    if not wait("新的下好了", 120, lambda: "重启更新到" in do(old, "tree")):
+    if not wait("新的下好了", 120, lambda: "点击更新到" in do(old, "tree")):
         print(do(old, "tree"))
         about("没下好时")
         sys.exit(1)
     shot(name + "-下好了")
-    print(do(old, "press:重启更新到"))
+    print(do(old, "press:点击更新到"))
     fresh = wait("又起来一个", 120, lambda: [i for i in running() if i != old])
     wait("前一个退了", 30, lambda: old not in running())
     if fresh:

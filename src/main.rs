@@ -15,6 +15,7 @@ mod aidemore;
 mod aloud;
 mod ask;
 mod board;
+mod bones;
 mod brain;
 mod bundle;
 mod bring;
@@ -187,8 +188,8 @@ enum UserEvent {
     Fleet,
     /// 别的目录、别的机器上的会话改好了（side.rs）
     Managed(proto::Answer),
-    /// 客户端的新版本准备好了
-    Update(Result<update::Ready, String>),
+    /// 客户端的新版本到哪一步了
+    Update(update::Step),
     /// 点了菜单栏图标里的哪条
     Tray(String),
     /// 桌面换成深色 / 浅色了（别的系统走窗口事件）
@@ -410,6 +411,7 @@ enum Hit {
     Fork(usize, isize),
     CancelEdit,
     Update,
+    AutoUpdate,
     /// 会话那行的：改名、问要不要删、真的删、不删了
     Pin(usize),
     Rename(usize),
@@ -938,9 +940,8 @@ struct State {
     /// 哪台的助手什么时候看过新版
     refreshed: HashMap<Option<String>, Instant>,
     /// 客户端的新版本：点了就换上重开，没点就退出时换
-    update: Option<update::Ready>,
-    /// 上次看新版本为什么没成功（设置里写着）
-    update_failed: Option<String>,
+    update: update::Step,
+    updater: Option<std::sync::mpsc::Sender<update::Ask>>,
     relaunch: bool,
 }
 
@@ -2492,20 +2493,15 @@ impl State {
         // 断了：写在最下面那行上面，点了再连
         let cut = !self.brain.has_conn() && self.place.is_some() && self.setup.is_none();
         let floor = h - 36.0 - if cut { 42.0 } else { 0.0 };
-        let news = floor - if self.update.is_some() { 46.0 } else { 0.0 };
-        let bottom = news - if self.update.is_some() { 2.0 } else { 0.0 } - if self.has_news() { 44.0 } else { 0.0 };
+        let high = self.update_high();
+        let news = floor - if high > 0.0 { high + 12.0 } else { 0.0 };
+        let bottom = news - if high > 0.0 { 2.0 } else { 0.0 } - if self.has_news() { 44.0 } else { 0.0 };
         self.draw_conversations(bottom, quads);
         let n = self.hits.len();
         self.zones.iter_mut().filter(|z| z.place == ring::Place::Side).for_each(|z| z.hits.end = n);
         self.draw_news(news - 40.0, quads);
         // 底部：新版本、断了、在哪台机器
-        if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
-            let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
-            let r = [8.0, floor - 42.0, SIDEBAR_W - 17.0, 34.0];
-            quads.push(Quad::fill(r, look::TINT, 10.0, clip));
-            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
-            self.hits.push((r, Hit::Update));
-        }
+        self.draw_update(floor - 8.0 - high, quads);
         if cut {
             let (k, lw, lh) = self.text.label("没连着，点这里再连", 12.5, false, Some(SIDEBAR_W - 44.0));
             let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
@@ -2736,6 +2732,9 @@ impl State {
             }
             self.draw_page(area, &mut under);
         } else {
+            if self.opening() {
+                self.bones(bones::Kind::Talk, [cr[0], head, cr[2], above - head], NO_CLIP);
+            }
             self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
@@ -3666,8 +3665,8 @@ impl App {
             installed: HashSet::new(),
             upgraded: HashMap::new(),
             refreshed: HashMap::new(),
-            update: from.and_then(|i| self.windows[i].update.clone()),
-            update_failed: from.and_then(|i| self.windows[i].update_failed.clone()),
+            update: from.map_or_else(Default::default, |i| self.windows[i].update.clone()),
+            updater: from.and_then(|i| self.windows[i].updater.clone()),
             relaunch: false,
             zoom,
             folded,
@@ -3699,12 +3698,14 @@ impl App {
                 st.say(format!("上次是出错退出的，写了一半的话还在。记录：{}", log.display()));
             }
             if let Some(why) = &o.update_failed {
-                // 刚打开，多留一会儿；设置里也写着
+                // 刚打开，多留一会儿；会话列表下面、设置里也写着
+                st.update = update::Step::Failed(why.clone());
                 st.toast = Some((format!("新版本没换成：{why}"), Instant::now() + Duration::from_secs(8)));
             }
             let p = Post { win: 0, ..post.clone() };
-            update::watch(st.places.dir().join("packages"), move |ready| {
-                let _ = p.send_event(UserEvent::Update(ready));
+            let auto = st.kept.borrow().updates();
+            st.updater = update::watch(st.places.dir().join("packages"), auto, o.update_failed.clone(), move |step| {
+                let _ = p.send_event(UserEvent::Update(step));
             });
         }
         eprintln!("启动到第一帧前：{:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
@@ -3755,10 +3756,14 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 Some(UserEvent::Photo(name, Some(bytes))) => st.take_file(|brain| brain.attach_bytes(&name, bytes)),
                 Some(UserEvent::Photo(name, None)) => st.say(format!("{name} 打不开")),
                 Some(UserEvent::Voice(file)) => st.new_timbre(file),
-                Some(UserEvent::Update(ready)) => {
-                    st.update_failed = ready.as_ref().err().or(o.update_failed.as_ref()).cloned();
-                    st.update = ready.as_ref().ok().cloned();
-                    ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
+                Some(UserEvent::Update(step)) => {
+                    st.update = step.clone();
+                    // 等着它的：下好就换
+                    if step.ready().is_some_and(|r| r.now) {
+                        st.relaunch = true;
+                        el.exit();
+                    }
+                    ev = Some(UserEvent::Update(step)); // 每个窗口都知道
                 }
                 #[cfg(target_os = "linux")]
                 Some(UserEvent::Dark(on)) if o.look.is_none() => {
@@ -4153,10 +4158,13 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                         match hit {
                             Some(Hit::Update) => {
-                                st.relaunch = true;
-                                el.exit();
-                                return;
+                                if st.press_update() {
+                                    st.relaunch = true;
+                                    el.exit();
+                                    return;
+                                }
                             }
+                            Some(Hit::AutoUpdate) => st.switch_updates(),
                             Some(Hit::Attach) => st.pick_files(&post),
                             Some(Hit::Menu(pref)) => {
                                 let from = st.hits.iter().rev().find(|h| h.1 == Hit::Menu(pref) && inside(h.0, mx, my)).map_or([0.0; 4], |h| h.0);
@@ -4591,7 +4599,7 @@ impl App {
         if let Some(dir) = &self.one {
             tray::hush(dir);
         }
-        let Some(ready) = self.windows.iter_mut().find_map(|s| s.update.take()) else { return };
+        let Some(ready) = self.windows.iter().find_map(|s| s.update.ready().cloned()) else { return };
         let again = self.windows.iter().any(|s| s.relaunch);
         let failed = ready.apply(again).err();
         if let Some(e) = &failed {

@@ -300,6 +300,13 @@ impl State {
             bits.push(Bit { id: id(("字", key), &mut seen), node, r, group, loose: false });
             texts.push((text, r, group));
         }
+        // 灰条占着的地方没有字：念「正在读」
+        for name in self.names.iter().filter(|n| n.word == crate::bones::READING) {
+            let mut node = Node::new(Role::Label);
+            node.set_value(name.word.as_str());
+            let group = self.group_of(name.r[0] + 1.0, name.r[1] + name.r[3] / 2.0);
+            bits.push(Bit { id: id(("灰条", group), &mut seen), node, r: name.r, group, loose: false });
+        }
         // 这一行左边写着什么（最上面那句是标题）
         let beside = |r: [f32; 4], group: usize| {
             let mid = r[1] + r[3] / 2.0;

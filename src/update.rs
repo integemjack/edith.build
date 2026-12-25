@@ -1,13 +1,18 @@
-//! 客户端自己的更新：每小时看一次发布，有新的就下好、核对好、解在旁边等着；点了「重启更新」或者退出时换上。
+//! 客户端自己的更新：每小时看一次发布，有新的就下好、核对好、解在旁边等着；点了「点击更新」或者退出时换上。
+//! 设置里关了自动下载的，有新的只提一句，点了才下，下好马上换。到哪一步了写在会话列表下面和设置 › 通用 › 关于。
 //! 只有打包出来的（编的时候给了 EDITH_DESKTOP_TAG）才查；开发时编的不查。
 //! 核对：下载走 HTTPS，对发布里的 SHA-256；macOS 再要求签名完好、和正在跑的是同一个开发者签的；新程序先试跑 --version。
-//! 用 .deb 装的在系统目录里，自己写不了：下新的 .deb，点了「重启更新」才装，密码由系统来问。
+//! 用 .deb 装的在系统目录里，自己写不了：下新的 .deb，点了「点击更新」才装，密码由系统来问。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use crate::net;
+use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::icon::Icon;
+use crate::text::Src;
+use crate::{Hit, SIDEBAR_W, State, look, net};
 
 pub const TAG: Option<&str> = option_env!("EDITH_DESKTOP_TAG");
 
@@ -30,6 +35,84 @@ pub struct Ready {
     fresh: PathBuf,
     /// 用 .deb 装的：新的那个 .deb
     deb: Option<PathBuf>,
+    /// 点了「下载并更新」等着的：下好就换
+    pub now: bool,
+    /// 上次为什么没换成
+    last: Option<String>,
+}
+
+/// 到哪一步了
+#[derive(Clone, Debug, Default)]
+pub enum Step {
+    #[default]
+    Idle,
+    Checking,
+    /// 已经是最新；什么时候看的（Unix 秒）
+    Latest(i64),
+    /// 有新的，等点了再下
+    Found(String),
+    /// 下了几成；说不出一共多大时是 None
+    Loading(String, Option<f32>),
+    Ready(Ready),
+    Failed(String),
+}
+
+/// 叫看更新的那条线做的
+pub enum Ask {
+    /// 看一次（人点的：没成要说一声）
+    Look,
+    /// 下载，下好了就换
+    Get,
+    Auto(bool),
+}
+
+impl Step {
+    pub fn ready(&self) -> Option<&Ready> {
+        if let Step::Ready(r) = self { Some(r) } else { None }
+    }
+
+    /// 在忙：按了没用
+    fn busy(&self) -> bool {
+        matches!(self, Step::Checking | Step::Loading(..))
+    }
+
+    /// 会话列表下面写的；没有要说的是 None
+    pub fn news(&self) -> Option<String> {
+        Some(match self {
+            Step::Found(tag) => format!("有新版本 {tag}，点击下载并更新"),
+            Step::Loading(tag, Some(part)) => format!("正在下载 {tag}… {:.0}%", part * 100.0),
+            Step::Loading(tag, None) => format!("正在下载 {tag}…"),
+            Step::Ready(r) => format!("点击更新到 {}", r.tag),
+            Step::Failed(why) => format!("更新失败，点击重试：{why}"),
+            Step::Idle | Step::Checking | Step::Latest(_) => return None,
+        })
+    }
+
+    /// 设置里写的
+    fn about(&self) -> String {
+        match self {
+            Step::Idle => "还没检查过".into(),
+            Step::Checking => "正在检查…".into(),
+            Step::Latest(at) => format!("已是最新（{} 检查）", crate::when::clock(*at, crate::when::today())),
+            Step::Found(tag) => format!("有新版本 {tag}"),
+            Step::Ready(r) => match &r.last {
+                Some(why) => format!("{} 下好了。上次没换成：{why}", r.tag),
+                None if r.deb.is_some() => format!("{} 下好了，更新时要管理员的密码", r.tag),
+                None => format!("{} 下好了，不点的话退出时换上", r.tag),
+            },
+            Step::Failed(why) => format!("失败：{why}"),
+            Step::Loading(..) => self.news().unwrap_or_default(),
+        }
+    }
+
+    fn act(&self) -> &'static str {
+        match self {
+            Step::Found(_) => "下载并更新",
+            Step::Ready(_) => "更新并重启",
+            Step::Failed(_) => "重试",
+            _ => "检查更新",
+        }
+    }
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -53,20 +136,27 @@ fn stage_of(root: &Path) -> PathBuf {
     if cfg!(target_os = "macos") { root.with_file_name(format!(".EDITH-update-{}", std::process::id())) } else { root.join(format!(".update-{}", std::process::id())) }
 }
 
-/// 看一次；有新的就准备好。没有新的回 None
-fn check(current: &str, cache: &Path) -> Result<Option<Ready>, String> {
-    let releases = std::env::var("EDITH_DESKTOP_RELEASES").unwrap_or_else(|_| RELEASES.into());
-    let sums = net::text(&format!("{releases}/latest/download/SHA256SUMS"))?;
+fn releases() -> String {
+    std::env::var("EDITH_DESKTOP_RELEASES").unwrap_or_else(|_| RELEASES.into())
+}
+
+/// 看一次有没有新的
+fn check(current: &str) -> Result<Option<net::Package>, String> {
+    let sums = net::text(&format!("{}/latest/download/SHA256SUMS", releases()))?;
     let platform = net::here().ok_or("没有给这种机器的包")?;
+    let kinds: &[&str] = if by_dpkg(&root()?) { &[".deb"] } else { &[".tar.gz", ".zip"] };
+    Ok(net::pick_as(&sums, "EDITH", &platform, kinds).filter(|p| net::older(current, &p.tag)))
+}
+
+/// 下好、核对好、解在旁边
+fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Result<Ready, String> {
     let root = root()?;
     let by_dpkg = by_dpkg(&root);
-    let kinds: &[&str] = if by_dpkg { &[".deb"] } else { &[".tar.gz", ".zip"] };
-    let Some(package) = net::pick_as(&sums, "EDITH", &platform, kinds).filter(|p| net::older(current, &p.tag)) else { return Ok(None) };
     let stage = if by_dpkg { cache.join(format!(".update-{}", std::process::id())) } else { stage_of(&root) };
     std::fs::create_dir_all(&stage).map_err(|e| format!("{} 写不了，自动更新不了：{e}", stage.parent().unwrap_or(&root).display()))?;
     let done = (|| {
         let file = cache.join(&package.file);
-        net::download(&format!("{releases}/download/{}/{}", package.tag, package.file), &file, &package.sha256, |_| {})?;
+        net::download(&format!("{}/download/{}/{}", releases(), package.tag, package.file), &file, &package.sha256, progress)?;
         let fresh = if by_dpkg {
             unpack_deb(&file, &stage)?
         } else {
@@ -82,13 +172,13 @@ fn check(current: &str, cache: &Path) -> Result<Option<Ready>, String> {
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != package.tag {
             return Err(format!("新版本跑不起来：{}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh, deb: by_dpkg.then_some(file) })
+        Ok(Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh, deb: by_dpkg.then_some(file), now: false, last: None })
     })();
     // .deb 解开只是为了试跑
     if done.is_err() || by_dpkg {
         let _ = std::fs::remove_dir_all(&stage);
     }
-    done.map(Some)
+    done
 }
 
 /// .deb 解到旁边，回里面程序所在的目录
@@ -139,24 +229,84 @@ fn same_signer(old: &Path, new: &Path) -> Result<(), String> {
     }
 }
 
-/// 开着时一直看：头一次等一会儿，之后每小时；准备好了、没成功都告诉界面，准备好了就不再看
-pub fn watch(cache: PathBuf, tell: impl Fn(Result<Ready, String>) + Send + 'static) {
-    let Some(current) = TAG else { return };
+/// 开着时一直看：头一次等一会儿，之后每小时；到哪一步了都告诉界面，准备好了就不再看。自己编的不看，回 None。last：上次为什么没换成
+pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: impl Fn(Step) + Send + 'static) -> Option<Sender<Ask>> {
+    let current = TAG?;
     clean();
+    let (tx, rx) = channel();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
+        let mut wait = Duration::from_secs(3);
+        let mut found: Option<net::Package> = None;
+        // 点了要下的没下成：再点一次还是要下
+        let mut again = false;
         loop {
-            match check(current, &cache) {
-                Ok(Some(r)) => return tell(Ok(r)),
-                Ok(None) => {}
+            // 点了的、到点了的
+            let (asked, want) = match rx.recv_timeout(wait) {
+                Ok(Ask::Look) => (true, std::mem::take(&mut again)),
+                Ok(Ask::Get) => (true, true),
+                Ok(Ask::Auto(on)) => {
+                    auto = on;
+                    // 打开时已经有新的等着：接着下
+                    if !on || found.is_none() {
+                        continue;
+                    }
+                    (false, false)
+                }
+                Err(RecvTimeoutError::Timeout) => (false, false),
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            wait = Duration::from_secs(3600);
+            if asked && !want {
+                tell(Step::Checking);
+            }
+            match if want && found.is_some() { Ok(found.take()) } else { check(current) } {
+                Ok(None) => {
+                    found = None;
+                    tell(Step::Latest(now()));
+                    continue;
+                }
+                Ok(package) => found = package,
                 Err(e) => {
                     eprintln!("看有没有新版本没成功：{e}");
-                    tell(Err(e));
+                    // 到点自己看的：多半是没网，下次再说
+                    if asked {
+                        tell(Step::Failed(e));
+                    }
+                    continue;
                 }
             }
-            std::thread::sleep(Duration::from_secs(3600));
+            let Some(package) = &found else { continue };
+            if !auto && !want {
+                tell(Step::Found(package.tag.clone()));
+                continue;
+            }
+            tell(Step::Loading(package.tag.clone(), None));
+            let said = std::cell::Cell::new(-1.0);
+            let done = get(package, &cache, |got, all| {
+                let part = if all > 0 { (got as f32 / all as f32).min(1.0) } else { 0.0 };
+                if part - said.get() >= 0.01 {
+                    said.set(part);
+                    tell(Step::Loading(package.tag.clone(), (all > 0).then_some(part)));
+                }
+            });
+            match done {
+                Ok(mut r) => {
+                    (r.now, r.last) = (want, last.take());
+                    return tell(Step::Ready(r));
+                }
+                Err(e) => {
+                    eprintln!("更新没成功：{e}");
+                    again = want;
+                    tell(Step::Failed(e));
+                }
+            }
         }
     });
+    Some(tx)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// 上次换下来、当时还在跑删不掉的（Windows）
@@ -169,7 +319,7 @@ fn clean() {
 }
 
 impl Ready {
-    /// 换上；没换成的恢复原样。asked：是点了「重启更新」，不是只退出
+    /// 换上；没换成的恢复原样。asked：是点了更新，不是只退出
     pub fn apply(&self, asked: bool) -> Result<(), String> {
         if let Some(deb) = &self.deb {
             if !asked {
@@ -229,9 +379,113 @@ impl Ready {
     }
 }
 
+impl State {
+    /// 会话列表下面占多高
+    pub fn update_high(&mut self) -> f32 {
+        let Some(text) = self.update.news() else { return 0.0 };
+        let lines = crate::wrap(&text, 12.5, SIDEBAR_W - 74.0).len().min(3) as f32;
+        18.0 + lines * 18.0 + if matches!(self.update, Step::Loading(_, Some(_))) { 10.0 } else { 0.0 }
+    }
+
+    /// 会话列表下面那一块：到哪一步了，点了更新、重试；y 是上边
+    pub fn draw_update(&mut self, y: f32, quads: &mut Vec<Quad>) {
+        let Some(text) = self.update.news() else { return };
+        let r = [8.0, y, SIDEBAR_W - 17.0, self.update_high()];
+        let (failed, loading) = (matches!(self.update, Step::Failed(_)), matches!(self.update, Step::Loading(..)));
+        let over = !loading && self.over(r);
+        quads.push(Quad::fill(r, if failed { look::AMBER_BG } else { look::TINT2 }, 10.0, NO_CLIP));
+        if over {
+            quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 0.4), 10.0, NO_CLIP));
+        }
+        let sign = [r[0] + 10.0, y + 9.0, 18.0, 18.0];
+        match () {
+            _ if loading => self.shapes.spinner(sign, NO_CLIP, look::DIM),
+            _ if failed => self.text.push(Src::Icon(Icon::Warn, 18), sign[0], sign[1], NO_CLIP, look::AMBER),
+            _ => self.text.push(Src::Icon(Icon::Download, 18), sign[0], sign[1], NO_CLIP, look::ACCENT),
+        }
+        let mut lines = crate::wrap(&text, 12.5, SIDEBAR_W - 74.0);
+        // 原因很长：只写得下三行，全的在提示里
+        if lines.len() > 3 {
+            lines.truncate(3);
+            lines[2].push('…');
+        }
+        for (i, line) in lines.iter().enumerate() {
+            self.words(line, 12.5, true, r[0] + 38.0, y + 9.0 + i as f32 * 18.0, r[2] - 46.0, NO_CLIP, look::INK);
+        }
+        if let Step::Loading(_, Some(part)) = self.update {
+            let bar = [r[0] + 38.0, y + 13.0 + lines.len() as f32 * 18.0, r[2] - 50.0, 4.0];
+            quads.push(Quad::fill(bar, look::FILL3, 2.0, NO_CLIP));
+            quads.push(Quad::fill([bar[0], bar[1], (bar[2] * part).max(4.0), 4.0], look::ACCENT, 2.0, NO_CLIP));
+        }
+        self.name(&text, r, None);
+        if !loading {
+            self.hint(&if failed { text } else { self.update.about() }, r, NO_CLIP);
+            self.hits.push((r, Hit::Update));
+        }
+    }
+
+    /// 设置 › 通用 › 关于的头一行：版本、到哪一步了、按钮
+    pub fn draw_version(&mut self, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let about = if TAG.is_none() { "自己编的，不会自动更新".into() } else { self.update.about() };
+        let act = [(self.update.act(), if self.update.ready().is_some() { look::TINT } else { look::FILL3 }, Hit::Update)];
+        let mut left = self.buttons(x + w - 14.0, y + 12.0, if TAG.is_none() || self.update.busy() { &[] } else { &act }, clip, quads);
+        if let Step::Loading(_, Some(part)) = self.update {
+            left -= 120.0;
+            quads.push(Quad::fill([left, y + 24.0, 120.0, 4.0], look::FILL3, 2.0, clip));
+            quads.push(Quad::fill([left, y + 24.0, (120.0 * part).max(4.0), 4.0], look::ACCENT, 2.0, clip));
+        }
+        let room = left - x - 28.0;
+        self.words(&format!("EDITH 桌面版 {}", TAG.unwrap_or("开发版")), 14.0, false, x + 14.0, y + 7.0, room, clip, look::INK);
+        let color = if matches!(self.update, Step::Failed(_)) { look::AMBER } else { look::FAINT };
+        self.words(&about, 11.5, false, x + 14.0, y + 28.0, room, clip, color);
+        if self.over([x, y, room, 52.0]) {
+            self.hint(&about, [x, y, room, 52.0], clip);
+        }
+    }
+
+    /// 点了那一块、那个按钮；要重启换上的回 true
+    pub fn press_update(&mut self) -> bool {
+        let ask = match &self.update {
+            Step::Ready(_) => return true,
+            Step::Found(_) => Ask::Get,
+            step if step.busy() => return false,
+            _ => Ask::Look,
+        };
+        if let Some(to) = &self.updater {
+            let _ = to.send(ask);
+        }
+        false
+    }
+
+    pub fn switch_updates(&mut self) {
+        let on = !self.kept.borrow().updates();
+        self.kept.borrow_mut().set_updates(on);
+        if let Some(to) = &self.updater {
+            let _ = to.send(Ask::Auto(on));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_where_it_is() {
+        let ready = |last: Option<&str>| {
+            let p = PathBuf::from("/x");
+            Step::Ready(Ready { tag: "v0.0.2".into(), root: p.clone(), stage: p.clone(), fresh: p, deb: None, now: false, last: last.map(str::to_string) })
+        };
+        let news = |s: &Step| s.news().unwrap_or_default();
+        assert_eq!((news(&Step::Idle), news(&Step::Checking), news(&Step::Latest(0))), Default::default(), "没有要说的不占地方");
+        assert_eq!(news(&Step::Found("v0.0.2".into())), "有新版本 v0.0.2，点击下载并更新");
+        assert_eq!(news(&Step::Loading("v0.0.2".into(), Some(0.456))), "正在下载 v0.0.2… 46%");
+        assert_eq!(news(&Step::Loading("v0.0.2".into(), None)), "正在下载 v0.0.2…");
+        assert_eq!(news(&Step::Failed("没网".into())), "更新失败，点击重试：没网");
+        assert_eq!((news(&ready(None)).as_str(), ready(None).act()), ("点击更新到 v0.0.2", "更新并重启"));
+        assert_eq!(ready(Some("盘满了")).about(), "v0.0.2 下好了。上次没换成：盘满了");
+        assert!(ready(None).ready().is_some() && Step::Checking.busy() && !Step::Failed(String::new()).busy());
+    }
 
     #[test]
     fn swaps_files_and_leaves_the_rest() {
@@ -242,7 +496,7 @@ mod tests {
         for (path, text) in [(root.join(EXE), "旧"), (root.join("我的.txt"), "留着"), (fresh.join(EXE), "新"), (fresh.join("edith.version"), "v2")] {
             std::fs::write(path, text).unwrap();
         }
-        let ready = Ready { tag: "v2".into(), root: root.clone(), stage: stage.clone(), fresh, deb: None };
+        let ready = Ready { tag: "v2".into(), root: root.clone(), stage: stage.clone(), fresh, deb: None, now: false, last: None };
         ready.apply_files().unwrap();
         let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap();
         assert_eq!((read(EXE), read("我的.txt"), read("edith.version")), ("新".into(), "留着".into(), "v2".into()));

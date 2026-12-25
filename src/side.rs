@@ -587,9 +587,7 @@ impl State {
             self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, look::FAINT);
         } else if lines.is_empty() && !self.brain.listed && self.brain.has_conn() {
             // 列表还没到
-            for (i, w) in [0.62, 0.8, 0.5, 0.72, 0.58].into_iter().enumerate() {
-                quads.push(self.tint([TEXT, top + 18.0 + i as f32 * ROW_H, (RIGHT - TEXT) * w, 10.0], look::FILL2, 5.0, list));
-            }
+            self.bones(crate::bones::Kind::List, [18.0, top, RIGHT - 18.0, bottom - top], list);
         }
         let total: f32 = lines.iter().map(Line::high).sum::<f32>() + 8.0;
         let most = (total - (bottom - top)).max(0.0);

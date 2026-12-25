@@ -13,18 +13,30 @@ use crate::{inside, Hit, State, HEADER_H};
 
 /// 查找那条的输入框（和 pages.rs 的接着编号）
 pub const FIND: usize = 102;
-const ROW: f32 = 32.0;
-const MOST_ROWS: f32 = 8.0;
+/// 一条多高：只有名字的、下面还有说明的
+const ROW: f32 = 30.0;
+const TWO: f32 = 44.0;
+/// 单子最高、最宽
+const MOST: f32 = 320.0;
+const WIDE: f32 = 460.0;
 
-/// 单子里的一行：名字、说明、选了填什么（空的就填名字）
+/// 单子里的一条：名字、后面能写什么、右边（从哪来）、说明、选了填什么（空的就填名字）
 #[derive(Default)]
 pub struct Word {
     pub name: String,
+    pub hint: String,
+    pub side: String,
     pub about: String,
     pub put: String,
     /// 自带的命令后面列的：选了就换上 choices 里的第几项、现在是不是它
     pick: Option<(Pref, usize)>,
     on: bool,
+}
+
+impl Word {
+    fn high(&self) -> f32 {
+        if self.about.is_empty() { ROW } else { TWO }
+    }
 }
 
 /// 自带的几个命令：换这段对话的模型、模式、思考（同 Friday）；后面空一格就列出能选的
@@ -63,7 +75,8 @@ impl Words {
     fn go(&mut self, step: isize) {
         let n = self.list.len() as isize;
         self.sel = (self.sel as isize + step).rem_euclid(n) as usize;
-        self.scroll = self.scroll.clamp((self.sel as f32 + 1.0 - MOST_ROWS) * ROW, self.sel as f32 * ROW);
+        let top: f32 = self.list[..self.sel].iter().map(Word::high).sum();
+        self.scroll = self.scroll.clamp(top + self.list[self.sel].high() - (self.rect[3] - 10.0), top);
     }
 }
 
@@ -135,7 +148,7 @@ impl State {
         let has = |text: &str, what: &str| text.to_lowercase().contains(&what.to_lowercase());
         if kind == '/' {
             let all = OWN.iter().filter(|o| has(o.0, said) && !self.choices(o.1).0.is_empty());
-            return all.map(|o| Word { name: format!("/{}", o.0), about: o.2.into(), pick: Some((o.1, usize::MAX)), ..Word::default() }).collect();
+            return all.map(|o| Word { name: format!("/{}", o.0), about: o.2.into(), side: "内置".into(), pick: Some((o.1, usize::MAX)), ..Word::default() }).collect();
         }
         let Some((name, what)) = said.split_once(' ') else { return Vec::new() };
         let Some((_, pref, _)) = OWN.iter().find(|o| o.0 == name) else { return Vec::new() };
@@ -147,9 +160,9 @@ impl State {
             let model = self.brain.models.iter().find(|m| *pref == Pref::Engine && m.id == id);
             // 菜单里「加、改模型」那样的不算
             let real = *pref != Pref::Engine || model.is_some();
-            let about = model.map_or(detail, |m| [crate::usage::shop(&m.url), crate::menus::about(m)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "));
-            let shown = real && (has(&label, what.trim()) || has(&about, what.trim()));
-            shown.then_some(Word { name: label, about, pick: Some((*pref, i)), on: i == now, ..Word::default() })
+            let (about, side) = model.map_or((detail, String::new()), |m| (crate::menus::about(m), crate::usage::shop(&m.url).to_string()));
+            let shown = real && [&label, &about, &side].iter().any(|t| has(t, what.trim()));
+            shown.then_some(Word { name: label, about, side, pick: Some((*pref, i)), on: i == now, ..Word::default() })
         };
         let all: Vec<Word> = list.into_iter().enumerate().filter_map(word).collect();
         // 打错了的不当成一句话发出去
@@ -195,8 +208,7 @@ impl State {
                 };
                 let all = if aide { &self.aide.commands } else { &self.brain.commands };
                 let sorted = all.iter().filter(|c| hit(c, true)).chain(all.iter().filter(|c| hit(c, false)));
-                let about = |c: &crate::brain::Command| if c.hint.is_empty() { c.about.clone() } else { format!("{}　{}", c.hint, c.about) };
-                own.extend(sorted.map(|c| Word { name: format!("/{}", c.name), about: about(c), ..Word::default() }));
+                own.extend(sorted.map(|c| Word { name: format!("/{}", c.name), hint: c.hint.clone(), side: c.from.clone(), about: c.about.clone(), ..Word::default() }));
                 // 名字打全了的排最前：打「/mode」回车不是 /model
                 if let Some(i) = own.iter().position(|w| w.name[1..].to_lowercase() == name) {
                     own[..=i].rotate_right(1);
@@ -273,36 +285,41 @@ impl State {
             return;
         }
         let list = std::mem::take(&mut self.words.list);
-        let full = list.len() as f32 * ROW;
-        let h = full.min(MOST_ROWS * ROW).min(cr[1] - HEADER_H - 24.0).max(ROW);
+        let full: f32 = list.iter().map(Word::high).sum();
+        let h = full.min(MOST).min(cr[1] - HEADER_H - 24.0).max(ROW);
         let scroll = self.words.scroll.clamp(0.0, full - h);
-        let (x, y, w) = (cr[0], cr[1] - h - 18.0, cr[2]);
-        quads.push(rim([x, y, w, h + 12.0], self.scale(), 10.0, NO_CLIP));
-        quads.push(Quad::new(x, y, w, h + 12.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
-        let clip = [x, y + 6.0, x + w, y + 6.0 + h];
-        for (i, Word { name, about, on, .. }) in list.iter().enumerate() {
-            let ry = y + 6.0 + i as f32 * ROW - scroll;
-            if ry + ROW <= clip[1] || ry >= clip[3] {
+        let (x, y, w) = (cr[0], cr[1] - h - 16.0, cr[2].min(WIDE));
+        quads.push(rim([x, y, w, h + 10.0], self.scale(), 10.0, NO_CLIP));
+        quads.push(Quad::new(x, y, w, h + 10.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        let clip = [x, y + 5.0, x + w, y + 5.0 + h];
+        let mut below = y + 5.0 - scroll;
+        for (i, word) in list.iter().enumerate() {
+            let r = [x + 5.0, below, w - 10.0, word.high()];
+            below += r[3];
+            if below <= clip[1] || r[1] >= clip[3] {
                 continue;
             }
-            let r = [x + 6.0, ry, w - 12.0, ROW];
             let lit = i == self.words.sel;
             if lit {
                 quads.push(Quad::fill(r, look::ACCENT, 6.0, clip));
             }
             let ink = |color| if lit { look::BG } else { color };
-            let room = w - if *on { 64.0 } else { 40.0 };
-            if *on {
-                self.text.push(Src::Icon(crate::icon::Icon::Check, 14), x + w - 34.0, ry + (ROW - 14.0) / 2.0, clip, ink(look::ACCENT));
+            let (mut left, top, end) = (x + 14.0, r[1] + if word.about.is_empty() { 5.0 } else { 4.0 }, x + w - 14.0);
+            if word.on {
+                self.text.push(Src::Icon(crate::icon::Icon::Check, 14), left - 1.0, top + 2.0, clip, ink(look::ACCENT));
+                left += 18.0;
             }
-            self.picked(r, *on);
-            let lw = self.words(name, 13.5, false, x + 18.0, ry + 7.0, if about.is_empty() { room } else { room * 0.45 }, clip, ink(look::INK));
-            if !about.is_empty() {
-                self.words(about, 12.0, false, x + 32.0 + lw, ry + 8.0, room - lw - 14.0, clip, ink(look::DIM));
+            self.picked(r, word.on);
+            // 右边写从哪来，左边的让着它
+            let edge = if word.side.is_empty() { end } else { self.text_right(&word.side, end, top + 1.5, clip, ink(look::FAINT)) - 10.0 };
+            let lw = self.words(&word.name, 13.5, false, left, top, edge - left, clip, ink(look::INK));
+            if !word.hint.is_empty() && edge - left - lw > 40.0 {
+                self.words(&word.hint, 12.5, false, left + lw + 7.0, top + 1.0, edge - left - lw - 7.0, clip, ink(look::DIM));
             }
+            self.words(&word.about, 11.5, false, x + 14.0, top + 20.0, w - 28.0, clip, ink(look::DIM));
             self.hit_in(r, clip, Hit::Word(i));
         }
-        (self.words.list, self.words.scroll, self.words.rect) = (list, scroll, [x, y, w, h + 12.0]);
+        (self.words.list, self.words.scroll, self.words.rect) = (list, scroll, [x, y, w, h + 10.0]);
     }
 
     // ---------------- 在对话里查找 ----------------

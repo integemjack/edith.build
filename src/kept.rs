@@ -54,6 +54,8 @@ struct Data {
     maximized: bool,
     /// 不要菜单栏的图标
     no_tray: bool,
+    /// 有新版本只提一句，不自己下
+    no_updates: bool,
     /// 对话里连思考也显示，几步都做完了才收成一行（设置 › 通用 › 对话内容 › 完整）
     full: bool,
     /// 智能体那张卡片上回怎么看的
@@ -128,6 +130,15 @@ impl Kept {
 
     pub fn tray(&self) -> bool {
         !self.data.no_tray
+    }
+
+    pub fn updates(&self) -> bool {
+        !self.data.no_updates
+    }
+
+    pub fn set_updates(&mut self, on: bool) {
+        self.data.no_updates = !on;
+        self.save();
     }
 
     pub fn switch_tray(&mut self) {

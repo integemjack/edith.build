@@ -9,6 +9,8 @@ use crate::{Duration, Hit, Instant, State, inside, look};
 
 /// 停多久才写出来
 const WAIT: Duration = Duration::from_millis(400);
+/// 最多写几行
+const TALL: usize = 10;
 /// 图标画多大
 const SIZE: u8 = 17;
 
@@ -195,7 +197,13 @@ impl State {
         if label.is_empty() {
             return self.draw_usage(r, w, quads);
         }
-        let (k, lw, lh) = self.text.label(&label, 12.0, false, None);
+        // 整条命令、一段话：折行，太长的写头几行
+        let mut lines = if label.len() > 60 || label.contains('\n') { crate::wrap(&label, 12.0, 420.0) } else { vec![label] };
+        if lines.len() > TALL {
+            lines.drain(TALL - 2..lines.len() - 1);
+            lines.insert(TALL - 2, "…".into());
+        }
+        let (k, lw, lh) = self.text.label(&lines.join("\n"), 12.0, false, None);
         let (tw, th) = (lw + 16.0, lh + 8.0);
         let x = (r[0] + (r[2] - tw) / 2.0).clamp(6.0, (w - tw - 6.0).max(6.0));
         let y = if r[1] + r[3] + 5.0 + th < h { r[1] + r[3] + 5.0 } else { r[1] - 5.0 - th };

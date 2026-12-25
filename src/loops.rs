@@ -49,8 +49,23 @@ fn failed(t: &Value) -> bool {
 pub fn note(t: &Value) -> String {
     let mut here = t.clone();
     here["targetLabel"] = json!("");
-    let by = if t["createdBy"].as_str().is_some_and(|by| by != "user") { "智能体建的" } else { "" };
+    // 上次说了什么在提示里
+    here["lastResult"] = json!("");
+    let by = if t["createdBy"].as_str().is_some_and(|by| by != "user") { if t["createdBy"] == "assistant" { "助手建的" } else { "智能体建的" } } else { "" };
     [&schedule(&t["trigger"]), by, &detail(&here)].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// 鼠标停在上面写的：全文、上次什么时候做的、说了什么
+pub fn whole(t: &Value) -> String {
+    let text = |key: &str| t[key].as_str().unwrap_or("").trim();
+    let mut out = text("content").to_string();
+    if !text("lastRun").is_empty() {
+        out += &format!("\n上次 {}", when::clock(parse_iso(text("lastRun")), when::today()));
+        if !text("lastResult").is_empty() {
+            out += &format!("：{}", text("lastResult"));
+        }
+    }
+    out + "\n在设置 › 智能体 › 定时任务里能立即跑、看记录、删掉"
 }
 
 /// 第二行：现在怎么样、跑过几次、在哪段会话、上次说了什么

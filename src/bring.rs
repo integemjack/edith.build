@@ -19,7 +19,7 @@ use crate::pages::{Kind, Page};
 use crate::places::leaf;
 use crate::{Hit, Opts, State, UserEvent, install, look, net};
 
-const GROUP: f32 = 44.0;
+const GROUP: f32 = 52.0;
 const ONE: f32 = 42.0;
 
 /// 找到的：各组、不要的那几条、展开着的那几组
@@ -439,11 +439,14 @@ impl State {
                 let r = [x, ly, w, GROUP];
                 quads.push(Quad::fill(r, if self.over(r) { look::FILL2 } else { look::FILL1 }, 10.0, clip));
                 self.hit_in(r, clip, Hit::BringGroup(i));
-                self.tick(x + 14.0, ly + 13.0, on == g.items.len(), on > 0, clip, quads);
-                let left = self.buttons(x + w - 10.0, ly + 8.0, &[(if open { "收起" } else { "展开" }, look::FILL3, Hit::BringOpen(i))], clip, quads);
+                self.tick(x + 14.0, ly + 17.0, on == g.items.len(), on > 0, clip, quads);
+                let left = self.buttons(x + w - 10.0, ly + 12.0, &[(if open { "收起" } else { "展开" }, look::FILL3, Hit::BringOpen(i))], clip, quads);
                 let count = if on == 0 || on == g.items.len() { g.count.clone() } else { format!("{on} / {}", g.count) };
-                self.text_right(&count, left - 12.0, ly + 14.0, clip, look::DIM);
-                self.words(&g.title, 14.0, false, x + 44.0, ly + 12.0, left - x - 130.0, clip, look::INK);
+                let edge = self.text_right(&count, left - 12.0, ly + 18.0, clip, look::DIM);
+                self.words(&g.title, 14.0, false, x + 44.0, ly + 7.0, edge - x - 56.0, clip, look::INK);
+                // 不展开也看得出有些什么
+                let names: Vec<&str> = g.items.iter().take(6).map(|i| i.1.as_str()).collect();
+                self.words(&(names.join("、") + if g.items.len() > 6 { "…" } else { "" }), 11.5, false, x + 44.0, ly + 28.0, edge - x - 56.0, clip, look::FAINT);
             }
             ly += GROUP;
             if open {

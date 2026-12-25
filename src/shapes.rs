@@ -73,6 +73,9 @@ pub fn of_tool(name: &str) -> Shape {
 const TURN: f32 = 0.6;
 /// 转的圈写在形状那格里的编号（着色器里也是）
 const SPINNER: f32 = 99.0;
+/// 占位的灰条（着色器里也是）；内容来了多久淡掉（秒）
+const BONE: f32 = 98.0;
+const FADE: f32 = 0.18;
 /// 列表里停着的：换过一次，这么久以后才再换（秒）
 const REST: f32 = 1.4;
 
@@ -135,6 +138,8 @@ pub struct Shapes {
     buffer: wgpu::Buffer,
     room: usize,
     all: Vec<Inst>,
+    /// 上一帧的灰条：这一帧没有了就淡掉
+    bones: Vec<Inst>,
     poses: HashMap<String, Pose>,
     t0: Instant,
     now: f32,
@@ -164,6 +169,7 @@ impl Shapes {
             buffer: crate::gfx::instances::<Inst>(device, 32),
             room: 32,
             all: Vec::new(),
+            bones: Vec::new(),
             poses: HashMap::new(),
             t0: Instant::now(),
             now: 0.0,
@@ -190,12 +196,12 @@ impl Shapes {
             self.poses.clear();
         }
         // 没有在动的：时间从头数，开几天也不会因为数太大而一顿一顿
-        if self.poses.is_empty() {
+        if self.poses.is_empty() && !self.running && self.bones.is_empty() {
             self.t0 = Instant::now();
         }
         self.frame += 1;
         self.now = self.t0.elapsed().as_secs_f32();
-        self.all.clear();
+        self.bones = self.all.drain(..).filter(|i| i.shape[0] == BONE).collect();
         (self.running, self.busy_until, self.next, self.again) = (false, 0.0, false, None);
     }
 
@@ -264,7 +270,33 @@ impl Shapes {
         self.all.push(Inst { rect: r, clip, shape: [SPINNER, 0.0, 0.0, 0.0], look: [0.0, 1.0, 0.0, 0.0], speed: [rgb[0], rgb[1], rgb[2], 0.0] });
     }
 
+    /// 占位的灰条，一道光从左往右扫过去。span：光从哪扫到哪；colors：条、光
+    pub fn bone(&mut self, r: [f32; 4], radius: f32, clip: [f32; 4], span: [f32; 2], colors: [u32; 2]) {
+        self.running |= !self.soft && !self.calm;
+        let [fill, shine] = colors.map(|c| crate::gfx::rgba(c, 1.0));
+        let still = if self.soft || self.calm { 0.0 } else { 1.0 };
+        self.all.push(Inst { rect: r, clip, shape: [BONE, 0.0, radius, still], look: [fill[0], fill[1], fill[2], span[0]], speed: [shine[0], shine[1], shine[2], span[1]] });
+    }
+
+    /// 上一帧还有灰条、这一帧没有：内容来了，灰条盖在上面淡掉
+    fn fade(&mut self) {
+        let old = std::mem::take(&mut self.bones);
+        if self.calm || self.soft || self.all.iter().any(|i| i.shape[0] == BONE) {
+            return;
+        }
+        for mut i in old {
+            if i.shape[1] == 0.0 {
+                i.shape[1] = self.now + FADE;
+            }
+            if i.shape[1] > self.now {
+                self.busy_until = self.busy_until.max(i.shape[1]);
+                self.all.push(i);
+            }
+        }
+    }
+
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, screen: [f32; 2], scale: f32) {
+        self.fade();
         let frame = self.frame;
         self.poses.retain(|_, p| p.seen == frame);
         if self.all.len() > self.room {
@@ -329,6 +361,7 @@ struct O {
   @location(4) @interpolate(flat) look: vec4<f32>,
   @location(5) @interpolate(flat) px: f32,
   @location(6) @interpolate(flat) speed: vec4<f32>,
+  @location(7) @interpolate(flat) rect: vec4<f32>,
 };
 @vertex fn vs(@builtin(vertex_index) vi: u32, i: I) -> O {
   let c = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
@@ -336,7 +369,7 @@ struct O {
   var o: O;
   o.pos = vec4<f32>(p.x / u.screen.x * 2.0 - 1.0, 1.0 - p.y / u.screen.y * 2.0, 0.0, 1.0);
   o.uv = vec2<f32>(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0) * 1.08;
-  o.p = p; o.clip = i.clip; o.shape = i.shape; o.look = i.look; o.speed = i.speed;
+  o.p = p; o.clip = i.clip; o.shape = i.shape; o.look = i.look; o.speed = i.speed; o.rect = i.rect;
   o.px = 2.16 / (i.rect.z * u.scale); // 一个像素在形体那边多大
   return o;
 }
@@ -421,6 +454,17 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
 
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
   if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
+  if (o.shape.x > 97.0 && o.shape.x < 99.0) { // 占位的灰条：扫过去的光照窗口的横向位置算，几条是同一道
+    let half = o.rect.zw * 0.5; let r = min(o.shape.z, min(half.x, half.y));
+    let q = abs(o.p - o.rect.xy - half) - half + vec2<f32>(r);
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    let start = o.look.w - 48.0;
+    let at = start + fract(u.time / 1.3) * (o.speed.w + 120.0 - start);
+    let light = max(1.0 - abs(o.p.x - at) / 120.0, 0.0) * o.shape.w;
+    let gone = select(1.0, clamp((o.shape.y - u.time) / 0.18, 0.0, 1.0), o.shape.y > 0.0);
+    let a = clamp(0.5 - d * u.scale, 0.0, 1.0) * gone;
+    return vec4<f32>(mix(o.look.xyz, o.speed.xyz, light) * a, a);
+  }
   if (o.shape.x > 98.0) { // 平的圈：一头淡一头浓，顺时针转
     let off = abs(length(o.uv) - 0.74) - 0.13;
     let a = 1.0 - fract(atan2(o.uv.y, o.uv.x) / TAU + u.time * 1.1);

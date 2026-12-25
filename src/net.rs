@@ -64,11 +64,15 @@ fn windows_proxy(text: &str) -> Option<String> {
     Some(if one.contains("://") { one.to_string() } else { format!("http://{one}") })
 }
 
-fn curl(url: &str) -> Command {
+/// head：响应头写到哪个文件（在它跑的那个目录里）
+fn curl(url: &str, head: Option<&str>) -> Command {
     let mut c = command(system("curl"));
     c.args(["-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "200", "--speed-time", "60"]);
     if let Some(p) = proxy() {
         c.args(["--proxy", &p]);
+    }
+    if let Some(head) = head {
+        c.args(["-D", head]);
     }
     c.args(["--", url]).stdin(Stdio::null()).stderr(Stdio::piped());
     c
@@ -76,29 +80,50 @@ fn curl(url: &str) -> Command {
 
 fn failed(out: &std::process::Output) -> String {
     let said = String::from_utf8_lossy(&out.stderr);
-    said.trim().lines().last().unwrap_or("没说原因").trim_start_matches("curl: ").to_string()
+    let said = said.trim().lines().last().unwrap_or("没说原因").trim_start_matches("curl: ");
+    // 常见的几样说成人话
+    match out.status.code() {
+        Some(5) => "找不到代理那台机器".into(),
+        Some(6) => "找不到服务器，看看有没有网".into(),
+        Some(7) => "连不上服务器，看看网络或者代理".into(),
+        Some(22) => format!("服务器没给：{}", said.rsplit(": ").next().unwrap_or(said)),
+        Some(18 | 28 | 52 | 56) => "网太慢，或者断了".into(),
+        Some(35 | 60) => format!("加密连接没建成：{said}"),
+        _ => said.to_string(),
+    }
 }
 
 /// 小文件：读成字
 pub fn text(url: &str) -> Result<String, String> {
-    let out = curl(url).output().map_err(|e| format!("跑不了 curl：{e}"))?;
+    let out = curl(url, None).output().map_err(|e| format!("跑不了 curl：{e}"))?;
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(failed(&out)) }
 }
 
-/// 下载到 file，核对 SHA-256；以前下过、对得上的不再下。progress 收到下了多少字节
-pub fn download(url: &str, file: &Path, sha256: &str, progress: impl Fn(u64)) -> Result<(), String> {
+/// 响应头里说的一共多大（转过几道的看最后那道）；没说是 0
+fn told(head: &Path) -> u64 {
+    let text = std::fs::read(head).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text).to_lowercase();
+    text.lines().filter_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).next_back().unwrap_or(0)
+}
+
+/// 下载到 file，核对 SHA-256；以前下过、对得上的不再下。progress 收到下了多少字节、一共多少（不知道是 0）
+pub fn download(url: &str, file: &Path, sha256: &str, progress: impl Fn(u64, u64)) -> Result<(), String> {
     if matches(file, sha256) {
         return Ok(());
     }
     let dir = file.parent().ok_or("下载到哪没说清")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
     let part = file.with_extension(format!("part-{}", std::process::id()));
-    let mut child = curl(url).stdout(std::fs::File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?).spawn().map_err(|e| format!("跑不了 curl：{e}"))?;
+    // 到那个目录里去写：英文 Windows 上的 curl 打不开写着中文的路径
+    let name = format!("head-{}-{}", std::process::id(), &sha256[..sha256.len().min(8)]);
+    let head = dir.join(&name);
+    let mut child = curl(url, Some(&name)).current_dir(dir).stdout(std::fs::File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?).spawn().map_err(|e| format!("跑不了 curl：{e}"))?;
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        progress(std::fs::metadata(&part).map_or(0, |m| m.len()));
+        progress(std::fs::metadata(&part).map_or(0, |m| m.len()), told(&head));
         std::thread::sleep(Duration::from_millis(200));
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&head);
     let result = if !out.status.success() {
         Err(failed(&out))
     } else if !matches(&part, sha256) {
@@ -225,6 +250,18 @@ mod tests {
         extract(&root.join("包.tar.gz"), &into).unwrap();
         assert_eq!(std::fs::read_to_string(into.join("a.txt")).unwrap(), "在");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 转过一道的看最后那道；没说多大是 0
+    #[test]
+    fn reads_the_size_from_the_headers() {
+        let file = std::env::temp_dir().join(format!("edith-desktop-头-{}", std::process::id()));
+        std::fs::write(&file, "HTTP/2 302\r\ncontent-length: 0\r\nlocation: x\r\n\r\nHTTP/2 200\r\nContent-Length: 12345\r\n\r\n").unwrap();
+        assert_eq!(told(&file), 12345);
+        std::fs::write(&file, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        assert_eq!(told(&file), 0);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(told(&file), 0);
     }
 
     #[test]

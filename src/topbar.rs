@@ -34,7 +34,7 @@ fn menu(shown: &Shown) -> tray_icon::menu::Result<Menu> {
     let app = Submenu::new("EDITH", true);
     app.append(&System::about(Some("关于 EDITH"), Some(about)))?;
     if let Some(tag) = &shown.update {
-        app.append(&MenuItem::with_id("update", format!("重启更新到 {tag}"), true, None))?;
+        app.append(&MenuItem::with_id("update", format!("更新到 {tag} 并重启"), true, None))?;
     }
     let services = System::services(Some("服务"));
     let (hide, others, all, quit) = (System::hide(Some("隐藏 EDITH")), System::hide_others(Some("隐藏其他")), System::show_all(Some("全部显示")), System::quit(Some("退出 EDITH")));
@@ -81,7 +81,7 @@ impl App {
     /// 每批事件之后：改了快捷键、有了新版本就重做
     pub fn follow_bar(&mut self) {
         let (Some(st), Some(_)) = (self.windows.first(), MainThreadMarker::new()) else { return };
-        let now = Shown { keys: st.keys(), update: self.windows.iter().find_map(|s| s.update.as_ref()).map(|u| u.tag.clone()) };
+        let now = Shown { keys: st.keys(), update: self.windows.iter().find_map(|s| s.update.ready()).map(|u| u.tag.clone()) };
         if self.bar.menu.as_ref().is_some_and(|m| m.0 == now) {
             return;
         }
