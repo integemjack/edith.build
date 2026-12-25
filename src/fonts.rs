@@ -8,11 +8,11 @@ use cosmic_text::fontdb::{Database, FaceInfo, Style, Weight};
 use cosmic_text::{Fallback, FontSystem, PlatformFallback};
 use unicode_script::{Script, UnicodeScript};
 
-/// 正文、等宽的字体：各系统自带的里头一个有的
-const SANS: [&str; 8] = ["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"];
+/// 正文、等宽的字体：各系统自带的里头一个有的。苹方在英文的 macOS 上不一定下载过（系统自己画界面的那份是新格式，这里画不了），冬青黑体都有
+const SANS: [&str; 9] = ["PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"];
 const MONO: [&str; 7] = ["Menlo", "Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"];
 /// 系统名单里的中文字体没装时先看这几个
-const HAN: [&str; 8] = ["Microsoft YaHei UI", "Microsoft YaHei", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback"];
+const HAN: [&str; 9] = ["Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback"];
 /// 界面用的几档粗细：正文 400、标题 600、等宽的 700
 const WEIGHTS: [Weight; 3] = [Weight::NORMAL, Weight::SEMIBOLD, Weight::BOLD];
 
@@ -51,7 +51,8 @@ fn first(db: &Database, names: &[&'static str]) -> Option<&'static str> {
 /// 这种文字常用的几个字
 fn sample(script: Script) -> Vec<char> {
     match script {
-        Script::Han => "中文的一是了我不在有".chars().collect(),
+        // 要有简体才有的字：日文、韩文的字体里也有不少汉字
+        Script::Han => "中文的一是这说们选录".chars().collect(),
         Script::Hiragana => "あいのをん".chars().collect(),
         Script::Katakana => "アイノヲン".chars().collect(),
         Script::Hangul => "가나다한글".chars().collect(),
@@ -255,6 +256,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 没下载过苹方的 Mac：正文、中文都用冬青黑体，不去挑日文、韩文的
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn does_without_pingfang() {
+        let (locale, mut db) = FontSystem::new().into_locale_and_db();
+        let ids: Vec<_> = db.faces().filter(|face| face.families.iter().any(|(name, _)| name.contains("PingFang"))).map(|face| face.id).collect();
+        ids.into_iter().for_each(|id| db.remove_face(id));
+        let han = search(&db, Script::Han, None).unwrap();
+        assert!(!["Hiragino Sans", "Apple SD Gothic Neo"].contains(&han), "{han} 里没有简体字");
+        let (fs, found, _) = build(locale, db);
+        assert_eq!((fs.db().family_name(&Family::SansSerif), found.han), ("Hiragino Sans GB", Some("Hiragino Sans GB")));
     }
 
     /// 分着读的和一个个读的一样

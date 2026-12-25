@@ -204,7 +204,8 @@ impl Fleet {
             }
             let line = self.line(host);
             if on != std::mem::replace(&mut line.on, on) {
-                (line.conn, line.tries, line.trouble, line.stuck) = (None, 0, String::new(), false);
+                // 窗口刚从那台走开的，可能在那里装好了助手程序
+                (line.conn, line.tries, line.trouble, line.stuck, line.bare) = (None, 0, String::new(), false, false);
                 line.due = on.then(Instant::now);
                 self.rev += 1;
             }
@@ -397,5 +398,16 @@ mod tests {
         assert!(f.away.contains("x"));
         let (lists, _) = f.take(Some("x"));
         assert!(lists == list("a", None) && f.away.is_empty());
+    }
+
+    /// 窗口在那台时装好了助手程序：走开以后重新问一遍，不当它还没装
+    #[test]
+    fn looks_again_after_a_visit() {
+        let (mut f, o) = (Fleet::default(), Opts::default());
+        f.follow(&[Some("x")], &o); // 窗口在别处：本机在旁边看着
+        f.lines[0].bare = true;
+        f.follow(&[None], &o);
+        f.follow(&[Some("x")], &o);
+        assert!(f.lines[0].on && !f.lines[0].bare && f.lines[0].due.is_some());
     }
 }

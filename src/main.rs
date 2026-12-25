@@ -3646,7 +3646,7 @@ impl App {
             viewing: None,
             viewed: Default::default(),
             quiz: quiz::Quiz::default(),
-            focused: true,
+            focused: false, // 真到了前面系统会来说；一开始就被别的窗口挡着的，什么也不会说
             asked_model: false,
             autos: from.is_none(),
             open: HashSet::new(),

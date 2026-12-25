@@ -46,7 +46,7 @@ class Model(BaseHTTPRequestHandler):
                 call("run_shell", command="exit 3"),
             ]
         elif "慢慢跑" in said:
-            steps = [call("run_shell", command="1..8 | ForEach-Object { \"第 $_ 下\"; Start-Sleep 1 }" if WIN else "for i in 1 2 3 4 5 6 7 8; do echo 第 $i 下; sleep 1; done")]
+            steps = [call("run_shell", command="1..45 | ForEach-Object { \"第 $_ 下\"; Start-Sleep 1 }" if WIN else "for i in 1 2 3 4 5 6 7 8; do echo 第 $i 下; sleep 1; done")]
         elif "问我" in said:
             place = [{"label": "SQLite（推荐）", "description": "一个文件，不用另装服务；备份就是把这个文件拷走"}, {"label": "PostgreSQL", "description": "要另外装一个服务"}]
             first = [{"label": "进货", "description": "扫码录入"}, {"label": "盘点"}]

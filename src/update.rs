@@ -1,4 +1,5 @@
 //! 客户端自己的更新：每小时看一次发布，有新的就下好、核对好、解在旁边等着；点了「点击更新」或者退出时换上。
+//! 等着的时候也接着看，又有新的就换成那一版等着。
 //! 设置里关了自动下载的，有新的只提一句，点了才下，下好马上换。到哪一步了写在会话列表下面和设置 › 通用 › 关于。
 //! 只有打包出来的（编的时候给了 EDITH_DESKTOP_TAG）才查；开发时编的不查。
 //! 核对：下载走 HTTPS，对发布里的 SHA-256；macOS 再要求签名完好、和正在跑的是同一个开发者签的；新程序先试跑 --version。
@@ -147,9 +148,10 @@ fn by_dpkg(root: &Path) -> bool {
     cfg!(target_os = "linux") && root == Path::new("/opt/edith-desktop") && Path::new("/var/lib/dpkg/info/edith-desktop.list").exists()
 }
 
-fn stage_of(root: &Path) -> PathBuf {
+fn stage_of(root: &Path, tag: &str) -> PathBuf {
     // 和要换的在同一个盘上，换的时候只是改名
-    if cfg!(target_os = "macos") { root.with_file_name(format!(".EDITH-update-{}", std::process::id())) } else { root.join(format!(".update-{}", std::process::id())) }
+    let name = format!("update-{}-{tag}", std::process::id());
+    if cfg!(target_os = "macos") { root.with_file_name(format!(".EDITH-{name}")) } else { root.join(format!(".{name}")) }
 }
 
 fn releases() -> String {
@@ -168,7 +170,7 @@ fn check(current: &str) -> Result<Option<net::Package>, String> {
 fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Result<Ready, String> {
     let root = root()?;
     let by_dpkg = by_dpkg(&root);
-    let stage = if by_dpkg { cache.join(format!(".update-{}", std::process::id())) } else { stage_of(&root) };
+    let stage = if by_dpkg { cache.join(format!(".update-{}", std::process::id())) } else { stage_of(&root, &package.tag) };
     std::fs::create_dir_all(&stage).map_err(|e| format!("{} 写不了，自动更新不了：{e}", stage.parent().unwrap_or(&root).display()))?;
     let done = (|| {
         let file = cache.join(&package.file);
@@ -233,16 +235,17 @@ pub fn same_signer(old: &Path, new: &Path) -> Result<(), String> {
     }
 }
 
-/// 开着时一直看：头一次等一会儿，之后每小时；到哪一步了都告诉界面，准备好了就不再看。自己编的不看，回 None。last：上次为什么没换成
+/// 开着时一直看：头一次等一会儿，之后每小时；到哪一步了都告诉界面，准备好了的也接着看有没有更新的。自己编的不看，回 None。last：上次为什么没换成
 pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: impl Fn(Step) + Send + 'static) -> Option<Sender<Ask>> {
     let current = TAG?;
-    clean();
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut wait = Duration::from_secs(3);
         let mut found: Option<net::Package> = None;
         // 点了要下的没下成：再点一次还是要下
         let mut again = false;
+        // 下好等着的那一版
+        let mut held: Option<Ready> = None;
         loop {
             // 点了的、到点了的
             let (asked, want) = match rx.recv_timeout(wait) {
@@ -260,13 +263,19 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             wait = Duration::from_secs(3600);
+            clean(&cache, held.as_ref().map_or("", |r| &r.tag));
+            if held.is_some() && !auto {
+                continue; // 关了自动下载：等着的这一版就够了
+            }
             if asked && !want {
                 tell(Step::Checking);
             }
-            match if want && found.is_some() { Ok(found.take()) } else { check(current) } {
+            match if want && found.is_some() { Ok(found.take()) } else { check(held.as_ref().map_or(current, |r| &r.tag)) } {
                 Ok(None) => {
                     found = None;
-                    tell(Step::Latest(now()));
+                    if held.is_none() {
+                        tell(Step::Latest(now()));
+                    }
                     continue;
                 }
                 Ok(package) => found = package,
@@ -284,9 +293,16 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
                 tell(Step::Found(package.tag.clone()));
                 continue;
             }
-            tell(Step::Loading(package.tag.clone(), None));
+            // 已经有一版等着的不打扰，下好了直接换成新的那版
+            let quiet = held.is_some();
+            if !quiet {
+                tell(Step::Loading(package.tag.clone(), None));
+            }
             let said = std::cell::Cell::new(-1.0);
             let done = get(package, &cache, |got, all| {
+                if quiet {
+                    return;
+                }
                 let part = if all > 0 { (got as f32 / all as f32).min(1.0) } else { 0.0 };
                 if part - said.get() >= 0.01 {
                     said.set(part);
@@ -296,10 +312,18 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
             match done {
                 Ok(mut r) => {
                     (r.now, r.last) = (want, last.take());
-                    return tell(Step::Ready(r));
+                    tell(Step::Ready(r.clone()));
+                    if let Some(old) = held.replace(r) {
+                        let _ = std::fs::remove_dir_all(old.stage);
+                        let _ = old.deb.map(std::fs::remove_file);
+                    }
+                    found = None;
                 }
                 Err(e) => {
                     eprintln!("更新没成功：{e}");
+                    if quiet {
+                        continue;
+                    }
                     again = want;
                     tell(Step::Failed(e));
                 }
@@ -313,11 +337,29 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// 上次换下来、当时还在跑删不掉的（Windows）
-fn clean() {
-    if cfg!(windows) && let Ok(root) = root() {
-        for e in std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".old")) {
-            let _ = std::fs::remove_file(e.path());
+/// 没换上就断了的（电脑重启、程序被结束）留下的，过一天删；下载来的包过一个月删；held 是等着的那一版，不动。
+/// Windows 上还有上次换下来、当时在跑着删不掉的
+fn clean(cache: &Path, held: &str) {
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+    let ours = |name: &str| !held.is_empty() && name.contains(held);
+    sweep(cache, DAY * 30, |name| !ours(name));
+    let Ok(root) = root() else { return };
+    let beside = if cfg!(target_os = "macos") { root.parent().unwrap_or(&root) } else { &root };
+    // 放在「下载」里跑的：翻那里系统会来问，不翻
+    if cfg!(target_os = "macos") && !beside.components().any(|c| c.as_os_str() == "Applications") {
+        return;
+    }
+    sweep(beside, DAY, |name| [".update-", ".EDITH-update-", ".EDITH-move-"].iter().any(|p| name.starts_with(p)) && !ours(name));
+    if cfg!(windows) {
+        sweep(&root, Duration::ZERO, |name| name.ends_with(".old"));
+    }
+}
+
+/// dir 里名字对得上、放了这么久的都删掉
+fn sweep(dir: &Path, age: Duration, which: impl Fn(&str) -> bool) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| which(&e.file_name().to_string_lossy())) {
+        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() >= age) {
+            let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
         }
     }
 }
@@ -505,6 +547,13 @@ mod tests {
         let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap();
         assert_eq!((read(EXE), read("我的.txt"), read("edith.version")), ("新".into(), "留着".into(), "v2".into()));
         assert!(!root.join(format!("{EXE}.old")).exists());
+        // 断了留下的：放够久的才删，别的不动
+        std::fs::create_dir_all(root.join(".update-1-v0.0.1/里面")).unwrap();
+        let ours = |n: &str| n.starts_with(".update-");
+        sweep(&root, Duration::from_secs(3600), ours);
+        assert!(root.join(".update-1-v0.0.1").exists());
+        sweep(&root, Duration::ZERO, ours);
+        assert!(!root.join(".update-1-v0.0.1").exists() && root.join("我的.txt").exists());
         // 新的不见了：旧的放回去
         assert!(swap(&root.join("没有"), &root.join(EXE), &root.join("aside")).is_err());
         assert_eq!(read(EXE), "新");

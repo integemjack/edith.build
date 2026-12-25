@@ -73,6 +73,10 @@ jobs:
           Get-Process WWAHost, UserOOBEBroker, CloudExperienceHost*, SystemSettings, wsl -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 4
           (New-Object -ComObject WScript.Shell).SendKeys('{ESC}')
+      - name: Notifications on
+        if: matrix.key == 'windows-arm64'
+        shell: powershell
+        run: tools/undisturb.ps1
       # 微软拼音要单独下；下不来就不试打字
       - name: Pinyin
         if: runner.os == 'Windows'

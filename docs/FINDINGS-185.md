@@ -48,3 +48,8 @@ Wayland 不让程序自己藏窗口，也不让自己跑到前面，winit 那几
 - `STEPS=notice_steps.py`：在 GitHub 的 Windows、GNOME（Wayland）、Mac 上开真窗口，用假模型跑出「做完了」「等你确认」，拍下弹出来的，再照人的样子点它，看前面的是谁。
 - `STEPS=again_steps.py`：连开几次，前一半让桌面装作还没摆好。卡住的会打出各个线程停在哪。
 - 加固：本机临时签名 + 加固跑了客户端和大脑，画图、跑命令、`osascript` 都照常。
+- 签过名的包（v0.1.16）在 GitHub 的 Intel Mac 上走了一遍：没签名的旧版点更新换成它；当成浏览器下的 .dmg 打开，系统只问一次「从网上下的，要打开吗」，移到「应用程序」后照常开。
+
+## 没试的
+
+Windows 11、M 系列 Mac、签过名的版本再往上更新：补试了，见 FINDINGS-186。KDE、`osascript` 操作别的程序时系统的授权框没试。

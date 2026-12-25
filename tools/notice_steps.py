@@ -10,16 +10,18 @@ def bubble(wait):
     while time.time() - begun < wait:
         if not WIN and (got := look()):
             return got
-        # Windows 上弹出来的那块读屏查不到：看客户端说弹了哪条，它总在右下角
+        # Windows 上弹出来的那块读屏查不到：看客户端说弹了哪条，再看右下角变没变（away 里开始看的）
         if WIN:
             all_of = [l.strip() for l in open(os.path.join(OUT, "log.txt"), encoding="utf-8", errors="replace") if l.startswith("通知：")]
             if len(all_of) > told:
                 told = len(all_of)
-                code = "Add-Type -AssemblyName System.Drawing; $m = New-Object System.Drawing.Bitmap 1, 1; $g = [System.Drawing.Graphics]::FromImage($m); for ($i = 0; $i -lt 60; $i++) { $g.CopyFromScreen(1700, 1015, 0, 0, $m.Size); $c = $m.GetPixel(0, 0); if ($c.R -lt 60 -and $c.G -lt 60 -and $c.B -lt 60) { 'yes'; break }; Start-Sleep -Milliseconds 150 }"
-                if "yes" not in subprocess.run(["powershell", "-NoProfile", "-Command", code], capture_output=True, text=True).stdout:
-                    print("右下角没看见它", flush=True)
-                time.sleep(0.5)
-                return [1720, 950, all_of[-1]]
+                try:
+                    seen = corner.communicate(timeout=20)[0].decode("utf-8", "replace").strip()
+                except subprocess.TimeoutExpired:
+                    corner.kill()
+                    seen = ""
+                print("右下角：", seen or "没变", flush=True)
+                return [1720, 950, all_of[-1]] if seen else None
         time.sleep(0.5)
 
 
@@ -42,9 +44,20 @@ def away():
     global other
     other = subprocess.Popen(["notepad"] if WIN else ["open", "-a", "TextEdit"] if MAC else ["gnome-text-editor", "--new-window"])
     time.sleep(3)
+    watch()
 
 
-def back(name, wait=20):
+def watch():
+    """Windows：盯着右下角，变了就记下来。Win10 的弹窗是黑的，Win11 的跟着系统的深浅"""
+    global corner
+    if WIN:
+        # 刚打过字的窗口占着前面，新开的记事本不一定抢得到
+        code = "$w = New-Object -ComObject WScript.Shell; $w.SendKeys('%'); [void]$w.AppActivate('Untitled'); $w.SendKeys('{ESC}'); Add-Type -AssemblyName System.Drawing; $m = New-Object System.Drawing.Bitmap 1, 1; $g = [System.Drawing.Graphics]::FromImage($m); function Now { $g.CopyFromScreen(1700, 1015, 0, 0, $m.Size); $m.GetPixel(0, 0) }; $a = Now; for ($i = 0; $i -lt 1000; $i++) { $c = Now; if ([Math]::Abs($c.R - $a.R) + [Math]::Abs($c.G - $a.G) + [Math]::Abs($c.B - $a.B) -gt 60) { \"$($a.Name) -> $($c.Name)\"; break }; Start-Sleep -Milliseconds 100 }"
+        corner = subprocess.Popen(["powershell", "-NoProfile", "-Command", code], stdout=subprocess.PIPE)
+        time.sleep(3)
+
+
+def back(name, wait=80):
     """等它弹出来，点它；窗口该回到前面"""
     got = bubble(wait)
     print(f"{name}，弹出来的：{got}", flush=True)
@@ -125,7 +138,8 @@ else:
 snap("关了窗口")
 print("关了以后：", "程序还在" if app.poll() is None else "程序没了", [w["title"] for w in gnome.windows(app.pid)] if not WIN and not MAC else "")
 if app.poll() is None:
-    back("藏着时做完", 25)
+    watch()
+    back("藏着时做完")
     do("tree")
     # 盖在别的窗口下面、点图标菜单里的「打开」也该到前面：借「又点开一次」走同一条路
     if not MAC:
