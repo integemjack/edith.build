@@ -69,7 +69,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gnome-shell gnome-shell-extension-appindicator gnome-text-editor gjs ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland polkitd pkexec gsettings-desktop-schemas adwaita-icon-theme dbus-x11 gdb > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell gnome-shell-extension-appindicator gnome-text-editor nautilus gir1.2-gtk-4.0 gjs ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland polkitd pkexec gsettings-desktop-schemas adwaita-icon-theme dbus-x11 gdb > /dev/null
           mkdir -m 700 "$RUNNER_TEMP/run"; echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/run" >> "$GITHUB_ENV"
       # arm64 那台头一次登录的「隐私设置」、催更新 WSL 的窗口、开始菜单盖着桌面
       - name: Clear the desktop

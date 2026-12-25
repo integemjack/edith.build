@@ -33,6 +33,8 @@ mod dictate;
 mod diff;
 mod doc;
 mod doing;
+#[cfg(target_os = "linux")]
+mod drops;
 mod files;
 mod find;
 mod fleet;
@@ -970,6 +972,9 @@ struct App {
     tray: tray::Tray,
     #[cfg(target_os = "macos")]
     bar: topbar::Bar,
+    /// 往窗口里拖的文件
+    #[cfg(target_os = "linux")]
+    drops: Option<drops::Drops>,
     /// 再点开时叫的是这个：记在哪个目录
     one: Option<PathBuf>,
 }
@@ -3528,6 +3533,10 @@ impl App {
         frame::badge(&window);
         let reader = reader::Reader::new(el, &window, &post);
         window.set_visible(true);
+        #[cfg(target_os = "linux")]
+        if self.drops.is_none() {
+            self.drops = drops::Drops::new(&window, self.proxy.clone());
+        }
         frame::seat(&window);
         window.set_ime_allowed(true);
         let p = post.clone();
@@ -4582,8 +4591,18 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[allow(unused_mut)]
+        let mut later = None;
+        #[cfg(target_os = "linux")]
+        if let Some(drops) = &mut self.drops {
+            for (id, event) in drops.poll() {
+                self.window_event(el, id, event);
+            }
+            // 没定什么时候醒，winit 就只为它自己的事叫醒我们，拖进来的听不到
+            later = Some(Instant::now() + Duration::from_secs(3600));
+        }
         self.settle(el);
-        el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).chain([self.fleet.borrow().due()]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).chain([self.fleet.borrow().due(), later]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -4708,7 +4727,7 @@ fn main() {
         }
     }
     let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir) };
     // 前面开过小窗口的，再跑一遍得这么跑（run_app 会当成已经退了）
     #[cfg(target_os = "macos")]
     let ran = winit::platform::run_on_demand::EventLoopExtRunOnDemand::run_app_on_demand(&mut el, &mut app);

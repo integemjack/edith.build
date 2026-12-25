@@ -1,4 +1,4 @@
-//! Wayland 上的窗口：桌面只管摆，藏起来、影子都得自己来，winit 也没给。从它那条线上接着说。
+//! Wayland 上的窗口：桌面只管摆，藏起来、影子都得自己来，winit 也没给。从它那条线上接着说（拖文件进来在 drops.rs）。
 
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -13,7 +13,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHand
 use winit::window::Window;
 
 /// winit 的那条线，和这个窗口在线上的样子；X11 上没有
-fn reach(window: &Window) -> Option<(&'static Connection, WlSurface)> {
+pub fn reach(window: &Window) -> Option<(&'static Connection, WlSurface)> {
     // 一个程序只有一条；不放手，挂在上面的东西才有处说话
     static LINE: OnceLock<Connection> = OnceLock::new();
     let (w, d) = (window.window_handle().ok()?, window.display_handle().ok()?);

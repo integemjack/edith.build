@@ -3,7 +3,7 @@
 # 用法：docker run --privileged -v "$PWD:/w" -w /w fedora:latest tools/kde-box.sh <命令…>（kwin 要 SYS_NICE，缺省的容器不给）
 set -eu
 for n in 1 2 3; do # 镜像有时一下子连不上
-  dnf install -y -q --setopt=install_weak_deps=False plasma-desktop plasma-workspace plasma-workspace-wayland kwin-wayland xorg-x11-server-Xwayland xdg-desktop-portal-kde libkscreen kwrite breeze-icon-theme \
+  dnf install -y -q --setopt=install_weak_deps=False plasma-desktop plasma-workspace plasma-workspace-wayland kwin-wayland xorg-x11-server-Xwayland xdg-desktop-portal-kde libkscreen kwrite dolphin breeze-icon-theme \
   fcitx5 fcitx5-chinese-addons fcitx5-gtk fcitx5-qt google-noto-sans-cjk-fonts google-noto-sans-fonts at-spi2-core python3-gobject gobject-introspection python3-pillow dbus-daemon dbus-tools \
   mesa-dri-drivers mesa-libEGL mesa-libGL libglvnd-gles mesa-vulkan-drivers libX11-xcb libxkbcommon-x11 libXcursor libXi libXrandr git-core curl tar gzip unzip procps-ng util-linux sudo gdb polkit wl-clipboard desktop-file-utils ${MORE:-} > /tmp/dnf.log 2>&1 && break
   [ $n = 3 ] && { tail -40 /tmp/dnf.log; exit 1; }

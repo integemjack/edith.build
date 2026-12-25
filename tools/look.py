@@ -178,7 +178,7 @@ def say(text, wait):
 
 
 try:
-    for part in (os.environ.get("STEPS") or "look_steps.py " + ("win_steps.py" if WIN else "shade_steps.py " + ("kde_steps.py" if linux.KDE else "gnome_steps.py"))).split():
+    for part in (os.environ.get("STEPS") or "look_steps.py " + ("win_steps.py" if WIN else "shade_steps.py drop_steps.py " + ("kde_steps.py" if linux.KDE else "gnome_steps.py"))).split():
         exec(open(os.path.join(HERE, part), encoding="utf-8").read())
 finally:
     print("客户端还在" if app.poll() is None else f"客户端没了：{app.poll()}")

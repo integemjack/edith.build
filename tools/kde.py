@@ -100,6 +100,11 @@ def front(pid):
     shell("(() => { const l = workspace.stackingOrder.filter(w => w.pid == %d); if (l.length) workspace.activeWindow = l[l.length - 1]; return l.length; })()" % pid)
 
 
+def place(pid, x, y, w, h):
+    """摆到哪、多大"""
+    shell("(() => { const l = workspace.stackingOrder.filter(w => w.pid == %d); if (l.length) l[l.length - 1].frameGeometry = { x: %d, y: %d, width: %d, height: %d }; return l.length; })()" % (pid, x, y, w, h))
+
+
 def ahead():
     """前面的是谁"""
     return shell("workspace.activeWindow ? String(workspace.activeWindow.resourceClass) : ''")

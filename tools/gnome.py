@@ -59,6 +59,11 @@ def front(pid):
     shell("{ const l = global.get_window_actors().map(a => a.meta_window).filter(w => w.get_pid() == %d); if (l.length) l[l.length - 1].activate(global.get_current_time()); 0 }" % pid)
 
 
+def place(pid, x, y, w, h):
+    """摆到哪、多大"""
+    shell("{ const l = global.get_window_actors().map(a => a.meta_window).filter(w => w.get_pid() == %d); if (l.length) l[l.length - 1].move_resize_frame(true, %d, %d, %d, %d); 0 }" % (pid, x, y, w, h))
+
+
 def ahead():
     """前面的是谁"""
     return shell("global.display.focus_window ? global.display.focus_window.get_wm_class() : ''")

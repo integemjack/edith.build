@@ -136,13 +136,18 @@ fn parse(request: &str) -> Option<Back> {
 }
 
 fn decode(text: &str) -> String {
-    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
+    String::from_utf8_lossy(&unhex(text.replace('+', " ").as_bytes())).into_owned()
+}
+
+/// 网址里写成 %E5 的变回来
+pub fn unhex(bytes: &[u8]) -> Vec<u8> {
+    let (mut out, mut i) = (Vec::new(), 0);
     while i < bytes.len() {
-        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
-        out.push(hex.unwrap_or(if bytes[i] == b'+' { b' ' } else { bytes[i] }));
+        let hex = (bytes[i] == b'%').then(|| std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(hex.unwrap_or(bytes[i]));
         i += if hex.is_some() { 3 } else { 1 };
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
