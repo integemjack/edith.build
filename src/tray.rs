@@ -338,21 +338,36 @@ pub fn open(dir: &Path) -> bool {
     reach(dir).is_some()
 }
 
-/// 已经开着一个，叫出来了
-pub fn called(dir: &Path) -> bool {
-    let call = || -> Option<bool> {
-        let mut to = reach(dir)?;
-        to.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-        to.write_all(b"edith show\n").ok()?;
-        let mut said = String::new();
-        BufReader::new(to).read_line(&mut said).ok()?;
-        Some(said.trim() == "edith ok")
-    };
-    call().unwrap_or(false)
+/// 跟开着的那个说一句；它听懂了就回这条连接
+fn ask(dir: &Path, what: &str) -> Option<TcpStream> {
+    let mut to = reach(dir)?;
+    to.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    to.write_all(format!("edith {what}\n").as_bytes()).ok()?;
+    let mut said = String::new();
+    BufReader::new(&to).read_line(&mut said).ok()?;
+    (said.trim() == "edith ok").then_some(to)
 }
 
-/// 等着被叫
-pub fn answer(dir: &Path, show: impl Fn() + Send + 'static) -> std::io::Result<()> {
+/// 已经开着一个，叫出来了
+pub fn called(dir: &Path) -> bool {
+    ask(dir, "show").is_some()
+}
+
+/// 请开着的退，等它真的没了才回；没有开着的也算
+pub fn leave(dir: &Path) -> bool {
+    if !open(dir) {
+        return true;
+    }
+    let Some(mut line) = ask(dir, "quit") else { return false };
+    // 它不关这条连接，进程没了连接才断
+    let _ = line.set_read_timeout(Some(Duration::from_secs(20)));
+    let gone = !matches!(line.read(&mut [0]), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+    std::thread::sleep(Duration::from_millis(300)); // 程序文件再晚一点才放开
+    gone
+}
+
+/// 等着被叫：show 出来，quit 退掉
+pub fn answer(dir: &Path, act: impl Fn(&'static str) + Send + 'static) -> std::io::Result<()> {
     let at = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(FILE), at.local_addr()?.port().to_string())?;
@@ -360,9 +375,14 @@ pub fn answer(dir: &Path, show: impl Fn() + Send + 'static) -> std::io::Result<(
         for mut from in at.incoming().flatten() {
             let _ = from.set_read_timeout(Some(Duration::from_secs(1)));
             let mut said = String::new();
-            if BufReader::new((&from).take(64)).read_line(&mut said).is_ok() && said.trim() == "edith show" {
-                show();
-                let _ = from.write_all(b"edith ok\n");
+            if BufReader::new((&from).take(64)).read_line(&mut said).is_err() {
+                continue;
+            }
+            let Some(what) = ["show", "quit"].into_iter().find(|w| said.trim().strip_prefix("edith ") == Some(w)) else { continue };
+            act(what);
+            let _ = from.write_all(b"edith ok\n");
+            if what == "quit" {
+                std::mem::forget(from); // 留到进程没了：那头等着
             }
         }
     });
@@ -400,18 +420,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("edith-tray-{}", std::process::id()));
         assert!(!called(&dir) && !open(&dir));
         let (tx, rx) = std::sync::mpsc::channel();
-        answer(&dir, move || tx.send(()).unwrap()).unwrap();
+        answer(&dir, move |what| tx.send(what).unwrap()).unwrap();
         // 看一眼有没有，不算叫它
         assert!(open(&dir) && rx.try_recv().is_err());
         assert!(called(&dir));
-        assert!(rx.try_recv().is_ok());
+        assert_eq!(rx.try_recv(), Ok("show"));
+        // 请它退：听懂了，但是没退就一直等
+        assert!(ask(&dir, "quit").is_some_and(|mut l| l.set_read_timeout(Some(Duration::from_millis(200))).is_ok() && l.read(&mut [0]).is_err()));
+        assert_eq!(rx.try_recv(), Ok("quit"));
+        assert!(ask(&dir, "别的").is_none());
         // 端口换了主人：不认识的回话不算
         let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         std::fs::write(dir.join(FILE), other.local_addr().unwrap().port().to_string()).unwrap();
         std::thread::spawn(move || other.accept().unwrap().0.write_all(b"HTTP/1.1 400\n"));
         assert!(!called(&dir));
         hush(&dir);
-        assert!(!called(&dir));
+        assert!(!called(&dir) && leave(&dir));
         let _ = std::fs::remove_dir(&dir);
     }
 }

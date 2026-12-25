@@ -1,4 +1,4 @@
-# 在真的 Windows、GNOME 上把窗口开起来走一遍（tools/look.py），再真的自动更新一次（tools/update_look.py），截图放在这一轮的附件里。
+# 在真的 Windows、GNOME 上把窗口开起来走一遍（tools/look.py），再真的装一遍、自动更新一次、卸掉（tools/install_look.py），截图放在这一轮的附件里。
 # 推到 look 分支时跑，不打包。
 name: look
 
@@ -62,7 +62,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gnome-shell ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland gsettings-desktop-schemas adwaita-icon-theme dbus-x11 > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland polkitd pkexec gsettings-desktop-schemas adwaita-icon-theme dbus-x11 > /dev/null
           mkdir -m 700 "$RUNNER_TEMP/run"; echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/run" >> "$GITHUB_ENV"
       # arm64 那台头一次登录的「隐私设置」、催更新 WSL 的窗口、开始菜单盖着桌面
       - name: Clear the desktop
@@ -89,15 +89,16 @@ jobs:
           mkdir -p shots
           go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
           "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots
-      # 这份代码标成很旧的版本，装在带中文和空格的目录里，看它自己换成最新发布的
-      - name: Update
+      # 打出 v0.0.1、v0.0.2 两版，装旧的，看它自己换成新的，再卸掉
+      - name: Installers
         if: always()
         shell: bash
         run: |
-          EDITH_DESKTOP_TAG=v0.0.1 cargo build --locked --release --target "$TARGET"
-          gh release download -p "EDITH-*-${{ matrix.key }}.zip" -p "EDITH-*-${{ matrix.key }}.tar.gz" -D package; mkdir -p shots/update
+          for tag in v0.0.1 v0.0.2; do
+            if [ -n "$EXE" ]; then pwsh tools/package.ps1 $tag "$TARGET"; else tools/package.sh $tag "$TARGET"; fi
+          done
           go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
-          "${go[@]}" tools/update_look.py package/EDITH-* shots/update "target/$TARGET/release/edith-desktop$EXE"
+          "${go[@]}" tools/install_look.py dist shots/install
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -105,5 +106,33 @@ jobs:
           path: |
             shots/*.png
             shots/*.txt
-            shots/update/*.png
-            shots/update/*.txt
+            shots/install/*.png
+            shots/install/*.txt
+
+  # 打开 .dmg 是什么样；再看它自己更新
+  dmg:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: look-macos-x64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_number }}
+          restore-keys: |
+            look-macos-x64-
+            cargo-macos-x64-
+      - run: tools/package.sh v0.0.1 && tools/package.sh v0.0.2
+      - run: |
+          mkdir -p shots && open dist/EDITH-v0.0.1-*.dmg && sleep 6 && screencapture -x shots/dmg.png; ls -la /Volumes/EDITH*
+          swiftc -O tools/axread.swift -o axread && AXREAD="$PWD/axread" python3 tools/install_look.py dist shots/install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-macos-x64
+          path: |
+            shots/*.png
+            shots/install/*.png

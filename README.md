@@ -6,11 +6,18 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 
 ## 装
 
-到 [Releases](https://github.com/integemjack/edith.build/releases/latest) 下自己平台的。包里带着 EDITH，有新版本自己更新。
+到 [Releases](https://github.com/integemjack/edith.build/releases/latest) 下自己平台的安装包。里面带着 EDITH，有新版本自己下好，点「重启更新」就换。
 
-- **macOS**（12 起）：打开 .dmg，拖到「应用程序」
-- **Windows**：解开 .zip，跑 `edith-desktop.exe`
-- **Linux**：解开 .tar.gz，跑 `./install.sh`，应用菜单里就有
+| 系统 | 下哪个 | 怎么装、怎么卸 |
+|---|---|---|
+| macOS 12 起 | `.dmg` | 打开，拖到「应用程序」；卸就拖进废纸篓 |
+| Windows 10 起 | `-setup.exe` | 双击，只给自己装，不要管理员；在「设置 › 应用」里卸 |
+| Debian、Ubuntu、统信、deepin | `.deb` | 双击，或者 `sudo apt install ./文件名`；`sudo apt remove edith-desktop` 卸。更新时系统会问密码 |
+| 别的 Linux | `.tar.gz` | 解开跑 `./install.sh`，装在家目录里；`./install.sh --remove` 卸 |
+
+安装包没有签名，头一次打开系统会拦：Windows 点「更多信息 › 仍要运行」，macOS 到「系统设置 › 隐私与安全性」点「仍要打开」。
+
+卸了以后会话、设置和 EDITH 自己都留着（家目录里的 `.edith`），不要了就把它删掉。
 
 ## 自己编
 
@@ -18,7 +25,7 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 cargo run --release -- ~/code/shop          # 开一个目录
 cargo run --release -- root@host:/srv/shop  # 开远程的
 cargo test --release -- --include-ignored   # 全部测试（要旁边有编好的 ../edith）
-tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package.ps1
+tools/package.sh v0.1.5                     # 打安装包，Windows 用 tools/package.ps1（要 Inno Setup 6.7）
 ```
 
 ## 代码在哪
@@ -42,7 +49,7 @@ tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package
 
 `--config 目录`、`--home 目录` 换成隔离的配置和 `EDITH_HOME`；`--shot 图.png --quit-after 秒` 截图后退出；`--click x,y,秒`、`--right x,y,秒`（右键）、`--type "秒,字"`、`--drag`、`--roll` 模拟操作；`--bench scroll|scrollslow|jump|resize|stream` 量帧耗时。环境变量 `EDITH_OPEN`、`EDITH_SSH`、`EDITH_MIC` 换掉打开程序、ssh、麦克风，`EDITH_NO_CLIPBOARD=1` 不碰剪贴板（复制的只在这个程序里能粘）。
 
-推到 `look` 分支：在 GitHub 的真 Windows 和 GNOME 上把窗口开起来走一遍（`tools/look.py`、`look_steps.py`），再真的自动更新一次（`tools/update_look.py`），截图在那一轮的附件里。
+推到 `look` 分支：在 GitHub 的真 Windows 和 GNOME 上把窗口开起来走一遍（`tools/look.py`、`look_steps.py`），再真的装一遍、自动更新一次、卸掉（`tools/install_look.py`），截图在那一轮的附件里。
 
 每一步做了什么、怎么试的、没试什么：`docs/FINDINGS-*.md`。里面提到的截图只在开发的机器上。
 

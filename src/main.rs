@@ -237,6 +237,10 @@ struct Opts {
     /// 到第几秒弄坏什么：秒,gpu（显卡设备没了）/ 秒,crash（程序崩掉）（测试用）
     ruin: Vec<(f32, String)>,
     panel: Option<Look>,
+    /// 请开着的那个退（安装、卸载之前）
+    quit: bool,
+    /// 刚才更新没换成，为什么（重启自己时带上的）
+    update_failed: Option<String>,
 }
 
 impl Opts {
@@ -261,6 +265,8 @@ fn opts() -> Opts {
         let v = a.get(i + 1).cloned().unwrap_or_default();
         let mut took = true;
         match a[i].as_str() {
+            "--quit" => (o.quit, took) = (true, false),
+            "--update-failed" => o.update_failed = Some(v),
             "--bench" => o.bench = Some(v),
             "--frames" => o.frames = v.parse().unwrap_or(600),
             "--shot" => o.shot = Some(v),
@@ -3692,6 +3698,10 @@ impl App {
             if let Some(log) = crash::last(&st.places.dir()) {
                 st.say(format!("上次是出错退出的，写了一半的话还在。记录：{}", log.display()));
             }
+            if let Some(why) = &o.update_failed {
+                // 刚打开，多留一会儿；设置里也写着
+                st.toast = Some((format!("新版本没换成：{why}"), Instant::now() + Duration::from_secs(8)));
+            }
             let p = Post { win: 0, ..post.clone() };
             update::watch(st.places.dir().join("packages"), move |ready| {
                 let _ = p.send_event(UserEvent::Update(ready));
@@ -3746,7 +3756,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 Some(UserEvent::Photo(name, None)) => st.say(format!("{name} 打不开")),
                 Some(UserEvent::Voice(file)) => st.new_timbre(file),
                 Some(UserEvent::Update(ready)) => {
-                    st.update_failed = ready.as_ref().err().cloned();
+                    st.update_failed = ready.as_ref().err().or(o.update_failed.as_ref()).cloned();
                     st.update = ready.as_ref().ok().cloned();
                     ev = Some(UserEvent::Update(ready)); // 每个窗口都知道
                 }
@@ -4582,11 +4592,13 @@ impl App {
             tray::hush(dir);
         }
         let Some(ready) = self.windows.iter_mut().find_map(|s| s.update.take()) else { return };
-        if let Err(e) = ready.apply() {
+        let again = self.windows.iter().any(|s| s.relaunch);
+        let failed = ready.apply(again).err();
+        if let Some(e) = &failed {
             eprintln!("更新没成功：{e}");
         }
-        if self.windows.iter().any(|s| s.relaunch) {
-            ready.relaunch();
+        if again {
+            ready.relaunch(failed.as_deref());
         }
     }
 }
@@ -4607,6 +4619,10 @@ fn main() {
     let o = opts();
     // 又点开了一次（没说要开哪）：叫前面那个出来
     let dir = Places::load(o.config.as_deref()).dir();
+    // 安装、卸载之前（tools/setup.iss）：请开着的那个退
+    if o.quit {
+        std::process::exit(if tray::leave(&dir) { 0 } else { 1 });
+    }
     crash::note(dir.clone());
     let alone = o.dir.is_empty() && o.ssh.is_none() && (!cfg!(target_os = "macos") || std::env::var("EDITH_ONE").is_ok());
     if alone && tray::called(&dir) {
@@ -4630,7 +4646,7 @@ fn main() {
     let one = alone || !cfg!(target_os = "macos") && o.shot.is_none() && o.bench.is_none() && !tray::open(&dir);
     if one {
         let p = proxy.clone();
-        if let Err(e) = tray::answer(&dir, move || drop(p.send_event((0, UserEvent::Tray("show".into()))))) {
+        if let Err(e) = tray::answer(&dir, move |what| drop(p.send_event((0, UserEvent::Tray(what.into()))))) {
             eprintln!("再点开时叫不到这个：{e}");
         }
     }

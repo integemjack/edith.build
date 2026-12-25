@@ -19,7 +19,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 /// Windows 上 PATH 里可能先碰到 Git 带的 tar（不认 zip）：点名用系统的
-fn system(name: &str) -> PathBuf {
+pub fn system(name: &str) -> PathBuf {
     if cfg!(windows) {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
         return root.join("System32").join(format!("{name}.exe"));
@@ -143,13 +143,18 @@ pub struct Package {
     pub sha256: String,
 }
 
-/// SHA256SUMS 里 `<name>-<标签>-<平台>.<ext>` 那一个
+/// SHA256SUMS 里 `<name>-<标签>-<平台>.tar.gz`（或者 .zip）那一个
 pub fn pick(sums: &str, name: &str, platform: &str) -> Option<Package> {
+    pick_as(sums, name, platform, &[".tar.gz", ".zip"])
+}
+
+/// 指定要哪种包
+pub fn pick_as(sums: &str, name: &str, platform: &str, kinds: &[&str]) -> Option<Package> {
     sums.lines().find_map(|line| {
         let (sha, file) = line.trim().split_once(char::is_whitespace)?;
         let file = file.trim_start().trim_start_matches('*');
         let rest = file.strip_prefix(name)?.strip_prefix('-')?;
-        let stem = rest.strip_suffix(".tar.gz").or_else(|| rest.strip_suffix(".zip"))?;
+        let stem = kinds.iter().find_map(|k| rest.strip_suffix(k))?;
         let tag = stem.strip_suffix(platform)?.strip_suffix('-')?;
         (is_tag(tag) && sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| Package { tag: tag.into(), file: file.into(), sha256: sha.to_lowercase() })
     })

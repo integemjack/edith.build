@@ -1,4 +1,6 @@
-# 打 Windows 包。用法：tools/package.ps1 v0.1.5 [目标平台三元组]。出 dist/EDITH-<标签>-<平台>.zip（解开就能用，自动更新原地换），里面带一份 edith
+# 打 Windows 包。用法：tools/package.ps1 v0.1.5 [目标平台三元组]。里面带一份 edith，出两个：
+#   dist/EDITH-<标签>-<平台>-setup.exe  安装程序（tools/setup.iss，要 Inno Setup 6.7；GitHub 的机器上有）
+#   dist/EDITH-<标签>-<平台>.zip        自动更新用的，解开也能直接跑
 param([Parameter(Mandatory)][ValidatePattern('^v\d+(\.\d+)*$')][string]$Tag, [string]$Target = 'x86_64-pc-windows-msvc')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -27,5 +29,19 @@ Copy-Item (Get-ChildItem "$work/brain" -Recurse -Filter edith.exe | Select-Objec
 Copy-Item $program "$work/$name/"
 Set-Content -Encoding ascii "$work/$name/edith.version" $brain
 Compress-Archive -Force "$work/$name" "dist/$name.zip"
+$iscc = @((Get-Command iscc -ErrorAction SilentlyContinue).Source, "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $iscc) { throw '没有 Inno Setup 6（https://jrsoftware.org/isinfo.php）' }
+& $iscc /Qp "/DTag=$Tag" "/DArch=$($key.Substring(8))" "/DFrom=$(Resolve-Path "$work/$name")" "/DOut=$(Resolve-Path dist)" "/DName=$name-setup" tools/setup.iss
+if ($LASTEXITCODE -ne 0) { exit 1 }
+# 在一次性的机器上真装一遍、跑一下、再卸掉
+if ($env:CI) {
+    $to = Join-Path ([IO.Path]::GetTempPath()) '装在 这里'
+    $go = { param($file, $say) $p = Start-Process $file $say -PassThru; if (-not $p.WaitForExit(180000)) { throw "$file 一直没完" }; if ($p.ExitCode -ne 0) { throw "$file 说 $($p.ExitCode)" } }
+    & $go (Resolve-Path "dist/$name-setup.exe").Path "/VERYSILENT /SUPPRESSMSGBOXES /DIR=`"$to`""
+    if ("$(& "$to/edith-desktop.exe" --version | Out-String)".Trim() -ne $Tag) { throw '装出来的跑不起来，或者不是这一版' }
+    & $go "$to/unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES'
+    for ($i = 0; (Test-Path $to) -and $i -lt 20; $i++) { Start-Sleep 1 } # 它最后删自己，要一会儿
+    if (Test-Path $to) { throw "没卸干净：$((Get-ChildItem $to).Name)" }
+}
 Remove-Item -Recurse -Force $work
-Get-Item "dist/$name.zip"
+Get-Item "dist/$name*"

@@ -1,6 +1,7 @@
 //! 客户端自己的更新：每小时看一次发布，有新的就下好、核对好、解在旁边等着；点了「重启更新」或者退出时换上。
 //! 只有打包出来的（编的时候给了 EDITH_DESKTOP_TAG）才查；开发时编的不查。
 //! 核对：下载走 HTTPS，对发布里的 SHA-256；macOS 再要求签名完好、和正在跑的是同一个开发者签的；新程序先试跑 --version。
+//! 用 .deb 装的在系统目录里，自己写不了：下新的 .deb，点了「重启更新」才装，密码由系统来问。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +28,8 @@ pub struct Ready {
     /// 解在旁边的临时目录、里面新的那份
     stage: PathBuf,
     fresh: PathBuf,
+    /// 用 .deb 装的：新的那个 .deb
+    deb: Option<PathBuf>,
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -40,6 +43,11 @@ fn root() -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
+/// 是用 .deb 装的（tools/package.sh 装在这里）
+fn by_dpkg(root: &Path) -> bool {
+    cfg!(target_os = "linux") && root == Path::new("/opt/edith-desktop") && Path::new("/var/lib/dpkg/info/edith-desktop.list").exists()
+}
+
 fn stage_of(root: &Path) -> PathBuf {
     // 和要换的在同一个盘上，换的时候只是改名
     if cfg!(target_os = "macos") { root.with_file_name(format!(".EDITH-update-{}", std::process::id())) } else { root.join(format!(".update-{}", std::process::id())) }
@@ -50,16 +58,22 @@ fn check(current: &str, cache: &Path) -> Result<Option<Ready>, String> {
     let releases = std::env::var("EDITH_DESKTOP_RELEASES").unwrap_or_else(|_| RELEASES.into());
     let sums = net::text(&format!("{releases}/latest/download/SHA256SUMS"))?;
     let platform = net::here().ok_or("没有给这种机器的包")?;
-    let Some(package) = net::pick(&sums, "EDITH", &platform).filter(|p| net::older(current, &p.tag)) else { return Ok(None) };
     let root = root()?;
-    let stage = stage_of(&root);
+    let by_dpkg = by_dpkg(&root);
+    let kinds: &[&str] = if by_dpkg { &[".deb"] } else { &[".tar.gz", ".zip"] };
+    let Some(package) = net::pick_as(&sums, "EDITH", &platform, kinds).filter(|p| net::older(current, &p.tag)) else { return Ok(None) };
+    let stage = if by_dpkg { cache.join(format!(".update-{}", std::process::id())) } else { stage_of(&root) };
     std::fs::create_dir_all(&stage).map_err(|e| format!("{} 写不了，自动更新不了：{e}", stage.parent().unwrap_or(&root).display()))?;
     let done = (|| {
         let file = cache.join(&package.file);
         net::download(&format!("{releases}/download/{}/{}", package.tag, package.file), &file, &package.sha256, |_| {})?;
-        net::extract(&file, &stage)?;
-        let _ = std::fs::remove_file(&file); // 解好了就不用留着
-        let fresh = std::fs::read_dir(&stage).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.is_dir()).ok_or("包里是空的")?;
+        let fresh = if by_dpkg {
+            unpack_deb(&file, &stage)?
+        } else {
+            net::extract(&file, &stage)?;
+            let _ = std::fs::remove_file(&file); // 解好了就不用留着
+            std::fs::read_dir(&stage).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.is_dir()).ok_or("包里是空的")?
+        };
         let program = if cfg!(target_os = "macos") { fresh.join("Contents/MacOS").join(EXE) } else { fresh.join(EXE) };
         if cfg!(target_os = "macos") {
             same_signer(&root, &fresh)?;
@@ -68,12 +82,44 @@ fn check(current: &str, cache: &Path) -> Result<Option<Ready>, String> {
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != package.tag {
             return Err(format!("新版本跑不起来：{}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh })
+        Ok(Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh, deb: by_dpkg.then_some(file) })
     })();
-    if done.is_err() {
+    // .deb 解开只是为了试跑
+    if done.is_err() || by_dpkg {
         let _ = std::fs::remove_dir_all(&stage);
     }
     done.map(Some)
+}
+
+/// .deb 解到旁边，回里面程序所在的目录
+fn unpack_deb(deb: &Path, stage: &Path) -> Result<PathBuf, String> {
+    let out = net::command("dpkg-deb").arg("-x").arg(deb).arg(stage).output().map_err(|e| format!("跑不了 dpkg-deb：{e}"))?;
+    if out.status.success() { Ok(stage.join("opt/edith-desktop")) } else { Err(format!("解不开 {}：{}", deb.display(), String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
+/// 装 .deb：要管理员，密码框是系统弹的。别的程序正装着东西就等它一会儿
+fn install_deb(deb: &Path) -> Result<(), String> {
+    let mut c = net::command("pkexec");
+    c.args(["apt-get", "-o", "DPkg::Lock::Timeout=120", "install", "-y"]).arg(deb).stdin(Stdio::null());
+    let out = c.output().map_err(|e| format!("要管理员的密码，但是跑不了 pkexec：{e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(126) => Err("没有给密码".into()),
+        Some(127) => Err(format!("没有问到管理员的密码。也可以自己装：sudo apt install {}", deb.display())),
+        _ => Err(String::from_utf8_lossy(&out.stderr).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("apt 没说原因").trim().to_string()),
+    }
+}
+
+/// 安装程序装的（Windows）：系统「已安装的应用」里写的版本跟着改
+fn tell_windows(root: &Path, tag: &str) {
+    if !cfg!(windows) || !root.join("unins000.exe").exists() {
+        return;
+    }
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1";
+    let reg = |args: &[&str]| net::command(net::system("reg")).args(args).output().is_ok_and(|o| o.status.success());
+    if reg(&["query", key]) {
+        reg(&["add", key, "/v", "DisplayVersion", "/d", tag.trim_start_matches('v'), "/f"]);
+    }
 }
 
 /// 新的签名完好，而且和现在的是同一个开发者（现在的没有正式签名就只看完好）
@@ -123,10 +169,21 @@ fn clean() {
 }
 
 impl Ready {
-    /// 换上；没换成的恢复原样
-    pub fn apply(&self) -> Result<(), String> {
+    /// 换上；没换成的恢复原样。asked：是点了「重启更新」，不是只退出
+    pub fn apply(&self, asked: bool) -> Result<(), String> {
+        if let Some(deb) = &self.deb {
+            if !asked {
+                return Ok(()); // 只是退出，不弹密码框：下次开时下好的还在
+            }
+            install_deb(deb)?;
+            let _ = std::fs::remove_file(deb);
+            return Ok(());
+        }
         let done = if cfg!(target_os = "macos") { self.swap(&self.fresh, &self.root, &self.stage.join("old")) } else { self.apply_files() };
         let _ = std::fs::remove_dir_all(&self.stage);
+        if done.is_ok() {
+            tell_windows(&self.root, &self.tag);
+        }
         done
     }
 
@@ -157,9 +214,16 @@ impl Ready {
         Ok(())
     }
 
-    pub fn relaunch(&self) {
-        let started = if cfg!(target_os = "macos") { net::command("open").arg("-n").arg(&self.root).spawn() } else { net::command(self.root.join(EXE)).spawn() };
-        if let Err(e) = started {
+    /// 再打开；没换成的开的还是旧的，让它说一声为什么
+    pub fn relaunch(&self, failed: Option<&str>) {
+        let mut c = if cfg!(target_os = "macos") { net::command("open") } else { net::command(self.root.join(EXE)) };
+        if cfg!(target_os = "macos") {
+            c.arg("-n").arg(&self.root);
+        }
+        if let Some(why) = failed {
+            c.args(if cfg!(target_os = "macos") { &["--args"][..] } else { &[] }).args(["--update-failed", why]);
+        }
+        if let Err(e) = c.spawn() {
             eprintln!("起不来新版本：{e}");
         }
     }
@@ -178,7 +242,7 @@ mod tests {
         for (path, text) in [(root.join(EXE), "旧"), (root.join("我的.txt"), "留着"), (fresh.join(EXE), "新"), (fresh.join("edith.version"), "v2")] {
             std::fs::write(path, text).unwrap();
         }
-        let ready = Ready { tag: "v2".into(), root: root.clone(), stage: stage.clone(), fresh };
+        let ready = Ready { tag: "v2".into(), root: root.clone(), stage: stage.clone(), fresh, deb: None };
         ready.apply_files().unwrap();
         let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap();
         assert_eq!((read(EXE), read("我的.txt"), read("edith.version")), ("新".into(), "留着".into(), "v2".into()));

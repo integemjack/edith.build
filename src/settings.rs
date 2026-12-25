@@ -477,6 +477,7 @@ impl State {
         let version = crate::update::TAG.unwrap_or("开发版");
         let update = self.update.as_ref().map(|u| format!("重启更新到 {}", u.tag));
         let about = match (&update, &self.update_failed) {
+            (Some(_), Some(why)) => format!("新版本下好了。上次没换成：{why}"),
             (Some(_), _) => "新版本下好了".into(),
             (_, Some(why)) => format!("上次看新版本没成功，过一小时再试：{why}"),
             _ if crate::update::TAG.is_some() => "有新版本会自己下好".into(),

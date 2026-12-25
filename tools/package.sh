@@ -1,6 +1,8 @@
 #!/bin/bash
 # 打包（macOS、Linux；Windows 用 package.ps1）。用法：tools/package.sh <标签，如 v0.1.5> [目标平台三元组]
-# 出 dist/EDITH-<标签>-<平台>：macOS 是 .zip（自动更新用）和 .dmg，Linux 是 .tar.gz。包里带一份 edith（大脑），头一次打开不用联网装。
+# 出 dist/EDITH-<标签>-<平台>，里面带一份 edith（大脑），头一次打开不用联网装：
+#   macOS  .dmg（拖到「应用程序」）、.zip（自动更新用的）
+#   Linux  .deb（要 dpkg-deb）、.tar.gz（别的发行版解开跑 install.sh，装在家目录里；自动更新也用它）
 # 环境变量：
 #   CODE_SIGN_IDENTITY   macOS 的签名身份（Developer ID Application: …）；没有就临时签名，只能自己用
 #   GLIBC                Linux 上用 zig 编、最低要的 glibc（如 2.28）；没有就照本机的编
@@ -57,7 +59,8 @@ if [[ "$KEY" == linux-* ]]; then
   echo "$BRAIN_TAG" > "$D/edith.version"
   chmod +x "$D/edith-desktop" "$D/edith" "$D/install.sh"
   tar -C "$WORK" -czf "dist/$NAME.tar.gz" "$NAME"
-  rm -rf "$WORK"; ls -la "dist/$NAME.tar.gz"; exit 0
+  tools/deb.sh "$D" "$TAG" "$KEY" "dist/$NAME.deb"
+  rm -rf "$WORK"; ls -la "dist/$NAME".*; exit 0
 fi
 
 APP="$WORK/EDITH.app"
@@ -106,7 +109,7 @@ if [ -n "${NOTARIZE:-}" ]; then "$NOTARIZE" "$APP"; fi # 公证要在压包之�
 rm -f "dist/$NAME.zip" "dist/$NAME.dmg"
 ditto -c -k --keepParent "$APP" "dist/$NAME.zip"
 mkdir "$WORK/dmg" && mv "$APP" "$WORK/dmg/" && ln -s /Applications "$WORK/dmg/Applications"
-hdiutil create -quiet -volname EDITH -srcfolder "$WORK/dmg" -format UDZO "dist/$NAME.dmg"
+tools/dmg.sh "$WORK/dmg" "dist/$NAME.dmg"
 [ "$ID" = - ] || codesign --force --sign "$ID" --timestamp "dist/$NAME.dmg"
 rm -rf "$WORK"
 ls -la "dist/$NAME".*

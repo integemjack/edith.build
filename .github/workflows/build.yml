@@ -120,7 +120,14 @@ jobs:
         if: runner.os == 'Linux'
         env:
           GLIBC: ${{ matrix.glibc }}
-        run: tools/package.sh "${{ steps.version.outputs.tag }}" "$TARGET"
+        run: |
+          tools/package.sh "${{ steps.version.outputs.tag }}" "$TARGET"
+          # 给这台机器的真装一遍、跑一下、再卸掉
+          case "$TARGET" in "$(uname -m)"-*)
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ./dist/*.deb > /dev/null
+            [ "$(edith-desktop --version)" = "${{ steps.version.outputs.tag }}" ]
+            sudo apt-get remove -y -qq edith-desktop > /dev/null && [ ! -e /opt/edith-desktop ]
+          esac
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -161,9 +168,13 @@ jobs:
           [ -n "$SIGNED" ] || unsigned="。没有公证：第一次打不开时，到「系统设置 › 隐私与安全性」点「仍要打开」"
           notes="$(git log -1 --format=%s)
 
-          - macOS（12 起）arm64、x64：.dmg 拖到「应用程序」；.zip 是自动更新用的${unsigned:-}
-          - Windows x64、x86、arm64：解开就能用
-          - Linux x64、arm64、x86、armv7、riscv64（glibc ≥ 2.28）、loong64（glibc ≥ 2.36）：解开跑 ./install.sh，应用菜单里就有"
+          下哪个：
+          - macOS（12 起，arm64、x64）：**.dmg**，打开拖到「应用程序」${unsigned:-}
+          - Windows（x64、x86、arm64）：**-setup.exe**，双击装，不要管理员
+          - Debian、Ubuntu、统信、deepin 这些（x64、arm64、x86、armv7、riscv64、loong64）：**.deb**，双击或者 sudo apt install ./文件名
+          - 别的 Linux（glibc ≥ 2.28；loong64 要 ≥ 2.36）：.tar.gz，解开跑 ./install.sh
+
+          .zip 和 .tar.gz 也是自动更新用的，装好以后不用管。"
           gh release create "$tag" dist/* --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "EDITH 桌面端 ${tag}" --notes "$notes"
           # 只留最新的一个 Release（标签留着）
           gh release list --repo "${{ github.repository }}" --limit 100 --json tagName -q '.[].tagName' \
