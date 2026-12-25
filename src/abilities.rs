@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
+use crate::brain::{Job, Pref};
 use crate::proto::text;
 use crate::composer::Composer;
-use crate::gfx::Quad;
+use crate::gfx::{Quad, rgba};
 use crate::pages::{Kind, Page};
-use crate::{Hit, State, look};
+use crate::{Choice, Hit, State, look};
 
 const ROW: f32 = crate::settings::ROW;
-const PICK: f32 = 36.0;
 const PART: f32 = 46.0;
 
 /// 页上那个输入框在填什么
@@ -85,25 +85,30 @@ fn timbres(kind: &Value) -> (Vec<(String, String)>, Option<usize>) {
     (all, at)
 }
 
-/// 一项能力：小标记、第二行、要不要标黄
-fn about(kind: &Value) -> (&'static str, String, bool) {
+/// 一项能力的第二行（自动挑的写挑了哪个，自己挑的右边写着了）、要不要标黄
+fn about(kind: &Value) -> (String, bool) {
     let (now, note) = (&kind["current"], text(kind, "note"));
-    let tag = if text(kind, "choice").is_empty() && !now.is_null() { "自动挑的" } else { "" };
     match () {
-        _ if now.is_null() && waiting(kind) => (tag, "正在看那几家有哪些模型…".into(), false),
+        _ if now.is_null() && waiting(kind) => ("正在看那几家有哪些模型…".into(), false),
         // 那头写的是 Friday 里的页名，这里说自己的
-        _ if now.is_null() && kind["connections"].as_array().is_some_and(|c| !c.is_empty()) => (tag, "接上的那几家没有能做这个的".into(), false),
-        _ if now.is_null() => (tag, "还没有能用的：在「模型」里加一家，或者装本地能力".into(), false),
-        _ if !note.is_empty() => (tag, note.into(), true),
-        _ => (tag, text(now, "label").into(), false),
+        _ if now.is_null() && kind["connections"].as_array().is_some_and(|c| !c.is_empty()) => ("接上的那几家没有能做这个的".into(), false),
+        _ if now.is_null() => ("还没有能用的：在「模型」里加一家，或者装本地能力".into(), false),
+        _ if !note.is_empty() => (note.into(), true),
+        _ if text(kind, "choice").is_empty() => (format!("用着 {}", text(now, "label")), false),
+        _ => (String::new(), false),
     }
 }
 
-/// 能挑的：id、写的字、是不是现在挑着的。头一个是自动
-fn picks(kind: &Value) -> Vec<(String, String, bool)> {
+/// 能挑的，头一个是自动
+fn offers(kind: &Value) -> Vec<Choice> {
+    let mut all = vec![(String::new(), "自动".to_string(), "先用本机的，再挑最新的".to_string())];
     let choice = text(kind, "choice");
-    let mut all = vec![(String::new(), "自动：先用本机的，再挑最新的".to_string(), choice.is_empty())];
-    all.extend(kind["candidates"].as_array().into_iter().flatten().map(|c| (text(c, "id").to_string(), text(c, "label").to_string(), text(c, "id") == choice)));
+    let list = kind["candidates"].as_array().into_iter().flatten().map(|c| (text(c, "id").to_string(), text(c, "label").to_string(), String::new()));
+    all.extend(list);
+    // 挑的不在了：留一项，免得看着像自动
+    if !choice.is_empty() && all.iter().all(|c| c.0 != choice) {
+        all.insert(1, (choice.into(), "选的不在了".into(), String::new()));
+    }
     all
 }
 
@@ -165,12 +170,6 @@ impl State {
                 }
             }
             Hit::AbilityVoiceId => self.list_abilities(open, if fill == Fill::Voice { Fill::No } else { Fill::Voice }),
-            Hit::AbilityPick(i, k) => {
-                let Some(kind) = self.aide.able.kinds.get(i) else { return true };
-                if let Some((id, _, false)) = picks(kind).get(k) {
-                    self.aide.ask("capabilities.setModel", json!({ "kind": kind["kind"], "id": id }), Ask::Able);
-                }
-            }
             Hit::AbilityService(i) => {
                 if let Some(e) = self.aide.able.services.get(i) {
                     self.aide.ask("capabilities.setEnabled", json!({ "id": e["id"], "enabled": e["enabled"] == false }), Ask::Able);
@@ -180,6 +179,17 @@ impl State {
             _ => return false,
         }
         true
+    }
+
+    /// 第几样能挑哪些、现在挑着的
+    pub fn able_offers(&self, i: usize) -> (Vec<Choice>, String) {
+        self.aide.able.kinds.get(i).map_or_else(Default::default, |k| (offers(k), text(k, "choice").to_string()))
+    }
+
+    pub fn able_assign(&mut self, i: usize, id: &str) {
+        if let Some(kind) = self.aide.able.kinds.get(i) {
+            self.aide.ask("capabilities.setModel", json!({ "kind": kind["kind"], "id": id }), Ask::Able);
+        }
     }
 
     /// 豆包语音的密钥、别的音色填好了
@@ -244,28 +254,31 @@ impl State {
         let speaks = |k: &Value| k["kind"] == "speech" && !k["current"].is_null();
         let opened = open.and_then(|i| kinds.get(i));
         let sounds = opened.filter(|k| speaks(k)).map_or(0.0, |k| self.sounds_height(k, fill == Fill::Voice, w - 28.0));
-        let more = opened.map_or(0.0, |k| picks(k).len() as f32 * PICK) + sounds;
         let rows = services.len() + !speech as usize;
-        let total = (kinds.len() + rows) as f32 * ROW + more + PART + if key { 52.0 } else { 0.0 } + 12.0;
+        let total = (kinds.len() + rows) as f32 * ROW + sounds + PART + if key { 52.0 } else { 0.0 } + 12.0;
         let shown = |y: f32, h: f32| y + h > top && y < bottom;
         let mut y = top - self.scrolled(top, bottom, total);
+        self.card([x, y, w, kinds.len() as f32 * ROW + sounds], f32::INFINITY, clip, quads);
         for (i, k) in kinds.iter().enumerate() {
-            let on = open == Some(i);
+            let on = open == Some(i) && speaks(k);
+            if i > 0 {
+                quads.push(Quad::new(x + 14.0, y, w - 28.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+            }
             if shown(y, ROW) {
-                let (tag, line, warn) = about(k);
-                let all: &[(&str, u32, Hit)] = if picks(k).len() > 1 || speaks(k) { &[(if on { "收起" } else { "换" }, look::FILL3, Hit::AbilityOpen(i))] } else { &[] };
-                self.draw_row(x, y, w, text(k, "title"), (tag, look::DIM), (&line, if warn { look::AMBER } else { look::FAINT }), false, on, all, clip, quads);
+                let (line, warn) = about(k);
+                // 只有自动一项、什么都没接上的，没得挑
+                let mut left = x + w - 14.0;
+                if offers(k).len() > 1 {
+                    left = self.draw_offer([left, y + 11.0], Pref::For(Job::Tool(i)), clip, quads) - 6.0;
+                }
+                if speaks(k) {
+                    left = self.buttons(left, y + 11.0, &[(if on { "收起" } else { "换声音" }, look::FILL3, Hit::AbilityOpen(i))], clip, quads);
+                }
+                self.words(text(k, "title"), 14.0, false, x + 14.0, y + 5.0, left - x - 26.0, clip, look::INK);
+                self.words(&line, 11.5, false, x + 14.0, y + 26.0, left - x - 26.0, clip, if warn { look::AMBER } else { look::FAINT });
             }
             y += ROW;
-            for (n, (_, label, now)) in picks(k).iter().enumerate().filter(|_| on) {
-                if shown(y, PICK) {
-                    let r = [x + 14.0, y, w - 14.0, PICK - 4.0];
-                    self.button_in(r[0], r[1], if *now { "用着" } else { "用它" }, if *now { look::TINT } else { look::FILL2 }, look::INK, Hit::AbilityPick(i, n), clip, quads);
-                    self.words(label, 13.0, false, x + 76.0, y + 6.0, w - 76.0, clip, if *now { look::INK } else { look::SOFT });
-                }
-                y += PICK;
-            }
-            if on && speaks(k) {
+            if on {
                 y = self.draw_sounds(k, fill == Fill::Voice, [x + 14.0, y, w - 28.0], clip, quads);
             }
         }
@@ -307,12 +320,13 @@ mod tests {
         let now = json!({ "id": "a|m", "label": "甲 · m" });
         let kind = |choice: &str, current: &Value, note: &str, connected: usize| json!({ "kind": "speech", "choice": choice, "current": current, "note": note,
             "connections": vec![json!({}); connected], "candidates": [now] });
-        assert_eq!(about(&kind("", &now, "", 1)), ("自动挑的", "甲 · m".into(), false));
-        assert_eq!(about(&kind("a|m", &now, "", 1)), ("", "甲 · m".into(), false));
-        assert_eq!(about(&kind("b|x", &now, "选的不在了", 1)), ("", "选的不在了".into(), true));
-        assert_eq!(about(&kind("", &Value::Null, "到 设置 › 服务与密钥 添加", 0)).1, "还没有能用的：在「模型」里加一家，或者装本地能力");
-        assert_eq!(about(&kind("", &Value::Null, "没认出", 2)).1, "接上的那几家没有能做这个的");
-        assert_eq!(picks(&kind("a|m", &now, "", 1)).iter().map(|p| (p.0.as_str(), p.2)).collect::<Vec<_>>(), [("", false), ("a|m", true)]);
+        assert_eq!(about(&kind("", &now, "", 1)), ("用着 甲 · m".into(), false));
+        assert_eq!(about(&kind("a|m", &now, "", 1)), (String::new(), false));
+        assert_eq!(about(&kind("b|x", &now, "选的不在了", 1)), ("选的不在了".into(), true));
+        assert_eq!(about(&kind("", &Value::Null, "到 设置 › 服务与密钥 添加", 0)).0, "还没有能用的：在「模型」里加一家，或者装本地能力");
+        assert_eq!(about(&kind("", &Value::Null, "没认出", 2)).0, "接上的那几家没有能做这个的");
+        let ids = |choice| offers(&kind(choice, &now, "", 1)).into_iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!((ids("a|m"), ids("b|x")), (vec!["".to_string(), "a|m".into()], vec!["".to_string(), "b|x".into(), "a|m".into()]));
 
         // 音色：代号去掉，填的不在列表里的排前面
         let mut k = kind("", &now, "", 1);

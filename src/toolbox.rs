@@ -110,11 +110,22 @@ impl State {
         if y + h <= clip[1] || y >= clip[3] {
             return y + h;
         }
-        self.hit_in([x + 4.0, y + 3.0, w - 8.0, h - 6.0], clip, Hit::OpenTool(i));
         let turn = [(if t.off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchTool(i))];
         let tag = if t.reads && !t.server.is_empty() { "只读" } else { "" };
-        let said = if told.is_empty() { plain(&t.about) } else { "" };
-        self.draw_row(x, y, w, bare(&t.name), (tag, look::DIM), (said, look::FAINT), t.off, false, &turn, clip, quads);
+        let whole = (!told.is_empty()).then(|| plain(&t.whole).trim().to_string());
+        self.draw_told(Hit::OpenTool(i), whole, bare(&t.name), (tag, look::DIM), plain(&t.about), t.off, &turn, [x, y, w], clip, quads)
+    }
+
+    /// 点开看整段的一行：whole 是展开着时的整段，没展开写一行 short。返回画到哪
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_told(&mut self, hit: Hit, whole: Option<String>, name: &str, tag: (&str, u32), short: &str, off: bool, turn: &[(&str, u32, Hit)], [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let told = whole.map_or(Vec::new(), |t| wrap(&t, 12.0, w - 86.0));
+        let h = ROW + (told.len().max(1) - 1) as f32 * LINE;
+        if y + h <= clip[1] || y >= clip[3] {
+            return y + h;
+        }
+        self.hit_in([x + 4.0, y + 3.0, w - 8.0, h - 6.0], clip, hit);
+        self.draw_row(x, y, w, name, tag, (if told.is_empty() { short } else { "" }, look::FAINT), off, false, turn, clip, quads);
         for (n, line) in told.iter().enumerate() {
             self.words(line, 12.0, false, x + 14.0, y + 26.0 + n as f32 * LINE, w - 80.0, clip, look::SOFT);
         }

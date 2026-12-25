@@ -272,7 +272,7 @@ impl State {
             return;
         }
         let listed = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Models));
-        let menu = listed || self.menu.as_ref().is_some_and(|m| matches!(m.pref, Pref::Engine | Pref::Opened));
+        let menu = listed || self.menu.as_ref().is_some_and(|m| matches!(m.pref, Pref::Engine | Pref::For(_)));
         if !self.aide.connected() {
             self.aide.usage.hang_up();
             if menu && self.aide.status.is_empty() {

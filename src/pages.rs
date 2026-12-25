@@ -89,7 +89,7 @@ pub enum Kind {
     /// 点开的那个聊天工具（channels.rs）
     Room(String),
     /// 设置里它的那页的「更多」：展开着第几样活（aidemore.rs）
-    AideMore(Option<usize>),
+    AideMore,
     /// 给它加一个声音：哪个文件（timbre.rs）
     Timbre(std::path::PathBuf),
     /// 登记声纹（print.rs）
@@ -312,7 +312,7 @@ impl State {
             Some(Kind::Service(_)) => self.typed_service(),
             Some(Kind::Fine { .. }) => self.save_fine(),
             _ if self.in_body() => self.field().insert("\n"),
-            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
+            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Def { .. } | Kind::Own | Kind::Plugin { .. } | Kind::Fetch(_) | Kind::Abilities { .. } | Kind::Improve(_) | Kind::Store | Kind::Timbre(_)) => self.save_page(),
             Some(Kind::Aide) => self.say_to_aide(),
             _ => {}
         }
@@ -350,7 +350,7 @@ impl State {
                     *shown = Default::default();
                     p.fields.clear();
                 }
-                Kind::Tools { form: Some(_) } | Kind::Server(_) | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Server(_) | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -462,7 +462,7 @@ impl State {
             }
             Hit::Web(what) => self.press_web(what),
             hit if self.press_files(hit) => {}
-            hit => return self.press_settings(hit),
+            hit => return self.press_settings(hit) || self.press_memo(hit),
         }
         true
     }
@@ -670,7 +670,7 @@ impl State {
             Some(Kind::AideSettings) => self.draw_aide_settings(area, quads),
             Some(Kind::Channel(_)) => self.draw_channel_form(area, quads),
             Some(Kind::Room(_)) => self.draw_room(area, quads),
-            Some(Kind::AideMore(_)) => self.draw_more(area, quads),
+            Some(Kind::AideMore) => self.draw_more(area, quads),
             None => {}
         }
     }

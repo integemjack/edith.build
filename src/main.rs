@@ -51,13 +51,16 @@ mod kept;
 mod keys;
 mod local;
 mod login;
+mod hooks;
 mod marks;
+mod memories;
 mod menus;
 mod loops;
 mod install;
 mod look;
 mod math;
 mod net;
+mod offers;
 mod opener;
 mod pages;
 mod pictures;
@@ -115,7 +118,7 @@ use chat::{Chat, Pos, Target};
 use composer::{Composer, Go};
 use windows::{Post, Want};
 use gfx::{rgba, Gpu, Quad, QuadRenderer, NO_CLIP};
-use brain::{Attachment, Brain, Changed, Pref};
+use brain::{Attachment, Brain, Changed, Job, Pref};
 use pages::Page;
 use side::Side;
 use pictures::Pictures;
@@ -462,10 +465,9 @@ enum Hit {
     HuntFrom(bool),
     HuntOpen(usize),
     HuntGet(usize),
-    /// 看图、画图、语音用哪个（abilities.rs）：打开那页、展开第几项、第几项用第几个、开关第几家、填豆包语音的密钥
+    /// 看图、画图、语音用哪个（abilities.rs）：打开那页、念话的换声音、开关第几家、填豆包语音的密钥
     Abilities,
     AbilityOpen(usize),
-    AbilityPick(usize, usize),
     AbilityService(usize),
     AbilityKey,
     /// 念话用第几个音色、先听第几个、填别的音色
@@ -515,7 +517,8 @@ enum Hit {
     ServerSecret(usize),
     CopyWhy,
     AddPlugin,
-    PickPlugin,
+    /// 选文件夹；真的是选打好的包
+    PickPlugin(bool),
     UpdatePlugin(usize),
     SwitchPlugin(usize),
     RemovePlugin(usize),
@@ -524,6 +527,8 @@ enum Hit {
     HookFile,
     TrustHooks,
     SwitchHook(usize),
+    HooksAgain,
+    OpenHook(hooks::Of, usize),
     /// 语音输入：开始、说完了
     Dictate,
     /// 终端那条上：换到哪个、停掉看着的后台命令
@@ -582,16 +587,15 @@ enum Hit {
     LoopRemove(usize),
     /// 开机后自动开始
     Startup,
-    /// 记忆：点开第几条、记一条、改 / 常驻 / 删点开的那条
+    /// 记忆：点开第几条、记一条，第几条的改、常驻、删、归档 / 恢复；看归档了的 / 在用的
     Memo(usize),
     NewMemo,
-    EditMemo,
-    PinMemo,
-    RemoveMemo,
-    /// 看归档了的 / 在用的；归档、恢复点开的那条
+    EditMemo(usize),
+    PinMemo(usize),
+    RemoveMemo(usize),
+    PutMemo(usize),
     AwayMemos,
-    PutMemo,
-    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、哪样活用第几个模型、批不批、选第几个、说话 / 挂断、装语音
+    /// 助手：开 / 关、装上、再连、停下、设置里的开关（哪一项）、批不批、选第几个、说话 / 挂断、装语音
     Aide,
     AideInstall,
     AideRetry,
@@ -602,13 +606,9 @@ enum Hit {
     AideSpeed(i64),
     AideQuiet(bool),
     AideHour(bool, i64),
-    AideEngine(&'static str, usize),
-    /// 更多（aidemore.rs）：打开、展开第几样活、改一个数、清空说过的话
+    /// 更多（aidemore.rs）：打开、改一个数、清空说过的话
     AideMore,
-    AideJob(usize),
     AideNumber(&'static str, i64),
-    /// 助手替你开的会话怎么做、想多深：存成什么、选的
-    AidePick(&'static str, &'static str),
     /// 声纹（print.rs）：开始登记；恢复成登记时的、删掉
     PrintStart,
     PrintDo(&'static str),
@@ -1253,6 +1253,17 @@ impl State {
         });
     }
 
+    /// 选一个打好的插件包
+    fn pick_package(&self, proxy: &Post) {
+        let dialog = rfd::AsyncFileDialog::new().set_title("选一个插件包").set_parent(&*self.window).add_filter("插件", &["zip", "fridayplugin"]);
+        let (picked, proxy) = (dialog.pick_file(), proxy.clone());
+        std::thread::spawn(move || {
+            if let Some(file) = pollster::block_on(picked) {
+                let _ = proxy.send_event(UserEvent::Picked(file.path().to_string_lossy().into_owned()));
+            }
+        });
+    }
+
     /// 系统的选文件窗口（可以选几个）
     fn pick_files(&self, proxy: &Post) {
         let mut dialog = rfd::AsyncFileDialog::new().set_title("选要附上的文件").set_parent(&*self.window);
@@ -1625,13 +1636,7 @@ impl State {
                 }
                 (all, model.map(|m| m.id.clone()).unwrap_or_default())
             }
-            Pref::Opened => {
-                let now = self.aide.state["config"]["sessionEngineID"].as_str().unwrap_or("").to_string();
-                let about = |id: &str| self.brain.models.iter().find(|m| m.id == id).map_or(String::new(), |m| self.aide.usage.of(m));
-                let usual = self.aide_models().into_iter().find(|m| m.0 == self.brain.default_model).map_or(String::new(), |m| m.1);
-                let all = self.aide_models().into_iter().map(|(id, name)| (id.clone(), name, about(&id)));
-                (std::iter::once((String::new(), "跟新对话一样".into(), usual)).chain(all).collect(), now)
-            }
+            Pref::For(job) => self.offers(job),
             Pref::Thinking => {
                 let levels = model.map_or(&[][..], |m| &m.levels);
                 (levels.iter().map(|l| (l.clone(), brain::level_name(l, levels.len()).to_string(), String::new())).collect(), prefs.thinking)
@@ -1673,7 +1678,7 @@ impl State {
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
         match pref {
             Pref::Context => {}
-            Pref::Opened => self.aide.tell("改设置", "assistant.settings.update", serde_json::json!({ "sessionEngineID": value })),
+            Pref::For(job) => self.assign(job, value),
             _ => self.brain.choose(pref, value),
         }
     }
@@ -1812,7 +1817,7 @@ impl State {
     /// 靠右的一个「名字 ▾」，点了出菜单：窄了只截名字，停上去看全的（about 是另外要说明的）
     pub fn draw_named(&mut self, name: &str, [right, y, room]: [f32; 3], pref: Pref, about: &str, quads: &mut Vec<Quad>) {
         let model = self.brain.model_of(match pref {
-            Pref::Opened => self.aide.state["config"]["sessionEngineID"].as_str().unwrap_or(""),
+            Pref::For(Job::Aide(key)) => self.aide.state["config"][key].as_str().unwrap_or(""),
             _ => self.brain.conv.as_ref().map_or("", |c| c.prefs.engine.as_str()),
         });
         let chosen = model.cloned().unwrap_or_default();
@@ -2717,7 +2722,10 @@ impl State {
             }
             self.draw_options(cr, &mut under);
             self.text.top = true;
-            self.draw_menu(&mut over);
+            // 设置里弹的在最上面那层画
+            if !sheet {
+                self.draw_menu(&mut over);
+            }
             self.draw_words(cr, &mut over);
             if self.page.is_none() && !self.on_file() {
                 self.draw_find([cx + cw - 366.0, head + 8.0, 350.0, 42.0], &mut over);
@@ -2727,7 +2735,9 @@ impl State {
         if self.at_aide() && !self.in_sheet() && !cover {
             let r = self.aide_field(self.split_aide(area).0);
             self.text.top = true;
-            self.draw_menu(&mut over);
+            if !sheet {
+                self.draw_menu(&mut over);
+            }
             self.draw_words(r, &mut over);
             self.text.top = false;
         }
@@ -2853,10 +2863,18 @@ impl State {
             if !asked {
                 self.mouse = mouse;
             }
+            // 弹着菜单：底下的按钮不跟着鼠标亮
+            if self.menu.is_some() {
+                self.mouse = (-1.0, -1.0);
+            }
             self.draw_sheet(w, h, &mut above);
             self.update_ime_area();
         }
         self.text.top = true;
+        if sheet && self.menu.is_some() {
+            self.mouse = mouse;
+            self.draw_menu(&mut top);
+        }
         if asked {
             self.mouse = mouse;
             self.draw_ask(w, h, &mut top);
@@ -3820,7 +3838,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::DroppedFile(path) => {
                 if std::mem::take(&mut st.dropping) || st.takes_files() {
                     st.attach(vec![path]);
-                } else {
+                } else if !st.picked_plugin(&path.to_string_lossy()) {
                     st.new_timbre(path);
                 }
             }

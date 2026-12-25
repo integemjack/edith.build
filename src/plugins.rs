@@ -1,5 +1,5 @@
-//! 设置 › 扩展 里的插件和钩子两页：都存在大脑那台、由 edith-friday 管（和 Friday 是同一份），走助手那条连接。
-//! 插件从 GitHub、这台电脑上的文件夹装，先列出里面有什么、会跑哪些命令，点了才装；项目带的钩子信任了才跑。
+//! 设置 › 扩展 › 插件：存在大脑那台、由 edith-friday 管（和 Friday 是同一份），走助手那条连接。
+//! 从 GitHub、这台电脑上的文件夹或打好的包装，先列出里面有什么、会跑哪些命令，点了才装。
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -9,6 +9,7 @@ use crate::bundle;
 use crate::composer::Composer;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
+use crate::proto::text;
 use crate::{Hit, Opts, State, look, wrap};
 
 const ROW: f32 = crate::settings::ROW;
@@ -24,8 +25,8 @@ pub enum News {
     Saved(String),
 }
 
-/// 一组名字：「技能」「a、b」；没有就没有
-fn parts(contents: &Value) -> Vec<(&'static str, Vec<String>)> {
+/// 带来的几样：叫什么（几个）、名字或者命令、是不是会在那台机器上跑的；没有的不列
+fn parts(contents: &Value) -> Vec<(String, Vec<String>, bool)> {
     let names = |key: &str| {
         let one = |v: &Value| v.as_str().or(v["name"].as_str()).unwrap_or("").to_string();
         contents[key].as_array().into_iter().flatten().map(one).collect::<Vec<_>>()
@@ -33,31 +34,26 @@ fn parts(contents: &Value) -> Vec<(&'static str, Vec<String>)> {
     let pair = |key: &str, name: &str, what: &str| {
         contents[key].as_array().into_iter().flatten().map(|v| format!("{}：{}", v[name].as_str().unwrap_or(""), v[what].as_str().unwrap_or(""))).collect::<Vec<_>>()
     };
-    let joined = |key: &str| {
-        let all = names(key);
-        if all.is_empty() { all } else { vec![all.join("、")] }
-    };
     let known = |line: &String| EVENTS.iter().any(|e| line.starts_with(e));
     let (runs, idle) = pair("hooks", "event", "command").into_iter().partition(known);
+    // 名字排成一行；会跑的一条一行
     let all = [
-        ("技能", joined("skills")),
-        ("脚本工具", joined("tools")),
-        ("命令", joined("commands")),
-        ("子智能体", joined("agents")),
-        ("MCP 服务，用到时会启动", pair("mcp", "name", "summary")),
-        ("钩子，到时候会自己跑", runs),
-        ("钩子，EDITH 没有这个时机，不会跑", idle),
-        ("用不上的，不装", joined("skipped")),
-        ("有问题的", joined("problems")),
+        ("技能", names("skills"), true, false),
+        ("脚本工具", names("tools"), true, false),
+        ("命令", names("commands"), true, false),
+        ("子智能体", names("agents"), true, false),
+        ("MCP 服务，用到时会启动", pair("mcp", "name", "summary"), false, true),
+        ("钩子，到时候会自己跑", runs, false, true),
+        ("钩子，EDITH 没有这个时机，不会跑", idle, false, false),
+        ("用不上的，不装", names("skipped"), true, false),
+        ("有问题的", names("problems"), false, false),
     ];
-    all.into_iter().filter(|(_, lines)| !lines.is_empty()).collect()
+    let shown = all.into_iter().filter(|(_, lines, ..)| !lines.is_empty());
+    shown.map(|(name, lines, row, runs)| (format!("{name}（{}）", lines.len()), if row { vec![lines.join("、")] } else { lines }, runs)).collect()
 }
 
-/// 列表里第二行：说明、各有几个
-fn about(plugin: &Value) -> String {
-    if plugin["missing"] == true {
-        return "文件夹不见了：删掉重装".into();
-    }
+/// 列表里下面两行：是干什么的（没写就没有）；各有几个、从哪来
+fn about(plugin: &Value) -> (String, String) {
     let c = &plugin["contents"];
     let mut all: Vec<String> = Vec::new();
     for (key, what) in [("skills", "技能"), ("tools", "工具"), ("commands", "命令"), ("agents", "子智能体"), ("mcp", " MCP 服务"), ("hooks", "钩子")] {
@@ -65,31 +61,11 @@ fn about(plugin: &Value) -> String {
             all.push(format!("{n} 个{what}"));
         }
     }
-    all.extend(c["description"].as_str().filter(|d| !d.is_empty()).map(str::to_string));
-    all.join(" · ")
-}
-
-/// 一个钩子：什么时候、从哪来、跑什么（跑过的带上次怎么样）
-fn hook(h: &Value, recent: &Value) -> (String, String, String) {
-    let s = |key: &str| h[key].as_str().unwrap_or("");
-    let when = if s("matcher").is_empty() { s("eventTitle").to_string() } else { format!("{}：{}", s("eventTitle"), s("matcher")) };
-    let from = match s("source") {
-        "global" => "全局".to_string(),
-        "project" => "这个项目的".into(),
-        other => format!("插件 {}", other.trim_start_matches("plugin:")),
-    };
-    let last = recent.as_array().into_iter().flatten().find(|r| r["command"] == h["command"] && r["event"] == h["event"]);
-    let last = last.and_then(|r| r["result"].as_str()).filter(|r| !r.is_empty()).map(|r| format!("上次{r} · ")).unwrap_or_default();
-    (when, from, format!("{last}{}", s("command").split_whitespace().collect::<Vec<_>>().join(" ")))
+    all.extend(Some(text(plugin, "sourceLabel")).filter(|s| !s.is_empty()).map(str::to_string));
+    (text(c, "description").split_whitespace().collect::<Vec<_>>().join(" "), all.join(" · "))
 }
 
 impl State {
-    /// 这页要看的目录（项目的钩子跟着它）
-    fn hooks_at(&self, mut params: Value) -> Value {
-        params["directory"] = json!(self.brain.workspace);
-        params
-    }
-
     /// 连上了问一遍；那头变了再问
     pub fn follow_plugins(&mut self, o: &Opts) {
         let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Tools { form: None }));
@@ -182,7 +158,8 @@ impl State {
         let nth = |st: &State, i: usize| st.aide.plugins.as_ref().and_then(|l| l.get(i)).map(|p| (p["name"].clone(), p["enabled"] != false, p["sourceLabel"].as_str().unwrap_or("").to_string()));
         match hit {
             Hit::AddPlugin => self.plugin_page(""),
-            Hit::PickPlugin => self.browse(&self.proxy),
+            Hit::PickPlugin(false) => self.browse(&self.proxy),
+            Hit::PickPlugin(true) => self.pick_package(&self.proxy),
             Hit::UpdatePlugin(i) => {
                 if let Some((name, _, from)) = nth(self, i) {
                     self.plugin_page(&from);
@@ -204,50 +181,9 @@ impl State {
                     self.aide.ask("plugins.uninstall", json!({ "name": name }), Ask::Plugins);
                 }
             }
-            Hit::EditHooks => {
-                self.brain.page_error.clear();
-                let mut p = Page::new(Kind::Hooks);
-                let mut field = Composer::new(&mut self.text.fs, 13.0);
-                field.wide = Some(560.0);
-                field.set(self.aide.hooks["globalText"].as_str().unwrap_or(""));
-                field.go(crate::composer::Go::Start, false);
-                p.fields = vec![field];
-                self.sheet(p);
-            }
-            Hit::HookExample => {
-                let example = self.aide.hooks["example"].as_str().unwrap_or("").to_string();
-                self.field().set(&example);
-            }
-            Hit::HookFile => {
-                if let Some(path) = self.aide.hooks["projectPath"].as_str().map(str::to_string) {
-                    self.view_file(&path);
-                }
-            }
-            Hit::TrustHooks => {
-                let trusted = self.aide.hooks["projectTrust"] == "trusted";
-                let params = self.hooks_at(json!({ "trusted": !trusted }));
-                self.aide.ask("hooks.trust", params, Ask::Hooks);
-            }
-            Hit::SwitchHook(i) => {
-                let h = &self.aide.hooks["builtin"][i];
-                let params = self.hooks_at(json!({ "key": h["key"], "enabled": h["enabled"] == false }));
-                self.aide.ask("hooks.setBuiltin", params, Ask::Hooks);
-            }
             _ => return false,
         }
         true
-    }
-
-    fn hook_rows(&self) -> usize {
-        let h = &self.aide.hooks;
-        let n = |key: &str| h[key].as_array().map_or(0, Vec::len);
-        n("builtin") + n("hooks") + usize::from(h["projectExists"] == true)
-    }
-
-    fn hook_problems(&self) -> String {
-        let h = &self.aide.hooks;
-        let all = ["globalProblems", "projectProblems"].into_iter().flat_map(|key| h[key].as_array().into_iter().flatten()).filter_map(Value::as_str);
-        all.collect::<Vec<_>>().join("；")
     }
 
     /// 设置 › 扩展 › 插件
@@ -255,16 +191,21 @@ impl State {
         let asked = self.aide.plugins.is_some();
         let all: &[_] = if asked { &[("加一个", look::TINT, Hit::AddPlugin)] } else { &[] };
         let (x, w, clip) = self.draw_top(area, "一次带来几样技能、命令、MCP 服务、钩子；Claude Code 的插件也认", all, quads);
-        let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
         let plugins = self.aide.plugins.clone().unwrap_or_default();
         if plugins.is_empty() {
             let note = if asked { "还没有。给一个 GitHub 地址，或者挑这台电脑上的文件夹".into() } else { self.aide_note() };
             self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
         }
-        let mut y = clip[1] - self.scrolled(clip[1], clip[3], plugins.len() as f32 * ROW + 20.0);
-        self.card([x, y, w, plugins.len() as f32 * ROW], ROW, clip, quads);
+        // 写了是干什么的多一行
+        let tall = |p: &Value| if about(p).0.is_empty() { ROW } else { ROW + 18.0 };
+        let all: f32 = plugins.iter().map(tall).sum();
+        let mut y = clip[1] - self.scrolled(clip[1], clip[3], all + 20.0);
+        self.card([x, y, w, all], f32::INFINITY, clip, quads);
         for (i, p) in plugins.iter().enumerate() {
-            if shown(y) {
+            if i > 0 {
+                quads.push(Quad::new(x + 14.0, y, w - 28.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+            }
+            if y + tall(p) > clip[1] && y < clip[3] {
                 let off = p["enabled"] == false;
                 let mut all = vec![(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPlugin(i)), ("删掉…", look::FILL3, Hit::RemovePlugin(i))];
                 // 从文件夹装的：再读一遍那个文件夹
@@ -272,68 +213,17 @@ impl State {
                     all.insert(0, ("更新", look::FILL3, Hit::UpdatePlugin(i)));
                 }
                 let name = p["contents"]["title"].as_str().filter(|t| !t.is_empty()).or(p["name"].as_str()).unwrap_or("").to_string();
-                let tag = if off { "关着" } else { p["version"].as_str().unwrap_or("") };
-                let color = if p["missing"] == true { look::RED } else { look::FAINT };
-                self.draw_row(x, y, w, &name, (tag, look::DIM), (&about(p), color), off, false, &all, clip, quads);
+                let kind = if p["contents"]["format"] == "claude" { "Claude Code" } else { "" };
+                let tag = [text(p, "version"), kind].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
+                let (what, has) = about(p);
+                let (tag, color) = if p["missing"] == true { ("文件夹不见了：删掉重装", look::AMBER) } else { (tag.as_str(), look::DIM) };
+                let first = if what.is_empty() { &has } else { &what };
+                self.draw_row(x, y, w, &name, (tag, color), (first, if what.is_empty() { look::FAINT } else { look::SOFT }), off, false, &all, clip, quads);
+                if !what.is_empty() {
+                    self.words(&has, 11.5, false, x + 14.0, y + 44.0, w - 28.0, clip, look::FAINT);
+                }
             }
-            y += ROW;
-        }
-    }
-
-    /// 设置 › 扩展 › 钩子
-    pub fn draw_hooks(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let state = self.aide.hooks.clone();
-        let all: &[_] = if state.is_object() { &[("改全局的", look::FILL3, Hit::EditHooks)] } else { &[] };
-        let (x, w, mut clip) = self.draw_top(area, "到了某个时候自己跑一条命令，如改完文件跑一遍检查；写法和 Claude Code 一样", all, quads);
-        let problems = self.hook_problems();
-        if !problems.is_empty() {
-            self.words(&problems, 12.5, false, x, clip[1] - 4.0, w, NO_CLIP, look::RED);
-            clip[1] += 24.0;
-        }
-        let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
-        let rows = self.hook_rows();
-        if rows == 0 {
-            let note = if state.is_object() { "还没有".into() } else { self.aide_note() };
-            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
-        }
-        let mut y = clip[1] - self.scrolled(clip[1], clip[3], rows as f32 * ROW + 20.0);
-        self.card([x, y, w, rows as f32 * ROW], ROW, clip, quads);
-        for (i, h) in state["builtin"].as_array().into_iter().flatten().enumerate() {
-            if shown(y) {
-                let off = h["enabled"] == false;
-                let s = |key: &str| h[key].as_str().unwrap_or("").to_string();
-                let all = [(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchHook(i))];
-                self.draw_row(x, y, w, &s("title"), (if off { "关着" } else { "自带的" }, look::DIM), (&s("detail"), look::FAINT), off, false, &all, clip, quads);
-            }
-            y += ROW;
-        }
-        if state["projectExists"] == true {
-            let trusted = state["projectTrust"] == "trusted";
-            let (tag, color) = if trusted { ("信任了", look::DIM) } else { ("没信任，不会跑", look::AMBER) };
-            let turn = if trusted { ("不信任了", look::FILL3, Hit::TrustHooks) } else { ("信任", look::TINT, Hit::TrustHooks) };
-            let note = if trusted { "文件改了要再信任一次" } else { "会在那台机器上跑下面标着「这个项目的」这些命令，看过再信任" };
-            self.draw_row(x, y, w, "这个项目带的钩子", (tag, color), (note, look::FAINT), false, !trusted, &[("看文件", look::FILL3, Hit::HookFile), turn], clip, quads);
-            y += ROW;
-        }
-        for h in state["hooks"].as_array().into_iter().flatten() {
-            if shown(y) {
-                let (when, from, what) = hook(h, &state["recent"]);
-                self.draw_row(x, y, w, &when, (&from, look::DIM), (&what, look::FAINT), h["active"] == false, false, &[], clip, quads);
-            }
-            y += ROW;
-        }
-    }
-
-    pub fn draw_hooks_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let note = "和 Claude Code 的写法一样。退出码 2 是拦下，写到标准错误的话会告诉模型";
-        let (x, w, y) = self.draw_head(area, 640.0, "全局的钩子", note, quads);
-        let empty = self.page.as_ref().is_some_and(|p| p.fields[0].text.is_empty());
-        let h = (area[1] + area[3] - y - 92.0).max(72.0);
-        let hint = if cfg!(target_os = "macos") { "一段 JSON；⌘Enter 保存" } else { "一段 JSON；Ctrl+Enter 保存" };
-        self.draw_wide(0, x, y, w, h, hint, quads);
-        self.draw_save(x, y + h + 10.0, w, quads);
-        if empty {
-            self.buttons(x + w, y + h + 10.0, &[("放个例子", look::FILL2, Hit::HookExample)], NO_CLIP, quads);
+            y += tall(p);
         }
     }
 
@@ -345,10 +235,10 @@ impl State {
         let busy = self.aide.busy;
         let Some(v) = found else {
             let (x, w, y) = self.draw_head(area, 640.0, "加插件或技能", "Claude Code 的插件、带 SKILL.md 的技能文件夹都行；先看看里面有什么，点了才装", quads);
-            self.draw_field(0, [x, y, w, 36.0], "GitHub 地址，或者这台电脑上的文件夹", NO_CLIP, quads);
+            self.draw_field(0, [x, y, w, 36.0], "GitHub 地址，或者这台电脑上的文件夹、.zip", NO_CLIP, quads);
             let label = if busy { "正在看…" } else { "看看有什么" };
             let mut at = x;
-            for (label, bg, fg, hit) in [(label, look::TINT, look::INK, Hit::SavePage), ("选文件夹…", look::FILL2, look::INK, Hit::PickPlugin), ("取消", look::FILL2, look::SOFT, Hit::BackToList)] {
+            for (label, bg, fg, hit) in [(label, look::TINT, look::INK, Hit::SavePage),  ("选文件夹…", look::FILL2, look::INK, Hit::PickPlugin(false)), ("选打好的包…", look::FILL2, look::INK, Hit::PickPlugin(true)), ("取消", look::FILL2, look::SOFT, Hit::BackToList)] {
                 at += self.button(at, y + 50.0, label, bg, fg, hit, quads)[2] + 8.0;
             }
             self.draw_page_error(x, y + 88.0, w);
@@ -360,22 +250,23 @@ impl State {
         let note = match (v["unchanged"] == true, v["replaces"] == true) {
             (true, _) => "和装着的一样，不用更新".to_string(),
             (_, true) => "已经装着：装上就换成这一份".into(),
-            _ => [s("author"), v["sourceLabel"].as_str().unwrap_or("").into()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+            _ => [s("author"), if c["format"] == "claude" { "Claude Code 插件".into() } else { String::new() }, text(&v, "sourceLabel").into()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
         };
         let (x, w, y) = self.draw_head(area, 640.0, title.trim(), &note, quads);
         let bottom = area[1] + area[3] - 84.0;
         let clip = [area[0], y, area[0] + area[2], bottom];
-        let mut all: Vec<(String, bool)> = wrap(&s("description"), 13.0, w).into_iter().map(|l| (l, false)).collect();
-        for (name, lines) in parts(c) {
-            all.push((name.into(), true));
-            all.extend(lines.iter().flat_map(|l| wrap(l, 13.0, w)).map(|l| (l, false)));
+        let mut all: Vec<(String, bool, u32)> = wrap(&s("description"), 13.0, w).into_iter().map(|l| (l, false, look::INK)).collect();
+        let list = parts(c);
+        for (name, lines, runs) in &list {
+            all.push((name.clone(), true, look::SOFT));
+            all.extend(lines.iter().flat_map(|l| wrap(l, 13.0, w)).map(|l| (l, false, if *runs { look::AMBER } else { look::INK })));
         }
         let tall = |head: bool| if head { 34.0 } else { 20.0 };
         let mut ly = y - self.scrolled(y, bottom, all.iter().map(|l| tall(l.1)).sum());
-        for (line, head) in &all {
+        for (line, head, color) in &all {
             ly += tall(*head);
             if ly > y && ly - 20.0 < bottom {
-                self.words(line, 13.0, *head, x, ly - 19.0, w, clip, if *head { look::SOFT } else { look::INK });
+                self.words(line, 13.0, *head, x, ly - 19.0, w, clip, *color);
             }
         }
         quads.push(Quad::new(x, bottom + 6.0, w, 1.0, rgba(look::FILL3, 1.0), 0.0, NO_CLIP));
@@ -384,7 +275,12 @@ impl State {
             self.button(x, bottom + 18.0, "好", look::TINT, look::INK, Hit::BackToList, quads);
         } else {
             let r = self.button(x, bottom + 18.0, label, look::TINT, look::INK, Hit::SavePage, quads);
-            self.button(x + r[2] + 8.0, bottom + 18.0, "不要了", look::FILL2, look::SOFT, Hit::BackToList, quads);
+            let q = self.button(x + r[2] + 8.0, bottom + 18.0, "不要了", look::FILL2, look::SOFT, Hit::BackToList, quads);
+            // 橙色的那些命令是真的会跑的
+            if list.iter().any(|p| p.2) {
+                let left = q[0] + q[2] + 14.0;
+                self.words("橙色的会在那台机器上跑，看清楚再装；装上后它的钩子不用再单独信任", 12.0, false, left, bottom + 24.0, x + w - left, NO_CLIP, look::DIM);
+            }
         }
         self.draw_page_error(x, bottom + 56.0, w);
     }
@@ -408,21 +304,14 @@ mod tests {
         let c = json!({ "description": "写提交说明", "skills": ["commit", "pr"], "tools": [], "commands": ["发版"], "agents": [], "mcp": [{ "name": "x-db", "summary": "npx db" }],
             "hooks": [{ "event": "Stop", "command": "sh 〈插件文件夹〉/a.sh" }, { "event": "SessionStart", "command": "b" }], "skipped": [], "problems": [] });
         let want = vec![
-            ("技能", vec!["commit、pr".to_string()]),
-            ("命令", vec!["发版".into()]),
-            ("MCP 服务，用到时会启动", vec!["x-db：npx db".into()]),
-            ("钩子，到时候会自己跑", vec!["Stop：sh 〈插件文件夹〉/a.sh".into()]),
-            ("钩子，EDITH 没有这个时机，不会跑", vec!["SessionStart：b".into()]),
+            ("技能（2）".to_string(), vec!["commit、pr".to_string()], false),
+            ("命令（1）".into(), vec!["发版".into()], false),
+            ("MCP 服务，用到时会启动（1）".into(), vec!["x-db：npx db".into()], true),
+            ("钩子，到时候会自己跑（1）".into(), vec!["Stop：sh 〈插件文件夹〉/a.sh".into()], true),
+            ("钩子，EDITH 没有这个时机，不会跑（1）".into(), vec!["SessionStart：b".into()], false),
         ];
         assert_eq!(parts(&c), want);
-        assert_eq!(about(&json!({ "contents": c })), "2 个技能 · 1 个命令 · 1 个 MCP 服务 · 2 个钩子 · 写提交说明");
-        assert!(about(&json!({ "missing": true, "contents": c })).contains("不见了"));
-    }
-
-    #[test]
-    fn says_when_a_hook_runs() {
-        let h = json!({ "event": "PreToolUse", "eventTitle": "调用工具前", "matcher": "run_shell", "command": "a\n  b", "source": "plugin:x" });
-        assert_eq!(hook(&h, &json!([{ "event": "Stop", "command": "a\n  b", "result": "没拦" }])), ("调用工具前：run_shell".into(), "插件 x".into(), "a b".into()));
-        assert_eq!(hook(&h, &json!([{ "event": "PreToolUse", "command": "a\n  b", "result": "拦下" }])).2, "上次拦下 · a b");
+        let has = "2 个技能 · 1 个命令 · 1 个 MCP 服务 · 2 个钩子 · github.com/a/b".to_string();
+        assert_eq!(about(&json!({ "contents": c, "sourceLabel": "github.com/a/b" })), ("写提交说明".into(), has));
     }
 }

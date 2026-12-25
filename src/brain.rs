@@ -218,9 +218,22 @@ pub struct ToolItem {
 pub struct Memo {
     pub id: String,
     pub text: String,
-    /// 哪天、哪个项目的
+    /// 哪一类、哪天、哪个项目的、用得怎么样
     pub note: String,
     pub pinned: bool,
+}
+
+/// 记忆分的几类（同大脑、Friday 的叫法）
+fn memo_kind(kind: &str) -> &'static str {
+    match kind {
+        "fact" => "事实",
+        "decision" => "决定",
+        "correction" => "纠正",
+        "experience" => "经验",
+        "habit" => "习惯",
+        "routine" => "惯例",
+        _ => "偏好",
+    }
 }
 
 /// 能选的一个模型（models.list）
@@ -322,8 +335,25 @@ pub enum Pref {
     Context,
     /// 输入框里的加号：附件、权限、模式
     Plus,
-    /// 助手替你开的会话用哪个模型（助手的设置，不是这段会话的）
-    Opened,
+    /// 设置里挑一个的（不是这段会话的）：哪一项
+    For(Job),
+}
+
+/// 设置里哪一项从菜单里挑
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Job {
+    /// 助手的：存成什么
+    Aide(&'static str),
+    /// 一轮结束整理记忆用的
+    Organize,
+    Improve,
+    /// 看图、画图、语音那几样里的第几样
+    Tool(usize),
+}
+
+impl Pref {
+    /// 助手替你开的会话用哪个模型
+    pub const OPENED: Pref = Pref::For(Job::Aide("sessionEngineID"));
 }
 
 impl Pref {
@@ -333,7 +363,7 @@ impl Pref {
             Pref::Thinking => "thinking",
             Pref::Engine => "engine",
             Pref::Team => "team",
-            Pref::Context | Pref::Plus | Pref::Opened => "",
+            Pref::Context | Pref::Plus | Pref::For(_) => "",
         }
     }
 }
@@ -1324,7 +1354,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
-            Pref::Context | Pref::Plus | Pref::Opened => return,
+            Pref::Context | Pref::Plus | Pref::For(_) => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个
@@ -2689,7 +2719,9 @@ impl Brain {
                         let used = Some(n("uses")).filter(|u| *u > 0).map(|u| format!("用了 {u} 次{judged}"));
                         let gone = (m["state"] == "archived").then(|| format!("{} 归档：{}", day("archived_at"), text(&m["archive_reason"])));
                         let of = Some(leaf(&project)).filter(|name| !name.is_empty()).map(|name| format!("只在 {name}"));
-                        Memo { id: text(&m["id"]), text: text(&m["text"]), note: [Some(gone.unwrap_or_else(|| day("updated_at"))), of, used].into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
+                        let own = text(&m["source"]).starts_with("auto:").then(|| "自己学到的".to_string());
+                        let note = [Some(memo_kind(&text(&m["kind"])).into()), Some(gone.unwrap_or_else(|| day("updated_at"))), of, used, own];
+                        Memo { id: text(&m["id"]), text: text(&m["text"]), note: note.into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
                     }).collect();
                 }
             }

@@ -14,15 +14,17 @@ fn score(m: &Value) -> Option<String> {
     Some(format!("{tasks} 件事，一次交付 {}，追问 {}", text(m, "firstPassText"), text(m, "followupText")))
 }
 
-/// 记忆页那一行；那头太旧、还没拿到是空的
-pub fn line(marks: &Value) -> String {
+/// 记忆页最下面那几行：叫什么、怎么样；那头太旧、还没拿到是空的。换过提示词的一版一行
+pub fn rows(marks: &Value) -> Vec<(String, String)> {
     if text(&marks["metrics"]["month"], "firstPassText").is_empty() {
-        return String::new();
+        return Vec::new();
     }
-    match (score(&marks["metrics"]["week"]), score(&marks["metrics"]["month"])) {
-        (week, Some(month)) => format!("最近 7 天 {} · 30 天 {month}", week.unwrap_or("没有判过的".into())),
-        _ => "成绩：还没有判过的对话（做完 12 小时后判一次）".into(),
-    }
+    let none = || "还没有判过的".to_string();
+    let Some(month) = score(&marks["metrics"]["month"]) else { return vec![("最近 30 天".into(), none())] };
+    let mut all = vec![("最近 7 天".into(), score(&marks["metrics"]["week"]).unwrap_or_else(none)), ("最近 30 天".into(), month)];
+    let old = marks["byVersion"].as_array().filter(|v| v.len() > 1).into_iter().flatten();
+    all.extend(old.filter_map(|m| Some((format!("提示词 {}", Some(text(m, "version")).filter(|v| !v.is_empty()).unwrap_or("（没记哪一版）")), score(m)?))));
+    all
 }
 
 /// 这一版提示词最近 30 天的
@@ -55,11 +57,15 @@ mod tests {
     fn says_how_well_it_did() {
         let m = |tasks: i64, first: &str, more: &str| json!({ "tasks": tasks, "firstPassText": first, "followupText": more });
         let marks = json!({ "metrics": { "week": m(0, "还没有", "还没有"), "month": m(5, "80%", "20%") }, "byVersion": [{ "version": "c495af1", "tasks": 5, "firstPassText": "80%", "followupText": "20%" }] });
-        assert_eq!(line(&marks), "最近 7 天 没有判过的 · 30 天 5 件事，一次交付 80%，追问 20%");
+        let two = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(rows(&marks), [two("最近 7 天", "还没有判过的"), two("最近 30 天", "5 件事，一次交付 80%，追问 20%")]);
         assert_eq!(of(&marks, "c495af1").unwrap(), "5 件事，一次交付 80%，追问 20%");
         assert_eq!(of(&marks, "别的"), None);
-        assert!(line(&json!({ "metrics": { "week": m(0, "还没有", "还没有"), "month": m(0, "还没有", "还没有") } })).contains("还没有判过"));
+        assert_eq!(rows(&json!({ "metrics": { "week": m(0, "还没有", "还没有"), "month": m(0, "还没有", "还没有") } })), [two("最近 30 天", "还没有判过的")]);
+        let mut both = marks.clone();
+        both["byVersion"].as_array_mut().unwrap().push(json!({ "version": "", "tasks": 1, "firstPassText": "0%", "followupText": "100%" }));
+        assert_eq!(rows(&both)[2..], [two("提示词 c495af1", "5 件事，一次交付 80%，追问 20%"), two("提示词 （没记哪一版）", "1 件事，一次交付 0%，追问 100%")]);
         // 旧的、还没拿到
-        assert_eq!((line(&json!({ "metrics": { "month": m(0, "", "") } })), line(&Value::Null)), (String::new(), String::new()));
+        assert_eq!((rows(&json!({ "metrics": { "month": m(0, "", "") } })), rows(&Value::Null)), (vec![], vec![]));
     }
 }

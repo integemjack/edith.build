@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
+use crate::brain::{Job, Pref};
 use crate::proto::text;
 use crate::composer::Composer;
 use crate::diff::{self, Row};
@@ -12,7 +13,6 @@ use crate::pages::Kind;
 use crate::{Hit, State, look, wrap};
 
 const ROW: f32 = crate::settings::ROW;
-const PICK: f32 = 36.0;
 const PART: f32 = 46.0;
 pub const LINE: f32 = 20.0;
 const SIZE: f32 = 12.5;
@@ -23,8 +23,6 @@ pub enum Do {
     Run,
     /// 改改它自己
     Itself,
-    Models,
-    Model(usize),
     Repo,
     Show(usize),
     Old,
@@ -37,7 +35,6 @@ pub enum Do {
 /// 页上展开着什么
 #[derive(Default)]
 pub struct Shown {
-    models: bool,
     repo: bool,
     old: bool,
     /// 看着哪条的改动、按这个样子折好的行
@@ -136,11 +133,10 @@ impl State {
         let Hit::Improve(what) = hit else { return false };
         let id = |st: &State, i: usize| json!({ "id": st.aide.improve["proposals"][i]["id"] });
         let (method, params) = match what {
-            Do::Models | Do::Old | Do::Show(_) => {
+            Do::Old | Do::Show(_) => {
                 let key = if let Do::Show(i) = what { text(&self.aide.improve["proposals"][i], "id").to_string() } else { String::new() };
                 if let Some(shown) = self.unfolded() {
                     match what {
-                        Do::Models => shown.models = !shown.models,
                         Do::Old => shown.old = !shown.old,
                         _ => shown.open = Some(key).filter(|k| shown.open.as_ref() != Some(k)),
                     }
@@ -162,7 +158,6 @@ impl State {
             Do::Turn => ("improve.setEnabled", json!({ "value": self.aide.improve["enabled"] != true })),
             Do::Run => ("improve.run", json!({})),
             Do::Itself => ("improve.runSelf", json!({})),
-            Do::Model(n) => ("improve.setEngine", json!({ "id": self.aide.improve["models"][n]["id"] })),
             Do::Accept(i) => ("improve.accept", id(self, i)),
             Do::Dismiss(i) => ("improve.dismiss", id(self, i)),
             Do::Push(i) => ("improve.push", id(self, i)),
@@ -202,8 +197,6 @@ impl State {
             return;
         }
         let all = proposals(&state);
-        let models = state["models"].as_array().cloned().unwrap_or_default();
-        let now = models.iter().position(|m| m["id"] == state["engine"]).unwrap_or(0);
         let Some(shown) = self.unfolded() else { return };
         // 点开的那条：变了才重新折
         let opened = shown.open.as_ref().and_then(|id| all.iter().find(|p| p["id"] == id.as_str()));
@@ -211,11 +204,11 @@ impl State {
         if shown.laid.0 != key {
             shown.laid = (key, opened.map(|p| lines(p, w - 56.0)).unwrap_or_default());
         }
-        let (picking, filling, old, open, laid) = (shown.models, shown.repo, shown.old, shown.open.clone(), std::mem::take(&mut shown.laid.1));
+        let (filling, old, open, laid) = (shown.repo, shown.old, shown.open.clone(), std::mem::take(&mut shown.laid.1));
         let (fresh, past): (Vec<_>, Vec<_>) = all.iter().enumerate().partition(|(_, p)| active(p));
         let body = |p: &Value| if open.as_deref() == p["id"].as_str() && open.is_some() { laid.len() as f32 * LINE + 16.0 } else { 0.0 };
         let tall = |list: &[(usize, &Value)]| list.iter().map(|(_, p)| ROW + body(p)).sum::<f32>();
-        let first = ROW * 5.0 + if picking { models.len() as f32 * PICK } else { 0.0 } + if filling { 52.0 } else { 0.0 };
+        let first = ROW * 5.0 + if filling { 52.0 } else { 0.0 };
         let total = first
             + PART
             + if fresh.is_empty() { 30.0 } else { tall(&fresh) }
@@ -234,16 +227,8 @@ impl State {
         self.draw_row(x, y, w, "每天看一次", (if !on { "关着" } else if busy { "正在看" } else { "" }, look::DIM), (status, look::FAINT), !on, true, &turns, clip, quads);
         y += ROW;
 
-        let which = models.get(now).map_or("自动", |m| text(m, "title"));
-        self.draw_row(x, y, w, "用哪个模型", ("", look::DIM), (which, look::FAINT), false, true, &[(if picking { "收起" } else { "换" }, look::FILL3, Hit::Improve(Do::Models))], clip, quads);
+        self.draw_offer_row([x, y, w], "用哪个模型", "想清楚的活，挑强一点的", Pref::For(Job::Improve), clip, quads);
         y += ROW;
-        for (n, m) in models.iter().enumerate().filter(|_| picking) {
-            if y + PICK > top && y < bottom {
-                self.button_in(x + 14.0, y, if n == now { "用着" } else { "用它" }, if n == now { look::TINT } else { look::FILL2 }, look::INK, Hit::Improve(Do::Model(n)), clip, quads);
-                self.words(text(m, "title"), 13.0, false, x + 76.0, y + 6.0, w - 76.0, clip, if n == now { look::INK } else { look::SOFT });
-            }
-            y += PICK;
-        }
 
         let bad = state["metaUnhealthy"] == true;
         let itself: &[(&str, u32, Hit)] = if state["canImproveSelf"] == true { &[("改改它自己", look::FILL3, Hit::Improve(Do::Itself))] } else { &[] };

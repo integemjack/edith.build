@@ -135,7 +135,7 @@ impl State {
     }
 
     fn menu_rows(&self, pref: Pref, list: &[Choice]) -> Vec<Row> {
-        let of = |i: usize| self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::Opened));
+        let of = |i: usize| self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::For(_)));
         let models: Vec<(usize, &Model)> = (0..list.len()).filter_map(|i| Some((i, of(i)?))).collect();
         let mut all = shops(&models);
         if all.len() < 2 {
@@ -166,7 +166,7 @@ impl State {
             Pref::Plus if i == 0 => Some((Icon::Clip, look::SOFT)),
             _ => on.then_some((Icon::Check, look::ACCENT)),
         };
-        let model = self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::Opened));
+        let model = self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::For(_)));
         let detail = model.map_or(detail.clone(), about);
         Line { label: label.clone(), detail, icon, on, fresh: model.is_some_and(|m| m.fresh), lit, hit: Some(Hit::Pick(i)), ..Line::default() }
     }
@@ -175,7 +175,7 @@ impl State {
         let (list, now) = self.choices(pref);
         let sel = self.menu_rows(pref, &list).iter().position(|r| matches!(r, Row::One(i) if *i == now) || matches!(r, Row::Shop(_, has) if has.contains(&now)));
         self.menu = Some(Menu { pref, from, sel: sel.unwrap_or(0), scroll: 0.0, shown: 0.0, rolled: false, side: None, last: self.mouse, aim: None });
-        if matches!(pref, Pref::Engine | Pref::Opened) {
+        if matches!(pref, Pref::Engine | Pref::For(_)) {
             self.look_for_new();
         }
         self.menu_go(0);
@@ -217,10 +217,8 @@ impl State {
         let only = flat.map(|has| self.shop_lead(&list, &has).clone());
         let top = only.as_ref().map_or(0.0, |m| self.shop_usage_h(m, SIDE_W - 28.0));
         let w = self.menu_w(&lines).max(if top > 0.0 { SIDE_W } else { 0.0 });
-        let h = (lines.iter().map(Line::tall).sum::<f32>() + top + 12.0).min((from[1] - HEADER_H - 18.0).max(58.0));
-        let left = self.chat_rect[0];
-        let r = [from[0].min(left + self.chat_rect[2] - w - 8.0).max(left + 8.0), from[1] - h - 6.0, w, h];
-        m.shown = h - top - 12.0;
+        let r = self.seat_menu(from, [w, lines.iter().map(Line::tall).sum::<f32>() + top + 12.0]);
+        m.shown = r[3] - top - 12.0;
         m.scroll = self.draw_block(&lines, r, top, only.as_ref(), m.scroll, inner, quads);
         // 旁边展开着的
         if let Some(side) = &mut m.side
@@ -250,6 +248,24 @@ impl State {
             self.over_menu(self.mouse.0, self.mouse.1);
             self.window.request_redraw();
         }
+    }
+
+    /// 菜单放哪：输入框那排的往上弹；设置里的和按钮右边齐着，底下放得下就往下
+    fn seat_menu(&self, from: [f32; 4], [w, h]: [f32; 2]) -> [f32; 4] {
+        let above = (from[1] - HEADER_H - 18.0).max(58.0);
+        if !self.in_sheet() {
+            let [left, _, wide, _] = self.chat_rect;
+            let h = h.min(above);
+            return [from[0].min(left + wide - w - 8.0).max(left + 8.0), from[1] - h - 6.0, w, h];
+        }
+        let (whole_w, whole_h) = self.logical();
+        let x = (from[0] + from[2] - w).min(whole_w - w - 8.0).max(8.0);
+        let below = whole_h - from[1] - from[3] - 12.0;
+        if h <= below || below >= above {
+            return [x, from[1] + from[3] + 4.0, w, h.min(below)];
+        }
+        let h = h.min(above);
+        [x, from[1] - h - 4.0, w, h]
     }
 
     /// 第一级里第 n 行多高

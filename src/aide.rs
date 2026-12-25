@@ -11,7 +11,7 @@ use std::time::Instant;
 use base64::prelude::*;
 use serde_json::{json, Value};
 
-use crate::brain::{self, Attachment, Block, Changed, Command, Msg, Tool};
+use crate::brain::{self, Attachment, Block, Changed, Command, Job, Msg, Pref, Tool};
 use crate::chat::{self, Chat};
 use crate::composer::Composer;
 use crate::dictate::Wave;
@@ -1212,7 +1212,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_hooks(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) {
             return true;
         }
         match hit {
@@ -1233,10 +1233,6 @@ impl State {
             Hit::AideSwitch(key) => {
                 let on = config(self, key) == true;
                 self.aide.tell("改设置", "assistant.settings.update", json!({ key: !on }));
-            }
-            Hit::AideEngine(key, i) => {
-                let id = if i == 0 { json!("") } else { self.aide.state["engines"][i - 1]["id"].clone() };
-                self.aide.tell("换模型", "assistant.settings.update", json!({ key: id }));
             }
             Hit::AideDecide(yes) => {
                 if let Some((event, id)) = self.aide.waiting().map(|e| (e.data["approvalEventID"].clone(), e.id.clone())) {
@@ -1505,11 +1501,11 @@ impl State {
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
         // 框下面同对话那边：它替你开的会话用哪个模型（同 Friday）
-        let (all, now) = self.choices(crate::brain::Pref::Opened);
+        let (all, now) = self.choices(Pref::OPENED);
         if all.len() > 1 {
             let one = &all[now];
             let name = if now == 0 && !one.2.is_empty() { &one.2 } else { &one.1 };
-            self.draw_named(&format!("开会话用 {name}"), [r[0] + r[2] - 6.0, r[1] + r[3] + 5.0, r[2] - 24.0], crate::brain::Pref::Opened, "助手替你开会话时用它；没选就跟新对话一样", quads);
+            self.draw_named(&format!("开会话用 {name}"), [r[0] + r[2] - 6.0, r[1] + r[3] + 5.0, r[2] - 24.0], Pref::OPENED, "助手替你开会话时用它；没选就跟新对话一样", quads);
         }
         if self.chat.near_top(area[3]) {
             self.aide.load_older();
@@ -1545,8 +1541,10 @@ impl State {
         let rules = [("important", "要紧的"), ("all", "都叫"), ("none", "不叫")].map(|(v, label)| (label, config["pushRule"] == v, Hit::AideSet("pushRule", v)));
         ry = self.picks(&rules, [x, ry + 40.0, w], clip, quads);
 
-        self.words("用哪个模型", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-        ry = self.pick_model("brainEngineID", "跟新对话一样", [x, ry + 40.0, w], clip, quads);
+        ry += 14.0;
+        self.card([x, ry, w, 50.0], 50.0, clip, quads);
+        self.draw_offer_row([x, ry, w], "用哪个模型", "听懂你的话、派活、回你，都用它", Pref::For(Job::Aide("brainEngineID")), clip, quads);
+        ry += 50.0;
 
         self.words("语音", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         ry += 36.0;

@@ -14,7 +14,7 @@ const SIZE: u8 = 17;
 
 fn icon(word: &str, hit: Hit) -> Option<Icon> {
     // 填完一张表、空页中间的那一个：是这页的主要按钮，写字；它问你的选项叫什么就写什么
-    if matches!(hit, Hit::AideChoose(_) | Hit::Go | Hit::AideInstall | Hit::AideRetry | Hit::Improve(crate::improve::Do::Model(_)) | Hit::AbilityPick(..)) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
+    if matches!(hit, Hit::AideChoose(_) | Hit::Go | Hit::AideInstall | Hit::AideRetry) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
         return None;
     }
     Some(match word.trim_end_matches('…') {

@@ -26,7 +26,7 @@ pub struct Question {
 pub fn asks(hit: Hit) -> bool {
     match hit {
         Hit::Remove(_) | Hit::Serve(services::Do::Drop(_)) | Hit::DropLocal(_) | Hit::DropPower(_) | Hit::RemoveServer(_) | Hit::RemoveSecret(_) => true,
-        Hit::RemoveSkill(_) | Hit::RemoveDef(_) | Hit::RemoveScript(_) | Hit::RemovePlugin(_) | Hit::LoopRemove(_) | Hit::RemoveMemo => true,
+        Hit::RemoveSkill(_) | Hit::RemoveDef(_) | Hit::RemoveScript(_) | Hit::RemovePlugin(_) | Hit::LoopRemove(_) | Hit::RemoveMemo(_) => true,
         Hit::Clear(_) | Hit::ChannelRemove(_) | Hit::Unbind(_) | Hit::AideClear | Hit::DropVoice(_) | Hit::PrintDo("clear") => true,
         Hit::Revert(_) | Hit::RevertAll => true,
         Hit::Improve(improve::Do::Push(_) | improve::Do::Discard(_)) | Hit::Prompts(prompts::Do::Bundled | prompts::Do::Back(_)) => true,
@@ -116,10 +116,9 @@ impl State {
                 let t = self.aide.loops.as_ref()?.get(i)?;
                 question(t["id"].to_string(), format!("删掉定时任务「{}」？", short(&text(t, "content"))), "", "删掉")
             }
-            Hit::RemoveMemo => {
-                let id = self.open_memo()?;
-                let m = b.memos.iter().find(|m| m.id == id)?;
-                question(&id, "删掉这条记忆？".into(), format!("「{}」", short(&m.text)), "删掉")
+            Hit::RemoveMemo(i) => {
+                let m = b.memos.get(i)?;
+                question(&m.id, "删掉这条记忆？".into(), format!("「{}」", short(&m.text)), "删掉")
             }
             Hit::Clear(i) => {
                 let (id, _, spare) = b.space.as_ref()?.items.get(i)?;
