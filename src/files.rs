@@ -413,13 +413,12 @@ impl State {
                 }
                 None => {}
             },
-            Hit::File(i) => match change(self, i) {
-                Some(c) => {
+            Hit::File(i) => {
+                if let Some(c) = change(self, i) {
                     self.open_file(&c.path, 0, true);
                     self.files.tapped = (c.status != "D").then(|| (Instant::now(), self.mouse, c.path));
                 }
-                None => {}
-            },
+            }
             Hit::WholeFile(i) => {
                 if let Some(c) = change(self, i) {
                     self.open_file(&c.path, 0, false);

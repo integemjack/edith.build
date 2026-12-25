@@ -134,7 +134,7 @@ impl State {
 
     /// 设置 › 智能体 › 定时任务
     pub fn draw_loops(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, clip) = self.draw_top(area, "到点它自己做，做的在建它的那段对话里", &[], quads);
+        let (x, w, clip) = self.draw_top(area, "", "到点它自己做，做的在建它的那段对话里", &[], quads);
         if let Some(on) = self.aide.startup {
             self.text_right("电脑重启后也照常到点", x + w - 46.0, area[1] + 16.0, NO_CLIP, look::FAINT);
             self.switch(x + w, area[1] + 14.0, on, Hit::Startup, NO_CLIP, quads);

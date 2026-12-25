@@ -128,10 +128,8 @@ impl State {
     }
 
     pub fn draw_prompts(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "提示词", "怎么做事、每样工具怎么用都写在这里，你和智能体都能直接改，下一句话起生效；每改一次记一版", quads);
-        let top = self.draw_page_error(x, y, w);
-        let bottom = area[1] + area[3] - 12.0;
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        let (x, w, clip) = self.draw_top(area, "提示词", "怎么做事、每样工具怎么用都写在这里，你和智能体都能直接改，下一句话起生效；每改一次记一版", &[], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let state = self.aide.prompts.clone();
         let versions = history(&state);
         let (git, busy) = (state["gitAvailable"] != false, state["busy"] == true);

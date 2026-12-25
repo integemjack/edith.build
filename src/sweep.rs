@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::gfx::{NO_CLIP, Quad, rgba};
+use crate::gfx::{NO_CLIP, Quad};
 use crate::proto::text;
 use crate::pages::{Kind, Page};
 use crate::{Hit, State, look};
@@ -165,15 +165,8 @@ impl State {
         if let Some(Kind::Sweep(found)) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(s);
         }
-        quads.push(Quad::new(x, bottom + 6.0, w, 1.0, rgba(look::FILL3, 1.0), 0.0, NO_CLIP));
-        if n == 0 {
-            self.button(x, bottom + 18.0, "好", look::TINT, look::INK, Hit::BackToList, quads);
-        } else {
-            let label = if self.brain.waiting { "正在换…".to_string() } else { format!("收起来 {n} 个") };
-            let r = self.button(x, bottom + 18.0, &label, look::TINT, look::INK, Hit::Sweep(Do::Go), quads);
-            self.button(x + r[2] + 8.0, bottom + 18.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
-        }
-        self.draw_page_error(x, bottom + 56.0, w);
+        let label = if self.brain.waiting { "正在换…".to_string() } else { format!("收起来 {n} 个") };
+        self.draw_foot([x, bottom, w], (n > 0).then_some((&label, Hit::Sweep(Do::Go))), quads);
     }
 }
 

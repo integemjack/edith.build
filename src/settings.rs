@@ -71,6 +71,8 @@ impl Default for Last {
 const LEFT: f32 = 200.0;
 const HEAD: f32 = 52.0;
 
+/// 里面一页右上角的
+pub const BACK: (&str, u32, Hit) = ("返回", look::FILL2, Hit::BackToList);
 /// 一行右边的按钮
 pub type Buttons<'a> = &'a [(&'a str, u32, Hit)];
 
@@ -648,11 +650,15 @@ impl State {
         x + lw + if tag_w > 0.0 { tag_w - 2.0 } else { 0.0 }
     }
 
-    /// 一页的开头：一行说明、右边的按钮、出错的那行；返回左边、宽、下面能滚的那块
-    pub fn draw_top(&mut self, area: [f32; 4], note: &str, all: Buttons, quads: &mut Vec<Quad>) -> (f32, f32, [f32; 4]) {
-        let (x, w, y) = self.draw_head(area, 640.0, "", note, quads);
-        if !all.is_empty() {
-            self.buttons(x + w, y - 38.0, all, NO_CLIP, quads);
+    /// 一页的开头：标题、一行说明、右边的按钮、出错的那行；返回左边、宽、下面能滚的那块。
+    /// 一组的头一页没有标题（写在弹窗自己那行）；里面一页有，右上角多一个返回
+    pub fn draw_top(&mut self, area: [f32; 4], title: &str, note: &str, all: Buttons, quads: &mut Vec<Quad>) -> (f32, f32, [f32; 4]) {
+        let (x, w, y) = self.draw_head(area, 640.0, title, note, quads);
+        if title.is_empty() {
+            self.buttons(x + w, area[1] + 8.0, all, NO_CLIP, quads);
+        } else {
+            let left = self.buttons(x + w, area[1] + 14.0, &[BACK], NO_CLIP, quads);
+            self.buttons(left, area[1] + 14.0, all, NO_CLIP, quads);
         }
         let top = self.draw_page_error(x, y, w);
         (x, w, [area[0], top, area[0] + area[2], area[1] + area[3]])
@@ -664,7 +670,7 @@ impl State {
             Tab::Plugins => return self.draw_plugins(area, quads),
             _ => {}
         }
-        let (x, w, clip) = self.draw_top(area, "存在大脑那台机器上，和 Friday 用的是同一份；下一句话起生效", &[], quads);
+        let (x, w, clip) = self.draw_top(area, "", "存在大脑那台机器上，和 Friday 用的是同一份；下一句话起生效", &[], quads);
         let (top, bottom) = (clip[1], clip[3]);
         let (skills, defs) = (self.brain.skills.clone(), self.brain.defs.clone());
         let agents = defs.iter().filter(|d| d.agent).count();
@@ -767,7 +773,7 @@ impl State {
         if self.tab == Tab::Loops {
             return self.draw_loops(area, quads);
         }
-        let (x, w, clip) = self.draw_top(area, "都存在大脑那台机器上，下一句话起生效", &[], quads);
+        let (x, w, clip) = self.draw_top(area, "", "都存在大脑那台机器上，下一句话起生效", &[], quads);
         let usual = MODES.iter().position(|m| m.0 == self.brain.usual);
         let own = self.brain.own.clone();
         let parts = usize::from(usual.is_some()) + usize::from(own.is_some()) + usize::from(!self.brain.stops.is_empty());
@@ -838,9 +844,7 @@ impl State {
 
     /// 哪些事停下来交给用户
     pub fn draw_stops(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "停下来交给你", "开着的遇到就停下，告诉你缺什么；关着的它自己想办法办成。下一句话起生效", quads);
-        let top = self.draw_page_error(x, y, w);
-        let clip = [area[0], top, area[0] + area[2], area[1] + area[3]];
+        let (x, w, clip) = self.draw_top(area, "停下来交给你", "开着的遇到就停下，告诉你缺什么；关着的它自己想办法办成。下一句话起生效", &[], quads);
         let stops = self.brain.stops.clone();
         let about = |key: &str| match key {
             "money" => "网页里点付款、下单也停",
@@ -854,7 +858,7 @@ impl State {
         };
         let all: Vec<_> = stops.iter().enumerate().map(|(i, (key, title, on))| (*on, title.as_str(), about(key), Hit::Halt(i))).collect();
         let high = all.len() as f32 * 50.0 + 20.0;
-        let ry = top - self.scrolled(top, clip[3], high);
+        let ry = clip[1] - self.scrolled(clip[1], clip[3], high);
         self.switches(&all, [x, ry, w], clip, quads);
     }
 

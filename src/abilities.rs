@@ -240,10 +240,8 @@ impl State {
         let Some(Kind::Abilities { open, fill }) = self.page.as_ref().map(|p| &p.kind) else { return };
         let (open, fill) = (*open, *fill);
         let key = fill == Fill::Key;
-        let (x, w, y) = self.draw_head(area, 640.0, "看图、画图、语音用哪个", "画图、生视频要花钱；「模型」里加过的那几家自动接上，和 Friday 用的是同一份", quads);
-        let top = self.draw_page_error(x, y, w);
-        let bottom = area[1] + area[3] - 12.0;
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        let (x, w, clip) = self.draw_top(area, "看图、画图、语音用哪个", "画图、生视频要花钱；「模型」里加过的那几家自动接上，和 Friday 用的是同一份", &[], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let (kinds, services) = (self.aide.able.kinds.clone(), self.aide.able.services.clone());
         if kinds.is_empty() {
             let note = if self.aide.connected() { "正在问那台…".into() } else { self.aide_note() };

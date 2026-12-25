@@ -202,23 +202,18 @@ impl State {
     pub fn draw_server(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let Some((name, at)) = self.open_server_at() else { return };
         let Some((i, s)) = at.map(|i| (i, self.brain.servers[i].clone())) else {
-            self.draw_head(area, 640.0, &name, "正在连…", quads);
+            self.draw_top(area, &name, "正在连…", &[], quads);
             return;
         };
-        let (x, w, top) = self.draw_head(area, 640.0, &name, &s.what, quads);
         let own = s.plugin.is_empty();
-        let mut all = vec![("返回", look::FILL2, Hit::BackToList)];
-        if own {
-            all.insert(0, ("删掉…", look::FILL2, Hit::RemoveServer(i)));
+        let all: &[_] = match own {
+            false => &[],
             // 旧的大脑改不了
-            if !s.config.is_empty() {
-                all.insert(0, ("改", look::FILL2, Hit::EditServer(i)));
-            }
-        }
-        self.buttons(x + w, area[1] + 14.0, &all, NO_CLIP, quads);
-        let top = self.draw_page_error(x, top, w);
-        let bottom = area[1] + area[3];
-        let clip = [area[0], top, area[0] + area[2], bottom];
+            true if s.config.is_empty() => &[("删掉…", look::FILL2, Hit::RemoveServer(i))],
+            true => &[("改", look::FILL2, Hit::EditServer(i)), ("删掉…", look::FILL2, Hit::RemoveServer(i))],
+        };
+        let (x, w, clip) = self.draw_top(area, &name, &s.what, all, quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let high = self.page.as_ref().map_or(0.0, |p| p.high);
         let from = top - self.scrolled(top, bottom, high);
         let mut y = from;

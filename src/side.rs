@@ -211,7 +211,7 @@ impl State {
         if i >= self.brain.summaries.len() {
             return board();
         }
-        self.brain.busy(&s.id) || s.team || self.asked_by(&s.id).is_some() || self.brain.current() == Some(s.id.as_str()) && self.brain.moving()
+        self.brain.at_work(s) || s.team || self.asked_by(&s.id).is_some() || self.brain.current() == Some(s.id.as_str()) && self.brain.moving()
     }
 
     fn busy_family(&self, f: &[Kin]) -> bool {
@@ -222,7 +222,7 @@ impl State {
         let Some(s) = self.brain.listed(k.at) else { return Mark::default() };
         let told = self.aide.board.of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
         // 收着的几段有事，写在主会话上
-        let below = |of: &dyn Fn(&str) -> bool| k.hidden.iter().filter_map(|i| self.brain.listed(*i)).any(|s| of(&s.id));
+        let below = |of: &dyn Fn(&Summary) -> bool| k.hidden.iter().filter_map(|i| self.brain.listed(*i)).any(of);
         let asks = self.asked_by(&s.id).or_else(|| k.hidden.iter().filter_map(|i| self.asked_by(&self.brain.listed(*i)?.id)).next());
         let mark = |shape| Mark { shape: Some(shape), done: false, asks };
         if asks.is_some() {
@@ -230,22 +230,22 @@ impl State {
         }
         if k.at >= self.brain.summaries.len() {
             // 别的目录的只有状态板知道
-            let done = |id: &str| self.aide.board.finished.contains(&id.to_lowercase()) && !self.elsewhere.contains(id);
+            let done = |s: &Summary| self.aide.board.finished.contains(&s.id.to_lowercase()) && !self.elsewhere.contains(&s.id);
             return match told {
                 Some(shape) => mark(shape),
                 None if k.hidden.iter().any(|i| self.busy_row(*i)) => mark(Shape::Team),
-                None => Mark { done: done(&s.id) || below(&done), ..Mark::default() },
+                None => Mark { done: done(s) || below(&done), ..Mark::default() },
             };
         }
-        if self.brain.busy(&s.id) {
+        if self.brain.at_work(s) {
             // 等额度的状态板知道；别的自己看得更准（在写还是在想）
             return mark(told.filter(|t| *t == Shape::Clock).or(self.brain.shape(&s.id)).or(told).unwrap_or(Shape::Think));
         }
         // 它自己说完了，派出去的还在干
-        if s.team || self.brain.current() == Some(s.id.as_str()) && self.brain.moving() || below(&|id| self.brain.busy(id)) {
+        if s.team || self.brain.current() == Some(s.id.as_str()) && self.brain.moving() || below(&|s| self.brain.at_work(s)) {
             return mark(Shape::Team);
         }
-        Mark { done: self.brain.unseen.contains(&s.id) || below(&|id| self.brain.unseen.contains(id)), ..Mark::default() }
+        Mark { done: self.brain.unseen.contains(&s.id) || below(&|s| self.brain.unseen.contains(&s.id)), ..Mark::default() }
     }
 
     /// 名字、目录里有要找的那几个字；这个目录的还找内容里有的，带着那一段

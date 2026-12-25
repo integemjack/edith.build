@@ -186,10 +186,8 @@ impl State {
     }
 
     pub fn draw_improve(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "", "每天看一次最近哪里没做好、改几段提示词，等你点头才用；用了效果变差会自动退回", quads);
-        let top = self.draw_page_error(x, y, w);
-        let bottom = area[1] + area[3] - 12.0;
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        let (x, w, clip) = self.draw_top(area, "", "每天看一次最近哪里没做好、改几段提示词，等你点头才用；用了效果变差会自动退回", &[], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let state = self.aide.improve.clone();
         if !state.is_object() {
             let note = self.improve_note();

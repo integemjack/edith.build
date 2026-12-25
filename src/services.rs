@@ -399,7 +399,7 @@ impl State {
         if self.tab == Tab::Powers {
             return self.draw_powers(area, quads);
         }
-        let (x, w, clip) = self.draw_top(area, "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", &[("接一家服务", look::TINT, Hit::NewModel)], quads);
+        let (x, w, clip) = self.draw_top(area, "", "存在大脑那台机器上，和 Friday 用的是同一批；下一句话起生效", &[("接一家服务", look::TINT, Hit::NewModel)], quads);
         let (top, bottom) = (clip[1], clip[3]);
         let all = shops(&self.brain);
         let models = self.brain.models.clone();

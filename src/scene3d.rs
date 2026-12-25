@@ -3,6 +3,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::gfx::{instances, pipeline};
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Debug, Default)]
 pub struct Inst {
@@ -105,67 +107,16 @@ pub struct Scene3d {
     dyn_n: usize,
 }
 
-fn make(device: &wgpu::Device, n: usize, label: &str) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: (n.max(1) * std::mem::size_of::<Inst>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
 impl Scene3d {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Scene3d {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene3d"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d uniform"),
-            size: std::mem::size_of::<Uniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene3d"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &attrs })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: add, alpha: add }), write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
-        Scene3d { pipeline, uniform, bind, statics: make(device, 1, "statics"), static_n: 0, dynamic: make(device, 1024, "dynamic"), dyn_cap: 1024, dyn_n: 0 }
+        let (pipeline, uniform, bind) = pipeline::<Uniform, Inst>(device, format, "scene3d", WGSL, &attrs, wgpu::BlendState { color: add, alpha: add }, None);
+        Scene3d { pipeline, uniform, bind, statics: instances::<Inst>(device, 1), static_n: 0, dynamic: instances::<Inst>(device, 1024), dyn_cap: 1024, dyn_n: 0 }
     }
 
     pub fn set_statics(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, v: &[Inst]) {
-        self.statics = make(device, v.len(), "statics");
+        self.statics = instances::<Inst>(device, v.len());
         queue.write_buffer(&self.statics, 0, bytemuck::cast_slice(v));
         self.static_n = v.len();
     }
@@ -174,7 +125,7 @@ impl Scene3d {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(u));
         if v.len() > self.dyn_cap {
             self.dyn_cap = v.len().next_power_of_two();
-            self.dynamic = make(device, self.dyn_cap, "dynamic");
+            self.dynamic = instances::<Inst>(device, self.dyn_cap);
         }
         if !v.is_empty() {
             queue.write_buffer(&self.dynamic, 0, bytemuck::cast_slice(v));

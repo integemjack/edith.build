@@ -690,8 +690,6 @@ enum Hit {
     Context(context::Do),
 }
 
-/// 弹着的菜单
-
 /// 菜单的一项：值、写什么、说明
 type Choice = (String, String, String);
 
@@ -1011,7 +1009,7 @@ fn local(dir: &str) -> Place {
 /// 在访达 / 资源管理器里指出这个文件（不直接打开：路径可能是别人的话里带来的）
 fn reveal(path: &str) {
     let path = std::path::Path::new(path);
-    let mut command = if cfg!(target_os = "macos") {
+    let command = if cfg!(target_os = "macos") {
         let mut c = net::command("open");
         c.arg("-R").arg(path);
         c
@@ -1024,8 +1022,14 @@ fn reveal(path: &str) {
         c.arg(path.parent().unwrap_or(path));
         c
     };
-    if let Err(e) = command.spawn() {
-        eprintln!("打不开 {}：{e}", path.display());
+    launch(command, &path.display().to_string());
+}
+
+/// 起一个外面的程序，不等它做完；它结束时收掉（Unix 上没人收的会一直挂在进程表里）
+fn launch(mut command: std::process::Command, what: &str) {
+    match command.spawn() {
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("打不开 {what}：{e}"),
     }
 }
 
@@ -1050,9 +1054,9 @@ fn open_with_system(what: &str) {
     } else {
         ("xdg-open", &[])
     };
-    if let Err(e) = net::command(program).args(args).arg(what).spawn() {
-        eprintln!("打不开 {what}：{e}");
-    }
+    let mut command = net::command(program);
+    command.args(args).arg(what);
+    launch(command, what);
 }
 
 /// 用写字的程序打开（脚本这类，照平时的打开会跑起来）
@@ -1065,9 +1069,9 @@ fn edit_with_system(path: &str) {
     } else {
         ("open", &["-t"])
     };
-    if let Err(e) = net::command(program).args(args).arg(path).spawn() {
-        eprintln!("打不开 {path}：{e}");
-    }
+    let mut command = net::command(program);
+    command.args(args).arg(path);
+    launch(command, path);
 }
 
 /// 输入框上面的一个附件

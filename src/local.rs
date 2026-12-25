@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::aide::Ask;
 use crate::composer::Composer;
-use crate::gfx::{NO_CLIP, Quad};
+use crate::gfx::Quad;
 use crate::pages::{Kind, Page};
 use crate::brain::{Job, Pref};
 use crate::{Choice, Hit, Opts, State, look, wrap};
@@ -241,7 +241,7 @@ impl State {
 
     /// 设置 › 模型 › 能力
     pub fn draw_powers(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, clip) = self.draw_top(area, "装在大脑那台机器上，不联网也能用", &[], quads);
+        let (x, w, clip) = self.draw_top(area, "", "装在大脑那台机器上，不联网也能用", &[], quads);
         let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
         let tall = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
         let (downloads, local, powers) = (self.local_list("downloads"), self.local_list("local"), self.local_list("powers"));
@@ -357,7 +357,7 @@ impl State {
     pub fn draw_tune(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let Some(p) = self.tuned() else {
             let note = self.aide_note();
-            self.draw_head(area, 640.0, "本地能力", &note, quads);
+            self.draw_top(area, "本地能力", &note, &[], quads);
             return;
         };
         let s = |key: &str| p[key].as_str().unwrap_or("");
@@ -365,15 +365,9 @@ impl State {
         let installed = !s("installedVersion").is_empty();
         let (off, status) = (p["enabled"] == false, s("status"));
         let getting = status == "downloading";
-        let (x, w, top) = self.draw_head(area, 640.0, s("title"), s("detail"), quads);
-        let mut all = vec![("返回", look::FILL2, Hit::BackToList)];
-        if installed && !getting {
-            all.insert(0, ("删掉…", look::FILL2, Hit::DropPower(i)));
-        }
-        self.buttons(x + w, area[1] + 14.0, &all, NO_CLIP, quads);
-        let top = self.draw_page_error(x, top, w);
-        let bottom = area[1] + area[3];
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        let drop = [("删掉…", look::FILL2, Hit::DropPower(i))];
+        let (x, w, clip) = self.draw_top(area, s("title"), s("detail"), if installed && !getting { &drop } else { &[] }, quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let from = top - self.scrolled(top, bottom, self.page.as_ref().map_or(0.0, |p| p.high));
         let mut y = from;
 

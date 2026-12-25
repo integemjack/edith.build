@@ -117,10 +117,8 @@ impl State {
     }
 
     pub fn draw_store(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "数据放在哪", "对话、记忆、配置和本地能力都在一个文件夹里；换地方是整个搬过去，原来的删掉", quads);
-        let top = self.draw_page_error(x, y, w);
-        let bottom = area[1] + area[3] - 12.0;
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        let (x, w, clip) = self.draw_top(area, "数据放在哪", "对话、记忆、配置和本地能力都在一个文件夹里；换地方是整个搬过去，原来的删掉", &[], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let state = self.aide.storage.clone();
         if !state.is_object() || self.aide.moving {
             let note = if self.aide.moving { "正在搬，搬完自己连回来；大的要几分钟，别关机".into() } else { self.aide_note() };

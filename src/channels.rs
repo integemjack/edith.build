@@ -297,13 +297,11 @@ impl State {
         let note = [text(&c, "statusText"), text(&c, "server")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         if c.is_null() {
             let gone = if self.aide.connected() { "这个聊天工具已经删掉了".to_string() } else { self.aide.status.clone() };
-            self.draw_head(area, 640.0, "聊天工具", &gone, quads);
+            self.draw_top(area, "聊天工具", &gone, &[], quads);
             return;
         }
-        let (x, w, top) = self.draw_head(area, 640.0, &name, &note, quads);
-        self.buttons(x + w, area[1] + 14.0, &[("返回", look::FILL2, Hit::BackToList)], NO_CLIP, quads);
-        let bottom = area[1] + area[3] - 12.0;
-        let clip = [area[0], top, area[0] + area[2], bottom];
+        let (x, w, clip) = self.draw_top(area, &name, &note, &[], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         let high = self.page.as_ref().map_or(0.0, |p| p.high);
         let from = top - self.scrolled(top, bottom, high);
 

@@ -155,55 +155,13 @@ pub struct Shapes {
 
 impl Shapes {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Shapes {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shapes"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shapes uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shapes"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &attrs })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
+        let (pipeline, uniform, bind) = crate::gfx::pipeline::<[f32; 4], Inst>(device, format, "shapes", WGSL, &attrs, crate::gfx::OVER, None);
         Shapes {
             pipeline,
             uniform,
             bind,
-            buffer: Self::make(device, 32),
+            buffer: crate::gfx::instances::<Inst>(device, 32),
             room: 32,
             all: Vec::new(),
             poses: HashMap::new(),
@@ -223,15 +181,6 @@ impl Shapes {
     /// 换了显卡设备：样子接着原来的
     pub fn renew(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, soft: bool) {
         *self = Shapes { poses: std::mem::take(&mut self.poses), t0: self.t0, frame: self.frame, soft, ..Shapes::new(device, format) };
-    }
-
-    fn make(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shapes"),
-            size: (n * std::mem::size_of::<Inst>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     /// 从头摆一帧
@@ -320,7 +269,7 @@ impl Shapes {
         self.poses.retain(|_, p| p.seen == frame);
         if self.all.len() > self.room {
             self.room = self.all.len().next_power_of_two();
-            self.buffer = Self::make(device, self.room);
+            self.buffer = crate::gfx::instances::<Inst>(device, self.room);
         }
         if !self.all.is_empty() {
             queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.all));

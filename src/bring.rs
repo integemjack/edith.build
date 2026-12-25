@@ -468,20 +468,25 @@ impl State {
         if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(b);
         }
-        quads.push(Quad::new(x, bottom + 6.0, w, 1.0, rgba(look::FILL3, 1.0), 0.0, NO_CLIP));
-        if n == 0 {
-            self.button(x, bottom + 18.0, "好", look::TINT, look::INK, Hit::BackToList, quads);
+        let label = match (carry, self.brain.waiting) {
+            (false, true) => "正在导入…".into(),
+            (true, true) => "正在带过去…".into(),
+            (false, false) => format!("导入 {n} 项"),
+            (true, false) => format!("带过去 {n} 项"),
+        };
+        self.draw_foot([x, bottom, w], (n > 0).then_some((&label, Hit::BringTake)), quads);
+    }
+
+    /// 勾好几样以后最下面那行：做、取消；一样没勾的只有「好」
+    pub fn draw_foot(&mut self, [x, y, w]: [f32; 3], go: Option<(&str, Hit)>, quads: &mut Vec<Quad>) {
+        quads.push(Quad::new(x, y + 6.0, w, 1.0, rgba(look::FILL3, 1.0), 0.0, NO_CLIP));
+        if let Some((label, hit)) = go {
+            let r = self.button(x, y + 18.0, label, look::TINT, look::INK, hit, quads);
+            self.button(x + r[2] + 8.0, y + 18.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
         } else {
-            let label = match (carry, self.brain.waiting) {
-                (false, true) => "正在导入…".into(),
-                (true, true) => "正在带过去…".into(),
-                (false, false) => format!("导入 {n} 项"),
-                (true, false) => format!("带过去 {n} 项"),
-            };
-            let r = self.button(x, bottom + 18.0, &label, look::TINT, look::INK, Hit::BringTake, quads);
-            self.button(x + r[2] + 8.0, bottom + 18.0, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
+            self.button(x, y + 18.0, "好", look::TINT, look::INK, Hit::BackToList, quads);
         }
-        self.draw_page_error(x, bottom + 56.0, w);
+        self.draw_page_error(x, y + 56.0, w);
     }
 }
 

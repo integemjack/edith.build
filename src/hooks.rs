@@ -151,7 +151,7 @@ impl State {
 
     pub fn draw_hooks(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let state = self.aide.hooks.clone();
-        let (x, w, clip) = self.draw_top(area, "到了某个时候自己跑一条命令，如改完文件跑一遍检查；写法和 Claude Code 一样", &[], quads);
+        let (x, w, clip) = self.draw_top(area, "", "到了某个时候自己跑一条命令，如改完文件跑一遍检查；写法和 Claude Code 一样", &[], quads);
         if !state.is_object() {
             let note = self.aide_note();
             self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);

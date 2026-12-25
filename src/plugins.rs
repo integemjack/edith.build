@@ -190,7 +190,7 @@ impl State {
     pub fn draw_plugins(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let asked = self.aide.plugins.is_some();
         let all: &[_] = if asked { &[("加一个", look::TINT, Hit::AddPlugin)] } else { &[] };
-        let (x, w, clip) = self.draw_top(area, "一次带来几样技能、命令、MCP 服务、钩子；Claude Code 的插件也认", all, quads);
+        let (x, w, clip) = self.draw_top(area, "", "一次带来几样技能、命令、MCP 服务、钩子；Claude Code 的插件也认", all, quads);
         let plugins = self.aide.plugins.clone().unwrap_or_default();
         if plugins.is_empty() {
             let note = if asked { "还没有。给一个 GitHub 地址，或者挑这台电脑上的文件夹".into() } else { self.aide_note() };

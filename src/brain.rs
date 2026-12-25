@@ -564,7 +564,10 @@ impl Live {
     /// 这一轮里的一件事
     fn step(&mut self, kind: &str, data: &Value, at: i64) {
         let text = data["text"].as_str().unwrap_or("");
-        self.resting = data["quota"]["resumeAt"].as_str().filter(|_| kind == "notice" && data["agent"].is_null()).map(parse_iso);
+        // 派出去的、命令的进度说明不算：它自己还在等
+        if data["agent"].is_null() && data["call"].is_null() {
+            self.resting = data["quota"]["resumeAt"].as_str().map(parse_iso);
+        }
         match kind {
             "turn.started" => {
                 let said = first(&self.turn, text, at);
@@ -1111,6 +1114,11 @@ impl Brain {
 
     pub fn busy(&self, id: &str) -> bool {
         self.live.contains_key(id) || self.summaries.iter().any(|s| s.id == id && s.working)
+    }
+
+    /// 同上，列表里的这一段：手上有它就用这个，不必再从头找（几千段时每帧每段都问一次）
+    pub fn at_work(&self, s: &Summary) -> bool {
+        s.working || self.live.contains_key(&s.id)
     }
 
     /// 在跑的这段会话这会儿在干什么
@@ -3668,7 +3676,7 @@ fn folded(m: &Msg, run: &[usize], live: bool, how: &How) -> Row {
 
 /// 收着的这几步里每一步那行写的（查找用）
 pub fn hidden(m: &Msg, run: &[usize]) -> impl Iterator<Item = String> {
-    run.iter().filter_map(|n| step(m, *n)).map(|t| says(t)).map(|(title, text)| format!("{title}  {text}"))
+    run.iter().filter_map(|n| step(m, *n)).map(says).map(|(title, text)| format!("{title}  {text}"))
 }
 
 /// 一条消息 → 要画的行：正文按 Markdown；工具、思考一样一行，连着的几步收成一行；点开的（open 里有它的键）把内容接在下面
@@ -4110,6 +4118,19 @@ mod tests {
             all.into_iter().flat_map(|t| t.join().unwrap()).collect()
         });
         assert_eq!(ids.len(), 16000);
+    }
+
+    #[test]
+    fn keeps_waiting_while_others_speak() {
+        let mut live = Live::new("t");
+        live.step("notice", &json!({ "text": "额度用完了，等到 12:00", "quota": { "resumeAt": "2026-12-25T04:00:00Z" } }), 1);
+        assert_eq!(live.resting, Some(1_798_171_200));
+        // 派出去的、后台的命令说一句：它自己还在等
+        live.step("notice", &json!({ "text": "甲：快好了", "agent": "a1" }), 2);
+        live.step("notice", &json!({ "text": "编到一半", "call": "c1" }), 3);
+        assert!(live.resting.is_some());
+        live.step("text", &json!({ "text": "好" }), 4);
+        assert!(live.resting.is_none());
     }
 
     #[test]

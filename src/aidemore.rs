@@ -62,14 +62,12 @@ impl State {
     }
 
     pub fn draw_more(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, top) = self.draw_head(area, 640.0, "更多", "不改也能用", quads);
-        self.buttons(x + w, area[1] + 14.0, &[("返回", look::FILL2, Hit::BackToList)], NO_CLIP, quads);
+        let (x, w, clip) = self.draw_top(area, "更多", "不改也能用", &[], quads);
+        let (top, bottom) = (clip[1], clip[3]);
         if !self.aide.connected() {
             self.words(&self.aide.status.clone(), 13.0, false, x, top, w, NO_CLIP, look::DIM);
             return;
         }
-        let bottom = area[1] + area[3] - 12.0;
-        let clip = [area[0], top, area[0] + area[2], bottom];
         let Some(Page { high, fields, .. }) = self.page.as_ref() else { return };
         let (high, typed) = (*high, fields[0].text.trim().to_string());
         let from = top - self.scrolled(top, bottom, high);

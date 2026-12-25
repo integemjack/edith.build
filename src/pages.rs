@@ -116,9 +116,7 @@ impl Page {
 
     /// 设置里的（弹窗），不是占着对话那块的
     pub fn in_sheet(&self) -> bool {
-        match &self.kind {
-            kind => !matches!(kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide),
-        }
+        !matches!(self.kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide)
     }
 
     /// 左边一组的头一页，不是从里面点开的
