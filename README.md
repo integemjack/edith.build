@@ -11,7 +11,7 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 | 系统 | 下哪个 | 怎么装、怎么卸 |
 |---|---|---|
 | macOS 12 起 | `.dmg` | 双击里面的 EDITH，选「移到「应用程序」并打开」，或者只运行这一次；卸就拖进废纸篓 |
-| Windows 10 起 | `-setup.exe` | 双击，点「立即安装」；只给自己装，不要管理员；在「设置 › 应用」里卸 |
+| Windows 10 起 | `-setup.exe` | 双击，点「立即安装」；只给自己装，不要管理员。勾上「给这台电脑上所有人装」就装进 Program Files，装和更新时系统会问管理员。在「设置 › 应用」里卸 |
 | Debian、Ubuntu、统信、deepin | `.deb` | 双击，或者 `sudo apt install ./文件名`；`sudo apt remove edith-desktop` 卸。更新时系统会问密码 |
 | Fedora、RHEL 8 起、openEuler、openSUSE | `.rpm` | 双击，或者 `sudo dnf install ./文件名`（openSUSE：`sudo zypper install --allow-unsigned-rpm ./文件名`）；`sudo dnf remove edith-desktop` 卸。更新时系统会问密码 |
 | 别的 Linux | `.tar.gz` | 解开跑 `./install.sh`，装在家目录里；`./install.sh --remove` 卸 |

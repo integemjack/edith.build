@@ -3,7 +3,8 @@
 //! 设置里关了自动下载的，有新的只提一句，点了才下，下好马上换。到哪一步了写在会话列表下面和设置 › 通用 › 关于。
 //! 只有打包出来的（编的时候给了 EDITH_DESKTOP_TAG）才查；开发时编的不查。
 //! 核对：下载走 HTTPS，对发布里的 SHA-256；macOS 再要求签名完好、和正在跑的是同一个开发者签的；新程序先试跑 --version。
-//! 用 .deb、.rpm 装的在系统目录里，自己写不了：下新的那种包，点了「点击更新」才装，密码由系统来问。
+//! 用 .deb、.rpm 装的、Windows 上给所有人装的在系统目录里，自己写不了：下新的那种包，点了「点击更新」才装，密码由系统来问；
+//! 窗口开着装，装好了才重开，没给密码的接着用。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,7 +35,7 @@ pub struct Ready {
     /// 解在旁边的临时目录、里面新的那份
     stage: PathBuf,
     fresh: PathBuf,
-    /// 用 .deb、.rpm 装的：新的那个包
+    /// 要管理员装的：新的那个包
     package: Option<PathBuf>,
     /// 点了「下载并更新」等着的：下好就换
     pub now: bool,
@@ -55,6 +56,8 @@ pub enum Step {
     /// 下了几成；说不出一共多大时是 None
     Loading(String, Option<f32>),
     Ready(Ready),
+    /// 要管理员的，正在装
+    Putting(String),
     Failed(String),
 }
 
@@ -64,6 +67,8 @@ pub enum Ask {
     Look,
     /// 下载，下好了就换
     Get,
+    /// 下好了的，要管理员装上
+    Put,
     Auto(bool),
 }
 
@@ -74,7 +79,7 @@ impl Step {
 
     /// 在忙：按了没用
     fn busy(&self) -> bool {
-        matches!(self, Step::Checking | Step::Loading(..))
+        matches!(self, Step::Checking | Step::Loading(..) | Step::Putting(_))
     }
 
     /// 会话列表下面写的；没有要说的是 None
@@ -84,6 +89,7 @@ impl Step {
             Step::Loading(tag, Some(part)) => format!("正在下载 {tag}… {:.0}%", part * 100.0),
             Step::Loading(tag, None) => format!("正在下载 {tag}…"),
             Step::Ready(r) => format!("点击更新到 {}", r.tag),
+            Step::Putting(tag) => format!("正在更新到 {tag}，系统会问管理员"),
             Step::Failed(why) => format!("更新失败，点击重试：{why}"),
             Step::Idle | Step::Checking | Step::Latest(_) => return None,
         })
@@ -98,11 +104,11 @@ impl Step {
             Step::Found(tag) => format!("有新版本 {tag}"),
             Step::Ready(r) => match &r.last {
                 Some(why) => format!("{} 下好了。上次没换成：{why}", r.tag),
-                None if r.package.is_some() => format!("{} 下好了，更新时要管理员的密码", r.tag),
+                None if r.package.is_some() => format!("{} 下好了，更新时要管理员同意", r.tag),
                 None => format!("{} 下好了，不点的话退出时换上", r.tag),
             },
             Step::Failed(why) => format!("失败：{why}"),
-            Step::Loading(..) => self.news().unwrap_or_default(),
+            Step::Loading(..) | Step::Putting(_) => self.news().unwrap_or_default(),
         }
     }
 
@@ -143,7 +149,14 @@ fn writable(_: &Path) -> bool {
     true
 }
 
-/// 是用哪种系统的包装的（tools/linux-packages.sh 装在这里）；自己解开的没有
+/// 要管理员才能换的，换要用哪种包；自己写得了的没有
+#[cfg(windows)]
+fn packaged(root: &Path) -> Option<&'static str> {
+    crate::setup::windows::for_all(root).then_some("-setup.exe")
+}
+
+/// 要管理员才能换的，换要用哪种包（tools/linux-packages.sh 装在这里）；自己写得了的没有
+#[cfg(not(windows))]
 fn packaged(root: &Path) -> Option<&'static str> {
     if !cfg!(target_os = "linux") || root != Path::new("/opt/edith-desktop") {
         return None;
@@ -182,8 +195,8 @@ fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Res
         let file = cache.join(&package.file);
         net::download(&format!("{}/download/{}/{}", releases(), package.tag, package.file), &file, &package.sha256, progress)?;
         let ready = |fresh| Ready { tag: package.tag.clone(), root: root.clone(), stage: stage.clone(), fresh, package: kind.map(|_| file.clone()), now: false, last: None };
-        let fresh = if kind == Some(".rpm") {
-            return Ok(ready(stage.clone())); // 不一定有解它的工具；跑不跑得起来，装的时候系统会按里面写的看
+        let fresh = if kind.is_some_and(|k| k != ".deb") {
+            return Ok(ready(stage.clone())); // 不好解开试跑。.rpm 装的时候系统会按里面写的看，安装程序就是新的那个自己在装
         } else if kind.is_some() {
             unpack_deb(&file, &stage)?
         } else {
@@ -214,12 +227,22 @@ fn unpack_deb(deb: &Path, stage: &Path) -> Result<PathBuf, String> {
     if out.status.success() { Ok(stage.join("opt/edith-desktop")) } else { Err(format!("解不开 {}：{}", deb.display(), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
+/// 跑新的安装程序：要管理员，系统会问
+#[cfg(windows)]
+fn install(package: &Path, root: &Path) -> Result<(), String> {
+    match crate::setup::windows::as_admin(package, &format!("/S /ALLUSERS /ADMIN /UPDATE \"/D={}\"", root.display()), || ())? {
+        0 => Ok(()),
+        code => Err(format!("安装程序没装成（{code}）。也可以自己双击装：{}", package.display())),
+    }
+}
+
 /// 装 .deb、.rpm：要管理员，密码框是系统弹的。别的程序正装着东西就等它一会儿
-fn install(package: &Path) -> Result<(), String> {
+#[cfg(not(windows))]
+fn install(package: &Path, _: &Path) -> Result<(), String> {
     let (how, by_hand): (&[&str], _) = if package.extension().is_some_and(|e| e == "deb") {
         (&["apt-get", "-o", "DPkg::Lock::Timeout=120", "install", "-y"], "apt install")
     } else {
-        // 不用 dnf、zypper：它们先刷新软件源，源慢的地方要等很久，这时窗口已经关了。
+        // 不用 dnf、zypper：它们先刷新软件源，源慢的地方要等很久。
         // 包没有签名，新的 rpm（Fedora）不说一声就不收；下的时候对过发布里的 SHA-256
         (&["rpm", "-U", "--nosignature"], "rpm -U --nosignature")
     };
@@ -265,7 +288,12 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
         loop {
             // 点了的、到点了的
             let (asked, want) = match rx.recv_timeout(wait) {
-                Ok(Ask::Look) => (true, std::mem::take(&mut again)),
+                // 下好了、要管理员的：装上再重开；没装成的点重试也到这里
+                Ok(Ask::Look | Ask::Put) if held.is_some() => {
+                    held.iter().for_each(|r| tell(put_in(r, &tell)));
+                    continue;
+                }
+                Ok(Ask::Look | Ask::Put) => (true, std::mem::take(&mut again)),
                 Ok(Ask::Get) => (true, true),
                 Ok(Ask::Auto(on)) => {
                     auto = on;
@@ -328,7 +356,7 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
             match done {
                 Ok(mut r) => {
                     (r.now, r.last) = (want, last.take());
-                    tell(Step::Ready(r.clone()));
+                    tell(if want && r.package.is_some() { put_in(&r, &tell) } else { Step::Ready(r.clone()) });
                     if let Some(old) = held.replace(r) {
                         let _ = std::fs::remove_dir_all(old.stage);
                         let _ = old.package.map(std::fs::remove_file);
@@ -347,6 +375,22 @@ pub fn watch(cache: PathBuf, mut auto: bool, mut last: Option<String>, tell: imp
         }
     });
     Some(tx)
+}
+
+/// 要管理员的，窗口开着就装上：成了就重开，没成的说为什么
+fn put_in(r: &Ready, tell: &impl Fn(Step)) -> Step {
+    let Some(package) = &r.package else { return Step::Ready(Ready { now: true, ..r.clone() }) };
+    tell(Step::Putting(r.tag.clone()));
+    match install(package, &r.root) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(package);
+            Step::Ready(Ready { now: true, ..r.clone() })
+        }
+        Err(e) => {
+            eprintln!("更新没成功：{e}");
+            Step::Failed(e)
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -408,15 +452,10 @@ pub fn put(fresh: &Path, root: &Path) -> Result<(), String> {
 }
 
 impl Ready {
-    /// 换上；没换成的恢复原样。asked：是点了更新，不是只退出
-    pub fn apply(&self, asked: bool) -> Result<(), String> {
-        if let Some(package) = &self.package {
-            if !asked {
-                return Ok(()); // 只是退出，不弹密码框：下次开时下好的还在
-            }
-            install(package)?;
-            let _ = std::fs::remove_file(package);
-            return Ok(());
+    /// 退出时换上；没换成的恢复原样
+    pub fn apply(&self) -> Result<(), String> {
+        if self.package.is_some() {
+            return Ok(()); // 点了的已经装好了（put_in）；只是退出的不弹密码框，下次开时下好的还在
         }
         let done = if cfg!(target_os = "macos") { swap(&self.fresh, &self.root, &self.stage.join("old")) } else { put(&self.fresh, &self.root) };
         let _ = std::fs::remove_dir_all(&self.stage);
@@ -454,7 +493,7 @@ impl State {
     pub fn draw_update(&mut self, y: f32, quads: &mut Vec<Quad>) {
         let Some(text) = self.update.news() else { return };
         let r = [8.0, y, SIDEBAR_W - 17.0, self.update_high()];
-        let (failed, loading) = (matches!(self.update, Step::Failed(_)), matches!(self.update, Step::Loading(..)));
+        let (failed, loading) = (matches!(self.update, Step::Failed(_)), self.update.busy());
         let over = !loading && self.over(r);
         quads.push(Quad::fill(r, if failed { look::AMBER_BG } else { look::TINT2 }, 10.0, NO_CLIP));
         if over {
@@ -509,7 +548,8 @@ impl State {
     /// 点了那一块、那个按钮；要重启换上的回 true
     pub fn press_update(&mut self) -> bool {
         let ask = match &self.update {
-            Step::Ready(_) => return true,
+            Step::Ready(r) if r.package.is_none() => return true,
+            Step::Ready(_) => Ask::Put,
             Step::Found(_) => Ask::Get,
             step if step.busy() => return false,
             _ => Ask::Look,
@@ -545,6 +585,7 @@ mod tests {
         assert_eq!(news(&Step::Loading("v0.0.2".into(), Some(0.456))), "正在下载 v0.0.2… 46%");
         assert_eq!(news(&Step::Loading("v0.0.2".into(), None)), "正在下载 v0.0.2…");
         assert_eq!(news(&Step::Failed("没网".into())), "更新失败，点击重试：没网");
+        assert_eq!(news(&Step::Putting("v0.0.2".into())), "正在更新到 v0.0.2，系统会问管理员");
         assert_eq!((news(&ready(None)).as_str(), ready(None).act()), ("点击更新到 v0.0.2", "更新并重启"));
         assert_eq!(ready(Some("盘满了")).about(), "v0.0.2 下好了。上次没换成：盘满了");
         assert!(ready(None).ready().is_some() && Step::Checking.busy() && !Step::Failed(String::new()).busy());

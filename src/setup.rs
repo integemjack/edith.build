@@ -50,33 +50,43 @@ pub struct Face {
     pub other: &'static str,
     /// 大按钮是删东西的（红的）
     pub risky: bool,
-    /// 装到哪、桌面上要不要图标
-    pub place: Option<(String, bool)>,
+    /// 装到哪；下面能打勾的几样：叫什么、勾着没有、按了是什么
+    pub place: Option<(String, Vec<(&'static str, bool, Press)>)>,
     /// 最下面一行小字
     pub note: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(target_os = "macos", allow(dead_code))] // 打勾的只有 Windows 上有
 pub enum Press {
     Main,
     Other,
     Change,
     Tick,
+    All,
     Close,
 }
 
 /// 往窗口报走到哪了
 pub struct Tell(Sender<Told>, Post);
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 enum Told {
     Part(String, f32),
     End(Result<(), String>),
     Dir(PathBuf),
+    /// 换别人来干了，窗口藏起来：它完了我们也走
+    Hide,
 }
 
 impl Tell {
     pub fn part(&self, what: &str, part: f32) {
         self.send(Told::Part(what.into(), part));
+    }
+
+    #[cfg(windows)]
+    pub fn hide(&self) {
+        self.send(Told::Hide);
     }
 
     fn send(&self, told: Told) {
@@ -102,6 +112,10 @@ pub trait Job {
     fn face(&self, now: &Now) -> Face;
     fn press(&mut self, what: Press, now: &Now) -> Do;
     fn picked(&mut self, _dir: PathBuf) {}
+    /// 窗口一出来就干
+    fn eager(&self) -> bool {
+        false
+    }
     /// 干完了：还要给人看一眼就回 false，直接关窗口回 true
     fn ends(&self) -> bool {
         false
@@ -128,6 +142,7 @@ struct Little<J> {
     hits: Vec<([f32; 4], Press, String)>,
     mouse: (f32, f32),
     down: Option<Press>,
+    hidden: bool,
     /// 键盘走到第几个
     ring: Option<usize>,
 }
@@ -135,7 +150,7 @@ struct Little<J> {
 /// 开着窗口干完这件事（或者人关了它）才回来
 pub fn run<J: Job>(el: &mut EventLoop<(u32, UserEvent)>, title: &'static str, job: J) -> (J, Now) {
     let post = Post { proxy: el.create_proxy(), win: u32::MAX };
-    let mut w = Little { job, title, now: Now::Ready, post, told: channel(), view: None, hits: Vec::new(), mouse: (-1.0, -1.0), down: None, ring: None };
+    let mut w = Little { job, title, now: Now::Ready, post, told: channel(), view: None, hits: Vec::new(), mouse: (-1.0, -1.0), down: None, hidden: false, ring: None };
     if let Err(e) = el.run_app_on_demand(&mut w) {
         eprintln!("小窗口断开了：{e}");
     }
@@ -176,6 +191,9 @@ impl<J: Job> ApplicationHandler<(u32, UserEvent)> for Little<J> {
             v.window.focus_window();
             v.window.request_redraw();
         }
+        if self.job.eager() {
+            self.press(el, Press::Main);
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, (_, ev): (u32, UserEvent)) {
@@ -188,13 +206,16 @@ impl<J: Job> ApplicationHandler<(u32, UserEvent)> for Little<J> {
         while let Ok(told) = self.told.1.try_recv() {
             match told {
                 Told::Part(what, part) => self.now = Now::Busy(what, part),
-                Told::End(Ok(())) => {
-                    self.now = Now::Done;
-                    if self.job.ends() {
+                Told::End(done) => {
+                    self.now = done.map_or_else(Now::Failed, |()| Now::Done);
+                    if self.hidden || self.now == Now::Done && self.job.ends() {
                         el.exit();
                     }
                 }
-                Told::End(Err(why)) => self.now = Now::Failed(why),
+                Told::Hide => {
+                    self.hidden = true;
+                    self.view.iter().for_each(|v| v.window.set_visible(false));
+                }
                 Told::Dir(dir) => self.job.picked(dir),
             }
         }
@@ -380,7 +401,7 @@ impl<J: Job> Little<J> {
                 self.hits.push(([(w - wide) / 2.0 - 12.0, y + 52.0, wide + 24.0, 30.0], Press::Other, face.other.into()));
             }
         }
-        if let (Some((place, tick)), Now::Ready) = (&face.place, &self.now) {
+        if let (Some((place, ticks)), Now::Ready) = (&face.place, &self.now) {
             let wide = words("更改", 12.0, false, w - 40.0, 282.0, 60.0, brand);
             let r = [w - 40.0 - wide / 2.0 - 6.0, 276.0, wide + 12.0, 28.0];
             self.hits.push((r, Press::Change, "更改装在哪".into()));
@@ -398,16 +419,20 @@ impl<J: Job> Little<J> {
             let (key, ..) = v.text.label(&path, 12.0, false, None);
             v.text.push(Src::Label(key), 28.0, 282.0, NO_CLIP, faint);
             said.push(place.clone());
-            let (word, mark) = ("在桌面上放图标", [28.0, 309.0, 16.0, 16.0]);
-            let (key, wide, _) = v.text.label(word, 12.0, false, None);
-            v.text.push(Src::Label(key), 52.0, 309.0, NO_CLIP, faint);
-            quads.push(Quad::fill(mark, if *tick { brand } else { line }, 4.0, NO_CLIP));
-            if *tick {
-                v.text.push(Src::Icon(Icon::Check, 12), mark[0] + 2.0, mark[1] + 2.0, NO_CLIP, 0xFFFFFF);
-            } else {
-                quads.push(Quad::fill([mark[0] + 1.0, mark[1] + 1.0, 14.0, 14.0], back, 3.0, NO_CLIP));
+            let mut x = 28.0;
+            for (word, on, what) in ticks {
+                let mark = [x, 309.0, 16.0, 16.0];
+                let (key, wide, _) = v.text.label(word, 12.0, false, None);
+                v.text.push(Src::Label(key), x + 24.0, 309.0, NO_CLIP, faint);
+                quads.push(Quad::fill(mark, if *on { brand } else { line }, 4.0, NO_CLIP));
+                if *on {
+                    v.text.push(Src::Icon(Icon::Check, 12), mark[0] + 2.0, mark[1] + 2.0, NO_CLIP, 0xFFFFFF);
+                } else {
+                    quads.push(Quad::fill([mark[0] + 1.0, mark[1] + 1.0, 14.0, 14.0], back, 3.0, NO_CLIP));
+                }
+                self.hits.push(([x - 6.0, 303.0, wide + 36.0, 28.0], *what, (*word).into()));
+                x += wide + 48.0;
             }
-            self.hits.push(([22.0, 303.0, wide + 36.0, 28.0], Press::Tick, word.into()));
         } else if !face.note.is_empty() && !busy {
             let (key, wide, _) = v.text.label(face.note, 11.5, false, None);
             v.text.push(Src::Label(key), (w - wide) / 2.0, 304.0, NO_CLIP, faint);

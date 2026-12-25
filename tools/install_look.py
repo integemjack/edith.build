@@ -37,7 +37,7 @@ EXE = os.path.join(ROOT, "Contents/MacOS/edith-desktop" if MAC else "edith-deskt
 def about(when):
     print(f"{when}：{said(EXE, '--version')}，目录里 {sorted(f for f in os.listdir(AT if MAC else ROOT) if 'EDITH' in f or not MAC)}", flush=True)
     if WIN:
-        print(said("reg", "query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1", "/v", "DisplayVersion"))
+        [print(who, said("reg", "query", who + r"\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1", "/v", "DisplayVersion")) for who in ("HKCU", "HKLM")]
     elif not MAC:
         print(said("dpkg-query", "-W", "edith-desktop") if DEB else said("rpm", "-q", "edith-desktop"))
 
@@ -88,16 +88,27 @@ def setup(name, program, *pages, new=True):
     return before
 
 
-def update(name):
+def refused():
+    """问不到密码（这台机器没有密码框）：窗口不关，说一声为什么"""
+    pid = wait("打开了", 60, running)[0]
+    wait("新的下好了", 120, lambda: "点击更新到" in do(pid, "tree"))
+    print(do(pid, "press:点击更新到"))
+    wait("说了没成", 60, lambda: "更新失败" in do(pid, "tree"))
+    print([l.strip() for l in do(pid, "tree").splitlines() if "失败" in l], "还是原来那个：", running() == [pid])
+    shot("没给密码")
+    about("没给密码以后")
+
+
+def update(name, word="点击更新到"):
     """等新的下好、点它；回起来的那个"""
     old = wait("打开了", 60, running)[0]
     wait("界面出来了", 60, lambda: "设置" in do(old, "tree"))
-    if not wait("新的下好了", 120, lambda: "点击更新到" in do(old, "tree")):
+    if not wait("新的下好了", 120, lambda: word in do(old, "tree")):
         print(do(old, "tree"))
         about("没下好时")
         sys.exit(1)
     shot(name + "-下好了")
-    print(do(old, "press:点击更新到"))
+    print(do(old, "press:" + word))
     fresh = wait("又起来一个", 120, lambda: [i for i in running() if i != old])
     wait("前一个退了", 30, lambda: old not in running())
     if fresh:
@@ -154,12 +165,11 @@ else:
     subprocess.Popen(["edith-desktop"], stdout=open(os.path.join(OUT, "said.txt"), "w"), stderr=subprocess.STDOUT, cwd=os.path.expanduser("~"))
 about("装好以后")
 if not WIN and not MAC:
-    # 问不到密码（这台机器没有密码框）：旧的又打开，说一声为什么
-    update("没给密码")
+    refused()
     rule = 'polkit.addRule(function(a, s) { if (a.id == "org.freedesktop.policykit.exec") return polkit.Result.YES; });'
     subprocess.run(["sudo", "tee", "/etc/polkit-1/rules.d/49-look.rules"], input=rule.encode(), stdout=subprocess.DEVNULL)
     time.sleep(2)
-update("更新")
+update("更新", "点击更新到" if WIN or MAC else "更新失败，点击重试")
 if WIN:
     # 窗口关了、藏在右下角的时候卸
     print(do(running()[0], "key:%{F4}", "sleep:1500"), "藏起来还在跑：", running())
@@ -170,6 +180,24 @@ if WIN:
     setup("卸", [EXE, "--uninstall"], ("只删程序", "卸载"), ("已卸载", "完成"))
     wait("卸干净了", 30, lambda: not os.path.exists(ROOT))
     print("还在跑的：", running(), "图标：", links(), "目录里：", os.listdir(ROOT) if os.path.exists(ROOT) else "没了", "数据：", os.path.exists(os.path.expanduser("~/.edith")))
+    # 给所有人装。测试的机器上本来就是管理员：当成还不是，看它另起一个、自己藏起来。先给自己装一份，看收走没有
+    os.environ["EDITH_ASK_ADMIN"] = "1"
+    said(package("-setup.exe"), "/S")
+    print("只给自己装的：", links())
+    links = lambda: [p for d in (os.path.expanduser("~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"), os.path.expanduser("~/Desktop"), r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs", r"C:\Users\Public\Desktop") for p in glob.glob(os.path.join(d, "EDITH*"))]
+    ROOT = os.path.join(os.environ["ProgramFiles"], "EDITH")
+    EXE = os.path.join(ROOT, "edith-desktop.exe")
+    setup("所有人", [package("-setup.exe")], ("立即安装", "给这台电脑上所有人装"), ("系统会问管理员", "立即安装"), ("安装完成", "开始使用"))
+    about("给所有人装好以后")
+    print("图标：", links())
+    # 人不要的桌面图标，更新以后不该又冒出来
+    os.remove(r"C:\Users\Public\Desktop\EDITH.lnk")
+    update("所有人更新")
+    print("更新以后的图标：", links())
+    setup("所有人卸", [EXE, "--uninstall"], ("系统会问管理员", "卸载"), ("已卸载", "完成"))
+    wait("卸干净了", 30, lambda: not os.path.exists(ROOT))
+    print("还在跑的：", running(), "图标：", links(), "目录里：", os.listdir(ROOT) if os.path.exists(ROOT) else "没了")
+    print("登记的：", [said("reg", "query", who + r"\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1") for who in ("HKCU", "HKLM")])
 elif not MAC:
     if not linux.KDE:
         linux.desk.shell("Main.overview.show(); 0")

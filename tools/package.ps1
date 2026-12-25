@@ -51,6 +51,17 @@ if ($env:CI) {
     for ($i = 0; (Test-Path $to) -and $i -lt 20; $i++) { Start-Sleep 1 } # 它最后删自己，要一会儿
     if (Test-Path $to) { throw "没卸干净：$((Get-ChildItem $to).Name)" }
     if (Test-Path $reg) { throw '「已安装的应用」里还有' }
+    # 给所有人装：原来只给自己装的那份收走
+    $all = if ($key -eq 'windows-x86') { 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1', "${env:ProgramFiles(x86)}\EDITH" } else { 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1', "$env:ProgramFiles\EDITH" }
+    & $go $setup "/S `"/D=$to`""
+    & $go $setup '/S /ALLUSERS'
+    if ((Test-Path $to) -or (Test-Path $reg)) { throw '给所有人装了，只给自己装的那份还在' }
+    if ("$(& "$($all[1])/edith-desktop.exe" --version | Out-String)".Trim() -ne $Tag) { throw '给所有人装的跑不起来，或者不是这一版' }
+    if ((Get-ItemProperty $all[0]).InstallLocation -ne $all[1]) { throw "登记的不对：$(Get-ItemProperty $all[0])" }
+    if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\EDITH.lnk")) { throw '公用的开始菜单里没有' }
+    & $go "$($all[1])/edith-desktop.exe" '--uninstall /S'
+    for ($i = 0; (Test-Path $all[1]) -and $i -lt 20; $i++) { Start-Sleep 1 }
+    if ((Test-Path $all[1]) -or (Test-Path $all[0])) { throw '给所有人装的没卸干净' }
 }
 Remove-Item -Recurse -Force $work
 Get-Item "dist/$name*"

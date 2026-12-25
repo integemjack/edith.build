@@ -4652,7 +4652,7 @@ impl App {
         }
         let Some(ready) = self.windows.iter().find_map(|s| s.update.ready().cloned()) else { return };
         let again = self.windows.iter().any(|s| s.relaunch);
-        let failed = ready.apply(again).err();
+        let failed = ready.apply().err();
         if let Some(e) = &failed {
             eprintln!("更新没成功：{e}");
         }
