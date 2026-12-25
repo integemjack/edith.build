@@ -99,10 +99,12 @@ impl Mark {
 /// 没有就放一个，有就换成现在的样子
 fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
     let face = picture(!now.waiting.is_empty());
+    // Linux 上这是它的名字：桌面拿去给读屏念、列在托盘的设置里
+    let title = if cfg!(target_os = "linux") { "EDITH".into() } else { now.title() };
     if let Some(t) = icon {
         t.set_menu(Some(Box::new(now.menu())));
         t.set_tooltip(Some(now.tip()))?;
-        t.set_title(Some(now.title()));
+        t.set_title(Some(title));
         if !cfg!(target_os = "macos") {
             t.set_icon(face)?;
         }
@@ -117,7 +119,7 @@ fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
         b = made;
     }
     let t = b.build()?;
-    t.set_title(Some(now.title()));
+    t.set_title(Some(title));
     *icon = Some(t);
     Ok(())
 }
@@ -151,11 +153,8 @@ impl Shown {
         menu
     }
 
-    /// 图标旁边写的（只有 macOS 写得了）；Linux 上是它的名字，桌面拿去给读屏念、列在托盘的设置里
+    /// 图标旁边写的（只有 macOS 写得了）
     fn title(&self) -> String {
-        if cfg!(target_os = "linux") {
-            return "EDITH".into();
-        }
         match (self.waiting.len(), self.working.len()) {
             (0, 0) => String::new(),
             (0, n) => n.to_string(),

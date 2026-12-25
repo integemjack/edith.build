@@ -109,13 +109,7 @@ def update(name):
 
 
 if WIN:
-    # 以前的安装程序（Inno Setup）装过、正开着的，拿新的装上去：只剩一条登记，它的卸载程序也没了
-    if old := glob.glob(os.path.join(DIST, "old", "*-setup.exe")):
-        subprocess.run([old[0], "/VERYSILENT", "/SUPPRESSMSGBOXES", f"/DIR={ROOT}"], check=True)
-        about("以前的装好以后")
-        subprocess.Popen([EXE])
-        wait("以前的打开了", 60, lambda: running() and "设置" in do(running()[0], "tree"))
-    setup("装", [package("-setup.exe")] + ([] if old else [f"/D={ROOT}"]), ("立即安装", "立即安装"), ("安装完成", "开始使用"))
+    setup("装", [package("-setup.exe"), f"/D={ROOT}"], ("立即安装", "立即安装"), ("安装完成", "开始使用"))
     print(said("powershell", "-NoProfile", "-Command", r"Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -like 'EDITH*' | Format-List DisplayName, DisplayVersion, InstallLocation, UninstallString, EstimatedSize"))
 elif MAC:
     subprocess.run(["launchctl", "setenv", "EDITH_DESKTOP_RELEASES", os.environ["EDITH_DESKTOP_RELEASES"]])

@@ -32,6 +32,7 @@ Fedora 45、Plasma 6.8.4，Wayland，在 GitHub 的机器上起一个完整的�
 ## 怎么试的
 
 - `tools/linux.py` 是两种桌面共用的（读界面树、按键、点），`tools/gnome.py`、`tools/kde.py` 各管各的桌面；`tools/kde-box.sh` 在干净的 Fedora 里装好桌面，换成普通用户再跑。
+- `look` 那一轮现在也跑一遍 Linux、Windows 上的测试：有的测试只在那个系统上才不一样，本机全过，推上去才发现 Linux 上有一条要改。
 - KWin 要有显卡接口才截得了图，GitHub 的机器用 `vgem` 顶一个假的。
 
 ## 没试的
