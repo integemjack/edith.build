@@ -4,7 +4,7 @@
 use winit::event::MouseButton;
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 
-use crate::gfx::Quad;
+use crate::gfx::{Quad, rgba};
 use crate::icon::Icon;
 use crate::text::Src;
 use crate::{HEADER_H, Hit, NO_CLIP, State, look};
@@ -128,24 +128,6 @@ pub fn badge(window: &Window) {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn seat(_: &Window) {}
 
-/// Wayland 上窗口自己藏不了：拿掉它的画面，桌面就当它没了，任务栏上那一格也没了；叫回来时换一个新的（swap）
-#[cfg(target_os = "linux")]
-pub fn tuck(st: &mut crate::State) {
-    use wayland_client::{Connection, Proxy, backend::Backend, backend::ObjectId, protocol::wl_surface::WlSurface};
-    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-    let (Ok(w), Ok(d)) = (st.window.window_handle(), st.window.display_handle()) else { return };
-    let (RawWindowHandle::Wayland(w), RawDisplayHandle::Wayland(d)) = (w.as_raw(), d.as_raw()) else { return };
-    // 画面先放手：拿掉以后再有一笔送到，桌面就断了我们的线
-    st.gpu.leave();
-    let line = Connection::from_backend(unsafe { Backend::from_foreign_display(d.display.as_ptr().cast()) });
-    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), w.surface.as_ptr().cast()) };
-    if let Some(on) = id.ok().and_then(|id| WlSurface::from_id(&line, id).ok()) {
-        on.attach(None, 0, 0);
-        on.commit();
-        let _ = line.flush();
-    }
-}
-
 /// Wayland 上窗口也跑不到最前面来（没有这样的接口）：换一个新窗口。新的画第一笔之前不露面，
 /// 画了桌面就放到最前面；点系统通知时桌面给的条子（notify.rs）一起带上，它才放心让我们到前面来
 #[cfg(target_os = "linux")]
@@ -172,6 +154,7 @@ pub fn swap(st: &mut crate::State, el: &winit::event_loop::ActiveEventLoop) {
     }
     st.reader = Some(crate::reader::Reader::new(el, &window, &st.proxy));
     window.set_ime_allowed(true);
+    st.shade = crate::shade::Shade::new(&window, el.owned_display_handle());
     st.window = window; // 旧的这会儿才没：画面、读屏都已经放开它了
     st.ime_area.set(None);
     st.mouse = (-1.0, -1.0); // 在新窗口的哪还不知道
@@ -245,9 +228,23 @@ fn edge(x: f32, y: f32, w: f32, h: f32) -> Option<ResizeDirection> {
 }
 
 impl State {
+    /// 铺满了（最大化、全屏）
+    pub fn spread(&self) -> bool {
+        self.window.is_maximized() || self.window.fullscreen().is_some()
+    }
+
+    /// 四个角我们切多圆（界面的单位）：别处系统自己切；Wayland 上我们来，铺满时是直的
+    pub fn round(&self) -> f32 {
+        #[cfg(target_os = "linux")]
+        if self.shade.is_some() && self.gpu.cuts && !self.spread() {
+            return 10.0 / self.zoom;
+        }
+        0.0
+    }
+
     fn on_edge(&self, x: f32, y: f32) -> Option<ResizeDirection> {
         let (w, h) = self.logical();
-        edge(x, y, w, h).filter(|_| own() && !self.window.is_maximized() && self.window.fullscreen().is_none())
+        edge(x, y, w, h).filter(|_| own() && !self.spread())
     }
 
     pub fn edge_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
@@ -306,12 +303,13 @@ impl State {
             self.text.push(Src::Icon(icon, 16), r[0] + (WIDE - 16.0) / 2.0, r[1] + (r[3] - 16.0) / 2.0, NO_CLIP, if over { look::INK } else { look::SOFT });
             self.hits.push((r, hit));
         }
-        // Linux 的桌面不给没边框的窗口画影子：自己描一圈细边，不然白窗口叠着白窗口分不出边
-        if !cfg!(any(windows, target_os = "macos")) && !self.window.is_maximized() {
-            let ((w, h), e) = (self.logical(), crate::gfx::hair(self.scale()));
-            for r in [[0.0, 0.0, w, e], [0.0, h - e, w, e], [0.0, 0.0, e, h], [w - e, 0.0, e, h]] {
+        // Linux 的桌面不给没边框的窗口描边：自己描一圈，不然白窗口叠着白窗口分不出边
+        if !cfg!(any(windows, target_os = "macos")) && !self.spread() {
+            let ((w, h), e, r) = (self.logical(), crate::gfx::hair(self.scale()), self.round());
+            for r in [[r, 0.0, w - r * 2.0, e], [r, h - e, w - r * 2.0, e], [0.0, r, e, h - r * 2.0], [w - e, r, e, h - r * 2.0]] {
                 quads.push(Quad::fill(r, look::FILL3, 0.0, NO_CLIP));
             }
+            quads.extend(crate::gfx::arcs(w, h, r, rgba(look::FILL3, 1.0), e));
         }
     }
 }

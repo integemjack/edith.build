@@ -86,6 +86,8 @@ mod services;
 #[cfg(any(target_os = "macos", windows))]
 mod setup;
 mod settings;
+#[cfg(target_os = "linux")]
+mod shade;
 mod signin;
 mod side;
 mod signs;
@@ -776,8 +778,11 @@ struct State {
     scheme: String,
     dark: bool,
     window: Arc<Window>,
+    #[cfg(target_os = "linux")]
+    shade: Option<shade::Shade>,
     gpu: Gpu,
     quads: QuadRenderer,
+    corners: Option<gfx::Corners>,
     text: TextSys,
     shaper: Shaper,
     chat: Chat,
@@ -3054,6 +3059,9 @@ impl State {
         });
         under.extend(over.into_iter().chain(above).chain(top));
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
+        if let Some(c) = &self.corners {
+            c.upload(&self.gpu.queue, [w, h], scale, self.round());
+        }
         self.pictures.upload(&self.gpu.queue, [w, h], scale);
         self.shapes.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale);
         if let Some(after) = self.shapes.again() {
@@ -3147,6 +3155,8 @@ impl State {
             gfx::capture(&self.gpu, &frame.texture, path);
             quit = o.bench.is_none();
         }
+        #[cfg(target_os = "linux")]
+        self.cast();
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.text.trim();
@@ -3206,6 +3216,11 @@ impl State {
             for layer in [2, 3] {
                 self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
                 self.text.render(&mut pass, layer);
+            }
+            if let Some(c) = &self.corners
+                && self.round() > 0.0
+            {
+                c.draw(&mut pass);
             }
         }
         self.gpu.queue.submit(Some(enc.finish()));
@@ -3522,6 +3537,7 @@ impl App {
         let gpu = Gpu::new(&window, el.owned_display_handle(), wake).unwrap_or_else(|e| crash::no_picture(&e));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
+        let corners = gpu.cuts.then(|| gfx::Corners::new(&gpu.device, gpu.config.format));
         let mut shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
         shapes.soft = gpu.soft;
         let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format, window.scale_factor() > 1.25);
@@ -3569,9 +3585,12 @@ impl App {
         let mut st = State {
             scheme,
             dark,
+            #[cfg(target_os = "linux")]
+            shade: shade::Shade::new(&window, el.owned_display_handle()),
             window,
             gpu,
             quads,
+            corners,
             text,
             shaper,
             chat: Chat::new(),
@@ -3967,7 +3986,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.let_go(None);
                     st.keep(false);
                 }
-                redraw = false;
+                // Linux 上影子是我们画的：在后面时轻一些
+                redraw = cfg!(target_os = "linux");
             }
             WindowEvent::HoveredFileCancelled => st.dropping = false,
             WindowEvent::DroppedFile(path) => {

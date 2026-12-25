@@ -12,7 +12,7 @@ pub struct Gpu {
     pub instance: wgpu::Instance, // 留着：画面靠它活着
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    /// 空的：窗口收起来了（frame::tuck），叫回来换上新的
+    /// 空的：窗口收起来了（shade::tuck），叫回来换上新的
     surface: Option<wgpu::Surface<'static>>,
     pub config: wgpu::SurfaceConfiguration,
     pub can_capture: bool,
@@ -21,6 +21,8 @@ pub struct Gpu {
     pub soft: bool,
     /// 窗口能透（frame::glass 摆好了后面那层）
     pub clear: bool,
+    /// 画布的角能切成透的（Wayland）
+    pub cuts: bool,
     /// 显卡设备没了（驱动更新、崩了重来）：上面的东西全作废，要重来一遍（regain）
     pub lost: Arc<AtomicBool>,
     display: winit::event_loop::OwnedDisplayHandle,
@@ -88,18 +90,21 @@ impl Gpu {
         // 画的都是预乘过的，PostMultiplied 在 Metal 上也按预乘的合
         let glass = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied].into_iter().find(|m| crate::frame::GLASS && caps.alpha_modes.contains(m));
         let clear = clear.unwrap_or_else(|| glass.is_some() && crate::frame::glass(window));
+        // OpenGL 上 wgpu 一律报不能透，其实要的就是带透明的画布（sRGB 的都是），写进去的桌面认
+        let premultiplied = cfg!(target_os = "linux") && caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+        let cuts = premultiplied || cfg!(target_os = "linux") && info.backend == wgpu::Backend::Gl && format.is_srgb();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if can_capture { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: glass.filter(|_| clear).unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+            alpha_mode: if premultiplied { wgpu::CompositeAlphaMode::PreMultiplied } else { glass.filter(|_| clear).unwrap_or(wgpu::CompositeAlphaMode::Opaque) },
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        Ok(Gpu { instance, device, queue, surface: Some(surface), config, can_capture, adapter_name, soft, clear, lost, display, wake })
+        Ok(Gpu { instance, device, queue, surface: Some(surface), config, can_capture, adapter_name, soft, clear, cuts, lost, display, wake })
     }
 
     /// 换到这个窗口上画
@@ -218,6 +223,16 @@ pub fn rim(r: [f32; 4], s: f32, radius: f32, clip: [f32; 4]) -> Quad {
     Quad::new(r[0] - e, r[1] - e, r[2] + e * 2.0, r[3] + e * 2.0, rgba(crate::look::FILL3, 1.0), radius + e, clip)
 }
 
+/// w×h 四个角上的圆弧，每块只露自己那四分之一。line：0 是实心的
+pub fn arcs(w: f32, h: f32, r: f32, color: [f32; 4], line: f32) -> [Quad; 4] {
+    let d = r * 2.0;
+    [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(right, low)| {
+        let (x, y) = ((w - d) * right, (h - d) * low);
+        let (cx, cy) = (x + r * right, y + r * low);
+        Quad { line, ..Quad::new(x, y, d, d, color, r, [cx, cy, cx + r, cy + r]) }
+    })
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct QuadUniform {
@@ -331,6 +346,8 @@ pub fn pipeline<U, I>(
     (pipeline, uniform, bind)
 }
 
+const QUAD_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32, 4 => Float32];
+
 pub struct QuadRenderer {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
@@ -343,8 +360,7 @@ pub struct QuadRenderer {
 
 impl QuadRenderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> QuadRenderer {
-        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32, 4 => Float32];
-        let (pipeline, uniform, bind) = pipeline::<QuadUniform, Quad>(device, format, "quad", QUAD_WGSL, &attrs, OVER, None);
+        let (pipeline, uniform, bind) = pipeline::<QuadUniform, Quad>(device, format, "quad", QUAD_WGSL, &QUAD_ATTRS, OVER, None);
         let capacity = 4096;
         let instances = instances::<Quad>(device, capacity);
         QuadRenderer { pipeline, uniform, bind, instances, capacity, snapped: Vec::new(), count: 0 }
@@ -372,6 +388,36 @@ impl QuadRenderer {
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, range.start as u32..range.end as u32);
+    }
+}
+
+/// 全画完以后切掉窗口的四个角：圆弧外面乘成透的
+pub struct Corners {
+    pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    arcs: wgpu::Buffer,
+}
+
+impl Corners {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Corners {
+        // 同方块，只是拿它去乘画布上已经有的。桌面按编码后的颜色合成，画布上是线性的：颜色乘的那份先折回去
+        let wgsl = QUAD_WGSL.replace("vec4<f32>(o.color.rgb * a, a)", "vec4<f32>(vec3<f32>(select(pow((a + 0.055) / 1.055, 2.4), a / 12.92, a < 0.04045)), a)");
+        let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
+        let (pipeline, uniform, bind) = pipeline::<QuadUniform, Quad>(device, format, "corners", &wgsl, &QUAD_ATTRS, wgpu::BlendState { color: keep, alpha: keep }, None);
+        Corners { pipeline, uniform, bind, arcs: instances::<Quad>(device, 4) }
+    }
+
+    pub fn upload(&self, queue: &wgpu::Queue, screen: [f32; 2], scale: f32, r: f32) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&QuadUniform { screen, scale, _pad: 0.0 }));
+        queue.write_buffer(&self.arcs, 0, bytemuck::cast_slice(&arcs(screen[0], screen[1], r, [1.0; 4], 0.0).map(|q| q.snapped(scale))));
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.arcs.slice(..));
+        pass.draw(0..4, 0..4);
     }
 }
 
@@ -427,9 +473,82 @@ pub fn png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 画一张不上屏幕的，拿回来看（RGBA）
+#[cfg(test)]
+pub fn offscreen(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), back: wgpu::Color, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) -> Vec<u8> {
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let stride = (w * 4).div_ceil(256) * 256;
+    let got = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (stride * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    draw(&mut enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(back), store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    }));
+    enc.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &got, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(h) } },
+        size,
+    );
+    queue.submit(Some(enc.finish()));
+    got.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let data = got.slice(..).get_mapped_range().unwrap();
+    (0..h).flat_map(|y| data[(y * stride) as usize..(y * stride + w * 4) as usize].to_vec()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 切过以后角上是透的、里面一点没动；边上一半透的，叠到桌面上不发亮（没有显卡的机器跳过）
+    #[test]
+    fn corners_are_cut_clean() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let c = Corners::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        for (scale, w, h) in [(1.0, 80, 60), (1.25, 101, 77), (1.5, 131, 90), (2.0, 160, 121)] {
+            c.upload(&queue, [w as f32 / scale, h as f32 / scale], scale, 10.0);
+            let got = offscreen(&device, &queue, (w, h), wgpu::Color::WHITE, |pass| c.draw(pass));
+            let at = |x: u32, y: u32| <[u8; 4]>::try_from(&got[((y * w + x) * 4) as usize..][..4]).unwrap();
+            let r = (10.0 * scale) as u32;
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                assert_eq!(at(x, y), [0; 4], "{scale} {x},{y}");
+            }
+            for (x, y) in [(r + 1, 0), (0, r + 1), (w / 2, h / 2), (w - 1, h - r - 2), (r, r), (w - r - 1, h - r - 1)] {
+                assert_eq!(at(x, y), [255; 4], "{scale} {x},{y}");
+            }
+            // 四个角一个样
+            for (x, y) in (0..r).flat_map(|x| (0..r).map(move |y| (x, y))) {
+                let [a, b, c, d] = [at(x, y), at(w - 1 - x, y), at(x, h - 1 - y), at(w - 1 - x, h - 1 - y)].map(|p| p[3] as i32);
+                assert!([b, c, d].iter().all(|v| (v - a).abs() <= 2), "{scale} {x},{y}：{a} {b} {c} {d}");
+            }
+            // 白的按预乘的写：颜色和不透明度一样大
+            assert!(got.as_chunks::<4>().0.iter().all(|p| (p[0] as i32 - p[3] as i32).abs() <= 2), "{scale}");
+        }
+    }
 
     #[test]
     fn lines_land_on_pixels() {

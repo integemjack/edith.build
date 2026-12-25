@@ -49,8 +49,10 @@ cpal = "0.18"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 # 问桌面是深色还是浅色（desktop_theme.rs）；读屏那套、菜单栏图标本来就带着它
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
-# 关了窗口真的藏起来（frame::tuck）；winit 本来就带着它
+# 关了窗口真的藏起来、窗口的影子（shade.rs）；winit 本来就带着它们
 wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }

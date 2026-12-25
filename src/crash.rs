@@ -61,6 +61,7 @@ impl State {
         }
         let (device, queue, format) = (&self.gpu.device, &self.gpu.queue, self.gpu.config.format);
         self.quads = crate::QuadRenderer::new(device, format);
+        self.corners = self.corners.is_some().then(|| crate::gfx::Corners::new(device, format));
         self.shapes.renew(device, format, self.gpu.soft);
         self.text.renew(device, queue, format, self.window.scale_factor() > 1.25);
         self.pictures.renew(device, format);

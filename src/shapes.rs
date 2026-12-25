@@ -565,49 +565,7 @@ mod tests {
         }
         s.upload(&device, &queue, [w as f32, h as f32], 1.0);
         queue.write_buffer(&s.uniform, 0, bytemuck::cast_slice(&[w as f32, h as f32, 1.0, now]));
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let stride = (w * 4).div_ceil(256) * 256;
-        let back = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (stride * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            s.draw(&mut pass);
-        }
-        enc.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: &back, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(h) } },
-            size,
-        );
-        queue.submit(Some(enc.finish()));
-        back.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let data = back.slice(..).get_mapped_range().unwrap();
-        let rgba: Vec<u8> = (0..h).flat_map(|y| data[(y * stride) as usize..(y * stride + w * 4) as usize].to_vec()).collect();
+        let rgba = crate::gfx::offscreen(&device, &queue, (w, h), wgpu::Color::TRANSPARENT, |pass| s.draw(pass));
         if std::fs::create_dir_all("out").is_ok() {
             let _ = std::fs::write("out/shapes.png", crate::gfx::png(&rgba, w, h).unwrap());
         }

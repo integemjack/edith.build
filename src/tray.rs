@@ -416,7 +416,7 @@ impl State {
         self.follow_web();
         self.window.set_visible(false);
         #[cfg(target_os = "linux")]
-        crate::frame::tuck(self);
+        crate::shade::tuck(self);
     }
 
     pub fn come_back(&mut self) {
