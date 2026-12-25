@@ -82,6 +82,8 @@ mod scene3d;
 mod scripts;
 mod servers;
 mod services;
+#[cfg(any(target_os = "macos", windows))]
+mod setup;
 mod settings;
 mod signin;
 mod side;
@@ -4630,10 +4632,14 @@ fn main() {
         println!("{}", update::TAG.unwrap_or("dev"));
         return;
     }
+    #[cfg(windows)]
+    if let Some(code) = setup::windows::called() {
+        std::process::exit(code);
+    }
     let o = opts();
     // 又点开了一次（没说要开哪）：叫前面那个出来
     let dir = Places::load(o.config.as_deref()).dir();
-    // 安装、卸载之前（tools/setup.iss）：请开着的那个退
+    // 请开着的那个退
     if o.quit {
         std::process::exit(if tray::leave(&dir) { 0 } else { 1 });
     }
@@ -4644,11 +4650,20 @@ fn main() {
     }
     fonts::start();
     // 没有桌面（Linux 上从 ssh 里开、DISPLAY 不对）：不是崩了，说一声
-    let el = EventLoop::<(u32, UserEvent)>::with_user_event().build().unwrap_or_else(|e| {
+    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
+    let mut el = EventLoop::<(u32, UserEvent)>::with_user_event().build().unwrap_or_else(|e| {
         eprintln!("连不上桌面，开不了窗口：{e}");
         std::process::exit(1)
     });
     el.set_control_flow(ControlFlow::Wait);
+    #[cfg(target_os = "macos")]
+    if o.shot.is_none()
+        && o.bench.is_none()
+        && let Some(ask) = setup::mac::Move::needed()
+        && !setup::run(&mut el, "EDITH", ask).0.stay
+    {
+        return;
+    }
     let proxy = el.create_proxy();
     tray::listen(&proxy);
     #[cfg(target_os = "linux")]
@@ -4666,7 +4681,12 @@ fn main() {
     }
     let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
     let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
-    if let Err(e) = el.run_app(&mut app) {
+    // 前面开过小窗口的，再跑一遍得这么跑（run_app 会当成已经退了）
+    #[cfg(target_os = "macos")]
+    let ran = winit::platform::run_on_demand::EventLoopExtRunOnDemand::run_app_on_demand(&mut el, &mut app);
+    #[cfg(not(target_os = "macos"))]
+    let ran = el.run_app(&mut app);
+    if let Err(e) = ran {
         // Linux 上注销、关机：桌面先走了。不是崩了，该存的照样存
         eprintln!("桌面断开了：{e}");
         app.leaving();

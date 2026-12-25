@@ -10,8 +10,8 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 
 | 系统 | 下哪个 | 怎么装、怎么卸 |
 |---|---|---|
-| macOS 12 起 | `.dmg` | 打开，拖到「应用程序」；卸就拖进废纸篓 |
-| Windows 10 起 | `-setup.exe` | 双击，只给自己装，不要管理员；在「设置 › 应用」里卸 |
+| macOS 12 起 | `.dmg` | 双击里面的 EDITH，选「移到「应用程序」并打开」，或者只运行这一次；卸就拖进废纸篓 |
+| Windows 10 起 | `-setup.exe` | 双击，点「立即安装」；只给自己装，不要管理员；在「设置 › 应用」里卸 |
 | Debian、Ubuntu、统信、deepin | `.deb` | 双击，或者 `sudo apt install ./文件名`；`sudo apt remove edith-desktop` 卸。更新时系统会问密码 |
 | 别的 Linux | `.tar.gz` | 解开跑 `./install.sh`，装在家目录里；`./install.sh --remove` 卸 |
 
@@ -25,7 +25,7 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 cargo run --release -- ~/code/shop          # 开一个目录
 cargo run --release -- root@host:/srv/shop  # 开远程的
 cargo test --release -- --include-ignored   # 全部测试（要旁边有编好的 ../edith）
-tools/package.sh v0.1.5                     # 打安装包，Windows 用 tools/package.ps1（要 Inno Setup 6.7）
+tools/package.sh v0.1.5                     # 打安装包，Windows 用 tools/package.ps1
 ```
 
 ## 代码在哪

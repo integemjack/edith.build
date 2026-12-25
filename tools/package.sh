@@ -1,7 +1,7 @@
 #!/bin/bash
 # 打包（macOS、Linux；Windows 用 package.ps1）。用法：tools/package.sh <标签，如 v0.1.5> [目标平台三元组]
 # 出 dist/EDITH-<标签>-<平台>，里面带一份 edith（大脑），头一次打开不用联网装：
-#   macOS  .dmg（拖到「应用程序」）、.zip（自动更新用的）
+#   macOS  .dmg（双击里面的程序就开，它自己问要不要移到「应用程序」）、.zip（自动更新用的）
 #   Linux  .deb（要 dpkg-deb）、.tar.gz（别的发行版解开跑 install.sh，装在家目录里；自动更新也用它）
 # 环境变量：
 #   CODE_SIGN_IDENTITY   macOS 的签名身份（Developer ID Application: …）；没有就临时签名，只能自己用
@@ -108,8 +108,7 @@ codesign --verify --strict --deep "$APP"
 if [ -n "${NOTARIZE:-}" ]; then "$NOTARIZE" "$APP"; fi # 公证要在压包之前：票据钉在 .app 上
 rm -f "dist/$NAME.zip" "dist/$NAME.dmg"
 ditto -c -k --keepParent "$APP" "dist/$NAME.zip"
-mkdir "$WORK/dmg" && mv "$APP" "$WORK/dmg/" && ln -s /Applications "$WORK/dmg/Applications"
-tools/dmg.sh "$WORK/dmg" "dist/$NAME.dmg"
+tools/dmg.sh "$APP" "dist/$NAME.dmg"
 [ "$ID" = - ] || codesign --force --sign "$ID" --timestamp "dist/$NAME.dmg"
 rm -rf "$WORK"
 ls -la "dist/$NAME".*

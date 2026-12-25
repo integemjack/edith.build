@@ -63,7 +63,10 @@ $win = $tops | Sort-Object { $r = $_.Current.BoundingRectangle; $r.Width * $r.He
 $handle = [IntPtr]$win.Current.NativeWindowHandle
 $all = { $win.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition) }
 function Find([string]$name) {
-  foreach ($e in (& $all)) { if ($e.Current.Name -and $e.Current.Name.StartsWith($name)) { return $e } }
+  # 名字正好是它的先要：标题「卸载 EDITH」在按钮「卸载」前面
+  $like = $null
+  foreach ($e in (& $all)) { $its = $e.Current.Name; if ($its -eq $name) { return $e }; if (-not $like -and $its -and $its.StartsWith($name)) { $like = $e } }
+  if ($like) { return $like }
   Write-Output "没有「$name」" | Out-Host; return $null
 }
 function Mouse([uint32[]]$flags, [int]$x, [int]$y) {

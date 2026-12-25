@@ -82,7 +82,7 @@ jobs:
       - name: Test
         if: matrix.test
         shell: bash
-        run: cargo test --locked --release --no-fail-fast --target "$TARGET"
+        run: cargo test --workspace --locked --release --no-fail-fast --target "$TARGET"
 
       - name: Signing certificate (macOS)
         id: signing
@@ -169,7 +169,7 @@ jobs:
           notes="$(git log -1 --format=%s)
 
           下哪个：
-          - macOS（12 起，arm64、x64）：**.dmg**，打开拖到「应用程序」${unsigned:-}
+          - macOS（12 起，arm64、x64）：**.dmg**，双击里面的 EDITH，它会问要不要移到「应用程序」${unsigned:-}
           - Windows（x64、x86、arm64）：**-setup.exe**，双击装，不要管理员
           - Debian、Ubuntu、统信、deepin 这些（x64、arm64、x86、armv7、riscv64、loong64）：**.deb**，双击或者 sudo apt install ./文件名
           - 别的 Linux（glibc ≥ 2.28；loong64 要 ≥ 2.36）：.tar.gz，解开跑 ./install.sh

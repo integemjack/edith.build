@@ -120,10 +120,26 @@ fn root() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().and_then(|p| if cfg!(windows) { Ok(p) } else { p.canonicalize() }).map_err(|e| e.to_string())?;
     let root = if cfg!(target_os = "macos") { exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")) } else { exe.parent() };
     let root = root.ok_or("不是从安装包里跑的")?;
-    if root.components().any(|c| c.as_os_str() == "AppTranslocation") {
-        return Err("系统把它放在只读的临时位置跑：拖到「应用程序」里再打开".into());
+    if cfg!(target_os = "macos") && !root.parent().is_some_and(writable) {
+        return Err("它在写不了的地方跑着：移到「应用程序」里才能自动更新".into());
     }
     Ok(root.to_path_buf())
+}
+
+/// 往这个目录里写得了
+#[cfg(unix)]
+pub fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, how: i32) -> i32;
+    }
+    const W_OK: i32 = 2;
+    std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|p| unsafe { access(p.as_ptr(), W_OK) } == 0)
+}
+
+#[cfg(windows)]
+fn writable(_: &Path) -> bool {
+    true
 }
 
 /// 是用 .deb 装的（tools/package.sh 装在这里）
@@ -200,20 +216,8 @@ fn install_deb(deb: &Path) -> Result<(), String> {
     }
 }
 
-/// 安装程序装的（Windows）：系统「已安装的应用」里写的版本跟着改
-fn tell_windows(root: &Path, tag: &str) {
-    if !cfg!(windows) || !root.join("unins000.exe").exists() {
-        return;
-    }
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EDITH-Desktop_is1";
-    let reg = |args: &[&str]| net::command(net::system("reg")).args(args).output().is_ok_and(|o| o.status.success());
-    if reg(&["query", key]) {
-        reg(&["add", key, "/v", "DisplayVersion", "/d", tag.trim_start_matches('v'), "/f"]);
-    }
-}
-
 /// 新的签名完好，而且和现在的是同一个开发者（现在的没有正式签名就只看完好）
-fn same_signer(old: &Path, new: &Path) -> Result<(), String> {
+pub fn same_signer(old: &Path, new: &Path) -> Result<(), String> {
     let ok = net::command("codesign").args(["--verify", "--strict", "--deep"]).arg(new).output().map_err(|e| e.to_string())?;
     if !ok.status.success() {
         return Err(format!("新版本的签名不对：{}", String::from_utf8_lossy(&ok.stderr).trim()));
@@ -318,6 +322,33 @@ fn clean() {
     }
 }
 
+/// to 换成 new；原来的挪到 aside，没换成就挪回来
+pub fn swap(new: &Path, to: &Path, aside: &Path) -> Result<(), String> {
+    let had = to.exists();
+    if had {
+        std::fs::rename(to, aside).map_err(|e| format!("换不下 {}：{e}", to.display()))?;
+    }
+    std::fs::rename(new, to).map_err(|e| {
+        if had {
+            let _ = std::fs::rename(aside, to);
+        }
+        format!("换不上 {}：{e}", to.display())
+    })
+}
+
+/// 把 fresh 里的一个一个换进 root：目录里可能有用户自己放的东西，不整个挪
+pub fn put(fresh: &Path, root: &Path) -> Result<(), String> {
+    let mut names: Vec<_> = std::fs::read_dir(fresh).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name()).collect();
+    names.sort_by_key(|n| n == EXE); // 界面的程序最后换：换到一半断了，下次开的还是旧的，再换一遍
+    for name in names {
+        let aside = root.join(format!("{}.old", name.to_string_lossy()));
+        let _ = std::fs::remove_file(&aside);
+        swap(&fresh.join(&name), &root.join(&name), &aside)?;
+        let _ = std::fs::remove_file(&aside); // Windows 上还在跑的删不掉，下次开时删
+    }
+    Ok(())
+}
+
 impl Ready {
     /// 换上；没换成的恢复原样。asked：是点了更新，不是只退出
     pub fn apply(&self, asked: bool) -> Result<(), String> {
@@ -329,39 +360,13 @@ impl Ready {
             let _ = std::fs::remove_file(deb);
             return Ok(());
         }
-        let done = if cfg!(target_os = "macos") { self.swap(&self.fresh, &self.root, &self.stage.join("old")) } else { self.apply_files() };
+        let done = if cfg!(target_os = "macos") { swap(&self.fresh, &self.root, &self.stage.join("old")) } else { put(&self.fresh, &self.root) };
         let _ = std::fs::remove_dir_all(&self.stage);
+        #[cfg(windows)]
         if done.is_ok() {
-            tell_windows(&self.root, &self.tag);
+            crate::setup::windows::updated(&self.root, &self.tag);
         }
         done
-    }
-
-    fn swap(&self, new: &Path, to: &Path, aside: &Path) -> Result<(), String> {
-        let had = to.exists();
-        if had {
-            std::fs::rename(to, aside).map_err(|e| format!("换不下 {}：{e}", to.display()))?;
-        }
-        std::fs::rename(new, to).map_err(|e| {
-            if had {
-                let _ = std::fs::rename(aside, to);
-            }
-            format!("换不上 {}：{e}", to.display())
-        })
-    }
-
-    /// 一个一个文件换：目录里可能有用户自己放的东西，不整个挪
-    fn apply_files(&self) -> Result<(), String> {
-        let mut names: Vec<_> = std::fs::read_dir(&self.fresh).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name()).collect();
-        names.sort_by_key(|n| n == EXE); // 界面的程序最后换：换到一半断了，下次开的还是旧的，再换一遍
-        for name in names {
-            let to = self.root.join(&name);
-            let aside = self.root.join(format!("{}.old", name.to_string_lossy()));
-            let _ = std::fs::remove_file(&aside);
-            self.swap(&self.fresh.join(&name), &to, &aside)?;
-            let _ = std::fs::remove_file(&aside); // Windows 上还在跑的删不掉，下次开时删
-        }
-        Ok(())
     }
 
     /// 再打开；没换成的开的还是旧的，让它说一声为什么
@@ -491,18 +496,17 @@ mod tests {
     fn swaps_files_and_leaves_the_rest() {
         let root = std::env::temp_dir().join(format!("edith-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (stage, fresh) = (root.join(".update"), root.join(".update/EDITH-v2"));
+        let fresh = root.join(".update/EDITH-v2");
         std::fs::create_dir_all(&fresh).unwrap();
         for (path, text) in [(root.join(EXE), "旧"), (root.join("我的.txt"), "留着"), (fresh.join(EXE), "新"), (fresh.join("edith.version"), "v2")] {
             std::fs::write(path, text).unwrap();
         }
-        let ready = Ready { tag: "v2".into(), root: root.clone(), stage: stage.clone(), fresh, deb: None, now: false, last: None };
-        ready.apply_files().unwrap();
+        put(&fresh, &root).unwrap();
         let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap();
         assert_eq!((read(EXE), read("我的.txt"), read("edith.version")), ("新".into(), "留着".into(), "v2".into()));
         assert!(!root.join(format!("{EXE}.old")).exists());
         // 新的不见了：旧的放回去
-        assert!(ready.swap(&root.join("没有"), &root.join(EXE), &root.join("aside")).is_err());
+        assert!(swap(&root.join("没有"), &root.join(EXE), &root.join("aside")).is_err());
         assert_eq!(read(EXE), "新");
         let _ = std::fs::remove_dir_all(&root);
     }

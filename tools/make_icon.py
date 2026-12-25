@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """出各处的图标：Friday 的波浪环，用 icon3d.swift 真的建模打光渲染出来（两三分钟，要 Mac），垫一块平的纯色底。
-出 assets/icon.png（1024）、icon.icns、icon.ico、icon-256.png、安装程序里的 setup-*.png，和菜单栏用的 tray.png（只有黑，系统自己换颜色）。
+出 assets/icon.png（1024）、icon.icns、icon.ico、icon-256.png、.dmg 的底图 dmg.png，和菜单栏用的 tray.png（只有黑，系统自己换颜色）。
 渲染好的留在 assets/icon-3d.png，只改尺寸时不重画；要重画删掉它。"""
 import math, os, subprocess, tempfile
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 here = os.path.dirname(os.path.abspath(__file__))
 assets = os.path.join(here, "..", "assets")
@@ -45,14 +45,19 @@ with tempfile.TemporaryDirectory(suffix=".iconset") as t:
 sizes = (16, 24, 32, 48, 64, 128, 256)
 fit(full, 256).save(at("icon.ico"), sizes=[(n, n) for n in sizes], append_images=[fit(full, n) for n in sizes[:-1]])
 fit(full, 256).save(at("icon-256.png"))
-# Windows 安装程序（setup.iss）：装好那页左边一条、右上角一小块（四周留空）
-side = Image.new("RGB", (410, 785), BACK[:3])
-ring_small = ring.resize((260, round(260 * ring.height / ring.width)), Image.LANCZOS)
-side.paste(ring_small, ((410 - ring_small.width) // 2, (785 - ring_small.height) // 2), ring_small)
-side.save(at("setup-side.png"), optimize=True)
-corner = Image.new("RGBA", (147, 147), (0, 0, 0, 0))
-corner.alpha_composite(fit(full, 107), (20, 20))
-corner.save(at("setup-corner.png"), optimize=True)
+# .dmg 打开后的底图（540×380 的两倍，同 Friday 的）：中间一块垫着程序的图标，下面写「双击运行」
+dmg = Image.new("RGB", (1080, 760))
+d = ImageDraw.Draw(dmg, "RGBA")
+for y in range(760):
+    d.line([(0, y), (1080, y)], fill=tuple(round(a + (b - a) * y / 759) for a, b in zip((250, 251, 253), (233, 238, 246))))
+d.rounded_rectangle([370, 130, 709, 469], 78, fill=(255, 255, 255, 150))
+font = lambda size, bold: ImageFont.truetype("/System/Library/Fonts/Hiragino Sans GB.ttc", size, index=2 if bold else 0)
+words, x = "双击运行", 540 - (4 * 54 + 3 * 16) / 2
+for c in words:
+    d.text((x, 528), c, font=font(54, True), fill=(90, 95, 107))
+    x += 54 + 16
+d.text((540, 606), "双击上方图标即可打开 EDITH", font=font(30, False), fill=(160, 165, 176), anchor="ma")
+dmg.save(at("dmg.png"), dpi=(144, 144), optimize=True)
 
 # 菜单栏：18 点见方的两倍图，同一个波浪环的影子
 S = 1152

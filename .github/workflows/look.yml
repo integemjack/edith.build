@@ -97,6 +97,7 @@ jobs:
           for tag in v0.0.1 v0.0.2; do
             if [ -n "$EXE" ]; then pwsh tools/package.ps1 $tag "$TARGET"; else tools/package.sh $tag "$TARGET"; fi
           done
+          [ -z "$EXE" ] || gh release download -R integemjack/edith.build -p "*-${{ matrix.key }}-setup.exe" -D dist/old
           go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
           "${go[@]}" tools/install_look.py dist shots/install
       - uses: actions/upload-artifact@v4
@@ -109,7 +110,7 @@ jobs:
             shots/install/*.png
             shots/install/*.txt
 
-  # 打开 .dmg 是什么样；再看它自己更新
+  # 打开 .dmg 是什么样；从「下载」、从 .dmg 里打开时移到「应用程序」，再看它自己更新
   dmg:
     runs-on: macos-15-intel
     timeout-minutes: 60
