@@ -11,7 +11,7 @@ use crate::fleet::{self, raw};
 use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
-use crate::{App, Hold, Opts, SIDEBAR_W, State, UserEvent, look};
+use crate::{App, Hold, Opts, SIDEBAR_W, State, UserEvent, frame, look};
 
 /// 往某个窗口送事件（后台线程用）
 #[derive(Clone)]
@@ -224,6 +224,7 @@ impl App {
             }
             !st.closing
         });
+        self.windows.iter_mut().for_each(|st| frame::swap(st, el));
         let front = self.windows.iter().any(|s| s.focused);
         self.windows.iter_mut().for_each(|s| s.front = front);
         // 换了配色、深浅：别的窗口也重画
@@ -374,11 +375,10 @@ impl App {
     }
 
     /// 这段会话单独开着的窗口叫到前面；没有回 false
-    fn front(&self, from: usize, id: &str) -> bool {
-        let place = &self.windows[from].place;
-        let Some(st) = self.windows.iter().find(|s| s.cards.only.is_none() && s.alone_as(place).as_deref() == Some(id)) else { return false };
-        st.window.set_minimized(false);
-        st.window.focus_window();
+    fn front(&mut self, from: usize, id: &str) -> bool {
+        let place = self.windows[from].place.clone();
+        let Some(st) = self.windows.iter_mut().find(|s| s.cards.only.is_none() && s.alone_as(&place).as_deref() == Some(id)) else { return false };
+        st.come_back();
         true
     }
 }

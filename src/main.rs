@@ -66,6 +66,7 @@ mod look;
 mod math;
 mod net;
 mod news;
+mod notify;
 mod offers;
 mod opener;
 mod pages;
@@ -319,8 +320,8 @@ fn opts() -> Opts {
                 println!("edith-desktop {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            // macOS 从访达打开时带的
-            finder if finder.starts_with("-psn") => took = false,
+            // macOS 从访达打开时带的；Windows 上点了以前的通知、系统把它开起来时带的
+            given if given.starts_with("-psn") || given == "-Embedding" => took = false,
             other => {
                 let help = "用法：edith-desktop [目录 | 主机:目录] [--open 会话标题] [--send 一句话] [--edith 那台上的 edith] [--home EDITH_HOME] [--config 配置目录] [--look 配色,深浅]";
                 if other == "--help" || other == "-h" {
@@ -815,6 +816,8 @@ struct State {
     closing: bool,
     /// 关了，藏在菜单栏的图标里
     hidden: bool,
+    /// 该换一个窗口了（frame::swap，只有 Wayland 要）
+    anew: bool,
     /// 被别的窗口整个盖住了
     covered: bool,
     /// 刚换了配色、深浅
@@ -3495,8 +3498,6 @@ impl App {
         // 指定了深浅色的：垫在侧边栏后面的那层跟着
         let theme = o.look.as_ref().map(|l| if l.ends_with("dark") { winit::window::Theme::Dark } else { winit::window::Theme::Light });
         let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height));
-        #[cfg(target_os = "linux")]
-        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop").with_window_icon(icon());
         let attrs = match (from, at) {
             (None, _) if o.sized => attrs,
             (None, _) => kept.borrow().place(attrs, (o.width, o.height), el),
@@ -3685,6 +3686,7 @@ impl App {
             want: None,
             closing: false,
             hidden: false,
+            anew: false,
             covered: false,
             dressed: false,
             front: true,
@@ -4668,6 +4670,10 @@ fn main() {
     }
     let proxy = el.create_proxy();
     tray::listen(&proxy);
+    // 截图、量速度、定时退的不弹；要试通知的加上 EDITH_NOTICE=1
+    if o.shot.is_none() && o.bench.is_none() && (o.quit_after.is_none() || std::env::var_os("EDITH_NOTICE").is_some()) {
+        notify::start(proxy.clone());
+    }
     #[cfg(target_os = "linux")]
     {
         let p = proxy.clone();

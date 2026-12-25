@@ -73,8 +73,9 @@ def keys(what):
         held = []
 
 
-# 头一个键按下去时系统才插上这把键盘，那一下窗口收不到：先空按一下
+# 头一个键按下去时系统才插上这把键盘，那一下窗口收不到：先空按一下。鼠标也一样
 tap(SHIFT)
+hand("NotifyPointerMotionRelative", "(dd)", 1.0, 1.0)
 BUTTONS = {"left": 0x110, "right": 0x111}
 
 

@@ -90,6 +90,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSDownloadsFolderUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
   <key>NSRemovableVolumesUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
   <key>NSMicrophoneUsageDescription</key><string>和助手说话时用麦克风。</string>
+  <key>NSAppleEventsUsageDescription</key><string>会话里跑的命令要操作别的程序。</string>
   <key>NSNetworkVolumesUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
 </dict></plist>
 PLIST
@@ -97,11 +98,14 @@ ID="${CODE_SIGN_IDENTITY:--}"
 SIGN=(codesign --force --sign "$ID")
 [ "$ID" = - ] || SIGN+=(--options runtime --timestamp)
 "${SIGN[@]}" --identifier com.integem.edith "$APP/Contents/MacOS/edith"
-# 加固的程序要点明才能用麦克风
+# 加固的程序要点明才能用麦克风、让会话里的 osascript 操作别的程序（系统照样会问）
 cat > "$WORK/entitlements.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
+<plist version="1.0"><dict>
+  <key>com.apple.security.device.audio-input</key><true/>
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>
 PLIST
 "${SIGN[@]}" --entitlements "$WORK/entitlements.plist" "$APP"
 codesign --verify --strict --deep "$APP"
@@ -110,5 +114,11 @@ rm -f "dist/$NAME.zip" "dist/$NAME.dmg"
 ditto -c -k --keepParent "$APP" "dist/$NAME.zip"
 tools/dmg.sh "$APP" "dist/$NAME.dmg"
 [ "$ID" = - ] || codesign --force --sign "$ID" --timestamp "dist/$NAME.dmg"
+if [ -n "${NOTARIZE:-}" ]; then
+  "$NOTARIZE" "dist/$NAME.dmg"
+  # 系统的门禁认不认：别人下载了打开时问的就是这两句
+  spctl --assess --type execute -vv "$APP"
+  spctl --assess --type open --context context:primary-signature -vv "dist/$NAME.dmg"
+fi
 rm -rf "$WORK"
 ls -la "dist/$NAME".*

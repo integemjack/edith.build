@@ -9,7 +9,7 @@ use crate::board::{News, Row};
 use crate::brain::Summary;
 use crate::fleet::{Lists, raw};
 use crate::places::Place;
-use crate::{App, State};
+use crate::{App, State, machines, notify};
 
 /// 刚开的那段列表里还没有：等它列出来，最多这么久
 const WAIT: Duration = Duration::from_secs(10);
@@ -19,11 +19,11 @@ fn find<'a>(dirs: &'a Lists, id: &str) -> Option<(&'a str, &'a Summary)> {
     dirs.iter().find_map(|(dir, all)| Some((dir.as_str(), all.iter().find(|s| raw(&s.id).eq_ignore_ascii_case(id))?)))
 }
 
-/// 要不要叫；还不知道（列表里没有）是 None。做完的子会话不叫：回话送回主会话，那边做完了再说
-fn rings(news: &News, dirs: &Lists) -> Option<bool> {
+/// 要不要叫：哪个目录的哪一段；还不知道（列表里没有）是 None。做完的子会话不叫：回话送回主会话，那边做完了再说
+fn rings<'a>(news: &News, dirs: &'a Lists) -> Option<Option<(&'a str, &'a Summary)>> {
     let (dir, s) = find(dirs, &news.id)?;
     let kids = s.parent.as_ref().is_some_and(|p| dirs.iter().any(|d| d.0 == dir && d.1.iter().any(|s| s.id == *p)));
-    Some(!(news.done && kids))
+    Some((!(news.done && kids)).then_some((dir, s)))
 }
 
 impl State {
@@ -76,7 +76,7 @@ impl App {
             return;
         }
         let news = std::mem::take(&mut self.news);
-        let mut ring = false;
+        let mut ring = Vec::new();
         for (host, n) in news {
             let own = |s: &&State| s.place.as_ref().is_some_and(|p| p.host == host);
             if self.windows.iter().filter(own).any(|s| s.brain.summaries.iter().any(|s| s.id.eq_ignore_ascii_case(&n.id))) {
@@ -85,16 +85,17 @@ impl App {
             let near = self.windows.iter().filter(own).filter_map(|s| s.brain.others.as_ref());
             let far = self.windows.iter().flat_map(|s| s.brain.afar.1.iter().filter(|t| t.host == host).map(|t| &*t.dirs));
             match near.chain(far).find_map(|dirs| rings(&n, dirs)) {
-                Some(yes) => ring |= yes,
+                Some(one) => ring.extend(one.map(|(dir, s)| (Place { host, dir: dir.into() }, raw(&s.id).to_string(), s.title.clone(), n.done))),
                 None if n.at.elapsed() < WAIT => self.news.push((host, n)),
                 None => {}
             }
         }
-        if ring
-            && let Some(st) = self.windows.iter().find(|s| s.alone.is_none() && !s.front)
-        {
-            eprintln!("提醒：别处的会话做完了或者在等你");
-            st.window.request_user_attention(Some(UserAttentionType::Informational));
+        let Some(st) = self.windows.iter().find(|s| s.alone.is_none() && !s.front) else { return };
+        for (place, id, title, done) in ring {
+            let at = place.host.as_ref().map_or_else(|| place.name(), |h| machines::title(h));
+            if notify::show(&format!("{title} · {at}"), if done { "做完了" } else { "在等你" }, notify::To { place: Some(place), id }) {
+                st.window.request_user_attention(Some(UserAttentionType::Informational));
+            }
         }
     }
 }
@@ -112,7 +113,7 @@ mod tests {
     fn rings_for_what_matters() {
         let one = |id: &str, parent: Option<&str>| summary(&json!({ "id": id, "title": id, "parent": parent }));
         let dirs: Lists = vec![("/a".into(), vec![one("AA@x", None), one("BB@x", Some("AA@x"))]), ("/b".into(), vec![one("CC@x", Some("AA@x"))])];
-        let say = |id: &str, done| rings(&News { id: id.into(), done, at: Instant::now() }, &dirs);
+        let say = |id: &str, done| rings(&News { id: id.into(), done, at: Instant::now() }, &dirs).map(|one| one.is_some());
         // 做完的子会话不叫，在等你的还是叫；主会话不在一起的（带过来的）自己叫；没列出来的先等着
         assert_eq!([say("aa", true), say("bb", true), say("bb", false), say("cc", true), say("dd", true)], [Some(true), Some(false), Some(true), Some(true), None]);
         assert_eq!(find(&dirs, "cc").map(|f| f.0), Some("/b"));

@@ -101,6 +101,15 @@ impl Gpu {
         Ok(Gpu { instance, device, queue, surface, config, can_capture, adapter_name, soft, clear, lost, display, wake })
     }
 
+    /// 换到这个窗口上画
+    #[cfg(target_os = "linux")]
+    pub fn onto(&mut self, window: &Arc<Window>) -> Result<(), String> {
+        self.surface = self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        let size = window.inner_size();
+        self.resize(size.width, size.height);
+        Ok(())
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
         self.config.width = w.max(1);
         self.config.height = h.max(1);

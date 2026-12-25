@@ -13,7 +13,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::places::Place;
 use crate::fleet::raw;
-use crate::{App, State, UserEvent, machines};
+use crate::{App, State, UserEvent, machines, notify};
 
 /// 每样最多列几段
 const MOST: usize = 8;
@@ -39,10 +39,87 @@ struct Shown {
 
 #[derive(Default)]
 pub struct Tray {
-    icon: Option<TrayIcon>,
+    icon: Mark,
     shown: Option<Shown>,
     /// 做不出来：不再试
     failed: bool,
+}
+
+/// 图标自己
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct Mark(Option<TrayIcon>);
+
+#[cfg(not(target_os = "linux"))]
+impl Mark {
+    fn show(&mut self, now: &Shown) -> tray_icon::Result<()> {
+        put(&mut self.0, now)
+    }
+
+    fn up(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Linux 上放图标、换菜单要等桌面回话：刚登录、桌面还没摆好时它能很久不回，窗口不能跟着等，所以在自己的线程里
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Mark {
+    to: Option<std::sync::mpsc::Sender<Shown>>,
+    up: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Mark {
+    fn show(&mut self, now: &Shown) -> tray_icon::Result<()> {
+        let to = self.to.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Shown>();
+            let up = self.up.clone();
+            std::thread::spawn(move || {
+                let mut icon = None;
+                while let Ok(now) = rx.recv() {
+                    let now = rx.try_iter().last().unwrap_or(now);
+                    if let Err(e) = put(&mut icon, &now) {
+                        return eprintln!("放不了图标：{e}");
+                    }
+                    up.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            tx
+        });
+        let _ = to.send(now.clone());
+        Ok(())
+    }
+
+    fn up(&self) -> bool {
+        self.up.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// 没有就放一个，有就换成现在的样子
+fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
+    let face = picture(!now.waiting.is_empty());
+    if let Some(t) = icon {
+        t.set_menu(Some(Box::new(now.menu())));
+        t.set_tooltip(Some(now.tip()))?;
+        t.set_title(Some(now.title()));
+        if !cfg!(target_os = "macos") {
+            t.set_icon(face)?;
+        }
+        return Ok(());
+    }
+    let mut b = TrayIconBuilder::new().with_id("edith-desktop").with_menu(Box::new(now.menu())).with_tooltip(now.tip()).with_menu_on_left_click(cfg!(target_os = "macos"));
+    if let Some(face) = face {
+        #[cfg(target_os = "macos")]
+        let made = b.with_icon_templated(face);
+        #[cfg(not(target_os = "macos"))]
+        let made = b.with_icon(face);
+        b = made;
+    }
+    let t = b.build()?;
+    t.set_title(Some(now.title()));
+    *icon = Some(t);
+    Ok(())
 }
 
 impl Shown {
@@ -189,40 +266,16 @@ impl App {
         if self.tray.shown.as_ref() == Some(&now) {
             return;
         }
-        let icon = picture(!now.waiting.is_empty());
-        let Some(t) = &self.tray.icon else {
-            let mut b = TrayIconBuilder::new().with_id("edith-desktop").with_menu(Box::new(now.menu())).with_tooltip(now.tip()).with_menu_on_left_click(cfg!(target_os = "macos"));
-            if let Some(icon) = icon {
-                #[cfg(target_os = "macos")]
-                let made = b.with_icon_templated(icon);
-                #[cfg(not(target_os = "macos"))]
-                let made = b.with_icon(icon);
-                b = made;
-            }
-            match b.build() {
-                Ok(t) => {
-                    t.set_title(Some(now.title()));
-                    self.tray = Tray { icon: Some(t), shown: Some(now), failed: false };
-                }
-                Err(e) => {
-                    eprintln!("放不了图标：{e}");
-                    self.tray.failed = true;
-                }
-            }
-            return;
-        };
-        t.set_menu(Some(Box::new(now.menu())));
-        let _ = t.set_tooltip(Some(now.tip()));
-        t.set_title(Some(now.title()));
-        if !cfg!(target_os = "macos") {
-            let _ = t.set_icon(icon);
+        if let Err(e) = self.tray.icon.show(&now) {
+            eprintln!("放不了图标：{e}");
+            self.tray.failed = true;
         }
         self.tray.shown = Some(now);
     }
 
     /// 关了窗口还在不在
     pub fn stays(&self) -> bool {
-        self.tray.icon.is_some() && seen()
+        self.tray.icon.up() && seen()
     }
 
     fn look_tray(&self) -> Shown {
@@ -274,6 +327,11 @@ impl App {
         now
     }
 
+    /// 菜单里第 g 组的第 i 条
+    fn row(&self, g: &str, i: &str) -> Option<Row> {
+        self.tray.shown.as_ref()?.groups().get(g.parse::<usize>().ok()?)?.1.get(i.parse::<usize>().ok()?).cloned()
+    }
+
     /// 点了菜单里的一条
     pub fn picked_tray(&mut self, el: &ActiveEventLoop, id: &str) {
         let full = self.windows.iter().position(|s| s.alone.is_none());
@@ -309,8 +367,10 @@ impl App {
                 }
             }
             _ => {
-                let row = id.split_once(':').and_then(|(g, i)| Some((g.parse::<usize>().ok()?, i.parse::<usize>().ok()?)));
-                let Some(Row { place, id, .. }) = row.and_then(|(g, i)| self.tray.shown.as_ref()?.groups().get(g)?.1.get(i).cloned()) else { return };
+                let Some((g, i)) = id.split_once(':') else { return };
+                // 点的是系统通知（notify.rs）
+                let to = if g == "notice" { notify::of(i).map(|to| (to.place, to.id)) } else { self.row(g, i).map(|r| (r.place, r.id)) };
+                let Some((place, id)) = to else { return };
                 let here = |s: &&mut State| s.place == place;
                 if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id) && s.cards.only.is_none()) {
                     return st.come_back();
@@ -322,12 +382,14 @@ impl App {
                     if let (Some(at), Some(place)) = (at, place) {
                         let o = self.o.clone();
                         self.windows[at].come_back();
-                        self.windows[at].go_there(place, Some(id), &o);
+                        self.windows[at].go_there(place, Some(id).filter(|id| !id.is_empty()), &o);
                     }
                     return;
                 };
                 st.come_back();
-                if let Some(i) = st.brain.summaries.iter().position(|s| s.id == id) {
+                if id.is_empty() {
+                    st.open_aide(&self.o);
+                } else if let Some(i) = st.brain.summaries.iter().position(|s| raw(&s.id) == raw(&id)) {
                     st.open_row(i);
                 }
             }
@@ -342,18 +404,22 @@ impl State {
         self.finish_dictation();
         self.aide.hang_up();
         (self.closing, self.hidden, self.focused, self.brain.away) = (false, true, false, true);
+        self.anew = true;
+        self.mouse = (-1.0, -1.0); // 叫回来时鼠标不在「关闭」上了，别还红着
         self.follow_web();
         self.window.set_visible(false);
     }
 
     pub fn come_back(&mut self) {
-        (self.hidden, self.brain.away) = (false, false);
+        (self.hidden, self.brain.away, self.anew) = (false, false, !self.focused);
         self.follow_web();
         if let Some(id) = self.brain.current().map(str::to_string) {
             self.brain.unseen.remove(&id);
         }
         self.window.set_visible(true);
         self.window.set_minimized(false);
+        #[cfg(windows)]
+        crate::frame::raise(&self.window);
         self.window.focus_window();
         self.window.request_redraw();
     }

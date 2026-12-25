@@ -18,7 +18,11 @@ DISPLAY="$(grep -o 'public X11 display :[0-9]*' "$LOG" | grep -o ':[0-9]*' | hea
 XAUTHORITY="$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2> /dev/null | head -1)"; export XAUTHORITY
 dbus-update-activation-environment --all > /dev/null 2>&1
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>' > /dev/null
-gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval 'Main.overview.hide(); 0' > /dev/null
+# 等它摆好（开场的动画走完）：没摆好时点窗口收不到，托盘图标的扩展也不回话
+ask() { gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval "$1"; }
+for _ in $(seq 40); do ask 'Main.layoutManager._startingUp' | grep -q false && break; sleep 0.5; done
+echo "桌面还没摆好：$(ask 'Main.layoutManager._startingUp')"
+ask 'Main.overview.hide(); 0' > /dev/null
 "$@"; said=$?
 kill $shell 2> /dev/null
 echo "gnome-shell 说的："; grep -v "^$" "$LOG" | tail -40

@@ -381,7 +381,7 @@ pub struct Aide {
     noted: Option<String>,
     /// 说一声（没成的、推来的）
     pub note: Option<String>,
-    pub alert: bool,
+    pub alerts: Vec<(String, String)>,
     /// 说了先不答的卡片
     later: std::collections::HashSet<String>,
     /// 摆着的是哪一张
@@ -780,7 +780,11 @@ impl Aide {
             // 别的客户端在扫的不管
             "assistant.channels.scan" if !self.scan.is_null() => self.scan = params,
             // 回到聊天工具里的不在这里再叫一遍；会话的动静状态板上看得到（news.rs）
-            "assistant.push" => self.alert |= params["kind"] != "receipt" && params["targets"].as_array().is_none_or(Vec::is_empty),
+            "assistant.push" => {
+                if params["kind"] != "receipt" && params["targets"].as_array().is_none_or(Vec::is_empty) {
+                    self.alerts.push((String::new(), params["text"].as_str().unwrap_or("").to_string()));
+                }
+            }
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
             "powers" => self.powers = params,
             "models" => self.stock = params,
@@ -790,7 +794,7 @@ impl Aide {
             "browser" => self.browser = params,
             "browser.frame" => self.frame = Some(params),
             // 要人去网页里做点什么
-            "browser.handOver" => self.alert = true,
+            "browser.handOver" => self.alerts.push((params["conversationID"].as_str().unwrap_or("").to_string(), "请你去网页里操作一下".into())),
             "term.output" => self.streams.push((String::new(), params)),
             "loops" => (self.loops, self.startup) = (params["tasks"].as_array().cloned(), params["startup"].as_bool()),
             "improve" => self.improve = params,
@@ -1028,9 +1032,7 @@ impl State {
         if let Some(note) = self.aide.note.take() {
             self.say(note);
         }
-        if std::mem::take(&mut self.aide.alert) && !self.front {
-            self.brain.alert = true;
-        }
+        self.brain.alerts.append(&mut self.aide.alerts);
         // 没发成的还给输入框
         if self.at_aide() && !self.in_sheet() && let Some((text, files)) = self.aide.returned.take() {
             // 已经在写下一句了：接在前面

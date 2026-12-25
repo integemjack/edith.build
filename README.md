@@ -15,7 +15,7 @@ Rust + wgpu 写的客户端（macOS、Windows、Linux），只接 [EDITH](https:
 | Debian、Ubuntu、统信、deepin | `.deb` | 双击，或者 `sudo apt install ./文件名`；`sudo apt remove edith-desktop` 卸。更新时系统会问密码 |
 | 别的 Linux | `.tar.gz` | 解开跑 `./install.sh`，装在家目录里；`./install.sh --remove` 卸 |
 
-安装包没有签名，头一次打开系统会拦：Windows 点「更多信息 › 仍要运行」，macOS 到「系统设置 › 隐私与安全性」点「仍要打开」。
+macOS 的包签了名、苹果公证过，直接打开就行。Windows 的安装包没有签名，头一次打开系统会拦：点「更多信息 › 仍要运行」。
 
 卸了以后会话、设置和 EDITH 自己都留着（家目录里的 `.edith`），不要了就把它删掉。
 

@@ -32,17 +32,52 @@ fn written(name: &str) -> Option<String> {
 }
 
 fn write(name: &str, value: &str) -> Result<(), String> {
+    write_in(KEY, name, value)
+}
+
+fn write_in(key: &str, name: &str, value: &str) -> Result<(), String> {
     let text: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    put(name, REG_SZ.0, text.as_ptr().cast(), text.len() * 2)
+    put(key, name, REG_SZ.0, text.as_ptr().cast(), text.len() * 2)
 }
 
 fn write_number(name: &str, value: u32) -> Result<(), String> {
-    put(name, REG_DWORD.0, (&raw const value).cast(), 4)
+    put(KEY, name, REG_DWORD.0, (&raw const value).cast(), 4)
 }
 
-fn put(name: &str, kind: u32, data: *const c_void, size: usize) -> Result<(), String> {
-    let done = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(KEY), &HSTRING::from(name), kind, Some(data), size as u32) };
-    done.ok().map_err(|e| format!("写不进「已安装的应用」：{}", e.message()))
+fn put(key: &str, name: &str, kind: u32, data: *const c_void, size: usize) -> Result<(), String> {
+    let done = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), kind, Some(data), size as u32) };
+    done.ok().map_err(|e| format!("写不进注册表：{}", e.message()))
+}
+
+/// 系统通知上写谁发的、画什么图标：按这个名字在这里找
+pub const NOTICES: &str = "Integem.EDITH.Desktop";
+const NAMED: &str = r"Software\Classes\AppUserModelId\Integem.EDITH.Desktop";
+/// 点了通知，系统凭这个号来叫（notify.rs）
+pub const BELL: GUID = GUID::from_u128(0x3F9713C9_E44E_4195_96C3_F49DDDD86500);
+
+fn bell() -> String {
+    format!(r"Software\Classes\CLSID\{{{BELL:?}}}")
+}
+
+/// 弹通知之前登记一次
+pub fn name_notices() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let icon = Places::load(None).dir().join("notice.png");
+        let _ = std::fs::write(&icon, include_bytes!("../../assets/icon-256.png"));
+        let me = std::env::current_exe().unwrap_or_default();
+        let all = [
+            (NAMED, "DisplayName", "EDITH"),
+            (NAMED, "IconUri", &icon.to_string_lossy()),
+            (NAMED, "CustomActivator", &format!("{{{BELL:?}}}")),
+            (&(bell() + r"\LocalServer32"), "", &format!("\"{}\"", me.display())),
+        ];
+        for (key, name, value) in all {
+            if let Err(e) = write_in(key, name, value) {
+                eprintln!("{e}");
+            }
+        }
+    });
 }
 
 /// 自动更新换过了：「已安装的应用」里写的版本跟着改
@@ -263,7 +298,9 @@ fn uninstall(root: &Path, tell: &dyn Fn(&str, f32)) -> Result<(), String> {
         let _ = std::fs::remove_file(at);
     }
     clear(root)?;
-    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(KEY)) };
+    for key in [KEY, NAMED, &bell()] {
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+    }
     tell("卸载好了", 1.0);
     Ok(())
 }

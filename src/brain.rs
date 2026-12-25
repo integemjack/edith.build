@@ -923,8 +923,8 @@ pub struct Brain {
     /// 上面那份问回来了没有
     pub counted: bool,
     pub diff: Option<(String, Result<Value, String>)>,
-    /// 要叫人看一眼（一轮做完、等批准），界面取走
-    pub alert: bool,
+    /// 要叫人看一眼的（一轮做完、等批准）：哪一段、怎么了，界面取走
+    pub alerts: Vec<(String, String)>,
     /// 做完了还没看过的会话
     pub unseen: HashSet<String>,
     /// 上一轮是别的会话派来的
@@ -1042,7 +1042,7 @@ impl Brain {
             changes: Vec::new(),
             counted: false,
             diff: None,
-            alert: false,
+            alerts: Vec::new(),
             unseen: HashSet::new(),
             relayed: HashSet::new(),
             away: false,
@@ -2335,20 +2335,21 @@ impl Brain {
             "approve" => {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
+                self.alerts.push((text("session"), format!("等你确认：{summary}")));
                 self.approvals.push(Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, arguments: p["arguments"].clone() });
-                self.alert = true;
                 return;
             }
             "question" => {
                 let (session, call) = (text("session"), text("call"));
-                self.questions.push(Question { request: id, session, call, asks: asks(&p["questions"]), secret: None });
-                self.alert = true;
+                let asks = asks(&p["questions"]);
+                self.alerts.push((session.clone(), format!("问你：{}", asks.first().map_or("", |a| &a.text))));
+                self.questions.push(Question { request: id, session, call, asks, secret: None });
                 return;
             }
             "secret" => {
                 let ask = Ask { text: text("reason"), options: Vec::new(), multiple: false, recommended: None };
                 self.questions.push(Question { request: id, session: text("session"), call: text("call"), asks: vec![ask], secret: Some(text("name")) });
-                self.alert = true;
+                self.alerts.push((text("session"), format!("要你填密钥 {}", text("name"))));
                 return;
             }
             _ => Err((-32601, "没有这个方法")),
@@ -3118,7 +3119,10 @@ impl Brain {
                 } else {
                     self.relayed.remove(session);
                 }
-                self.alert |= !sent && (data["error"].is_string() || !self.awaits(session));
+                if !sent && (data["error"].is_string() || !self.awaits(session)) {
+                    let how = if data["stopped"] == true { "已停止" } else { "做完了" };
+                    self.alerts.push((session.to_string(), data["error"].as_str().map_or(how.into(), |e| format!("没做成：{e}"))));
+                }
                 if !sent && (!here || self.away) {
                     self.unseen.insert(session.to_string());
                 }
@@ -4492,7 +4496,7 @@ mod tests {
         let (id, parent, born) = kid(&b).unwrap();
         assert_eq!((parent.as_deref(), born, b.parent()), (Some(top.as_str()), true, None));
         // 它做完了不用另外标：看主会话就行
-        assert!(!b.unseen.contains(&id) && std::mem::take(&mut b.alert));
+        assert!(!b.unseen.contains(&id) && !std::mem::take(&mut b.alerts).is_empty());
         // 交出去、等它回来、收到回话：只在都完了时提醒一次
         b.choose(Pref::Mode, "full");
         // 标题会写进交给子会话的那句里：假模型别照着它做
@@ -4505,7 +4509,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(12), "{}", shows(&b).join("\n"));
             std::thread::sleep(Duration::from_millis(2));
             b.poll();
-            rang += std::mem::take(&mut b.alert) as usize;
+            rang += !std::mem::take(&mut b.alerts).is_empty() as usize;
             waited |= idle(&b) && b.kids_busy() == 1;
         }
         assert_eq!((rang, waited), (1, true));
@@ -4540,7 +4544,7 @@ mod tests {
         // 隔一层的：中间那段等下面的回来又干一轮，还是替主会话干的，不单独标、不多提醒
         b.open(&top);
         until(&mut [&mut b], "打开主会话", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
-        b.alert = false;
+        b.alerts.clear();
         let deep = json!({ "message": r#"调用工具 run_shell 参数 {"command":"sleep 0.6"}"#, "title": "底下的" });
         let middle = json!({ "message": format!("调用工具 create_session 参数 {deep}"), "title": "中间的" });
         b.send(format!("调用工具 create_session 参数 {middle}"), false);
@@ -4549,7 +4553,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(12), "{}", shows(&b).join("\n"));
             std::thread::sleep(Duration::from_millis(2));
             b.poll();
-            rang += std::mem::take(&mut b.alert) as usize;
+            rang += !std::mem::take(&mut b.alerts).is_empty() as usize;
         }
         let middle = b.summaries.iter().find(|s| s.title == "中间的").unwrap().id.clone();
         assert_eq!((rang, b.unseen.contains(&middle)), (1, false));
@@ -4685,10 +4689,10 @@ mod tests {
         until(&mut [&mut b], "报模型", |b| b[0].modern());
         b.choose(Pref::Mode, "full");
         say(&mut b, r#"调用工具 read_file 参数 {"path":"a.txt"}"#);
-        b.alert = false;
+        b.alerts.clear();
         say(&mut b, &format!("调用工具 write_file 参数 {}", json!({ "path": "a.txt", "content": "一\n三\n四\n" })));
         until(&mut [&mut b], "看到改动", |b| !b[0].changes.is_empty());
-        assert!(b.alert);
+        assert_eq!(b.alerts.len(), 1);
         let c = b.changes[0].clone();
         assert!(c.path.ends_with("a.txt") && c.known, "{c:?}");
         assert_eq!((c.status.as_str(), c.added, c.removed), ("M", 2, 1));
@@ -4817,7 +4821,7 @@ mod tests {
         until(&mut [&mut a, &mut b], "两边都问", |c| c[0].questioned().is_some() && c[1].questions.len() == 1);
         let q = a.questioned().unwrap();
         assert_eq!((q.asks.len(), q.asks[0].recommended, q.asks[0].options[1].1.as_str(), q.asks[1].multiple), (2, Some(1), "省地方", true));
-        assert!(std::mem::take(&mut a.alert), "要提醒");
+        assert!(!std::mem::take(&mut a.alerts).is_empty(), "要提醒");
         a.reply_question(vec!["瀑布流".into(), "Mac、Win".into()]);
         until(&mut [&mut a, &mut b], "做完", |c| idle(c[0]) && c[1].questions.is_empty());
         assert!(shows(&a).iter().any(|m| m.contains("→ （用户自己写的）瀑布流；Mac、Win")), "{:?}", shows(&a));

@@ -91,9 +91,10 @@ jobs:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           CODE_SIGN_IDENTITY: ${{ vars.CODE_SIGN_IDENTITY }}
+          NOTARY: ${{ secrets.NOTARY_KEY_ID && secrets.NOTARY_ISSUER_ID && secrets.NOTARY_KEY_P8 && 'yes' }}
         run: |
-          if [ -z "$MACOS_CERTIFICATE_P12" ] || [ -z "$CODE_SIGN_IDENTITY" ]; then
-            echo "::warning::没有配置 Developer ID 证书：临时签名，没公证"; exit 0
+          if [ -z "$MACOS_CERTIFICATE_P12" ] || [ -z "$MACOS_CERTIFICATE_PASSWORD" ] || [ -z "$CODE_SIGN_IDENTITY" ] || [ -z "$NOTARY" ]; then
+            echo "::warning::证书和公证的密钥没配齐：临时签名，没公证"; exit 0
           fi
           CERT="$RUNNER_TEMP/cert.p12"; KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"; PASSWORD="$(uuidgen)"
           printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT"
@@ -160,7 +161,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNED: ${{ vars.CODE_SIGN_IDENTITY }}
+          SIGNED: ${{ secrets.MACOS_CERTIFICATE_P12 && secrets.MACOS_CERTIFICATE_PASSWORD && secrets.NOTARY_ISSUER_ID && secrets.NOTARY_KEY_P8 && vars.CODE_SIGN_IDENTITY }}
         run: |
           base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
           tag="v${base}.${{ github.run_number }}"

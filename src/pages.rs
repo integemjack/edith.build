@@ -9,6 +9,8 @@ use crate::ring::{self, Zone};
 use crate::look;
 use crate::brain;
 use crate::chat;
+use crate::fleet::raw;
+use crate::notify;
 use crate::composer::Composer;
 use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
@@ -523,9 +525,12 @@ impl State {
             }
             self.pictures.loaded(&path, got.ok());
         }
-        if std::mem::take(&mut self.brain.alert) && !self.front {
-            eprintln!("提醒：做完了或者等批准");
-            self.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        for (id, words) in std::mem::take(&mut self.brain.alerts).into_iter().filter(|_| !self.front) {
+            let of = self.brain.summaries.iter().find(|s| raw(&s.id).eq_ignore_ascii_case(raw(&id)));
+            let title = if id.is_empty() { "助手" } else { of.map_or("新对话", |s| &s.title) };
+            if notify::show(title, &words, notify::To { place: self.place.clone(), id: of.map_or(id.clone(), |s| s.id.clone()) }) {
+                self.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
         }
     }
 

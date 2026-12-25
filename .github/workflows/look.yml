@@ -62,7 +62,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gnome-shell ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland polkitd pkexec gsettings-desktop-schemas adwaita-icon-theme dbus-x11 > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell gnome-shell-extension-appindicator gnome-text-editor gjs ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland polkitd pkexec gsettings-desktop-schemas adwaita-icon-theme dbus-x11 gdb > /dev/null
           mkdir -m 700 "$RUNNER_TEMP/run"; echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/run" >> "$GITHUB_ENV"
       # arm64 那台头一次登录的「隐私设置」、催更新 WSL 的窗口、开始菜单盖着桌面
       - name: Clear the desktop
@@ -89,6 +89,15 @@ jobs:
           mkdir -p shots
           go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
           "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots
+      # 系统的通知、关了窗口藏在图标里
+      - name: Notices
+        if: always()
+        shell: bash
+        env:
+          STEPS: ${{ runner.os == 'Linux' && 'again_steps.py notice_steps.py' || 'notice_steps.py' }}
+        run: |
+          go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
+          "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots/notice
       # 打出 v0.0.1、v0.0.2 两版，装旧的，看它自己换成新的，再卸掉
       - name: Installers
         if: always()
@@ -107,6 +116,8 @@ jobs:
           path: |
             shots/*.png
             shots/*.txt
+            shots/notice/*.png
+            shots/notice/*.txt
             shots/install/*.png
             shots/install/*.txt
 
@@ -130,10 +141,23 @@ jobs:
       - run: |
           mkdir -p shots && open dist/EDITH-v0.0.1-*.dmg && sleep 6 && screencapture -x shots/dmg.png; ls -la /Volumes/EDITH*
           swiftc -O tools/axread.swift -o axread && AXREAD="$PWD/axread" python3 tools/install_look.py dist shots/install
+      - if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 这种机器把通知中心关了
+          launchctl load -w /System/Library/LaunchAgents/com.apple.notificationcenterui.plist || true
+          sleep 5; ps -axo pid,comm | grep -i notificationcenter || true
+          pkill -x edith-desktop || true; rm -rf /Applications/EDITH.app; ditto -xk dist/EDITH-v0.0.1-*.zip /Applications
+          gh release download -R integemjack/edith -p "edith-*-macos-x64.tar.gz" -D brain && tar -xzf brain/*.tar.gz -C brain
+          [ -x axread ] || swiftc -O tools/axread.swift -o axread
+          AXREAD="$PWD/axread" STEPS=notice_steps.py python3 tools/look.py /Applications/EDITH.app/Contents/MacOS/edith-desktop "$(find brain -name edith -type f | head -1)" shots/notice
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: shots-macos-x64
           path: |
             shots/*.png
+            shots/notice/*.png
+            shots/notice/*.txt
             shots/install/*.png

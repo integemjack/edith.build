@@ -30,6 +30,8 @@ pub fn right() -> f32 {
 }
 
 pub fn bare(attrs: WindowAttributes) -> WindowAttributes {
+    #[cfg(target_os = "linux")]
+    let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop").with_window_icon(crate::icon());
     if own() {
         #[cfg(windows)]
         let attrs = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attrs, true);
@@ -125,6 +127,55 @@ pub fn badge(window: &Window) {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn seat(_: &Window) {}
+
+/// Wayland 上窗口自己藏不了，也跑不到最前面来（没有这样的接口）：两样都换一个新窗口。新的画第一笔之前不露面，
+/// 画了桌面就放到最前面；点系统通知时桌面给的条子（notify.rs）一起带上，它才放心让我们到前面来
+#[cfg(target_os = "linux")]
+pub fn swap(st: &mut crate::State, el: &winit::event_loop::ActiveEventLoop) {
+    use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+    use winit::window::ActivationToken;
+    if !std::mem::take(&mut st.anew) || st.x11 {
+        return;
+    }
+    let (old, all) = (&st.window, st.window.is_maximized());
+    let now: (f64, f64) = old.inner_size().to_logical::<f64>(old.scale_factor()).into();
+    let size = if all { st.kept.borrow().size((1180.0, 760.0), st.alone.is_none(), el) } else { now };
+    let attrs = bare(Window::default_attributes()).with_title(old.title()).with_maximized(all).with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
+    let attrs = match crate::notify::token() {
+        Some(t) => attrs.with_activation_token(ActivationToken::from_raw(t)),
+        None => attrs,
+    };
+    let window = match el.create_window(attrs) {
+        Ok(w) => std::sync::Arc::new(w),
+        Err(e) => return eprintln!("换不了窗口：{e}"),
+    };
+    if let Err(e) = st.gpu.onto(&window) {
+        return eprintln!("画不到新窗口上：{e}");
+    }
+    st.reader = Some(crate::reader::Reader::new(el, &window, &st.proxy));
+    window.set_ime_allowed(true);
+    st.window = window; // 旧的这会儿才没：画面、读屏都已经放开它了
+    st.ime_area.set(None);
+    st.mouse = (-1.0, -1.0); // 在新窗口的哪还不知道
+    st.cursor = Default::default();
+    st.fit_least();
+    st.window.request_redraw();
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn swap(st: &mut crate::State, _: &winit::event_loop::ActiveEventLoop) {
+    st.anew = false;
+}
+
+/// 点了系统通知，系统准我们到前面一次；winit 的 focus_window 先替人按一下 Alt，那一下就把准许用掉了，所以先直接要
+#[cfg(windows)]
+pub fn raise(window: &Window) {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(RawWindowHandle::Win32(w)) = window.window_handle().map(|h| h.as_raw()) {
+        let _ = unsafe { SetForegroundWindow(HWND(w.hwnd.get() as *mut _)) };
+    }
+}
 
 /// 侧边栏微微透出窗口后面的东西：系统的毛玻璃垫在画布下面（「减少透明度」开着时系统自己换成不透的）。
 /// 摆在整个窗口后面，别处画的都是不透的，看不见它

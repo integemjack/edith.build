@@ -1,5 +1,5 @@
 // 像读屏软件那样读一个进程的界面。
-// 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字（同名的几个：press:名字@补的字）/ set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / watch:毫秒（听它主动念什么）
+// 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字（同名的几个：press:名字@补的字）/ set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / watch:毫秒（听它主动念什么）/ act:名字@那样东西（按它带的动作，通知上的「允许」「关闭」这种）
 import AppKit
 import ApplicationServices
 
@@ -51,6 +51,18 @@ for step in args.count > 2 ? Array(args[2...]) : ["tree"] {
         let p = rest.split(separator: "=", maxSplits: 1).map(String.init)
         guard let e = find(p[0]) else { print("没有「\(p[0])」"); continue }
         print("填", line(e), AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, p[1] as CFString) == .success ? "好" : "没填成")
+    case "act":
+        let p = rest.components(separatedBy: "@")
+        for e in all(app) {
+            var names: CFArray?
+            AXUIElementCopyActionNames(e, &names)
+            for name in names as? [String] ?? [] {
+                var said: CFString?
+                AXUIElementCopyActionDescription(e, name as CFString, &said)
+                let says = "\(name) \(said ?? "" as CFString)"
+                if rest.isEmpty { print(line(e), "能：\(says)") } else if (name as String).split(separator: "\n")[0].replacingOccurrences(of: "Name:", with: "") == p[0], p.count == 1 || line(e).contains(p[1]) { print("做", says, AXUIElementPerformAction(e, name as CFString) == .success ? "好" : "没成") }
+            }
+        }
     case "watch":
         var o: AXObserver?
         AXObserverCreateWithInfoCallback(pid, { _, _, _, info, _ in

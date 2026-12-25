@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """在 Windows、Linux（GNOME）上把真窗口开起来走一遍，一步一张截图。用法：look.py <客户端> <edith> <放截图的目录>
 模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，按按钮、填字用 win.ps1 / gnome.py。
+Mac 上只走 notice_steps.py：客户端是「应用程序」里那个 .app 的，AXREAD 放编好的 tools/axread.swift。
 步骤：两边一样的在 look_steps.py，各自的在 win_steps.py、gnome_steps.py；只走别的几份：STEPS="几份的名字"。"""
 import json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,8 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 APP, BRAIN, OUT = (os.path.abspath(p) for p in sys.argv[1:4])
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(OUT, "家")
-WIN = os.name == "nt"
-if not WIN:
+WIN, MAC = os.name == "nt", sys.platform == "darwin"
+if not WIN and not MAC:
     import gnome
 WORK = os.path.join(ROOT, "小店")
 SAMPLE = open(os.path.join(HERE, "sample.md"), encoding="utf-8").read()
@@ -36,6 +37,8 @@ class Model(BaseHTTPRequestHandler):
         said, used = text(asked[last]), len([m for m in asked[last:] if m["role"] == "tool"])
         call = lambda tool, **k: {"tool_calls": [{"index": 0, "id": f"c{time.time()}", "type": "function", "function": {"name": tool, "arguments": json.dumps(k, ensure_ascii=False)}}]}
         steps = []
+        if "过会儿" in said and not used:
+            time.sleep(7)
         if "干活" in said:
             steps = [
                 call("run_shell", command="Get-ChildItem | Select-Object Name; Write-Output '中文也对'" if WIN else "ls; echo 中文也对"),
@@ -87,6 +90,11 @@ def do(*steps, quiet=False):
     if WIN:
         out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "win.ps1"), str(app.pid if app else 0), *steps], capture_output=True)
         said = (out.stdout + out.stderr).decode("utf-8", "replace").strip()
+    elif MAC:
+        for s in [s[5:] for s in steps if s.startswith("shot:")]:
+            subprocess.run(["screencapture", "-x", s])
+        steps = [s for s in steps if not s.startswith("shot:")]
+        said = subprocess.run([os.environ["AXREAD"], str(app.pid if app else 0), *steps], capture_output=True, text=True).stdout.strip() if steps else ""
     else:
         said = gnome.run(app.pid if app else 0, steps)
     global stuck
@@ -98,15 +106,34 @@ def do(*steps, quiet=False):
     return said
 
 
+class Mac:
+    """照点开的样子起一个 .app"""
+
+    def __init__(self, args):
+        said = os.path.join(OUT, "log.txt")
+        subprocess.run(["open", "-n", "-a", APP.split("/Contents/")[0], "--stdout", said, "--stderr", said, "--args", *args[1:]])
+        time.sleep(3)
+        self.pid = int(subprocess.run(["pgrep", "-n", "-x", "edith-desktop"], capture_output=True, text=True).stdout or 0)
+
+    def poll(self):
+        return None if self.pid and subprocess.run(["ps", "-p", str(self.pid)], capture_output=True).returncode == 0 else 0
+
+    def kill(self):
+        subprocess.run(["kill", str(self.pid)])
+
+
 def start(*more, size="1000x690", env={}):
     """起客户端，等到窗口出来、大脑连上。size 空着就是客户端自己定多大"""
     global app
-    app = subprocess.Popen([APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EDITH_IME_LOG": "1", **env})
+    args = [APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more]
+    app = Mac(args) if MAC else subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EDITH_IME_LOG": "1", **env})
     for _ in range(60):
         if app.poll() is not None or "EDITH " in do("tree", quiet=True):
             return
         time.sleep(0.5)
     print("一直没连上")
+    if not MAC:
+        stacks()
 
 
 count = 0
@@ -124,7 +151,9 @@ def at():
 
 
 def stacks():
-    """卡住时主线程停在哪（用 Windows SDK 带的调试器）"""
+    """卡住时各个线程停在哪（Windows 用 SDK 带的调试器，Linux 用 gdb）"""
+    if not WIN:
+        return print(subprocess.run(["sudo", "gdb", "-p", str(app.pid), "-batch", "-ex", "thread apply all bt 45"], capture_output=True, text=True, timeout=300).stdout[-40000:], flush=True)
     kits = os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Windows Kits", "10", "Debuggers")
     here = "arm64" if "aarch64" in APP else "x64"
     cdb = os.path.join(kits, here, "cdb.exe")
