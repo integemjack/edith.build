@@ -779,8 +779,8 @@ impl Aide {
             "assistant.channels" => self.take_channels(&params),
             // 别的客户端在扫的不管
             "assistant.channels.scan" if !self.scan.is_null() => self.scan = params,
-            // 回到聊天工具里的不在这里再叫一遍
-            "assistant.push" => self.alert |= params["targets"].as_array().is_none_or(Vec::is_empty),
+            // 回到聊天工具里的不在这里再叫一遍；会话的动静状态板上看得到（news.rs）
+            "assistant.push" => self.alert |= params["kind"] != "receipt" && params["targets"].as_array().is_none_or(Vec::is_empty),
             "assistant.reset" => self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe),
             "powers" => self.powers = params,
             "models" => self.stock = params,

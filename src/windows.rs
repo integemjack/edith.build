@@ -70,12 +70,14 @@ impl State {
         if self.brain.approvals.iter().any(|a| asks(&a.session)) || self.brain.questions.iter().any(|q| asks(&q.session)) {
             return Some(look::AMBER);
         }
-        if self.brain.unseen.iter().any(asks) {
-            return Some(look::GREEN);
-        }
         // 别的目录、别的机器的
-        if self.brain.beyond().flat_map(|o| o.2).any(|s| self.said_of(&s.id).is_some_and(|r| r.asks().is_some())) {
-            return Some(look::AMBER);
+        let (mut waits, mut done) = (false, self.brain.unseen.iter().any(asks));
+        for (_, _, row) in self.stirring() {
+            waits |= row.is_some_and(|r| r.asks().is_some());
+            done |= row.is_none();
+        }
+        if waits || done {
+            return Some(if waits { look::AMBER } else { look::GREEN });
         }
         (self.aide.fresh || self.update.news().is_some()).then_some(look::ACCENT)
     }
@@ -287,6 +289,7 @@ impl App {
             }
         }
         self.follow_fleet();
+        self.follow_news();
         self.follow_tray();
         #[cfg(target_os = "macos")]
         self.follow_bar();

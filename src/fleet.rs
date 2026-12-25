@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::board::Board;
+use crate::board::{Board, News};
 use crate::brain::{Summary, introduce, summary};
 use crate::places::{Place, Places};
 use crate::proto::{Answer, Conn, Incoming};
@@ -281,6 +281,25 @@ impl Fleet {
     /// 在 host 那台的窗口看得到的
     pub fn seen(&self, host: Option<&str>) -> Vec<There> {
         self.lines.iter().filter(|l| l.on && l.there.host.as_deref() != host).map(|l| l.there.clone()).collect()
+    }
+
+    /// 又有动静的：哪台、哪段
+    pub fn news(&mut self) -> Vec<(Option<String>, News)> {
+        let mut out = Vec::new();
+        for l in self.lines.iter_mut().filter(|l| !l.there.board.news.is_empty()) {
+            let host = &l.there.host;
+            out.extend(std::mem::take(&mut Rc::make_mut(&mut l.there.board).news).into_iter().map(|n| (host.clone(), n)));
+        }
+        out
+    }
+
+    /// 在哪个窗口里看过了那台的这一段
+    pub fn saw(&mut self, host: Option<&str>, id: &str) {
+        let id = id.to_lowercase();
+        if let Some(l) = self.lines.iter_mut().find(|l| l.there.host.as_deref() == host && l.there.board.finished.contains(&id)) {
+            Rc::make_mut(&mut l.there.board).saw(&id);
+            self.rev += 1;
+        }
     }
 
     /// 没连上的为什么；连着的、还没试过的是空的

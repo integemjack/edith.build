@@ -12,13 +12,21 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::places::Place;
-use crate::{App, State, UserEvent};
+use crate::fleet::raw;
+use crate::{App, State, UserEvent, machines};
 
 /// 每样最多列几段
 const MOST: usize = 8;
 
-/// 一段会话：在哪、id、标题
-type Row = (Option<Place>, String, String);
+/// 一段会话
+#[derive(Default, PartialEq, Clone)]
+struct Row {
+    place: Option<Place>,
+    id: String,
+    title: String,
+    /// 不在哪个窗口开着的目录里：写上是哪台、哪个目录
+    at: String,
+}
 
 /// 菜单里有什么；变了才重做
 #[derive(Default, PartialEq, Clone)]
@@ -48,7 +56,7 @@ impl Shown {
         for (g, (name, rows)) in self.groups().into_iter().enumerate().filter(|(_, (_, rows))| !rows.is_empty()) {
             line("", &format!("{name} {}", rows.len()), false);
             for (i, row) in rows.iter().take(MOST).enumerate() {
-                line(&format!("{g}:{i}"), &format!("    {}", short(&row.2)), true);
+                line(&format!("{g}:{i}"), &format!("    {}{}", short(&row.title), row.at), true);
             }
         }
         if self.groups().iter().all(|g| g.1.is_empty()) {
@@ -228,14 +236,14 @@ impl App {
             }
             places.push(&st.place);
             let b = &st.brain;
-            let row = |id: &str| (st.place.clone(), id.to_string(), b.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone()));
+            let row = |id: &str| Row { place: st.place.clone(), id: id.into(), title: b.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone()), at: String::new() };
             for id in b.approvals.iter().map(|a| &a.session).chain(b.questions.iter().map(|q| &q.session)) {
-                if !now.waiting.iter().any(|r| r.0 == st.place && r.1 == *id) {
+                if !now.waiting.iter().any(|r| r.place == st.place && r.id == *id) {
                     now.waiting.push(row(id));
                 }
             }
             for s in &b.summaries {
-                if now.waiting.iter().any(|r| r.0 == st.place && r.1 == s.id) {
+                if now.waiting.iter().any(|r| r.place == st.place && r.id == s.id) {
                     continue;
                 }
                 if s.working {
@@ -243,6 +251,24 @@ impl App {
                 } else if b.unseen.contains(&s.id) {
                     now.done.push(row(&s.id));
                 }
+            }
+        }
+        // 别的目录、别的机器上的：状态板知道
+        let mut far: Vec<(Place, &str)> = Vec::new();
+        for st in self.windows.iter().filter(|s| s.alone.is_none()) {
+            for (place, s, said) in st.stirring() {
+                let id = raw(&s.id);
+                if far.iter().any(|f| f.1 == id && f.0 == place) || self.covered(&place) {
+                    continue;
+                }
+                let at = place.host.as_ref().map_or_else(|| place.name(), |h| machines::title(h));
+                let row = Row { place: Some(place.clone()), id: id.into(), title: s.title.clone(), at: format!(" · {}", at.replace('&', "&&")) };
+                match said {
+                    Some(r) if r.asks().is_some() => now.waiting.push(row),
+                    Some(_) => now.working.push(row),
+                    None => now.done.push(row),
+                }
+                far.push((place, id));
             }
         }
         now
@@ -284,12 +310,22 @@ impl App {
             }
             _ => {
                 let row = id.split_once(':').and_then(|(g, i)| Some((g.parse::<usize>().ok()?, i.parse::<usize>().ok()?)));
-                let Some((place, id, _)) = row.and_then(|(g, i)| self.tray.shown.as_ref()?.groups().get(g)?.1.get(i).cloned()) else { return };
+                let Some(Row { place, id, .. }) = row.and_then(|(g, i)| self.tray.shown.as_ref()?.groups().get(g)?.1.get(i).cloned()) else { return };
                 let here = |s: &&mut State| s.place == place;
                 if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id) && s.cards.only.is_none()) {
                     return st.come_back();
                 }
-                let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.is_none()) else { return };
+                let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.is_none()) else {
+                    // 没有窗口开着那里：换过去，先找就在那台的
+                    let same = |s: &State| s.alone.is_none() && s.place.as_ref().map(|p| &p.host) == place.as_ref().map(|p| &p.host);
+                    let at = self.windows.iter().position(same).or(full);
+                    if let (Some(at), Some(place)) = (at, place) {
+                        let o = self.o.clone();
+                        self.windows[at].come_back();
+                        self.windows[at].go_there(place, Some(id), &o);
+                    }
+                    return;
+                };
                 st.come_back();
                 if let Some(i) = st.brain.summaries.iter().position(|s| s.id == id) {
                     st.open_row(i);
@@ -399,7 +435,7 @@ mod tests {
     use super::*;
 
     fn row(id: &str, title: &str) -> Row {
-        (None, id.into(), title.into())
+        Row { id: id.into(), title: title.into(), ..Row::default() }
     }
 
     #[test]

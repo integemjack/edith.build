@@ -459,7 +459,7 @@ impl State {
     }
 
     /// 换到列着的一个地方，打开那段会话；列表停在原来滚到的地方
-    fn go_there(&mut self, place: Place, id: Option<String>, o: &Opts) {
+    pub fn go_there(&mut self, place: Place, id: Option<String>, o: &Opts) {
         let (proxy, at) = (self.proxy.clone(), self.side_scroll);
         self.go_to(place, o, &proxy);
         // 键盘走到的那一行已经不是原来那行了

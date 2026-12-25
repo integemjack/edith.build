@@ -27,9 +27,8 @@
 - 真窗口里用假的 curl 走了一整遍：只提一句 → 点了下载、断在半路 → 重试、看进度 → 下好自己换上、新的打开。浅色、深色都看过。
 - 大脑外面套一层慢慢回话的壳，看三处灰条；窄窗口（560×520）、深色各看一遍。
 - 客户端 207 个测试全过，Windows、Linux 能编。
-- GitHub 的真机器上装旧版、等它自己下新的、点更新、卸掉（`tools/install_look.py`）：Windows Server 2022 x64、Ubuntu 24.04（问不到密码、给了权限两种）、macOS 15 x64 都走通。
+- GitHub 的真机器上装旧版、等它自己下新的、点更新、卸掉（`tools/install_look.py`）：Windows Server 2022 x64、Ubuntu 24.04（问不到密码、给了权限两种）、macOS 15 x64、Windows 11 arm64 都走通。
 
 ## 没试的
 
-- Windows 11 arm64 那台写这段时还没跑完。
 - 从 GitHub 真下一个几十 MB 的新版本时进度准不准：试的都是本地的包和假的 curl。

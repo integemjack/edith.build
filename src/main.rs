@@ -65,6 +65,7 @@ mod install;
 mod look;
 mod math;
 mod net;
+mod news;
 mod offers;
 mod opener;
 mod pages;
@@ -952,6 +953,8 @@ struct App {
     /// 开过几个
     opened: u32,
     fleet: Rc<RefCell<fleet::Fleet>>,
+    /// 有动静、还不知道该不该叫的：哪台、哪段（news.rs）
+    news: Vec<(Option<String>, board::News)>,
     tray: tray::Tray,
     #[cfg(target_os = "macos")]
     bar: topbar::Bar,
@@ -1281,6 +1284,9 @@ impl State {
         self.aide.board = board;
         if let Some(to) = &place {
             self.brain.take_lists(lists, &to.dir);
+            // 那里做完了还没看的，过去了也还标着
+            let done = &self.aide.board.finished;
+            self.brain.unseen = self.brain.summaries.iter().filter(|s| done.contains(&s.id.to_lowercase())).map(|s| s.id.clone()).collect();
         }
         self.chat.clear();
         self.open.clear();
@@ -4659,7 +4665,7 @@ fn main() {
         }
     }
     let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
     if let Err(e) = el.run_app(&mut app) {
         // Linux 上注销、关机：桌面先走了。不是崩了，该存的照样存
         eprintln!("桌面断开了：{e}");

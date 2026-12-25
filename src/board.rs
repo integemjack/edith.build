@@ -1,6 +1,7 @@
 //! 助手页右边的「会话」：这台机器上各段会话在干什么（助手自己看的也是这一份）。点一行打开那段，「发话」直接发给它，不经过助手。
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -73,15 +74,26 @@ pub struct Board {
     pub fresh: bool,
     /// 有一段开始忙、忙完了：左边列着别的目录的话要重新列一遍
     pub moved: bool,
-    /// 连上之后忙完的，还没又忙起来
+    /// 连上之后忙完的，还没又忙起来、还没看过
     pub finished: HashSet<String>,
+    /// 上回知道时哪几段在忙、在等人（断开又连上时照它比；头一次连上还没有）
+    last: Option<[HashSet<String>; 2]>,
+    /// 又有动静的，还没说（news.rs）
+    pub news: Vec<News>,
+}
+
+/// 开始等你了，或者忙完了（done）
+#[derive(Clone)]
+pub struct News {
+    pub id: String,
+    pub done: bool,
+    pub at: Instant,
 }
 
 impl Board {
     pub fn set(&mut self, board: &Value) {
         let text = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
         let all = board["machines"].as_array().into_iter().flatten().flat_map(|m| m["entries"].as_array().into_iter().flatten());
-        let was = self.busy();
         let before = std::mem::take(&mut self.rows);
         self.rows = all
             .map(|e| {
@@ -96,12 +108,33 @@ impl Board {
             .collect();
         let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<HashSet<_>>();
         self.fresh |= ids(&before) != ids(&self.rows);
-        let now = self.busy();
+        let (now, asks) = (self.which(Row::busy), self.which(|r| r.asks().is_some()));
+        let last = self.last.replace([now.clone(), asks.clone()]);
+        let known = last.is_some();
+        let [was, asked] = last.unwrap_or_default();
         // 刚开的头一轮还没名字：它每动一下重新列一遍，存档里有名字了就换上
         let named = |r: &Row| r.title != UNNAMED || !r.busy() || before.iter().any(|b| b.id == r.id && b.line == r.line);
         self.moved |= was != now || !self.rows.iter().all(named);
-        self.finished.extend(was.difference(&now).cloned());
+        let done: Vec<String> = was.difference(&now).cloned().collect();
+        if known {
+            let new = |id: &String, done| News { id: id.clone(), done, at: Instant::now() };
+            let here = done.iter().filter(|id| self.of(id).is_some()).map(|id| new(id, true));
+            let all: Vec<News> = here.chain(asks.difference(&asked).map(|id| new(id, false))).collect();
+            self.news.extend(all);
+        }
+        self.finished.extend(done);
         self.finished.retain(|id| !now.contains(id));
+    }
+
+    /// 看过了：不再标它做完了没看
+    pub fn saw(&mut self, id: &str) -> bool {
+        !self.finished.is_empty() && self.finished.remove(&id.to_lowercase())
+    }
+
+    /// 有动静的：在忙的、在等你的、忙完了还没看的
+    pub fn stirring(&self) -> impl Iterator<Item = (&str, Option<&Row>)> {
+        let busy = self.rows.iter().filter(|r| r.busy()).map(|r| (r.id.as_str(), Some(r)));
+        busy.chain(self.finished.iter().map(|id| (id.as_str(), None)))
     }
 
     /// 和那台断开了：在干什么都不知道了
@@ -109,8 +142,8 @@ impl Board {
         self.rows.clear();
     }
 
-    fn busy(&self) -> HashSet<String> {
-        self.rows.iter().filter(|r| r.busy()).map(|r| r.id.clone()).collect()
+    fn which(&self, is: impl Fn(&Row) -> bool) -> HashSet<String> {
+        self.rows.iter().filter(|r| is(r)).map(|r| r.id.clone()).collect()
     }
 
     /// 是列着的第几段（Hit::BoardOpen 用）
@@ -428,6 +461,18 @@ mod tests {
         assert!(b.working() == (1, 0) && b.rows[0].shape() == Some(Shape::Team) && !b.finished.contains("3f2a1111-2222"));
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "idle")] }] }));
         assert!(b.working() == (0, 0) && b.rows[0].shape().is_none() && b.finished.contains("3f2a1111-2222"));
+        // 刚连上时已经在等的不叫；之后开始等你、忙完了各叫一次，正在等的换一句不再叫
+        let news: Vec<_> = b.news.iter().map(|n| (&n.id[..4], n.done)).collect();
+        assert_eq!(news, [("3f2a", false), ("3f2a", true), ("3f2b", true), ("3f2a", false), ("3f2a", true)]);
+        // 断开时还在跑、又连上时已经完了：也算忙完，也叫；看过就不标了
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "running"), one("3F2B1111-2222", "running")] }] }));
+        b.news.clear();
+        b.clear();
+        assert!(b.finished.is_empty() && b.stirring().next().is_none());
+        b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "question")] }] }));
+        assert_eq!(b.news.iter().map(|n| (&n.id[..4], n.done)).collect::<Vec<_>>(), [("3f2a", true), ("3f2b", false)]);
+        assert_eq!(b.stirring().map(|(id, r)| (&id[..4], r.and_then(Row::asks))).collect::<Vec<_>>(), [("3f2b", Some(true)), ("3f2a", None)]);
+        assert!(b.saw("3F2A1111-2222") && !b.saw("3F2A1111-2222") && b.stirring().count() == 1);
         assert_eq!([rest("#3f2a 再跑一遍"), rest("再跑一遍"), rest("#标题 好")], ["再跑一遍", "再跑一遍", "#标题 好"]);
     }
 
