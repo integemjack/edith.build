@@ -128,7 +128,25 @@ pub fn badge(window: &Window) {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn seat(_: &Window) {}
 
-/// Wayland 上窗口自己藏不了，也跑不到最前面来（没有这样的接口）：两样都换一个新窗口。新的画第一笔之前不露面，
+/// Wayland 上窗口自己藏不了：拿掉它的画面，桌面就当它没了，任务栏上那一格也没了；叫回来时换一个新的（swap）
+#[cfg(target_os = "linux")]
+pub fn tuck(st: &mut crate::State) {
+    use wayland_client::{Connection, Proxy, backend::Backend, backend::ObjectId, protocol::wl_surface::WlSurface};
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    let (Ok(w), Ok(d)) = (st.window.window_handle(), st.window.display_handle()) else { return };
+    let (RawWindowHandle::Wayland(w), RawDisplayHandle::Wayland(d)) = (w.as_raw(), d.as_raw()) else { return };
+    // 画面先放手：拿掉以后再有一笔送到，桌面就断了我们的线
+    st.gpu.leave();
+    let line = Connection::from_backend(unsafe { Backend::from_foreign_display(d.display.as_ptr().cast()) });
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), w.surface.as_ptr().cast()) };
+    if let Some(on) = id.ok().and_then(|id| WlSurface::from_id(&line, id).ok()) {
+        on.attach(None, 0, 0);
+        on.commit();
+        let _ = line.flush();
+    }
+}
+
+/// Wayland 上窗口也跑不到最前面来（没有这样的接口）：换一个新窗口。新的画第一笔之前不露面，
 /// 画了桌面就放到最前面；点系统通知时桌面给的条子（notify.rs）一起带上，它才放心让我们到前面来
 #[cfg(target_os = "linux")]
 pub fn swap(st: &mut crate::State, el: &winit::event_loop::ActiveEventLoop) {

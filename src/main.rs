@@ -3078,7 +3078,7 @@ impl State {
         self.dbg_prep_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
         self.dbg_text_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         let t_acq = Instant::now();
-        let frame = match self.gpu.surface.get_current_texture() {
+        let frame = match self.gpu.frame() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             // 画面连着的那头没了（设备没了也是这么说）：过一会儿从头来

@@ -163,7 +163,7 @@ impl State {
             return;
         }
         let Some((at, view)) = self.laid else { return };
-        let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = self.gpu.surface.get_current_texture() else {
+        let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = self.gpu.frame() else {
             return self.window.request_redraw();
         };
         self.shapes.tick(&self.gpu.queue);

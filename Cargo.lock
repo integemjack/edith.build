@@ -998,6 +998,7 @@ dependencies = [
  "sys-locale",
  "tray-icon",
  "unicode-script",
+ "wayland-client",
  "wgpu",
  "windows",
  "windows-core",

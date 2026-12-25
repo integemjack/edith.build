@@ -60,7 +60,7 @@ do(f"click:{x + w - 23},{y + 22}", "sleep:1500")
 print("关了窗口：", do("rect", quiet=True), "程序还在" if app.poll() is None else "程序没了（没有托盘的桌面就是这样）")
 again = subprocess.Popen([APP, "--config", os.path.join(ROOT, "config")])
 try:
-    print("又点开一次：", again.wait(20), do("rect", quiet=True))
+    print("又点开一次：", again.wait(20), time.sleep(2) or do("rect", quiet=True))
 except subprocess.TimeoutExpired:
     print("又点开一次：没退出，自己又开了一个")
     again.kill()

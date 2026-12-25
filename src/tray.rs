@@ -151,8 +151,11 @@ impl Shown {
         menu
     }
 
-    /// 图标旁边写的（只有 macOS 写得了）
+    /// 图标旁边写的（只有 macOS 写得了）；Linux 上是它的名字，桌面拿去给读屏念、列在托盘的设置里
     fn title(&self) -> String {
+        if cfg!(target_os = "linux") {
+            return "EDITH".into();
+        }
         match (self.waiting.len(), self.working.len()) {
             (0, 0) => String::new(),
             (0, n) => n.to_string(),
@@ -242,13 +245,19 @@ mod dock {
 }
 
 /// Linux 的桌面不一定有放图标的地方（GNOME 要装扩展）：没有就别藏，不然找不回来
+#[cfg(target_os = "linux")]
 fn seen() -> bool {
-    if !cfg!(target_os = "linux") {
-        return true;
-    }
-    let name = "org.kde.StatusNotifierWatcher";
-    let args = ["--user", "--timeout=1", "get-property", name, "/StatusNotifierWatcher", name, "IsStatusNotifierHostRegistered"];
-    std::process::Command::new("busctl").args(args).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
+    let ask = || -> zbus::Result<bool> {
+        let bus = zbus::blocking::connection::Builder::session()?.method_timeout(Duration::from_secs(1)).build()?;
+        let name = "org.kde.StatusNotifierWatcher";
+        zbus::blocking::Proxy::new(&bus, name, "/StatusNotifierWatcher", name)?.get_property("IsStatusNotifierHostRegistered")
+    };
+    ask().unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn seen() -> bool {
+    true
 }
 
 impl App {
@@ -404,10 +413,11 @@ impl State {
         self.finish_dictation();
         self.aide.hang_up();
         (self.closing, self.hidden, self.focused, self.brain.away) = (false, true, false, true);
-        self.anew = true;
         self.mouse = (-1.0, -1.0); // 叫回来时鼠标不在「关闭」上了，别还红着
         self.follow_web();
         self.window.set_visible(false);
+        #[cfg(target_os = "linux")]
+        crate::frame::tuck(self);
     }
 
     pub fn come_back(&mut self) {

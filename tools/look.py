@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""在 Windows、Linux（GNOME）上把真窗口开起来走一遍，一步一张截图。用法：look.py <客户端> <edith> <放截图的目录>
-模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，按按钮、填字用 win.ps1 / gnome.py。
+"""在 Windows、Linux（GNOME、KDE）上把真窗口开起来走一遍，一步一张截图。用法：look.py <客户端> <edith> <放截图的目录>
+模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，按按钮、填字用 win.ps1 / linux.py。
 Mac 上只走 notice_steps.py：客户端是「应用程序」里那个 .app 的，AXREAD 放编好的 tools/axread.swift。
-步骤：两边一样的在 look_steps.py，各自的在 win_steps.py、gnome_steps.py；只走别的几份：STEPS="几份的名字"。"""
+步骤：两边一样的在 look_steps.py，各自的在 win_steps.py、gnome_steps.py、kde_steps.py；只走别的几份：STEPS="几份的名字"。"""
 import json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(OUT, "家")
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 if not WIN and not MAC:
-    import gnome
+    import linux
 WORK = os.path.join(ROOT, "小店")
 SAMPLE = open(os.path.join(HERE, "sample.md"), encoding="utf-8").read()
 
@@ -96,7 +96,7 @@ def do(*steps, quiet=False):
         steps = [s for s in steps if not s.startswith("shot:")]
         said = subprocess.run([os.environ["AXREAD"], str(app.pid if app else 0), *steps], capture_output=True, text=True).stdout.strip() if steps else ""
     else:
-        said = gnome.run(app.pid if app else 0, steps)
+        said = linux.run(app.pid if app else 0, steps)
     global stuck
     if "窗口没反应了" in said and not stuck:
         stuck = True
@@ -178,7 +178,7 @@ def say(text, wait):
 
 
 try:
-    for part in os.environ.get("STEPS", "look_steps.py " + ("win_steps.py" if WIN else "gnome_steps.py")).split():
+    for part in (os.environ.get("STEPS") or "look_steps.py " + ("win_steps.py" if WIN else "kde_steps.py" if linux.KDE else "gnome_steps.py")).split():
         exec(open(os.path.join(HERE, part), encoding="utf-8").read())
 finally:
     print("客户端还在" if app.poll() is None else f"客户端没了：{app.poll()}")

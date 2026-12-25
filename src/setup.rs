@@ -434,12 +434,12 @@ impl<J: Job> Little<J> {
         v.pictures.upload(&v.gpu.queue, screen, scale);
         v.text.prepare(&v.gpu.device, &v.gpu.queue, (v.gpu.config.width, v.gpu.config.height), scale, |_| None);
         use wgpu::CurrentSurfaceTexture as Got;
-        let shown = match v.gpu.surface.get_current_texture() {
+        let shown = match v.gpu.frame() {
             Got::Success(t) | Got::Suboptimal(t) => t,
             // 刚露出来、被挡着时系统不给画面：过一会儿再画，不然一直是白的
             got => {
                 if !matches!(got, Got::Occluded | Got::Timeout) {
-                    v.gpu.surface.configure(&v.gpu.device, &v.gpu.config);
+                    v.gpu.configure();
                 }
                 let post = self.post.clone();
                 std::thread::spawn(move || {

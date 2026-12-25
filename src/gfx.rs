@@ -12,7 +12,8 @@ pub struct Gpu {
     pub instance: wgpu::Instance, // 留着：画面靠它活着
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    pub surface: wgpu::Surface<'static>,
+    /// 空的：窗口收起来了（frame::tuck），叫回来换上新的
+    surface: Option<wgpu::Surface<'static>>,
     pub config: wgpu::SurfaceConfiguration,
     pub can_capture: bool,
     pub adapter_name: String,
@@ -30,7 +31,7 @@ impl Gpu {
     /// wake：设备没了时叫醒窗口
     pub fn new(window: &Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Gpu, String> {
         let gpu = pollster::block_on(Gpu::open(window, display, wake, None))?;
-        gpu.surface.configure(&gpu.device, &gpu.config);
+        gpu.configure();
         Ok(gpu)
     }
 
@@ -38,7 +39,7 @@ impl Gpu {
     pub fn regain(&mut self, window: &Arc<Window>) -> Result<(), String> {
         let new = pollster::block_on(Gpu::open(window, self.display.clone(), self.wake.clone(), Some(self.clear)))?;
         drop(std::mem::replace(self, new)); // 旧的先放手：一个窗口只能有一份画面
-        self.surface.configure(&self.device, &self.config);
+        self.configure();
         Ok(())
     }
 
@@ -98,13 +99,13 @@ impl Gpu {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        Ok(Gpu { instance, device, queue, surface, config, can_capture, adapter_name, soft, clear, lost, display, wake })
+        Ok(Gpu { instance, device, queue, surface: Some(surface), config, can_capture, adapter_name, soft, clear, lost, display, wake })
     }
 
     /// 换到这个窗口上画
     #[cfg(target_os = "linux")]
     pub fn onto(&mut self, window: &Arc<Window>) -> Result<(), String> {
-        self.surface = self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        self.surface = Some(self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?);
         let size = window.inner_size();
         self.resize(size.width, size.height);
         Ok(())
@@ -113,7 +114,25 @@ impl Gpu {
     pub fn resize(&mut self, w: u32, h: u32) {
         self.config.width = w.max(1);
         self.config.height = h.max(1);
-        self.surface.configure(&self.device, &self.config);
+        self.configure();
+    }
+
+    pub fn configure(&self) {
+        if let Some(s) = &self.surface {
+            s.configure(&self.device, &self.config);
+        }
+    }
+
+    /// 下一帧画在哪
+    pub fn frame(&self) -> wgpu::CurrentSurfaceTexture {
+        self.surface.as_ref().map_or(wgpu::CurrentSurfaceTexture::Occluded, |s| s.get_current_texture())
+    }
+
+    /// 不再碰这个窗口：交出去的都画完了才放手
+    #[cfg(target_os = "linux")]
+    pub fn leave(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.surface = None;
     }
 }
 

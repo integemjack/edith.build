@@ -2,13 +2,10 @@
 # 前一半当桌面还没摆好（刚登录）：托盘图标的扩展一直不回话，窗口也不该等它
 TURNS = int(os.environ.get("TURNS", "6"))
 if not WIN and not MAC:
-    for name in gnome.shell("Main.extensionManager.getUuids()") or []:
-        if "appindicator" in name.lower():
-            gnome.shell(f"Main.extensionManager.enableExtension('{name}')")
-    time.sleep(3)
+    linux.desk.tray()
 for turn in range(TURNS):
-    if not WIN and not MAC:
-        gnome.shell(f"Main.layoutManager._startingUp = {'true' if turn < TURNS // 2 else 'false'}; 0")
+    if not WIN and not MAC and not linux.KDE:
+        linux.desk.shell(f"Main.layoutManager._startingUp = {'true' if turn < TURNS // 2 else 'false'}; 0")
     begun = time.time()
     start()
     print(f"第 {turn + 1} 次：{time.time() - begun:.1f} 秒", flush=True)

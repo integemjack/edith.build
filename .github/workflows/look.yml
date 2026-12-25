@@ -1,4 +1,4 @@
-# 在真的 Windows、GNOME 上把窗口开起来走一遍（tools/look.py），再真的装一遍、自动更新一次、卸掉（tools/install_look.py），截图放在这一轮的附件里。
+# 在真的 Windows、GNOME、KDE 上把窗口开起来走一遍（tools/look.py），再真的装一遍、自动更新一次、卸掉（tools/install_look.py），截图放在这一轮的附件里。
 # 推到 look 分支时跑，不打包。
 name: look
 
@@ -124,6 +124,56 @@ jobs:
             shots/notice/*.txt
             shots/install/*.png
             shots/install/*.txt
+
+  # KDE：Fedora 的容器里起一个 Plasma。截图要一块显卡，vgem 是假的那种
+  kde:
+    name: kde-${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [look, notice, install]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STEPS: ${{ matrix.part == 'notice' && 'notice_steps.py' || '' }}
+      EDITH_DESKTOP_RELEASES: ${{ matrix.part == 'install' && 'file:///w/shots/kde/release' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: look-kde-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_number }}
+          restore-keys: |
+            look-kde-${{ matrix.part }}-
+            look-linux-x64-
+            cargo-linux-x64-
+      - name: Build
+        run: |
+          T=x86_64-unknown-linux-gnu; mkdir -p shots/kde; sudo modprobe vgem
+          if [ ${{ matrix.part }} = install ]; then
+            tools/package.sh v0.0.1 $T; tools/package.sh v0.0.2 $T
+            echo "RUN=tools/install_look.py dist shots/kde" >> "$GITHUB_ENV"
+          else
+            CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --target $T
+            gh release download -R integemjack/edith -p "edith-*-linux-x64.tar.gz" -D brain; tar -xzf brain/*.tar.gz -C brain
+            echo "RUN=tools/look.py target/$T/release/edith-desktop $(find brain -name edith -type f | head -1) shots/kde" >> "$GITHUB_ENV"
+          fi
+      - name: KDE
+        run: |
+          set -o pipefail
+          docker run --rm --privileged --shm-size=1g -e STEPS -e GH_TOKEN -e EDITH_DESKTOP_RELEASES -v "$PWD:/w" -w /w fedora:latest tools/kde-box.sh /usr/bin/python3 -u $RUN 2>&1 | tee said.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-kde-${{ matrix.part }}
+          path: |
+            said.txt
+            shots/kde/*.png
+            shots/kde/*.txt
 
   # 打开 .dmg 是什么样；从「下载」、从 .dmg 里打开时移到「应用程序」，再看它自己更新
   dmg:

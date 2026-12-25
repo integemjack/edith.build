@@ -28,9 +28,7 @@ def bubble(wait):
 def look():
     if MAC:
         return [l.strip() for l in center("tree").splitlines() if "「EDITH, " in l]
-    said = gnome.shell("""(() => { const t = Main.messageTray; const b = t._banner; if (!b) return null; const [x, y] = b.get_transformed_position(); const [w, h] = b.get_transformed_size();
-      return [x + w / 2, y + h / 2, t._notification.source.title + ' / ' + t._notification.title + ' / ' + t._notification.body]; })()""")
-    return said and [int(said[0]), int(said[1]), said[2]]
+    return linux.desk.banner()
 
 
 def center(*steps):
@@ -42,7 +40,7 @@ def center(*steps):
 def away():
     """去别的程序里待着"""
     global other
-    other = subprocess.Popen(["notepad"] if WIN else ["open", "-a", "TextEdit"] if MAC else ["gnome-text-editor", "--new-window"])
+    other = subprocess.Popen(["notepad"] if WIN else ["open", "-a", "TextEdit"] if MAC else ["kwrite"] if linux.KDE else ["gnome-text-editor", "--new-window"])
     time.sleep(3)
     watch()
 
@@ -71,10 +69,10 @@ def back(name, wait=80):
     elif MAC:
         print(center("act:AXPress@「EDITH, "))
     else:
-        gnome.click(got[0], got[1])
+        linux.click(got[0], got[1])
     time.sleep(3)
     snap(name + "，点了以后")
-    print("前面的是：", ahead(), "我们的窗口：", [(w["x"], w["y"], w["w"], w["h"]) for w in gnome.windows(app.pid)] if not WIN and not MAC else "")
+    print("前面的是：", ahead(), "我们的窗口：", [(w["x"], w["y"], w["w"], w["h"]) for w in linux.desk.windows(app.pid)] if not WIN and not MAC else "")
 
 
 def snap(name):
@@ -87,7 +85,7 @@ def snap(name):
     elif MAC:
         subprocess.run(["screencapture", "-x", file])
     else:
-        gnome.run(0, ["shot:" + file])
+        linux.run(0, ["shot:" + file])
 
 
 def ahead():
@@ -95,17 +93,13 @@ def ahead():
         front = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True).stdout.strip()
         return subprocess.run(["lsappinfo", "info", "-only", "name", front], capture_output=True, text=True).stdout.strip()
     if not WIN:
-        return gnome.shell("global.display.focus_window ? global.display.focus_window.get_wm_class() : ''")
+        return linux.desk.ahead()
     code = "Add-Type -Name F -Namespace W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern int GetWindowThreadProcessId(IntPtr h, out int p);'; $p = 0; [void][W.F]::GetWindowThreadProcessId([W.F]::GetForegroundWindow(), [ref]$p); (Get-Process -Id $p).Name"
     return subprocess.run(["powershell", "-NoProfile", "-Command", code], capture_output=True, text=True).stdout.strip()
 
 
 if not WIN and not MAC:
-    print("扩展：", said := gnome.shell("Main.extensionManager.getUuids()"))
-    for name in said or []:
-        if "appindicator" in name.lower():
-            gnome.shell(f"Main.extensionManager.enableExtension('{name}')")
-    time.sleep(3)
+    linux.desk.tray()
 if WIN:
     do("screen:1920,1080")
     time.sleep(2)
@@ -136,7 +130,7 @@ else:
     x, y, w, h = at()
     do(f"click:{x + w - 23},{y + 22}", "sleep:1500")
 snap("关了窗口")
-print("关了以后：", "程序还在" if app.poll() is None else "程序没了", [w["title"] for w in gnome.windows(app.pid)] if not WIN and not MAC else "")
+print("关了以后：", "程序还在" if app.poll() is None else "程序没了", [w["title"] for w in linux.desk.windows(app.pid)] if not WIN and not MAC else "")
 if app.poll() is None:
     watch()
     back("藏着时做完")
