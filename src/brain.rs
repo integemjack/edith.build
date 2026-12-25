@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::chat::MsgView;
 use crate::doc::{Line, Row, State, Tone};
+use crate::fleet::{Lists, There};
 use crate::icon::Icon;
 use crate::look;
 use crate::places::leaf;
@@ -34,7 +35,7 @@ pub enum Changed {
     Reset,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Summary {
     pub id: String,
     pub title: String,
@@ -821,7 +822,9 @@ pub struct Brain {
     pub fetch: Option<crate::opener::Fetch>,
     pub fetched: Option<Result<std::path::PathBuf, String>>,
     /// 这台机器上别的目录里的会话：（目录，会话）。没问过是 None
-    pub others: Option<Vec<(String, Vec<Summary>)>>,
+    pub others: Option<Lists>,
+    /// 别的机器上的（第几版，fleet.rs）
+    pub afar: (u64, Vec<There>),
     /// 找不到了、可能是改成了这里的目录，和它有几段会话
     pub strays: Vec<(String, u64)>,
     looked: (String, bool),
@@ -975,6 +978,7 @@ impl Brain {
             kept: None,
             inside: Vec::new(),
             others: None,
+            afar: Default::default(),
             strays: Vec::new(),
             sized: 0,
             fetch: None,
@@ -2469,6 +2473,9 @@ impl Brain {
                 self.summaries.retain(|s| !old.contains(s.id.as_str()));
                 self.summaries.extend(rows.iter().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary));
                 self.summaries.sort_by_key(|s| std::cmp::Reverse(s.updated)); // 新的在前
+                // 刚从别处换过来的：这个目录的还算在别的目录里
+                let here = &self.workspace;
+                self.others.iter_mut().for_each(|all| all.retain(|o| o.0 != *here));
                 // 头一次在这个目录用：说不定是别的目录改了名、挪过来的
                 if first_time && self.summaries.is_empty() {
                     self.request("sessions.strays", json!({}), Req::Strays);
@@ -2563,7 +2570,12 @@ impl Brain {
                 let all = r["models"].as_array().map(Vec::as_slice).unwrap_or_default();
                 // 老的 edith 没配模型就起不来，所以空的也是新的
                 self.modern = true;
+                let could = self.manage;
                 self.manage = all.iter().all(|m| m["fixed"].is_boolean());
+                // 会话列表比它先到的：那时候还问不了别的目录
+                if self.manage && !could && self.listed {
+                    self.list_others();
+                }
                 self.fallback = text(&r["fallback"]);
                 let off = |v: &Value| Off {
                     url: text(&v["baseURL"]),
@@ -3583,7 +3595,7 @@ fn shown(text: &str) -> String {
     text.to_string()
 }
 
-fn summary(s: &Value) -> Summary {
+pub fn summary(s: &Value) -> Summary {
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     // 第一轮做完才有标题：先用交来的那句
     let mut title = text(&s["title"]);

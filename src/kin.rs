@@ -133,7 +133,7 @@ pub fn families(all: &[Summary], shut: &BTreeSet<String>, now: Option<&str>) -> 
         let latest = out.iter().map(|k| k.latest).max().unwrap_or(0);
         for i in 0..out.len() {
             out[i].kids = out[i + 1..].iter().take_while(|k| k.deep > out[i].deep).count();
-            out[i].shut = out[i].kids > 0 && shut.contains(&all[out[i].at].id);
+            out[i].shut = out[i].kids > 0 && shut.contains(crate::fleet::raw(&all[out[i].at].id));
             (out[i].latest, out[i].pinned) = (latest, all[root].pinned);
         }
         // 收着的：下面的不列（打开着的那段留着）

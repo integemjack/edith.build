@@ -59,7 +59,7 @@ impl Row {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Board {
     rows: Vec<Row>,
     /// 点过开关没有；没点过的窗口够宽就开着
@@ -102,6 +102,11 @@ impl Board {
         self.moved |= was != now || !self.rows.iter().all(named);
         self.finished.extend(was.difference(&now).cloned());
         self.finished.retain(|id| !now.contains(id));
+    }
+
+    /// 和那台断开了：在干什么都不知道了
+    pub fn clear(&mut self) {
+        self.rows.clear();
     }
 
     fn busy(&self) -> HashSet<String> {
@@ -267,7 +272,10 @@ impl State {
         match (found, row) {
             (Some(i), _) if self.alone.is_some() => self.want = Some(crate::windows::Want::Visit(self.brain.summaries[i].id.clone())),
             (Some(i), _) => self.open_row(i),
-            (_, Some(row)) if self.alone.is_some() && !row.dir.is_empty() => self.want = Some(crate::windows::Want::Alone(row.id, Some(row.dir), None)),
+            (_, Some(row)) if self.alone.is_some() && !row.dir.is_empty() => {
+                let host = self.place.as_ref().and_then(|p| p.host.clone());
+                self.want = Some(crate::windows::Want::Alone(row.id, Some(crate::places::Place { host, dir: row.dir }), None));
+            }
             (_, Some(row)) if row.dir.is_empty() => self.say("不知道它在哪个目录".into()),
             // 别的目录里的：换过去再打开
             (_, Some(row)) => self.go_dir(row.dir, Some(row.id), o),

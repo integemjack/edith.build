@@ -392,6 +392,12 @@ pub struct Aide {
     seen: Option<String>,
 }
 
+/// 连上那台的助手程序先说的
+pub fn greeting() -> Value {
+    let client = json!({ "name": "EDITH", "version": crate::update::version(), "platform": std::env::consts::OS, "kind": "desktop" });
+    json!({ "protocol": 1, "client": client, "features": ["flow", "brief"] })
+}
+
 impl Aide {
     /// 那台没装助手，也没在装
     pub fn absent(&self) -> bool {
@@ -531,8 +537,7 @@ impl Aide {
             Ok(conn) => {
                 self.conn = Some(conn);
                 self.status = "正在连助手…".into();
-                let client = json!({ "name": "EDITH", "version": crate::update::version(), "platform": std::env::consts::OS, "kind": "desktop" });
-                self.ask("hello", json!({ "protocol": 1, "client": client, "features": ["flow", "brief"] }), Ask::Hello);
+                self.ask("hello", greeting(), Ask::Hello);
             }
             Err(e) => self.status = format!("起不了助手的连接：{e}"),
         }

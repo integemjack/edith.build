@@ -7,6 +7,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::cards::Card;
+use crate::fleet::{self, raw};
 use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
@@ -33,8 +34,8 @@ fn same_host(a: &Option<Place>, b: &Option<Place>) -> bool {
 
 /// 窗口自己办不了、要外面办的
 pub enum Want {
-    /// 这段会话单独开一个窗口：在别的目录的话是哪个目录、放在哪（松手的地方，屏幕上的像素）
-    Alone(String, Option<String>, Option<PhysicalPosition<f64>>),
+    /// 这段会话单独开一个窗口：在别的目录、别的机器的话是哪里、放在哪（松手的地方，屏幕上的像素）
+    Alone(String, Option<Place>, Option<PhysicalPosition<f64>>),
     /// 已经单独开着的：叫到前面来
     Front(String),
     /// 单独一段的窗口里点了别的会话：在完整的窗口里打开，没有就也单独开
@@ -72,9 +73,8 @@ impl State {
         if self.brain.unseen.iter().any(asks) {
             return Some(look::GREEN);
         }
-        // 别的目录的
-        let far = |of: &dyn Fn(&str) -> bool| self.brain.others.iter().flatten().flat_map(|o| &o.1).any(|s| of(&s.id));
-        if far(&|id| self.aide.board.of(id).is_some_and(|r| r.asks().is_some())) {
+        // 别的目录、别的机器的
+        if self.brain.beyond().flat_map(|o| o.2).any(|s| self.said_of(&s.id).is_some_and(|r| r.asks().is_some())) {
             return Some(look::AMBER);
         }
         (self.aide.fresh || self.update.is_some()).then_some(look::ACCENT)
@@ -83,7 +83,8 @@ impl State {
     /// 列表里的第几段单独开一个窗口
     pub fn stand_alone(&mut self, i: usize, at: Option<PhysicalPosition<f64>>) {
         if let Some(id) = self.brain.listed(i).map(|s| s.id.clone()) {
-            self.want = Some(Want::Alone(id, self.brain.far(i).map(|f| f.0.into()), at));
+            let place = self.brain.far(i).is_some().then(|| self.place_of(i));
+            self.want = Some(Want::Alone(id, place, at));
         }
     }
 
@@ -138,6 +139,12 @@ impl State {
         self.text.push(Src::Label(a), x + 12.0, y + 6.0, NO_CLIP, look::INK);
         self.text.push(Src::Label(b), x + 12.0, y + 26.0, NO_CLIP, if out { look::ACCENT } else { look::DIM });
         self.text.top = false;
+    }
+
+    /// 单独一段会话的窗口：从 from 那里的窗口看，那段叫什么（在别的机器上的带着是哪台）
+    fn alone_as(&self, from: &Option<Place>) -> Option<String> {
+        let id = self.alone.as_ref()?;
+        Some(if same_host(&self.place, from) { id.clone() } else { fleet::tagged(id, self.place.as_ref()?.host.as_deref()) })
     }
 
     /// 单独一段的窗口：那段没了（在别处删了）就该关了
@@ -227,7 +234,7 @@ impl App {
         }
         for i in 0..self.windows.len() {
             match self.windows[i].want.take() {
-                Some(Want::Alone(id, dir, at)) => {
+                Some(Want::Alone(id, place, at)) => {
                     // 正看着的那段搬出去：草稿跟着走，这边换成新对话
                     let st = &mut self.windows[i];
                     if st.brain.current() == Some(id.as_str()) && !st.brain.blank() {
@@ -235,7 +242,7 @@ impl App {
                         st.window.request_redraw();
                     }
                     if !self.front(i, &id) {
-                        self.open_window(el, Some(i), dir, Some(id), None, at);
+                        self.open_window(el, Some(i), place, Some(raw(&id).into()), None, at);
                     }
                 }
                 Some(Want::Front(id)) => drop(self.front(i, &id)),
@@ -279,6 +286,7 @@ impl App {
                 None => {}
             }
         }
+        self.follow_fleet();
         self.follow_tray();
         #[cfg(target_os = "macos")]
         self.follow_bar();
@@ -287,7 +295,7 @@ impl App {
             let place = self.windows[i].place.clone();
             let popped: Vec<Card> = crate::cards::ALL.into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
             self.windows[i].cards.out = popped;
-            let out: HashSet<String> = self.windows.iter().filter(|s| same_host(&s.place, &place) && s.cards.only.is_none()).filter_map(|s| s.alone.clone()).collect();
+            let out: HashSet<String> = self.windows.iter().filter(|s| s.cards.only.is_none()).filter_map(|s| s.alone_as(&place)).collect();
             let st = &mut self.windows[i];
             if st.alone.is_none() {
                 st.brain.unseen.retain(|id| !out.contains(id));
@@ -296,6 +304,23 @@ impl App {
                     st.window.request_redraw();
                 }
             }
+        }
+    }
+
+    /// 别的机器上的会话：各个窗口不在的那几台后台连着，有变化的给它们
+    fn follow_fleet(&mut self) {
+        let full = || self.windows.iter().filter(|s| s.alone.is_none() && !s.closing && s.place.is_some());
+        let mut fleet = self.fleet.borrow_mut();
+        // 头一次等窗口自己的连好了再说，不和它抢；跑分的不连
+        if self.o.bench.is_some() || fleet.rev == 0 && !full().any(|s| s.brain.listed || !s.brain.has_conn()) {
+            return;
+        }
+        let hosts: Vec<Option<&str>> = full().map(|s| s.place.as_ref().and_then(|p| p.host.as_deref())).collect();
+        fleet.follow(&hosts, &self.o);
+        let rev = fleet.rev;
+        for st in self.windows.iter_mut().filter(|s| s.alone.is_none() && s.brain.afar.0 != rev) {
+            st.brain.afar = (rev, fleet.seen(st.place.as_ref().and_then(|p| p.host.as_deref())));
+            st.window.request_redraw();
         }
     }
 
@@ -348,7 +373,7 @@ impl App {
     /// 这段会话单独开着的窗口叫到前面；没有回 false
     fn front(&self, from: usize, id: &str) -> bool {
         let place = &self.windows[from].place;
-        let Some(st) = self.windows.iter().find(|s| s.alone.as_deref() == Some(id) && same_host(&s.place, place) && s.cards.only.is_none()) else { return false };
+        let Some(st) = self.windows.iter().find(|s| s.cards.only.is_none() && s.alone_as(place).as_deref() == Some(id)) else { return false };
         st.window.set_minimized(false);
         st.window.focus_window();
         true

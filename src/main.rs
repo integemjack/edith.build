@@ -34,6 +34,7 @@ mod doc;
 mod doing;
 mod files;
 mod find;
+mod fleet;
 mod folders;
 mod fonts;
 mod frame;
@@ -182,7 +183,9 @@ enum UserEvent {
     Added(machines::Machine, Result<(), String>),
     /// 这几个目录不在了
     Gone(Vec<String>),
-    /// 别的目录里的会话改好了（side.rs）
+    /// 别的机器上的会话有消息了（fleet.rs）
+    Fleet,
+    /// 别的目录、别的机器上的会话改好了（side.rs）
     Managed(proto::Answer),
     /// 客户端的新版本准备好了
     Update(Result<update::Ready, String>),
@@ -766,6 +769,8 @@ struct State {
     chat: Chat,
     composer: Composer,
     kept: Rc<RefCell<kept::Kept>>,
+    /// 别的机器上的会话，几个窗口共用
+    fleet: Rc<RefCell<fleet::Fleet>>,
     /// 界面放大了多少
     zoom: f32,
     /// 会话列表收着
@@ -939,6 +944,7 @@ struct App {
     windows: Vec<State>,
     /// 开过几个
     opened: u32,
+    fleet: Rc<RefCell<fleet::Fleet>>,
     tray: tray::Tray,
     #[cfg(target_os = "macos")]
     bar: topbar::Bar,
@@ -1249,11 +1255,25 @@ impl State {
         let place = place.into();
         self.park();
         // 同一台机器上助手还是那个：跟它说了一半的留着
-        let kept = self.place.as_ref().zip(place.as_ref()).is_some_and(|(old, new)| old.host == new.host).then(|| self.unsaid());
+        let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
+        let kept = (from.is_some() && from == to).then(|| self.unsaid());
+        // 列表先接着用，那边的到了再换上，不闪一下
+        let here = self.here();
+        let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
         self.drop_aide();
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
+        } else if self.alone.is_none() {
+            let mut fleet = self.fleet.borrow_mut();
+            if let Some(from) = from {
+                fleet.keep(from.as_deref(), lists, board);
+            }
+            (lists, board) = to.map_or_else(Default::default, |to| fleet.take(to.as_deref()));
+        }
+        self.aide.board = board;
+        if let Some(to) = &place {
+            self.brain.take_lists(lists, &to.dir);
         }
         self.chat.clear();
         self.open.clear();
@@ -3438,7 +3458,7 @@ impl State {
 
 impl App {
     /// 开一个窗口。from：从哪个窗口开的（没有就是刚启动）；dir：那台机器上的哪个目录（没有就同一个）；alone：只有这一段会话；only：只有一张卡片；at：放在哪
-    fn open_window(&mut self, el: &ActiveEventLoop, from: Option<usize>, dir: Option<String>, alone: Option<String>, only: Option<Card>, at: Option<PhysicalPosition<f64>>) {
+    fn open_window(&mut self, el: &ActiveEventLoop, from: Option<usize>, to: Option<Place>, alone: Option<String>, only: Option<Card>, at: Option<PhysicalPosition<f64>>) {
         let t0 = Instant::now();
         self.opened += 1;
         let post = Post { proxy: self.proxy.clone(), win: self.opened };
@@ -3513,7 +3533,7 @@ impl App {
         let panel = Panel { tree, tl, ov, scene, look, pick: None, view_rect: [0.0; 4], shown: o.tree, conv: None, version: u64::MAX };
         // 命令行给了就开那个；没给就接着开上次的
         let place = match (&o.ssh, o.dir.as_str()) {
-            _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()).map(|p| Place { dir: dir.unwrap_or(p.dir), ..p }),
+            _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()).map(|p| to.unwrap_or(p)),
             (Some(host), dir) => Some(Place { host: Some(host.clone()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
             (None, "") => places.recent.first().cloned(),
             // 主机:目录（C:\\ 不是主机）
@@ -3654,6 +3674,7 @@ impl App {
             dressed: false,
             front: true,
             kept,
+            fleet: self.fleet.clone(),
         };
         match only {
             // 里面跑着的马上搬过来（windows.rs），不先开一个空的
@@ -3702,6 +3723,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, (win, ev): (u32, UserEvent)) {
         if let UserEvent::Tray(id) = &ev {
             return self.picked_tray(el, id);
+        }
+        if let UserEvent::Fleet = &ev {
+            return self.fleet.borrow_mut().poll(&self.o);
         }
         if let UserEvent::Act(req) = &ev {
             let Some(id) = self.windows.iter_mut().find(|s| s.proxy.win == win).and_then(|s| s.act(req).then(|| s.window.id())) else { return };
@@ -3910,6 +3934,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if on {
                     st.retry_aide();
                     st.brain.list_others();
+                    st.fleet.borrow_mut().nudge();
                 }
                 if !on {
                     st.let_go(None);
@@ -4508,7 +4533,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.settle(el);
-        el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).chain([self.fleet.borrow().due()]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -4609,7 +4634,8 @@ fn main() {
             eprintln!("再点开时叫不到这个：{e}");
         }
     }
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
+    let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), one: one.then_some(dir) };
     if let Err(e) = el.run_app(&mut app) {
         // Linux 上注销、关机：桌面先走了。不是崩了，该存的照样存
         eprintln!("桌面断开了：{e}");

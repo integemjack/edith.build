@@ -170,7 +170,7 @@ impl State {
     /// 会话列表里的一段：右键、点后面那三个点
     pub fn pop_row(&mut self, i: usize) {
         let Some(s) = self.brain.listed(i).cloned() else { return };
-        let (can, free, here) = (self.brain.connected() && self.brain.manage, !self.busy_row(i), self.brain.far(i).is_none());
+        let (can, free, here) = (self.reaches(i) && (self.brain.manage || self.brain.there(i).is_some()), !self.busy_row(i), self.brain.far(i).is_none());
         let all = [
             (can, "在同一目录新建对话", Hit::NewBeside(i)),
             (can && here, "新建子会话", Hit::Under(i)),
@@ -180,7 +180,7 @@ impl State {
             (can, "重命名", Hit::Rename(i)),
             (can && free && here, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
             (can, LINE.0, LINE.1),
-            (self.brain.connected(), "删除…", Hit::Remove(i)),
+            (self.reaches(i), "删除…", Hit::Remove(i)),
         ];
         self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
         if let Some(p) = &mut self.popup {
@@ -191,6 +191,11 @@ impl State {
     /// 会话列表怎么排
     pub fn pop_sorts(&mut self) {
         self.pop(vec![("目录排序", Hit::ByTime(false)), ("时间排序", Hit::ByTime(true))]);
+    }
+
+    /// 是右键菜单里的一项
+    pub fn in_popup(&self, r: [f32; 4]) -> bool {
+        self.popup.as_ref().is_some_and(|p| p.rows.iter().any(|row| row.1 == r))
     }
 
     /// 菜单开着的是哪段会话的

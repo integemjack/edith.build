@@ -236,7 +236,7 @@ impl State {
         let mut bits: Vec<Bit> = Vec::new();
         let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
         let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
-        let in_menu = |hit: Hit| matches!(hit, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) | Hit::Context(_));
+        let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_)) || self.in_popup(s.0)).collect();
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
             let (text, w, h, key) = match it.src {
                 Src::Label(k) => {
@@ -270,12 +270,12 @@ impl State {
                 .filter(|i| !matches!(stops[*i].1, Hit::Said(m) if !matches!(said.get(&m), Some(Target::Toggle(_)))))
                 // 菜单里的字先归菜单，它盖着的那些小按钮再小也不是
                 .min_by(|a, b| {
-                    let of = |i: usize| (it.layer % 2 == 0 || !in_menu(stops[i].1), stops[i].0[2] * stops[i].0[3]);
+                    let of = |i: usize| (it.layer % 2 == 0 || !in_menu[i], stops[i].0[2] * stops[i].0[3]);
                     of(*a).partial_cmp(&of(*b)).unwrap_or(std::cmp::Ordering::Equal)
                 });
             if let Some(i) = owner {
                 // 菜单盖着的字（单数层是浮在上面的）不算菜单的
-                if it.layer % 2 == 0 && in_menu(stops[i].1) {
+                if it.layer % 2 == 0 && in_menu[i] {
                     continue;
                 }
                 words[i].push(((top / 12.0) as i32, left as i32, text));
@@ -332,7 +332,7 @@ impl State {
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };
-            let mut known = self.names.iter().rev().filter(|n| (n.sheet || floor == 0) && inside(r, n.r[0] + n.r[2] / 2.0, n.r[1] + n.r[3] / 2.0) && n.r[2] * n.r[3] > r[2] * r[3] * 0.4);
+            let mut known = self.names.iter().rev().filter(|n| !self.in_popup(r) && (n.sheet || floor == 0) && inside(r, n.r[0] + n.r[2] / 2.0, n.r[1] + n.r[3] / 2.0) && n.r[2] * n.r[3] > r[2] * r[3] * 0.4);
             let chosen = match hit {
                 Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
                 Hit::Fallback(switch) => Some(switch == (self.brain.fallback == "switch")),

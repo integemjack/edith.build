@@ -1,0 +1,382 @@
+//! 别的机器上的会话，和这台的一起列在左边（同 Friday）：加过的每台后台连着，不用先换机器才看得到，点了就过去。
+//! 一台两件事：那台的助手程序推来谁在跑、谁在等人（没装就不知道）；有哪些会话连上去问一次就走——刚连上时、有一段开始忙或忙完时。
+//! 没连上的越隔越久再试，不追着连。窗口自己在的那台归它自己的连接管，都在那台时这里就不连。
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::board::Board;
+use crate::brain::{Summary, introduce, summary};
+use crate::places::{Place, Places};
+use crate::proto::{Answer, Conn, Incoming};
+use crate::windows::Post;
+use crate::{Opts, UserEvent, install, machines};
+
+/// 哪个目录、里面有哪几段
+pub type Lists = Vec<(String, Vec<Summary>)>;
+
+/// 有一段忙完了、又开始忙：最多这么久去问一次列表
+const GAP: Duration = Duration::from_secs(3);
+/// 人回到窗口来：上次问过这么久了就再问一次
+const STALE: Duration = Duration::from_secs(60);
+
+/// 第几次没连上：隔多久再试
+fn later(tries: u32) -> Duration {
+    Duration::from_secs((5 << tries.min(7)).min(600))
+}
+
+/// 一台上有什么：各个窗口照着画
+#[derive(Clone, Default)]
+pub struct There {
+    /// 哪台（空的是本机）
+    pub host: Option<String>,
+    /// 里面的编号都带着是哪台的（`tagged`）
+    pub dirs: Rc<Lists>,
+    pub board: Rc<Board>,
+}
+
+/// 别的机器上的会话编号后面写上是哪台：带到别的机器去的那段两边编号一样
+pub fn tagged(id: &str, host: Option<&str>) -> String {
+    format!("{id}@{}", host.unwrap_or(""))
+}
+
+/// 那台自己认的编号
+pub fn raw(id: &str) -> &str {
+    id.split('@').next().unwrap_or(id)
+}
+
+fn name_all(dirs: Lists, name: impl Fn(&str) -> String) -> Lists {
+    let one = |s: Summary| Summary { id: name(&s.id), parent: s.parent.as_deref().map(&name), ..s };
+    dirs.into_iter().map(|(dir, all)| (dir, all.into_iter().map(one).collect())).collect()
+}
+
+#[derive(Default)]
+struct Line {
+    there: There,
+    /// 有窗口要看它
+    on: bool,
+    /// 那台的助手程序；没装的是 bare：只列会话
+    conn: Option<Conn>,
+    bare: bool,
+    /// 正在问有哪些会话、上次什么时候问到的
+    asking: bool,
+    looked: Option<Instant>,
+    /// 什么时候（再）去问；一连几次没连上了
+    due: Option<Instant>,
+    tries: u32,
+    /// 为什么没连上；人不管就好不了的（不认密钥）不再自己试
+    trouble: String,
+    stuck: bool,
+}
+
+type Told = (Option<String>, bool, Result<Lists, String>);
+
+#[derive(Default)]
+pub struct Fleet {
+    lines: Vec<Line>,
+    /// 点了「断开」的：这次运行里不再自己连
+    away: HashSet<String>,
+    /// 变过几次：窗口看它换没换
+    pub rev: u64,
+    told: Option<(Sender<Told>, Receiver<Told>)>,
+    /// 有消息时叫醒界面用。留着一份：macOS 上复制它就会把事件循环叫醒，每圈都复制的话一直转
+    post: Option<Post>,
+}
+
+/// 连上去问有哪些会话就走；first 是先办的一件事。dir 没了的话从家目录问
+fn visit(o: &Opts, host: &Option<String>, dir: &str, first: Option<(&str, Value)>) -> Result<(Option<Answer>, Lists), String> {
+    let mut what: Vec<(&str, Value)> = first.into_iter().collect();
+    let own = what.len();
+    what.extend([("sessions.list", json!({})), ("sessions.elsewhere", json!({}))]);
+    let ask = |dir: &str| {
+        let (program, args, envs) = crate::command_of(o, &Place { host: host.clone(), dir: dir.into() });
+        Conn::spawn(&program, &args, &envs, String::new(), || {}).map_err(|e| e.to_string())?.all(introduce(false), &what).map_err(|e| e.1)
+    };
+    let home = if host.is_some() { "~".to_string() } else { std::env::home_dir().unwrap_or_default().to_string_lossy().into_owned() };
+    let mut all = ask(dir).or_else(|why| if own == 0 && dir != home && why.contains(dir) { ask(&home) } else { Err(why) })?;
+    let far = all.pop().unwrap_or(Ok(Value::Null)).unwrap_or_default();
+    let near = all.pop().unwrap_or(Ok(Value::Null)).map_err(|e| e.1)?;
+    let rows = |v: &Value| v.as_array().into_iter().flatten().filter(|s| s["owner"].as_str().unwrap_or("").is_empty()).map(summary).collect::<Vec<_>>();
+    let mut lists: Lists = far.as_array().into_iter().flatten().map(|d| (d["dir"].as_str().unwrap_or("").to_string(), rows(&d["sessions"]))).collect();
+    let near = rows(if near.is_array() { &near } else { &near["sessions"] });
+    if let Some(dir) = near.first().map(|s| s.cwd.clone()).filter(|d| !d.is_empty()) {
+        lists.insert(0, (dir, near));
+    }
+    Ok((all.pop(), lists))
+}
+
+impl Line {
+    fn look(&mut self, o: &Opts, post: &Post, tx: &Sender<Told>) {
+        (self.due, self.asking) = (None, true);
+        let (o, post, tx, host) = (o.clone(), post.clone(), tx.clone(), self.there.host.clone());
+        std::thread::spawn(move || {
+            let recent = Places::load(o.config.as_deref()).recent;
+            let dir = recent.into_iter().find(|p| p.host == host).map_or_else(String::new, |p| p.dir);
+            let dir = if !dir.is_empty() { dir } else if host.is_some() { "~".into() } else { std::env::home_dir().unwrap_or_default().to_string_lossy().into_owned() };
+            let done = visit(&o, &host, &dir, None).map(|d| d.1);
+            let _ = tx.send((host, true, done));
+            let _ = post.send_event(UserEvent::Fleet);
+        });
+    }
+
+    /// 接上那台的助手程序：只要状态板
+    fn attach(&mut self, o: &Opts, post: Post) {
+        let place = Place { host: self.there.host.clone(), dir: String::new() };
+        let (program, args, envs) = crate::edith_command(o, &place, &["tools", "run", "edith-friday", "--attach"]);
+        self.conn = Conn::spawn(&program, &args, &envs, "别的机器".into(), move || _ = post.send_event(UserEvent::Fleet)).ok();
+        if let Some(c) = &mut self.conn {
+            c.request("hello", crate::aide::greeting());
+            c.request("assistant.subscribe", json!({ "count": 1 }));
+        }
+    }
+
+    /// 助手程序说了什么；有要重画的回 true
+    fn hear(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(message) = self.conn.as_ref().and_then(|c| c.rx.try_recv().ok()) {
+            let mut board = |v: &Value, first: bool| {
+                let b = Rc::make_mut(&mut self.there.board);
+                b.set(v);
+                // 刚连上时的列表才问过
+                if std::mem::take(&mut b.moved) && !first {
+                    self.due = Some(self.looked.map_or(Instant::now(), |t| t + GAP));
+                }
+                changed = true;
+            };
+            match message {
+                Incoming::Reply { result: Ok(v), .. } if v["board"].is_object() => {
+                    board(&v["board"], true);
+                    self.tries = 0;
+                }
+                Incoming::Event { method, params } if method == "assistant.board" => board(&params["board"], false),
+                Incoming::Closed(why) => {
+                    self.conn = None;
+                    Rc::make_mut(&mut self.there.board).clear();
+                    changed = true;
+                    self.bare = why.contains("没装 edith-friday") || why.contains("[install <工具>");
+                    if !self.bare {
+                        self.fail();
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    fn fail(&mut self) {
+        self.due = Some(Instant::now() + later(self.tries));
+        self.tries += 1;
+    }
+}
+
+impl Fleet {
+    pub fn new(post: Post) -> Fleet {
+        Fleet { post: Some(post), ..Fleet::default() }
+    }
+
+    fn line(&mut self, host: Option<&str>) -> &mut Line {
+        let at = self.lines.iter().position(|l| l.there.host.as_deref() == host).unwrap_or_else(|| {
+            self.lines.push(Line { there: There { host: host.map(str::to_string), ..There::default() }, ..Line::default() });
+            self.lines.len() - 1
+        });
+        &mut self.lines[at]
+    }
+
+    fn told(&mut self) -> &(Sender<Told>, Receiver<Told>) {
+        self.told.get_or_insert_with(channel)
+    }
+
+    /// 每批事件之后：hosts 是各个完整的窗口在哪台。有窗口不在的那几台都连着，别的放手；到时候了的去问
+    pub fn follow(&mut self, hosts: &[Option<&str>], o: &Opts) {
+        let known = machines::all();
+        let had = self.lines.len();
+        self.lines.retain(|l| l.there.host.as_ref().is_none_or(|h| known.iter().any(|m| m.host == *h)));
+        self.rev += (self.lines.len() != had) as u64;
+        for host in std::iter::once(None).chain(known.iter().map(|m| Some(m.host.as_str()))) {
+            let on = hosts.iter().any(|h| *h != host) && !host.is_some_and(|h| self.away.contains(h));
+            if !on && !self.lines.iter().any(|l| l.on && l.there.host.as_deref() == host) {
+                continue;
+            }
+            let line = self.line(host);
+            if on != std::mem::replace(&mut line.on, on) {
+                (line.conn, line.tries, line.trouble, line.stuck) = (None, 0, String::new(), false);
+                line.due = on.then(Instant::now);
+                self.rev += 1;
+            }
+        }
+        let now = Instant::now();
+        if self.due().is_none_or(|at| at > now) {
+            return;
+        }
+        let tx = self.told().0.clone();
+        let Some(post) = &self.post else { return };
+        for line in &mut self.lines {
+            if line.on && !line.asking && line.due.is_some_and(|at| at <= now) {
+                line.look(o, post, &tx);
+            }
+        }
+    }
+
+    /// 那几台说了什么
+    pub fn poll(&mut self, o: &Opts) {
+        while let Ok((host, look, done)) = self.told().1.try_recv() {
+            let post = self.post.clone();
+            let line = self.line(host.as_deref());
+            line.asking &= !look;
+            match done {
+                Ok(lists) => {
+                    let lists = name_all(lists, |id| tagged(id, host.as_deref()));
+                    (line.looked, line.stuck) = (Some(Instant::now()), false);
+                    let same = *line.there.dirs == lists && line.trouble.is_empty();
+                    line.trouble.clear();
+                    line.there.dirs = Rc::new(lists);
+                    if line.on
+                        && line.conn.is_none()
+                        && !line.bare
+                        && let Some(post) = post
+                    {
+                        line.attach(o, post);
+                    }
+                    self.rev += !same as u64;
+                }
+                Err(why) if look => {
+                    let host = host.unwrap_or_default();
+                    line.trouble = install::explain(&host, &why).unwrap_or(why);
+                    // 不认密钥、主机密钥对不上：再试也一样，试多了那台还会把人挡在外面
+                    line.stuck = line.trouble.contains(install::DENIED) || line.trouble.contains("known_hosts");
+                    line.fail();
+                    if line.stuck {
+                        line.due = None;
+                    }
+                    self.rev += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        for line in &mut self.lines {
+            self.rev += line.hear() as u64;
+        }
+    }
+
+    /// 最早什么时候该醒
+    pub fn due(&self) -> Option<Instant> {
+        self.lines.iter().filter(|l| l.on && !l.asking).filter_map(|l| l.due).min()
+    }
+
+    /// 人回到窗口来了：没连上的再试；没有助手程序推来的，隔久了再问一次
+    pub fn nudge(&mut self) {
+        for l in self.lines.iter_mut().filter(|l| l.on && !l.asking && !l.stuck) {
+            let old = l.looked.is_none_or(|t| t.elapsed() > STALE);
+            if old && (l.bare || !l.trouble.is_empty()) {
+                l.due = Some(Instant::now());
+            }
+        }
+    }
+
+    /// 在 host 那台的窗口看得到的
+    pub fn seen(&self, host: Option<&str>) -> Vec<There> {
+        self.lines.iter().filter(|l| l.on && l.there.host.as_deref() != host).map(|l| l.there.clone()).collect()
+    }
+
+    /// 没连上的为什么；连着的、还没试过的是空的
+    pub fn trouble(&self, host: &str) -> &str {
+        self.lines.iter().find(|l| l.on && l.there.host.as_deref().unwrap_or("") == host).map_or("", |l| &l.trouble)
+    }
+
+    /// 点了「断开」
+    pub fn leave(&mut self, host: &str) {
+        self.away.insert(host.into());
+    }
+
+    /// 窗口离开了这台：它手上的列表先接着用
+    pub fn keep(&mut self, host: Option<&str>, lists: Lists, board: Board) {
+        let line = self.line(host);
+        (line.there.dirs, line.there.board) = (Rc::new(name_all(lists, |id| tagged(id, host))), Rc::new(board));
+        self.rev += 1;
+    }
+
+    /// 窗口过去这台：知道的先给它用
+    pub fn take(&mut self, host: Option<&str>) -> (Lists, Board) {
+        host.map(|h| self.away.remove(h));
+        let there = &self.line(host).there;
+        (name_all((*there.dirs).clone(), |id| raw(id).to_string()), (*there.board).clone())
+    }
+
+    /// 在那台上办一件事（改名、置顶、删）：顺路把列表也问回来
+    pub fn tell(&mut self, place: Place, method: &'static str, params: Value, o: &Opts, post: &Post) {
+        let (o, post, tx) = (o.clone(), post.clone(), self.told().0.clone());
+        std::thread::spawn(move || {
+            let (said, lists) = match visit(&o, &place.host, &place.dir, Some((method, params))) {
+                Ok((said, lists)) => (said.unwrap_or(Ok(Value::Null)), Ok(lists)),
+                Err(why) => (Err((0, why.clone())), Err(why)),
+            };
+            let _ = tx.send((place.host, false, lists));
+            let _ = post.send_event(UserEvent::Managed(said));
+            let _ = post.proxy.send_event((0, UserEvent::Fleet));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(id: &str, parent: Option<&str>) -> Lists {
+        vec![("/w".into(), vec![summary(&json!({ "id": id, "title": "一段", "cwd": "/w", "parent": parent }))])]
+    }
+
+    fn on(host: &str) -> Line {
+        Line { on: true, asking: true, there: There { host: Some(host.into()), ..There::default() }, ..Line::default() }
+    }
+
+    #[test]
+    fn names_whose_it_is() {
+        // 两台上同一个编号（会话带过去的）也分得开；子会话跟着换
+        assert_eq!((tagged("a", Some("me@x")), tagged("a", None)), ("a@me@x".into(), "a@".into()));
+        assert_eq!((raw("a@me@x"), raw("a@"), raw("a")), ("a", "a", "a"));
+        let named = name_all(list("a", Some("b")), |id| tagged(id, Some("x")));
+        assert_eq!((named[0].1[0].id.as_str(), named[0].1[0].parent.as_deref()), ("a@x", Some("b@x")));
+        assert!(name_all(named, |id| raw(id).into()) == list("a", Some("b")));
+    }
+
+    #[test]
+    fn waits_longer_each_time() {
+        assert_eq!([0, 1, 2, 6, 7, 99].map(|n| later(n).as_secs()), [5, 10, 20, 320, 600, 600]);
+    }
+
+    #[test]
+    fn keeps_what_it_knows() {
+        let mut f = Fleet { lines: vec![on("x"), on("y")], ..Fleet::default() };
+        let o = Opts::default();
+        let say = |f: &mut Fleet, host: &str, what: Result<Lists, String>| f.told().0.send((Some(host.into()), true, what)).unwrap();
+        // 问到了：编号带上是哪台的，在那台的窗口看不到自己
+        say(&mut f, "x", Ok(list("a", None)));
+        f.poll(&o);
+        assert_eq!((f.rev, f.seen(Some("y"))[0].dirs[0].1[0].id.as_str(), f.seen(Some("x")).len()), (1, "a@x", 1));
+        // 一样的不算变
+        say(&mut f, "x", Ok(list("a", None)));
+        f.poll(&o);
+        assert_eq!(f.rev, 1);
+        // 连不上：列表留着，过一会儿再试
+        say(&mut f, "x", Err("ssh: connect to host x port 22: Operation timed out".into()));
+        f.poll(&o);
+        assert!(f.due().is_some() && !f.trouble("x").is_empty() && f.seen(None)[0].dirs.len() == 1);
+        // 不认密钥：不再试，人回来了也不试
+        say(&mut f, "y", Err("me@y: Permission denied (publickey).".into()));
+        f.poll(&o);
+        assert!(f.lines[1].stuck && f.lines[1].due.is_none());
+        f.lines[0].looked = None; // 隔久了
+        f.nudge();
+        assert!(f.lines[1].due.is_none() && f.lines[0].due.is_some_and(|at| at <= Instant::now()));
+        // 断开的：窗口再过去才又连
+        f.leave("x");
+        assert!(f.away.contains("x"));
+        let (lists, _) = f.take(Some("x"));
+        assert!(lists == list("a", None) && f.away.is_empty());
+    }
+}

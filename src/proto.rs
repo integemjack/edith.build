@@ -250,13 +250,24 @@ impl Conn {
     }
 
     /// 连上去办一件事就走。hello：大脑问来的是谁时怎么答
-    pub fn once(mut self, hello: Value, method: &str, params: Value) -> Answer {
-        let (until, mut asked) = (Instant::now() + Duration::from_secs(60), None);
+    pub fn once(self, hello: Value, method: &str, params: Value) -> Answer {
+        self.all(hello, &[(method, params)])?.remove(0)
+    }
+
+    /// 连上去一件一件办完就走
+    pub fn all(mut self, hello: Value, what: &[(&str, Value)]) -> Result<Vec<Answer>, (i64, String)> {
+        let (until, mut asked, mut done) = (Instant::now() + Duration::from_secs(60), None, Vec::new());
         loop {
             match self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Incoming::Request { id, method, .. }) => self.reply(id, if method == "initialize" { Ok(hello.clone()) } else { Err((-32601, "没有这个方法")) }),
-                Ok(Incoming::Event { method: said, .. }) if said == "initialized" => asked = Some(self.request(method, params.clone())),
-                Ok(Incoming::Reply { id, result }) if Some(id) == asked => return result,
+                Ok(Incoming::Event { method, .. }) if method == "initialized" => asked = Some(self.request(what[0].0, what[0].1.clone())),
+                Ok(Incoming::Reply { id, result }) if Some(id) == asked => {
+                    done.push(result);
+                    match what.get(done.len()) {
+                        Some((method, params)) => asked = Some(self.request(method, params.clone())),
+                        None => return Ok(done),
+                    }
+                }
                 Ok(Incoming::Closed(why)) => return Err((0, why)),
                 Ok(_) => {}
                 Err(_) => return Err((0, "那边没回应".into())),

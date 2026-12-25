@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn says_what_it_is() {
-        let m = json!({ "id": "Qwen/x", "sizeBytes": 5_u64 << 30, "downloads": 120_000, "likes": 32, "updatedAt": "2026-12-20T03:00:00Z" });
+        let m = json!({ "id": "Qwen/x", "sizeBytes": 5_u64 << 30, "downloads": 120_000, "likes": 32, "updatedAt": "2026-12-20T12:00:00Z" });
         let now = parse_iso("2026-12-25T03:00:00Z");
         assert_eq!(line(&m, Room::of(&Value::Null), now), ("Qwen · 约 5.0 GB · 下过 12 万次 · 32 个赞 · 12月20日更新".into(), false));
         let odd = json!({ "id": "a/x", "cannotRun": "不认识" });

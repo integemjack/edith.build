@@ -70,7 +70,7 @@ impl State {
         Some(match hit {
             Hit::Remove(i) => {
                 let s = b.listed(i)?;
-                let (kids, busy) = b.family(i, |id| b.busy(id) || self.aide.board.of(id).is_some_and(|r| r.busy()));
+                let (kids, busy) = b.family(i, |id| b.busy(id) || self.said_of(id).is_some_and(|r| r.busy()));
                 session(&s.id, &s.title, kids, busy)
             }
             Hit::Serve(services::Do::Drop(i)) => {

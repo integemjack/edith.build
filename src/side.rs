@@ -1,12 +1,14 @@
 //! 左边的会话列表，照 Friday 的侧边栏：按目录或按日子分组，一段一行——前面是它在干什么，右边是多久前。
-//! 这台机器上各个目录的都列着。别的目录里的归那里的大脑管：要改名、置顶、删，连上去说一句。
+//! 这台机器上各个目录的、别的机器上的（fleet.rs）都列着。不在这个目录的归那里的大脑管：要改名、置顶、删，连上去说一句。
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
+use crate::board::Row;
 use crate::brain::{Brain, Summary};
 use crate::composer::Composer;
+use crate::fleet::{Lists, There, raw};
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
 use crate::kin::{self, Kin};
@@ -17,7 +19,7 @@ use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::shapes::Shape;
 use crate::text::Src;
-use crate::{HEADER_H, Hit, Opts, SIDEBAR_W, State, UserEvent, look, when, windows::Want};
+use crate::{HEADER_H, Hit, Opts, SIDEBAR_W, State, UserEvent, look, machines, when, windows::Want};
 
 const ROW_H: f32 = 28.0;
 /// 按内容搜到的：下面带着那一句
@@ -47,10 +49,10 @@ pub struct Side {
     more: HashMap<String, usize>,
     /// 画着的几组
     heads: Vec<Head>,
-    /// 要换到哪个目录、打开那里的哪段
-    pub going: Option<(String, Option<String>)>,
-    /// 要去别的目录说的：哪个目录、说什么
-    errands: Vec<(String, &'static str, Value)>,
+    /// 要换到哪、打开那里的哪段
+    pub going: Option<(Place, Option<String>)>,
+    /// 要去别处说的：哪里、说什么；别的机器上的
+    errands: Vec<(Place, &'static str, Value, bool)>,
 }
 
 impl Side {
@@ -69,8 +71,8 @@ impl Side {
 struct Group {
     key: String,
     title: String,
-    /// 「+」在哪个目录新建
-    dir: Option<String>,
+    /// 「+」在哪新建
+    place: Option<Place>,
     families: Vec<Vec<Kin>>,
 }
 
@@ -78,7 +80,7 @@ struct Group {
 struct Head {
     key: String,
     title: String,
-    dir: Option<String>,
+    place: Option<Place>,
     shut: bool,
     /// 收着的里头有在等人的：回答（真）、确认
     asks: Option<bool>,
@@ -117,27 +119,38 @@ fn asked(answer: bool) -> (Icon, u32, &'static str) {
     if answer { (Icon::Ask, look::ACCENT, "在问你，等你回答") } else { (Icon::Hand, look::AMBER, "有一步等你确认") }
 }
 
-/// 列表里的第几段：这个目录的在前，别的目录的接在后面
+/// 列表里的第几段：这个目录的在前，接着是这台别的目录的、别的机器的
 impl Brain {
     pub fn listed(&self, i: usize) -> Option<&Summary> {
-        self.far(i).map_or_else(|| self.summaries.get(i), |(_, s)| Some(s))
+        self.far(i).map_or_else(|| self.summaries.get(i), |f| Some(f.2))
     }
 
-    /// 在别的目录里：哪个目录、那一段
-    pub fn far(&self, i: usize) -> Option<(&str, &Summary)> {
+    /// 不在这个目录的：哪台机器（空的是这台）、哪个目录、有哪几段
+    pub fn beyond(&self) -> impl Iterator<Item = (Option<&There>, &str, &[Summary])> {
+        let near = self.others.iter().flatten().map(|o| (None, o.0.as_str(), &o.1[..]));
+        near.chain(self.afar.1.iter().flat_map(|t| t.dirs.iter().map(move |o| (Some(t), o.0.as_str(), &o.1[..]))))
+    }
+
+    /// 第几段不在这个目录里：哪台机器、哪个目录、那一段
+    pub fn far(&self, i: usize) -> Option<(Option<&There>, &str, &Summary)> {
         let mut i = i.checked_sub(self.summaries.len())?;
-        for (dir, all) in self.others.iter().flatten() {
+        for (there, dir, all) in self.beyond() {
             match all.get(i) {
-                Some(s) => return Some((dir, s)),
+                Some(s) => return Some((there, dir, s)),
                 None => i -= all.len(),
             }
         }
         None
     }
 
+    /// 第几段在别的机器上：那台
+    pub fn there(&self, i: usize) -> Option<&There> {
+        self.far(i)?.0
+    }
+
     /// 按第几段的先后，全部
     pub fn all_listed(&self) -> impl Iterator<Item = &Summary> {
-        self.summaries.iter().chain(self.others.iter().flatten().flat_map(|o| &o.1))
+        self.summaries.iter().chain(self.beyond().flat_map(|o| o.2))
     }
 
     pub fn find_listed(&self, id: &str) -> Option<usize> {
@@ -146,44 +159,59 @@ impl Brain {
 
     /// 下面有几段子会话、连它在内有没有在干活的
     pub fn family(&self, i: usize, busy: impl Fn(&str) -> bool) -> (usize, bool) {
-        let (all, i) = match self.far(i) {
-            Some((dir, s)) => {
-                let all = &self.others.iter().flatten().find(|o| o.0 == dir).unwrap().1;
-                (all, all.iter().position(|x| x.id == s.id).unwrap())
+        let (mut all, mut i) = (&self.summaries[..], i);
+        for (_, _, next) in self.beyond() {
+            if i < all.len() {
+                break;
             }
-            None => (&self.summaries, i),
-        };
+            (i, all) = (i - all.len(), next);
+        }
         let tree = kin::tree(all, &Default::default(), None);
         let Some(at) = tree.iter().position(|k| k.at == i) else { return (0, false) };
         let kids = tree[at].kids;
         (kids, tree[at..=at + kids].iter().any(|k| busy(&all[k.at].id)))
     }
 
-    /// 换到同一台的另一个目录：列表先接着用，那边的到了再换上，不闪一下
-    fn hand_lists(&mut self) -> Vec<(String, Vec<Summary>)> {
-        let own = (self.workspace.clone(), std::mem::take(&mut self.summaries));
+    /// 要从 here 换到别处了：这台有哪些
+    pub fn hand_lists(&mut self, here: String) -> Lists {
+        let own = (here, std::mem::take(&mut self.summaries));
         std::iter::once(own).filter(|o| !o.1.is_empty()).chain(self.others.take().into_iter().flatten()).collect()
     }
 
-    fn take_lists(&mut self, mut all: Vec<(String, Vec<Summary>)>, dir: &str) {
+    /// 刚换到 dir：那台有哪些已经知道了
+    pub fn take_lists(&mut self, mut all: Lists, dir: &str) {
         if let Some(i) = all.iter().position(|o| o.0 == dir) {
             self.summaries = all.remove(i).1;
         }
-        self.others = Some(all);
+        self.others = Some(all).filter(|all| !all.is_empty());
     }
 }
 
 impl State {
-    /// 会话列在哪台：收起的组分机器记
-    fn group_key(&self, dir: &str) -> String {
-        match self.place.as_ref().and_then(|p| p.host.as_ref()) {
-            Some(host) => format!("{host}:{dir}"),
-            None => dir.into(),
+    /// 列表里的第几段在哪
+    pub fn place_of(&self, i: usize) -> Place {
+        let here = || self.place.as_ref().and_then(|p| p.host.clone());
+        match self.brain.far(i) {
+            Some((there, dir, _)) => Place { host: there.map_or_else(here, |t| t.host.clone()), dir: dir.into() },
+            None => Place { host: here(), dir: self.here() },
         }
     }
 
+    /// 状态板上的这一段：在别的机器上的看那台的
+    pub fn said_of(&self, id: &str) -> Option<&Row> {
+        match id.split_once('@') {
+            Some((id, host)) => self.brain.afar.1.iter().find(|t| t.host.as_deref().unwrap_or("") == host)?.board.of(id),
+            None => self.aide.board.of(id),
+        }
+    }
+
+    /// 这会儿连得上第几段在的那里
+    pub fn reaches(&self, i: usize) -> bool {
+        self.brain.connected() || self.brain.there(i).is_some()
+    }
+
     /// 这个窗口在哪个目录
-    fn here(&self) -> String {
+    pub fn here(&self) -> String {
         if self.brain.workspace.is_empty() { self.place.as_ref().map(|p| p.dir.clone()).unwrap_or_default() } else { self.brain.workspace.clone() }
     }
 
@@ -201,13 +229,13 @@ impl State {
         if self.brain.questions.iter().any(|q| q.session == id) {
             return Some(true);
         }
-        self.brain.approvals.iter().any(|a| a.session == id).then_some(false).or_else(|| self.aide.board.of(id)?.asks())
+        self.brain.approvals.iter().any(|a| a.session == id).then_some(false).or_else(|| self.said_of(id)?.asks())
     }
 
     /// 在忙：在干、在等人、派出去的还在干
     pub fn busy_row(&self, i: usize) -> bool {
         let Some(s) = self.brain.listed(i) else { return false };
-        let board = || self.aide.board.of(&s.id).is_some_and(|r| r.busy());
+        let board = || self.said_of(&s.id).is_some_and(|r| r.busy());
         if i >= self.brain.summaries.len() {
             return board();
         }
@@ -220,7 +248,7 @@ impl State {
 
     fn mark(&self, k: &Kin) -> Mark {
         let Some(s) = self.brain.listed(k.at) else { return Mark::default() };
-        let told = self.aide.board.of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
+        let told = self.said_of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
         // 收着的几段有事，写在主会话上
         let below = |of: &dyn Fn(&Summary) -> bool| k.hidden.iter().filter_map(|i| self.brain.listed(*i)).any(of);
         let asks = self.asked_by(&s.id).or_else(|| k.hidden.iter().filter_map(|i| self.asked_by(&self.brain.listed(*i)?.id)).next());
@@ -229,8 +257,9 @@ impl State {
             return mark(Shape::Wait);
         }
         if k.at >= self.brain.summaries.len() {
-            // 别的目录的只有状态板知道
-            let done = |s: &Summary| self.aide.board.finished.contains(&s.id.to_lowercase()) && !self.elsewhere.contains(&s.id);
+            // 不在这个目录的只有状态板知道
+            let finished = &self.brain.there(k.at).map_or(&self.aide.board, |t| &t.board).finished;
+            let done = |s: &Summary| finished.contains(&raw(&s.id).to_lowercase()) && !self.elsewhere.contains(&s.id);
             return match told {
                 Some(shape) => mark(shape),
                 None if k.hidden.iter().any(|i| self.busy_row(*i)) => mark(Shape::Team),
@@ -248,7 +277,7 @@ impl State {
         Mark { done: self.brain.unseen.contains(&s.id) || below(&|s| self.brain.unseen.contains(&s.id)), ..Mark::default() }
     }
 
-    /// 名字、目录里有要找的那几个字；这个目录的还找内容里有的，带着那一段
+    /// 名字、在哪（目录、机器名）里有要找的那几个字；这个目录的还找内容里有的，带着那一段
     fn hits_in(&self, dir: &str, all: &[Summary], q: &str, own: bool) -> Vec<Vec<Kin>> {
         let hit = |s: &Summary| q.split_whitespace().all(|w| s.title.to_lowercase().contains(w) || dir.to_lowercase().contains(w));
         let mut out: Vec<Vec<Kin>> = all.iter().enumerate().filter(|(_, s)| hit(s)).map(|(i, s)| vec![Kin::alone(i, s)]).collect();
@@ -260,16 +289,20 @@ impl State {
         out
     }
 
-    /// 分好的组：置顶的在最上面。按目录：最近动过的目录在前；按日子：在跑的、今天、昨天……。
+    /// 分好的组，各台机器的混在一起：置顶的在最上面。按目录：最近动过的目录在前；按日子：在跑的、今天、昨天……。
     /// 组里在忙的在前，其余新的在前。在搜的时候按目录列搜到的
     fn groups(&self) -> Vec<Group> {
         let (q, kept, here) = (self.query(), self.kept.borrow(), self.here());
         let by_time = kept.by_time() && q.is_empty();
         let (mut out, mut pins, mut loose) = (Vec::new(), Vec::new(), Vec::new());
         let mut base = 0;
-        let own = std::iter::once((here.as_str(), &self.brain.summaries));
-        for (dir, all) in own.chain(self.brain.others.iter().flatten().map(|o| (o.0.as_str(), &o.1))) {
-            let mut families = if q.is_empty() { kin::families(all, kept.shut(), self.opened()) } else { self.hits_in(dir, all, &q, base == 0) };
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        let own = std::iter::once((true, None, here.as_str(), &self.brain.summaries[..]));
+        for (own, there, dir, all) in own.chain(self.brain.beyond().map(|(there, dir, all)| (false, there, dir, all))) {
+            // 远程的目录名后面写上是哪台
+            let place = Place { host: there.map_or(host.clone(), |t| t.host.clone()), dir: dir.into() };
+            let machine = place.host.as_ref().map_or(String::new(), |h| format!(" · {}", machines::title(h)));
+            let mut families = if q.is_empty() { kin::families(all, kept.shut(), self.opened()) } else { self.hits_in(&format!("{dir}{machine}"), all, &q, own) };
             for k in families.iter_mut().flatten() {
                 k.at += base;
                 k.hidden.iter_mut().for_each(|i| *i += base);
@@ -285,13 +318,14 @@ impl State {
             if by_time {
                 loose.extend(rest);
             } else if !rest.is_empty() {
-                let title = Place { host: None, dir: dir.into() }.name();
-                out.push(Group { key: self.group_key(dir), title, dir: Some(dir.into()), families: rest });
+                // 收起的组分机器记
+                let key = place.host.as_ref().map_or(dir.to_string(), |h| format!("{h}:{dir}"));
+                out.push(Group { key, title: format!("{}{machine}", place.name()), place: Some(place), families: rest });
             }
         }
         let latest = |f: &Vec<Kin>| std::cmp::Reverse(f[0].latest);
         out.sort_by_key(|g| g.families.iter().map(latest).min());
-        let named = |key: &str, title: String, families| Group { key: key.into(), title, dir: None, families };
+        let named = |key: &str, title: String, families| Group { key: key.into(), title, place: None, families };
         if by_time {
             let today = when::today();
             let mut days: BTreeMap<_, Vec<Vec<Kin>>> = BTreeMap::new();
@@ -319,7 +353,7 @@ impl State {
         let (mut heads, mut lines) = (Vec::new(), Vec::new());
         let (searching, now) = (!self.query().is_empty(), self.opened());
         let is_now = |k: &Kin| now.is_some() && self.brain.listed(k.at).map(|s| s.id.as_str()) == now;
-        for Group { key, title, dir, families } in self.groups() {
+        for Group { key, title, place, families } in self.groups() {
             let n = heads.len();
             let shut = !searching && self.kept.borrow().shut_groups().contains(&key);
             let asks = families.iter().flatten().filter(|_| shut).find_map(|k| self.mark(k).asks);
@@ -339,7 +373,7 @@ impl State {
                     lines.push(Line::More(n, hidden == 0));
                 }
             }
-            heads.push(Head { key, title, dir, shut, asks });
+            heads.push(Head { key, title, place, shut, asks });
         }
         (heads, lines)
     }
@@ -378,8 +412,8 @@ impl State {
             self.want = Some(Want::Front(id));
             return;
         }
-        if let Some((dir, _)) = self.brain.far(i) {
-            self.side.going = Some((dir.into(), Some(id)));
+        if self.brain.far(i).is_some() {
+            self.side.going = Some((self.place_of(i), Some(raw(&id).into())));
             return;
         }
         let within = !self.query().is_empty() && self.rows().any(|k| k.at == i && k.text.is_some());
@@ -399,28 +433,35 @@ impl State {
         self.brain.summaries.iter().position(|s| s.id == id)
     }
 
-    /// 点了别的目录里的：换过去；要在那里改的，连上去说
+    /// 点了别处的：换过去；要在那里改的，连上去说
     pub fn follow_side(&mut self, o: &Opts) {
-        for (dir, method, params) in std::mem::take(&mut self.side.errands) {
-            let host = self.place.as_ref().and_then(|p| p.host.clone());
-            let (program, args, envs) = crate::command_of(o, &Place { host, dir });
+        for (place, method, params, afar) in std::mem::take(&mut self.side.errands) {
             let post = self.proxy.clone();
+            if afar {
+                self.fleet.borrow_mut().tell(place, method, params, o, &post);
+                continue;
+            }
+            let (program, args, envs) = crate::command_of(o, &place);
             std::thread::spawn(move || {
                 let done = Conn::spawn(&program, &args, &envs, String::new(), || {}).map_err(|e| (0, e.to_string())).and_then(|c| c.once(crate::brain::introduce(false), method, params));
                 let _ = post.send_event(UserEvent::Managed(done));
             });
         }
-        if let Some((dir, id)) = self.side.going.take() {
-            self.go_dir(dir, id, o);
+        if let Some((place, id)) = self.side.going.take() {
+            self.go_there(place, id, o);
         }
     }
 
     /// 换到这台机器的另一个目录，打开那段会话
     pub fn go_dir(&mut self, dir: String, id: Option<String>, o: &Opts) {
         let host = self.place.as_ref().and_then(|p| p.host.clone());
-        let (proxy, all, at) = (self.proxy.clone(), self.brain.hand_lists(), self.side_scroll);
-        self.go_to(Place { host, dir: dir.clone() }, o, &proxy);
-        self.brain.take_lists(all, &dir);
+        self.go_there(Place { host, dir }, id, o);
+    }
+
+    /// 换到列着的一个地方，打开那段会话；列表停在原来滚到的地方
+    fn go_there(&mut self, place: Place, id: Option<String>, o: &Opts) {
+        let (proxy, at) = (self.proxy.clone(), self.side_scroll);
+        self.go_to(place, o, &proxy);
         // 键盘走到的那一行已经不是原来那行了
         (self.side_scroll, self.wanted, self.ring) = (at, id, None);
     }
@@ -448,13 +489,12 @@ impl State {
                 self.side_scroll = 0.0;
             }
             Hit::NewIn(n) => {
-                if let Some(dir) = self.side.heads.get(n).and_then(|h| h.dir.clone()) {
-                    self.new_in(dir, o);
+                if let Some(place) = self.side.heads.get(n).and_then(|h| h.place.clone()) {
+                    self.new_in(place, o);
                 }
             }
             Hit::NewBeside(i) => {
-                let dir = self.brain.far(i).map_or_else(|| self.here(), |f| f.0.into());
-                self.new_in(dir, o);
+                self.new_in(self.place_of(i), o);
             }
             Hit::RowMenu(i) => self.pop_row(i),
             Hit::Under(i) => {
@@ -465,7 +505,7 @@ impl State {
             }
             Hit::Kin(i) => {
                 if let Some(id) = self.brain.listed(i).map(|s| s.id.clone()) {
-                    self.kept.borrow_mut().shut_kids(&id);
+                    self.kept.borrow_mut().shut_kids(raw(&id));
                 }
             }
             Hit::Pin(i) => {
@@ -487,19 +527,22 @@ impl State {
         true
     }
 
-    fn new_in(&mut self, dir: String, o: &Opts) {
-        if dir == self.here() { self.new_conversation() } else { self.go_dir(dir, None, o) }
+    fn new_in(&mut self, place: Place, o: &Opts) {
+        if place.dir == self.here() && place.host.as_deref().unwrap_or("") == self.host() { self.new_conversation() } else { self.go_there(place, None, o) }
     }
 
-    /// 改列表里的一段：归这个窗口连着的大脑管的直接说，别的目录里的连上那里的说一句
-    pub fn manage(&mut self, id: &str, method: &'static str, params: Value) {
-        match self.brain.find_listed(id).and_then(|i| Some(self.brain.far(i)?.0.to_string())) {
-            Some(dir) => self.side.errands.push((dir, method, params)),
+    /// 改列表里的一段：归这个窗口连着的大脑管的直接说，别处的连上那里的说一句
+    pub fn manage(&mut self, id: &str, method: &'static str, mut params: Value) {
+        match self.brain.find_listed(id).filter(|i| self.brain.far(*i).is_some()) {
+            Some(i) => {
+                params["id"] = json!(raw(id));
+                self.side.errands.push((self.place_of(i), method, params, self.brain.there(i).is_some()));
+            }
             None => self.brain.manage(id, method, params),
         }
     }
 
-    /// 别的目录里的那件办完了
+    /// 别处的那件办完了
     pub fn managed(&mut self, done: Answer) {
         if let Err((_, why)) = done {
             self.say(format!("没改成：{why}"));
@@ -616,17 +659,16 @@ impl State {
 
     /// 一组的标题：点哪都收起、展开；鼠标在上面才有「排序」「新建」
     fn draw_group(&mut self, n: usize, y: f32, list: [f32; 4], quads: &mut Vec<Quad>) {
-        let Head { title, dir, shut, asks, .. } = &self.side.heads[n];
-        let (title, dir, shut, asks) = (title.clone(), dir.clone(), *shut, *asks);
+        let Head { title, place, shut, asks, .. } = &self.side.heads[n];
+        let (title, place, shut, asks) = (title.clone(), place.clone(), *shut, *asks);
         let r = [8.0, y + 6.0, SIDEBAR_W - 17.0, HEAD_H - 6.0];
         let over = self.over_in(r, list);
         let lw = self.words(&title, 12.0, false, 16.0, y + 10.0, SIDEBAR_W - 104.0, list, look::DIM);
         self.text.push(Src::Icon(if shut { Icon::Right } else { Icon::Expand }, 12), 20.0 + lw, y + 13.0, list, look::DIM);
         self.name(&title, r, Some(!shut));
         self.hit_in(r, list, Hit::Group(n));
-        if let Some(dir) = &dir {
-            let host = self.place.as_ref().and_then(|p| p.host.clone());
-            self.hint(&Place { host, dir: dir.clone() }.detail(), [16.0, y + 8.0, lw, 20.0], list);
+        if let Some(place) = &place {
+            self.hint(&place.detail(), [16.0, y + 8.0, lw, 20.0], list);
         }
         // 键盘在走的时候鼠标跟着；读屏软件那边没画也能按
         let mut x = RIGHT + 2.0;
@@ -646,8 +688,8 @@ impl State {
             }
             x -= 2.0;
         };
-        if let Some(dir) = &dir {
-            let label = format!("在「{}」新建对话", crate::places::leaf(dir));
+        if place.is_some() {
+            let label = format!("在「{title}」新建对话");
             sign(self, Icon::Plus, &label, Hit::NewIn(n));
         }
         sign(self, Icon::Sort, "排序方式", Hit::Sorts);
@@ -684,6 +726,10 @@ impl State {
             self.text.push(Src::Label(key), b[0] + (b[2] - lw) / 2.0, b[1] + (b[3] - lh) / 2.0, list, look::SOFT);
         } else if let Some(shape) = mark.shape {
             self.shapes.keep(&format!("side:{}", s.id), shape, cell, list);
+        } else if let Some(host) = self.place_of(k.at).host {
+            // 远程的前面是朵云；做完了还没看的是绿的
+            self.text.push(Src::Icon(Icon::Cloud, 14), cell[0] + 2.0, cell[1] + 2.0, list, if mark.done { look::GREEN } else { look::FAINT });
+            self.hint(&format!("{} 上的会话{}", machines::title(&host), if mark.done { "，做完了，还没看" } else { "" }), cell, list);
         } else if mark.done {
             quads.push(Quad::new(cell[0] + 6.0, cell[1] + 6.0, 6.0, 6.0, rgba(look::GREEN, 1.0), 3.0, list));
             self.hint("做完了，还没看", cell, list);
@@ -695,7 +741,7 @@ impl State {
             self.text.push(Src::Icon(icon, 15), RIGHT - 15.0, y + 6.5, list, color);
             self.explain(says, [RIGHT - 17.0, y + 4.0, 20.0, 20.0], list);
             RIGHT - 18.0
-        } else if over && self.brain.connected() {
+        } else if over && self.reaches(k.at) {
             if self.over(menu) {
                 quads.push(self.tint(menu, look::FILL3, 6.0, list));
             }

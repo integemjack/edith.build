@@ -188,7 +188,13 @@ impl State {
         let here = self.host();
         // 为什么没连着写在窗口中间，这里只说一声
         let cut = self.place.is_some() && !self.brain.has_conn() && self.setup.is_none();
-        let about = |host: &str| if host == here { if cut { "没连着".into() } else { self.state_line().0 } } else { self.last_on(host).map_or(String::new(), |p| p.brief(34)) };
+        let fleet = self.fleet.borrow();
+        let about = |host: &str| match () {
+            _ if host == here && cut => "没连着".into(),
+            _ if host == here => self.state_line().0,
+            _ if !fleet.trouble(host).is_empty() => "没连上".into(),
+            _ => self.last_on(host).map_or(String::new(), |p| p.brief(34)),
+        };
         let rule = || (HEAD.to_string(), String::new(), String::new());
         let mut list = vec![(String::new(), "本机".to_string(), about(""))];
         let known = all();
@@ -223,7 +229,10 @@ impl State {
         match value {
             ADD => self.add_machine(),
             CARRY => return After::Carry,
-            AWAY => return After::Go(self.last_on("")),
+            AWAY => {
+                self.fleet.borrow_mut().leave(self.host());
+                return After::Go(self.last_on(""));
+            }
             host if host == self.host() && self.place.is_some() => return if self.brain.has_conn() { After::Nothing } else { After::Go(self.place.clone()) },
             host => {
                 return match self.last_on(host) {
