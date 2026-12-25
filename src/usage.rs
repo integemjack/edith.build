@@ -1,6 +1,7 @@
 //! 模型那家服务还剩多少（同 Friday）：选模型的那个外框上，用掉的部分从左往右描实；停上去浮出额度、余额的进度条；菜单里写在模型名字下面。
 //! 查的是 edith-friday（`services.usage`，密钥不出那台），没装助手的不显示。怎么写、哪些算用完和 Friday 一样。
 //! 百炼的套餐用密钥查不了，要登录它的控制台：在这台的浏览器里确认，令牌存进那台的密钥库。
+//! Claude 的余额没有接口可查，写这个月和今天花了多少：要另填一把管理员密钥。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
-use crate::brain::{Model, parse_iso};
+use crate::brain::{Model, parse_iso, tokens};
 use crate::gfx::{NO_CLIP, Quad, rgba, rim};
 use crate::pages::Kind;
 use crate::text::Src;
@@ -112,7 +113,7 @@ impl Usage {
         let Some(mut v) = v.cloned() else { return };
         self.back |= self.stands.as_ref().is_some_and(|s| s.1 == k) && ran_out(&v, now()).is_none() && v["report"].is_object();
         // 这一次没查成、要登录：上次查到的还算数
-        if v["report"].is_null() && (v["error"].is_string() || v["consoleLogin"].is_string()) && let Some(old) = self.seen.get(&k) {
+        if v["report"].is_null() && (v["error"].is_string() || v["consoleLogin"].is_string() || v["adminKey"]["state"] == "refused") && let Some(old) = self.seen.get(&k) {
             v["report"] = old["report"].clone();
         }
         self.seen.insert(k, v);
@@ -125,6 +126,12 @@ impl Usage {
         self.asked.retain(|a, _| *a != k && !seen.get(a).is_some_and(|v| v["consoleLogin"].is_string()));
         self.asking.remove(&k);
         self.again = Some(k);
+    }
+
+    /// 存好了一把密钥：查花费等着的就是它，马上再问
+    pub fn refilled(&mut self, name: &str) {
+        let of = self.seen.iter().find(|(_, v)| v["adminKey"]["secret"] == name).map(|(k, _)| k.clone());
+        of.into_iter().for_each(|k| self.signed_in(k));
     }
 
     /// 打开了设置里的模型：刚才没问过的都再问一次
@@ -147,7 +154,7 @@ impl Usage {
         let why = if self.signing(m) { Some("等浏览器里确认…".into()) } else { trouble(v) };
         match (line(v, now()), why) {
             // 上次查到的还写着，要登录的另外说一句
-            (Some((l, warn)), Some(why)) if v["consoleLogin"].is_string() => (format!("{l} · {why}"), warn),
+            (Some((l, warn)), Some(why)) if v["consoleLogin"].is_string() || v["adminKey"].is_object() => (format!("{l} · {why}"), warn),
             (l, why) => l.or(why.map(|w| (w, false))).unwrap_or_default(),
         }
     }
@@ -160,9 +167,13 @@ impl Usage {
         self.signing.as_ref().is_some_and(|(k, ..)| key(m).as_ref() == Some(k))
     }
 
-    /// 要登录控制台才查得到的：按钮上的字
+    /// 要登录控制台、要另填密钥才查得到的：按钮上的字
     pub fn sign_in(&self, m: &Model) -> Option<&'static str> {
-        let v = self.get(m).filter(|v| v["console"]["origin"].is_string())?;
+        let v = self.get(m)?;
+        if v["adminKey"]["secret"].is_string() {
+            return Some(if v["adminKey"]["state"] == "refused" { "换管理员密钥" } else { "填管理员密钥" });
+        }
+        let v = Some(v).filter(|v| v["console"]["origin"].is_string())?;
         Some(if v["consoleLogin"].as_str()? == "expired" { "重新登录百炼控制台" } else { "登录百炼控制台" })
     }
 
@@ -310,8 +321,12 @@ impl State {
         }
     }
 
-    /// 登录那家的控制台：这台的浏览器里打开，等它把令牌发回来
+    /// 登录那家的控制台：这台的浏览器里打开，等它把令牌发回来；Claude 的是填一把管理员密钥
     pub fn sign_in_console(&mut self, m: &Model) {
+        if let Some(name) = self.aide.usage.get(m).and_then(|v| v["adminKey"]["secret"].as_str()).map(str::to_string) {
+            self.menu = None;
+            return self.edit_secret(name);
+        }
         let Some((k, v)) = key(m).and_then(|k| Some((k.clone(), &self.aide.usage.seen.get(&k)?["console"]))) else { return };
         let (Some(origin), Some(name)) = (v["origin"].as_str(), v["secret"].as_str()) else { return };
         match crate::signin::console(origin) {
@@ -379,7 +394,8 @@ impl State {
         let (at, asking) = (now(), self.aide.usage.asking.contains(&k));
         let Some(v) = self.aide.usage.seen.get(&k) else { return (Vec::new(), if asking { vec![("正在查…".into(), false)] } else { Vec::new() }) };
         let all = bars(v, at);
-        let mut low: Vec<(String, bool)> = line(v, at).filter(|_| ran_out(v, at).is_some()).into_iter().collect();
+        let mut low: Vec<(String, bool)> = line(v, at).filter(|_| all.is_empty() || ran_out(v, at).is_some()).into_iter().collect();
+        low.extend(spent_more(v).map(|t| (t, false)));
         low.extend(if self.aide.usage.signing(m) { Some("等浏览器里确认…".into()) } else { trouble(v) }.map(|t| (t, false)));
         (all, low.into_iter().flat_map(|(t, warn)| crate::wrap(&t, 11.5, room).into_iter().map(move |t| (t, warn))).collect())
     }
@@ -425,6 +441,7 @@ impl State {
         let all = bars(&v, at);
         // 画成条的不再写一遍
         let mut below: Vec<(String, bool)> = line(&v, at).filter(|_| all.is_empty() || ran_out(&v, at).is_some()).into_iter().collect();
+        below.extend(spent_more(&v).map(|t| (t, false)));
         if let Some((chosen, _, until)) = &self.aide.usage.stands {
             below.push((format!("{chosen} 额度用完了，先用着这个，{} 再用回它", clock(*until)), false));
         }
@@ -596,6 +613,11 @@ fn bars(v: &Value, now: i64) -> Vec<Bar> {
 
 /// 没查成是怎么回事
 fn trouble(v: &Value) -> Option<String> {
+    match v["adminKey"]["state"].as_str() {
+        Some("refused") => return Some("管理员密钥不对，或者没有查花费的权限".into()),
+        Some(_) => return Some("填上管理员密钥才看得到花了多少".into()),
+        None => {}
+    }
     match v["consoleLogin"].as_str() {
         Some("expired") => Some("百炼控制台的登录过期了（两天一过期）".into()),
         Some(_) => Some("登录百炼控制台才看得到还剩多少".into()),
@@ -604,6 +626,15 @@ fn trouble(v: &Value) -> Option<String> {
             Some(format!("查不到余额和用量：{}", if e.chars().count() > 80 { e.chars().take(80).chain(['…']).collect() } else { e }))
         }
     }
+}
+
+/// 只说得出花了多少的（Claude）：用了多少、数据到什么时候
+fn spent_more(v: &Value) -> Option<String> {
+    let report = &v["report"];
+    let used = tokens(number(&report["tokensThisMonth"])? as u64);
+    let times = number(&report["requestsThisMonth"]).unwrap_or(0.0);
+    let until = time(&report["dataUntil"]).map_or("还没有出数".into(), |t| format!("数据到 {}，会晚几小时", clock(t)));
+    Some(format!("本月 {used} token，{times} 次请求；{until}。余额只在 Claude 控制台的账单页上看得到"))
 }
 
 /// 菜单里那一句、是不是该提醒
@@ -641,6 +672,9 @@ fn line(v: &Value, now: i64) -> Option<(String, bool)> {
         }
     } else if let Some(spent) = number(&report["spent"]) {
         parts.push(format!("累计已用 {}", money(spent, "USD")));
+    } else if let Some(month) = number(&report["spentThisMonth"]) {
+        let today = number(&report["spentToday"]).map_or(String::new(), |n| format!(" · 今天 {}", money(n, "USD")));
+        parts.push(format!("本月已花 {}{today}", money(month, "USD")));
     }
     if report["available"] == false {
         parts.push("不够调用了".into());
@@ -716,6 +750,27 @@ mod tests {
         // 从没查成过的写原因
         u.told(("power://claudecode".into(), String::new()), Some(&json!({ "error": "连不上\n 它" })));
         assert_eq!(u.of(&models[3]), "查不到余额和用量：连不上 它");
+    }
+
+    #[test]
+    fn asks_for_the_admin_key() {
+        let m = Model { url: "https://api.anthropic.com/v1".into(), secret: "ANTHROPIC_API_KEY".into(), ..Default::default() };
+        let (mut u, k) = (Usage::default(), key(&m).unwrap());
+        let lacks = |state: &str| json!({ "adminKey": { "state": state, "secret": "ANTHROPIC_ADMIN_KEY" }, "observed": {} });
+        u.told(k.clone(), Some(&lacks("missing")));
+        assert_eq!((u.sign_in(&m), u.of(&m).as_str()), (Some("填管理员密钥"), "填上管理员密钥才看得到花了多少"));
+        u.refilled("OTHER");
+        assert!(u.again.is_none());
+        u.refilled("ANTHROPIC_ADMIN_KEY");
+        assert_eq!(u.again.take(), Some(k.clone()));
+        let report = json!({ "spentThisMonth": 12.3456, "spentToday": 1.2, "tokensThisMonth": 5590800, "requestsThisMonth": 4210, "dataUntil": "2026-12-25T04:02:11Z" });
+        u.told(k.clone(), Some(&json!({ "report": report })));
+        assert_eq!((u.sign_in(&m), u.of(&m).as_str(), u.meter(&m)), (None, "本月已花 $12.35 · 今天 $1.20", None));
+        let more = spent_more(u.get(&m).unwrap()).unwrap();
+        assert!(more.contains("4210 次请求") && more.contains("数据到"), "{more}");
+        // 后来不认了：上次查到的留着，说一句
+        u.told(k, Some(&lacks("refused")));
+        assert_eq!((u.sign_in(&m), u.of(&m).as_str()), (Some("换管理员密钥"), "本月已花 $12.35 · 今天 $1.20 · 管理员密钥不对，或者没有查花费的权限"));
     }
 
     #[test]

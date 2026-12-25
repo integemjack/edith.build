@@ -303,6 +303,7 @@ impl State {
             Hit::Usual(i) => self.brain.set_usual(MODES[i].0),
             Hit::SavePage => self.save_page(),
             Hit::BackToList => self.back_to_list(),
+            Hit::AdminPage => crate::open_url("https://platform.claude.com/keys/admin-keys"),
             Hit::Clear(i) => {
                 if let Some(id) = self.brain.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()) {
                     self.brain.clear_space(&id);
@@ -767,7 +768,8 @@ impl State {
             if y + ROW > clip[1] && y < clip[3] {
                 let detail = match from {
                     Some((from, at)) if users.is_empty() => format!("自动收进来的 · {from} · {}", when::clock(*at / 1000, when::today())),
-                    _ if users.is_empty() => "没看到模型、服务在用；命令、脚本里可能写着它".to_string(),
+                    _ if name.contains("_ADMIN_KEY") => "只用来查花费和用量，不给智能体用".to_string(),
+                _ if users.is_empty() => "没看到模型、服务在用；命令、脚本里可能写着它".to_string(),
                     _ => format!("用在 {users}"),
                 };
                 let mut all = vec![("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::RemoveSecret(i))];
@@ -886,15 +888,21 @@ impl State {
         let Some(Kind::Secret(old)) = self.page.as_ref().map(|p| &p.kind) else { return };
         let (have, new) = (self.brain.secrets.iter().flatten().any(|s| s.name == *old), old.is_empty());
         let title = if new { "加一个密钥".to_string() } else { format!("{} {old}", if have { "换掉" } else { "填上" }) };
-        let (x, w, mut y) = self.draw_head(area, 640.0, &title, "存在大脑那台机器上，智能体只知道名字、看不到值；存好就不再显示", quads);
+        let admin = old.contains("_ADMIN_KEY");
+        let note = if admin { "只用来查花费和用量，不给智能体用。这把密钥管得了整个组织，不查了就删掉" } else { "存在大脑那台机器上，智能体只知道名字、看不到值；存好就不再显示" };
+        let (x, w, mut y) = self.draw_head(area, 640.0, &title, note, quads);
         if new {
             self.words("名字", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
             self.draw_field(0, [x + 50.0, y, w - 50.0, 36.0], "如 GITHUB_TOKEN；写成 ${secret:GITHUB_TOKEN} 就能用在 MCP 服务里", NO_CLIP, quads);
             y += 44.0;
         }
         self.words("密钥", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
-        self.draw_field(new as usize, [x + 50.0, y, w - 50.0, 36.0], "贴在这里", NO_CLIP, quads);
+        self.draw_field(new as usize, [x + 50.0, y, w - 50.0, 36.0], if admin { "sk-ant-admin 开头的" } else { "贴在这里" }, NO_CLIP, quads);
         self.draw_save(x + 50.0, y + 50.0, w - 50.0, quads);
+        if admin {
+            self.buttons(x + w, y + 50.0, &[("去创建", look::FILL2, Hit::AdminPage)], NO_CLIP, quads);
+            self.words("个人账号要先在 Claude 控制台的设置里建一个组织，才有管理员密钥", 12.0, false, x + 50.0, y + 112.0, w - 50.0, NO_CLIP, look::FAINT);
+        }
     }
 
     /// 填一大段字的框（第 n 个）

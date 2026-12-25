@@ -478,6 +478,9 @@ impl State {
     /// 大脑回了话：页跟着变，该叫人看的叫一声
     pub fn follow_brain(&mut self) {
         if std::mem::take(&mut self.brain.saved) {
+            if let Some(Kind::Secret(name)) = self.page.as_ref().map(|p| &p.kind) {
+                self.aide.usage.refilled(name);
+            }
             let models = self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models | Kind::Service(_)));
             if !models {
                 // 加好、改好一个服务：到它的详情，看连不连得上

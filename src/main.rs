@@ -432,6 +432,8 @@ enum Hit {
     Preset(usize),
     /// 去第几家那边拿密钥
     KeyPage(usize),
+    /// 去 Claude 控制台建管理员密钥
+    AdminPage,
     SaveModel,
     DefaultModel(usize),
     /// 登录这个模型那家的控制台、不等了
