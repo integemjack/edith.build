@@ -1,11 +1,12 @@
-//! 设置 › 扩展 › 工具 最下面自带的几十个工具：按类收起来，一类一行（几个、关了几个、整类的开关），点开才一个个列。怎么分同 Friday 的。
+//! 设置 › 扩展 › 工具 最上面自带的几十个工具：按类收起来，一类一行（几个、关了几个、整类的开关），点开才一个个列。怎么分同 Friday 的。
+//! 一个工具一行，点开看整段说明；MCP 服务的详情（servers.rs）里也这样列。
 
 use crate::brain::ToolItem;
-use crate::gfx::Quad;
+use crate::gfx::{Quad, rgba};
 use crate::icon::Icon;
 use crate::settings::{PART, ROW};
 use crate::text::Src;
-use crate::{Hit, State, look};
+use crate::{Hit, State, look, wrap};
 
 /// 几类、哪几个算进去；都不是的归「其他」
 const KINDS: [(&str, &[&str]); 7] = [
@@ -42,8 +43,8 @@ fn bare(name: &str) -> &str {
 }
 
 /// 说明前面的「（能力「friday」）」也是给模型看的
-fn about(t: &ToolItem) -> &str {
-    t.about.strip_prefix("（能力「").and_then(|rest| rest.split_once("」）")).map_or(&t.about, |(_, rest)| rest)
+fn plain(said: &str) -> &str {
+    said.strip_prefix("（能力「").and_then(|rest| rest.split_once("」）")).map_or(said, |(_, rest)| rest)
 }
 
 fn kind(name: &str) -> usize {
@@ -60,47 +61,97 @@ fn sorted(tools: &[(usize, ToolItem)]) -> Vec<(usize, Vec<&(usize, ToolItem)>)> 
     (0..KINDS.len()).map(|k| (k, of(k))).filter(|(_, all)| !all.is_empty()).collect()
 }
 
+/// 展开的说明一行多高
+const LINE: f32 = 18.0;
+
 impl State {
-    /// 自带的：脚本工具另有一段
+    /// 自带的：脚本工具、MCP 服务的另有一段
     fn own_tools(&self) -> Vec<(usize, ToolItem)> {
-        self.brain.tools.iter().cloned().enumerate().filter(|(_, t)| !self.is_script(&t.name)).collect()
+        self.brain.tools.iter().cloned().enumerate().filter(|(_, t)| t.server.is_empty() && !self.is_script(&t.name)).collect()
     }
 
     pub fn press_toolbox(&mut self, hit: Hit) -> bool {
         match hit {
             Hit::ToolKind(k) => self.kinds ^= 1 << k,
+            Hit::OpenTool(i) => {
+                if let Some(t) = self.brain.tools.get(i) {
+                    self.unfolded = if self.unfolded == t.name { String::new() } else { t.name.clone() };
+                }
+            }
             Hit::SwitchTool(i) => {
                 if let Some((name, off)) = self.brain.tools.get(i).map(|t| (t.name.clone(), t.off)) {
-                    self.brain.switch_tool(&name, off);
+                    self.brain.switch_tools(vec![name], off);
                 }
             }
             // 有一个开着就算开：整类拨到另一边
             Hit::SwitchKind(k) => {
                 let mine: Vec<ToolItem> = self.own_tools().into_iter().map(|t| t.1).filter(|t| kind(&t.name) == k).collect();
                 let on = mine.iter().all(|t| t.off);
-                mine.iter().filter(|t| t.off == on).for_each(|t| self.brain.switch_tool(&t.name, on));
+                self.brain.switch_tools(mine.into_iter().filter(|t| t.off == on).map(|t| t.name).collect(), on);
             }
             _ => return false,
         }
         true
     }
 
-    pub fn toolbox_height(&self) -> f32 {
+    /// 展开着的话，它的整段说明
+    fn told(&self, t: &ToolItem, w: f32) -> Vec<String> {
+        if self.unfolded == t.name { wrap(plain(&t.whole).trim(), 12.0, w - 86.0) } else { Vec::new() }
+    }
+
+    fn tool_height(&self, t: &ToolItem, w: f32) -> f32 {
+        ROW + (self.told(t, w).len().max(1) - 1) as f32 * LINE
+    }
+
+    /// 一个工具一行：名字、只读、说明（点开看整段）、开关；返回画到哪
+    fn draw_tool(&mut self, i: usize, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let t = self.brain.tools[i].clone();
+        let (told, h) = (self.told(&t, w), self.tool_height(&t, w));
+        if y + h <= clip[1] || y >= clip[3] {
+            return y + h;
+        }
+        self.hit_in([x + 4.0, y + 3.0, w - 8.0, h - 6.0], clip, Hit::OpenTool(i));
+        let turn = [(if t.off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchTool(i))];
+        let tag = if t.reads && !t.server.is_empty() { "只读" } else { "" };
+        let said = if told.is_empty() { plain(&t.about) } else { "" };
+        self.draw_row(x, y, w, bare(&t.name), (tag, look::DIM), (said, look::FAINT), t.off, false, &turn, clip, quads);
+        for (n, line) in told.iter().enumerate() {
+            self.words(line, 12.0, false, x + 14.0, y + 26.0 + n as f32 * LINE, w - 80.0, clip, look::SOFT);
+        }
+        y + h
+    }
+
+    /// 一块里的几个工具；返回画到哪
+    pub fn draw_tool_rows(&mut self, tools: &[usize], [x, mut y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let high = tools.iter().map(|i| self.tool_height(&self.brain.tools[*i], w)).sum();
+        self.card([x, y, w, high], f32::INFINITY, clip, quads);
+        for (n, i) in tools.iter().enumerate() {
+            if n > 0 {
+                quads.push(line(x, y, w, clip));
+            }
+            y = self.draw_tool(*i, [x, y, w], clip, quads);
+        }
+        y
+    }
+
+    pub fn toolbox_height(&self, w: f32) -> f32 {
         let tools = self.own_tools();
-        let rows: usize = sorted(&tools).iter().map(|(k, all)| 1 + if self.kinds & 1 << k > 0 { all.len() } else { 0 }).sum();
-        PART + rows as f32 * ROW
+        let open = |k: usize| self.kinds & 1 << k > 0;
+        PART + sorted(&tools).iter().map(|(k, all)| ROW + all.iter().filter(|_| open(*k)).map(|t| self.tool_height(&t.1, w - 16.0)).sum::<f32>()).sum::<f32>()
     }
 
     pub fn draw_toolbox(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         self.words("自带的工具", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
-        let high = self.toolbox_height() - PART;
+        let high = self.toolbox_height(w) - PART;
         y += PART;
-        self.card([x, y, w, high], ROW, clip, quads);
+        self.card([x, y, w, high], f32::INFINITY, clip, quads);
         let tools = self.own_tools();
-        let shown = |y: f32| y + ROW > clip[1] && y < clip[3];
-        for (k, all) in sorted(&tools) {
+        for (n, (k, all)) in sorted(&tools).into_iter().enumerate() {
             let (off, open) = (all.iter().filter(|t| t.1.off).count(), self.kinds & 1 << k > 0);
-            if shown(y) {
+            if n > 0 {
+                quads.push(line(x, y, w, clip));
+            }
+            if y + ROW > clip[1] && y < clip[3] {
                 let count = if off == 0 { format!("{} 个", all.len()) } else { format!("{} 个 · 关了 {off} 个", all.len()) };
                 let names = all.iter().map(|t| bare(&t.1.name)).collect::<Vec<_>>().join("、");
                 self.hit_in([x + 4.0, y + 3.0, w - 8.0, ROW - 6.0], clip, Hit::ToolKind(k));
@@ -109,15 +160,17 @@ impl State {
                 self.text.push(Src::Icon(if open { Icon::Expand } else { Icon::Right }, 12), end + 8.0, y + 9.0, clip, look::DIM);
             }
             y += ROW;
-            for (i, t) in all.into_iter().filter(|_| open) {
-                if shown(y) {
-                    let turn = [(if t.off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchTool(*i))];
-                    self.draw_row(x + 16.0, y, w - 16.0, bare(&t.name), ("", look::DIM), (about(t), look::FAINT), t.off, false, &turn, clip, quads);
-                }
-                y += ROW;
+            for (i, _) in all.into_iter().filter(|_| open) {
+                quads.push(line(x + 16.0, y, w - 16.0, clip));
+                y = self.draw_tool(*i, [x + 16.0, y, w - 16.0], clip, quads);
             }
         }
     }
+}
+
+/// 行和行之间的一道线
+fn line(x: f32, y: f32, w: f32, clip: [f32; 4]) -> Quad {
+    Quad::new(x + 14.0, y, w - 28.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip)
 }
 
 #[cfg(test)]
@@ -128,11 +181,10 @@ mod tests {
     fn tools_go_to_their_kind() {
         let names = ["read_file", "run_shell", "friday__browser_open", "search_memory", "run_workflow", "read_session", "没见过的"];
         assert_eq!(names.map(kind), [0, 1, 2, 3, 4, 5, 6]);
-        let tool = |name: &str| ToolItem { name: name.into(), about: String::new(), off: false };
+        let tool = |name: &str| ToolItem { name: name.into(), about: String::new(), whole: "".into(), off: false, server: String::new(), reads: false };
         let all: Vec<_> = ["x", "write_file", "edit_file"].iter().map(|n| tool(n)).enumerate().collect();
         let got: Vec<_> = sorted(&all).into_iter().map(|(k, t)| (k, t.iter().map(|t| t.0).collect::<Vec<_>>())).collect();
         assert_eq!(got, [(0, vec![1, 2]), (6, vec![0])]);
-        let said = |text: &str| about(&ToolItem { name: String::new(), about: text.into(), off: false }).to_string();
-        assert_eq!((said("（能力「friday」）读网页"), said("读文件")), ("读网页".into(), "读文件".into()));
+        assert_eq!((plain("（能力「friday」）读网页"), plain("读文件")), ("读网页", "读文件"));
     }
 }

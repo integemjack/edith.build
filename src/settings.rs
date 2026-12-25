@@ -21,9 +21,6 @@ pub const TELL: usize = 103;
 pub const ROW: f32 = 50.0;
 /// 一段的标题那行
 pub const PART: f32 = 46.0;
-/// 大脑说这个服务要登录（mcp.rs 的 NEEDS_SIGN_IN）
-const SIGN_IN: &str = "要登录";
-
 /// 一页
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Tab {
@@ -210,7 +207,18 @@ impl State {
     pub fn back_to_list(&mut self) {
         self.drop_plugin();
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Tools { .. } | Kind::Script(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks) => self.list_tools(),
+            // 从它的详情点「改」来的，回详情
+            Some(Kind::Tools { form: Some(old) }) if self.brain.servers.iter().any(|s| s.name == *old) => {
+                let old = old.clone();
+                self.open_server(&old);
+            }
+            Some(Kind::Secret(name)) if self.tab == Tab::Tools => {
+                let name = name.clone();
+                if !self.back_to_server(&name) {
+                    self.list_tools();
+                }
+            }
+            Some(Kind::Tools { .. } | Kind::Server(_) | Kind::Script(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks) => self.list_tools(),
             Some(Kind::Memory { query, .. }) => {
                 let query = query.clone();
                 self.list_memos(query);
@@ -226,22 +234,8 @@ impl State {
         self.brain.page_error.clear();
     }
 
-    /// 加一个、改一个 MCP 服务
-    fn edit_server(&mut self, old: Option<(String, String)>) {
-        self.brain.page_error.clear();
-        let mut p = Page::new(Kind::Tools { form: Some(old.as_ref().map_or(String::new(), |o| o.0.clone())) });
-        p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
-        p.fields[0].wide = Some(560.0);
-        if let Some((name, config)) = old {
-            p.fields[0].set(&config);
-            p.fields[0].go(crate::composer::Go::Start, false);
-            p.fields[1].set(&name);
-        }
-        self.sheet(p);
-    }
-
     /// 填一个密钥；old 是换掉哪个的，空的是新加
-    fn edit_secret(&mut self, old: String) {
+    pub fn edit_secret(&mut self, old: String) {
         self.brain.page_error.clear();
         let mut p = Page::new(Kind::Secret(old.clone()));
         p.fields = (0..if old.is_empty() { 2 } else { 1 }).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
@@ -329,7 +323,6 @@ impl State {
 
     /// 这几页上点了什么；归这里管的回 true
     pub fn press_settings(&mut self, hit: Hit) -> bool {
-        let server = |st: &State, i: usize| st.brain.servers.get(i).map(|s| (s.name.clone(), s.off));
         let opened = self.open_memo();
         match hit {
             Hit::Sheet => {}
@@ -341,38 +334,8 @@ impl State {
                 self.dress();
             }
             Hit::Usual(i) => self.brain.set_usual(MODES[i].0),
-            Hit::AddServer => self.edit_server(None),
-            Hit::EditServer(i) => {
-                let old = self.brain.servers.get(i).map(|s| (s.name.clone(), s.config.clone()));
-                let failed = old.as_ref().and_then(|(name, _)| self.brain.checked.get(name)?.as_ref()?.as_ref().err().cloned());
-                self.edit_server(old);
-                // 列表里只放得下一行：连不上的完整原因在这看
-                if let Some(e) = failed.filter(|e| e != SIGN_IN) {
-                    self.brain.page_error = format!("连不上：{}", ends(&e, 3).join("\n"));
-                }
-            }
             Hit::SavePage => self.save_page(),
             Hit::BackToList => self.back_to_list(),
-            Hit::CheckServer(i) => {
-                if let Some((name, _)) = server(self, i) {
-                    self.brain.check_server(&name);
-                }
-            }
-            Hit::SignIn(i) => {
-                if let Some((name, _)) = server(self, i) {
-                    self.brain.sign_in(&name);
-                }
-            }
-            Hit::SwitchServer(i) => {
-                if let Some((name, off)) = server(self, i) {
-                    self.brain.switch_server(&name, off);
-                }
-            }
-            Hit::RemoveServer(i) => {
-                if let Some((name, _)) = server(self, i) {
-                    self.brain.remove_server(&name);
-                }
-            }
             Hit::Clear(i) => {
                 if let Some(id) = self.brain.space.as_ref().and_then(|s| s.items.get(i)).map(|item| item.0.clone()) {
                     self.brain.clear_space(&id);
@@ -767,53 +730,17 @@ impl State {
         }
         let (x, w, clip) = self.draw_top(area, "存在大脑那台机器上，和 Friday 用的是同一份；下一句话起生效", &[], quads);
         let (top, bottom) = (clip[1], clip[3]);
-        let (servers, skills, defs) = (self.brain.servers.clone(), self.brain.skills.clone(), self.brain.defs.clone());
+        let (skills, defs) = (self.brain.skills.clone(), self.brain.defs.clone());
         let agents = defs.iter().filter(|d| d.agent).count();
         let none = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
-        let total = PART * 4.0 + none(servers.len()) + none(skills.len()) + none(agents) + none(defs.len() - agents) + self.scripts_height() + self.toolbox_height() + 20.0;
+        let total = self.toolbox_height(w) + self.scripts_height() + PART * 3.0 + none(skills.len()) + none(agents) + none(defs.len() - agents) + self.servers_height() + 20.0;
         let mut ry = top - self.scrolled(top, bottom, total);
         let shown = |y: f32| y + ROW > top && y < bottom;
 
-        self.words("MCP 服务", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
-        self.buttons(x + w, ry + 8.0, &[("加一个", look::TINT, Hit::AddServer)], clip, quads);
-        ry += PART;
-        if servers.is_empty() {
-            self.words("还没有。加上的工具用到时才连", 12.5, false, x, ry, w, clip, look::FAINT);
-        }
-        self.card([x, ry, w, servers.len() as f32 * ROW], ROW, clip, quads);
-        for (i, s) in servers.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
-            let state = match &self.brain.checked.get(&s.name) {
-                _ if s.off => String::new(),
-                Some(None) if self.brain.signing.as_ref().is_some_and(|(name, _)| *name == s.name) => "在浏览器里登录…".into(),
-                Some(None) => "正在连…".into(),
-                Some(Some(Err(e))) if e == SIGN_IN => "要登录".into(),
-                Some(Some(Err(e))) => format!("连不上：{}", ends(e, 1).join("　")),
-                _ => s.tools.map_or("还没连过".into(), |n| format!("{n} 个工具")),
-            };
-            let failed = state.starts_with("连不上");
-            let sign = matches!(self.brain.checked.get(&s.name), Some(Some(Err(e))) if e == SIGN_IN || e.starts_with("没登录成") || e.starts_with("等了五分钟"));
-            let detail = if failed || state.is_empty() { state.clone() } else { format!("{state} · {}", s.what) };
-            let detail = if detail.is_empty() { s.what.clone() } else { detail };
-            let turn = if s.off { "打开" } else { "关掉" };
-            let mut all: Vec<(&str, u32, Hit)> = Vec::new();
-            if sign && !s.off {
-                all.push(("登录", look::TINT, Hit::SignIn(i)));
-            } else if !s.off {
-                all.push(("连一下", look::FILL3, Hit::CheckServer(i)));
-            }
-            // 插件带的跟着插件：改了、删了，下回又照插件里写的来
-            let own = s.plugin.is_empty();
-            if own && !s.config.is_empty() {
-                all.push(("改", look::FILL3, Hit::EditServer(i)));
-            }
-            all.push((turn, look::FILL3, Hit::SwitchServer(i)));
-            if own {
-                all.push(("删掉…", look::FILL3, Hit::RemoveServer(i)));
-            }
-            let tag = if s.off { "关着".into() } else if s.project { "这个项目的".into() } else if own { String::new() } else { format!("插件 {}", s.plugin) };
-            self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&tag, look::DIM), (&detail, if failed { look::RED } else { look::FAINT }), s.off, sign, &all, clip, quads);
-        }
-        ry += none(servers.len());
+        self.draw_toolbox(x, ry, w, clip, quads);
+        ry += self.toolbox_height(w);
+        self.draw_scripts(x, ry, w, clip, quads);
+        ry += self.scripts_height();
 
         self.words("技能", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
         let mut ways = vec![("写一个", look::TINT, Hit::NewDef(Made::Skill))];
@@ -827,11 +754,8 @@ impl State {
         }
         self.card([x, ry, w, skills.len() as f32 * ROW], ROW, clip, quads);
         for (i, s) in skills.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
-            let all: &[(&str, u32, Hit)] = if s.source == "EDITH" {
-                &[("改", look::FILL3, Hit::EditSkill(i)), ("看文件", look::FILL3, Hit::Skill(i)), ("删掉…", look::FILL3, Hit::RemoveSkill(i))]
-            } else {
-                &[("看文件", look::FILL3, Hit::Skill(i))]
-            };
+            let all: &[(&str, u32, Hit)] = if s.source == "EDITH" { &[("改", look::FILL3, Hit::EditSkill(i)), ("删掉…", look::FILL3, Hit::RemoveSkill(i))] } else { &[] };
+            self.hit_in([x + 4.0, ry + i as f32 * ROW + 3.0, w - 8.0, ROW - 6.0], clip, Hit::Skill(i));
             self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, false, all, clip, quads);
         }
         ry += none(skills.len());
@@ -849,21 +773,15 @@ impl State {
             self.card([x, ry, w, n as f32 * ROW], ROW, clip, quads);
             for i in (from..from + n).filter(|i| ry + (*i - from + 1) as f32 * ROW > top && ry + ((*i - from) as f32) * ROW < bottom) {
                 let d = &defs[i];
-                let all: &[(&str, u32, Hit)] = if d.fixed {
-                    &[("看文件", look::FILL3, Hit::DefFile(i))]
-                } else {
-                    &[("改", look::FILL3, Hit::EditDef(i)), ("看文件", look::FILL3, Hit::DefFile(i)), ("删掉…", look::FILL3, Hit::RemoveDef(i))]
-                };
+                let all: &[(&str, u32, Hit)] = if d.fixed { &[] } else { &[("改", look::FILL3, Hit::EditDef(i)), ("删掉…", look::FILL3, Hit::RemoveDef(i))] };
+                self.hit_in([x + 4.0, ry + (i - from) as f32 * ROW + 3.0, w - 8.0, ROW - 6.0], clip, Hit::DefFile(i));
                 let name = if made == Made::Agent { d.name.clone() } else { format!("/{}", d.name) };
                 self.draw_row(x, ry + (i - from) as f32 * ROW, w, &name, (&d.source, look::DIM), (&d.about, look::FAINT), false, false, all, clip, quads);
             }
             ry += none(n);
         }
 
-        self.draw_scripts(x, ry, w, clip, quads);
-        ry += self.scripts_height();
-
-        self.draw_toolbox(x, ry, w, clip, quads);
+        self.draw_servers(x, ry, w, clip, quads);
     }
 
     pub fn secrets_height(&self) -> f32 {
@@ -1013,24 +931,10 @@ impl State {
         self.draw_save(x, y + h + 10.0, w, quads);
     }
 
-    pub fn draw_server_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(Kind::Tools { form: Some(old) }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let project = self.brain.servers.iter().any(|s| s.name == *old && s.project);
-        let (title, note, h) = match (old.is_empty(), project) {
-            (true, _) => ("加一个 MCP 服务", "记在大脑那台机器上，哪个目录都能用；存好就连一下看看", 132.0),
-            (_, true) => ("改这个 MCP 服务", "改的是这个项目目录里的那份，用这个项目的人都会跟着变；存好就连一下看看", 260.0),
-            _ => ("改这个 MCP 服务", "密钥写成 ${secret:名字} 就不用明着放在这里；存好就连一下看看", 260.0),
-        };
-        let (x, w, y) = self.draw_head(area, 640.0, title, note, quads);
-        self.draw_wide(0, x, y, w, h, "启动它的命令、网址，或者把说明里的 JSON 整段贴进来\n例：npx -y @modelcontextprotocol/server-filesystem ~/文稿", quads);
-        self.words("名字", 13.0, false, x, y + h + 21.0, 60.0, NO_CLIP, look::SOFT);
-        self.draw_field(1, [x + 50.0, y + h + 12.0, 240.0, 36.0], "可以空着，字母、数字", NO_CLIP, quads);
-        self.draw_save(x, y + h + 62.0, w, quads);
-    }
-
     pub fn draw_secret_form(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let Some(Kind::Secret(old)) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let (title, new) = (if old.is_empty() { "加一个密钥".to_string() } else { format!("换掉 {old}") }, old.is_empty());
+        let (have, new) = (self.brain.secrets.iter().flatten().any(|s| s.name == *old), old.is_empty());
+        let title = if new { "加一个密钥".to_string() } else { format!("{} {old}", if have { "换掉" } else { "填上" }) };
         let (x, w, mut y) = self.draw_head(area, 640.0, &title, "存在大脑那台机器上，智能体只知道名字、看不到值；存好就不再显示", quads);
         if new {
             self.words("名字", 13.0, false, x, y + 9.0, 60.0, NO_CLIP, look::SOFT);
@@ -1182,14 +1086,6 @@ impl State {
         }
     }
 }
-/// 头一行和末尾几行：程序报错一大段，要紧的那句在最后
-fn ends(text: &str, last: usize) -> Vec<&str> {
-    let mut lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if lines.len() > last + 1 {
-        lines.drain(1..lines.len() - last);
-    }
-    lines
-}
 
 #[cfg(test)]
 mod tests {
@@ -1201,12 +1097,5 @@ mod tests {
         assert_eq!(all.len(), Tab::Aide as usize + 1);
         assert!(all.iter().enumerate().all(|(i, t)| !all[..i].contains(t)));
         assert_eq!((Tab::Hooks.group(), Tab::Improve.group()), (4, 2));
-    }
-
-    #[test]
-    fn a_long_failure_keeps_both_ends() {
-        assert_eq!(super::ends("退出了\n它说：一\n  二\n\n三\n", 1), ["退出了", "三"]);
-        assert_eq!(super::ends("退出了\n它说：一", 3), ["退出了", "它说：一"]);
-        assert_eq!(super::ends("", 1), [""; 0]);
     }
 }

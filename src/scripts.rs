@@ -94,10 +94,12 @@ impl State {
             let off = t["enabled"] == false;
             let turn = if off { "打开" } else { "关掉" };
             let buttons = if t["plugin"].as_str().is_some_and(|p| !p.is_empty()) {
-                vec![("看文件", look::FILL3, Hit::ScriptFile(i))]
+                Vec::new()
             } else {
-                vec![("改", look::FILL3, Hit::EditScript(i)), (turn, look::FILL3, Hit::SwitchScript(i)), ("删掉…", look::FILL3, Hit::RemoveScript(i))]
+                vec![("删掉…", look::FILL3, Hit::RemoveScript(i)), (turn, look::FILL3, Hit::SwitchScript(i))]
             };
+            let open = if buttons.is_empty() { Hit::ScriptFile(i) } else { Hit::EditScript(i) };
+            self.hit_in([x + 4.0, ry + 3.0, w - 8.0, ROW - 6.0], clip, open);
             self.draw_row(x, ry, w, t["name"].as_str().unwrap_or(""), (&tag, if failed { look::AMBER } else { look::DIM }), (&note, look::FAINT), off, false, &buttons, clip, quads);
         }
     }

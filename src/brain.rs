@@ -189,6 +189,8 @@ pub struct Server {
     pub tools: Option<usize>,
     /// 写着的那段 JSON（旧的 edith 改不了，是空的）
     pub config: String,
+    /// 用它的工具不再一次次问
+    pub trusted: bool,
 }
 
 #[derive(Clone)]
@@ -202,8 +204,13 @@ pub struct Skill {
 #[derive(Clone)]
 pub struct ToolItem {
     pub name: String,
+    /// 说明：一行的、整段的
     pub about: String,
+    pub whole: std::rc::Rc<str>,
     pub off: bool,
+    /// 哪个 MCP 服务带来的（自带的是空的）、标着只读
+    pub server: String,
+    pub reads: bool,
 }
 
 /// 记忆页的一条（memory.list）
@@ -817,6 +824,10 @@ pub struct Brain {
     pub swept: Option<Value>,
     pub brought: Option<Value>,
     pub tools: Vec<ToolItem>,
+    /// 能给 MCP 服务点「信任」、一次开关好几个工具（旧的 edith 不能）
+    pub trusts: bool,
+    /// 刚加好、改好的服务
+    pub added: Vec<String>,
     pub checked: HashMap<String, Option<Result<usize, String>>>,
     /// 正在登录的服务、等浏览器跳回来；要在浏览器里打开的
     pub signing: Option<(String, std::sync::mpsc::Receiver<crate::signin::Back>)>,
@@ -954,6 +965,8 @@ impl Brain {
             brought: None,
             tools: Vec::new(),
             checked: HashMap::new(),
+            trusts: false,
+            added: Vec::new(),
             signing: None,
             to_open: None,
             memos: Vec::new(),
@@ -1892,8 +1905,20 @@ impl Brain {
         self.ask_models("mcp.remove", json!({ "name": name }), Req::Change);
     }
 
-    pub fn switch_tool(&mut self, name: &str, on: bool) {
-        self.ask_models("tools.switch", json!({ "name": name, "on": on }), Req::Change);
+    /// 信任它：用它的工具不再一次次问
+    pub fn trust_server(&mut self, name: &str, on: bool) {
+        self.ask_models("mcp.trust", json!({ "name": name, "on": on }), Req::Change);
+    }
+
+    pub fn switch_tools(&mut self, names: Vec<String>, on: bool) {
+        // 马上变，不等回话
+        self.tools.iter_mut().filter(|t| names.contains(&t.name)).for_each(|t| t.off = !on);
+        if self.trusts {
+            return self.ask_models("tools.switch", json!({ "names": names, "on": on }), Req::Change);
+        }
+        for name in names {
+            self.ask_models("tools.switch", json!({ "name": name, "on": on }), Req::Change);
+        }
     }
 
     /// 记忆页的列表；上一次的还没回来就先等着
@@ -2616,9 +2641,17 @@ impl Brain {
                 self.tools = all
                     .iter()
                     // get_current_time 早不给模型了（时间附在话后面），只有以前的对话还认它
-                    .filter(|t| !t["group"].as_str().unwrap_or("").starts_with("mcp:") && t["name"] != "get_current_time")
-                    .map(|t| ToolItem { name: text(&t["name"]), about: line(&t["description"]).chars().take(200).collect(), off: has(off, t["name"].as_str().unwrap_or("")) })
+                    .filter(|t| t["name"] != "get_current_time")
+                    .map(|t| ToolItem {
+                        name: text(&t["name"]),
+                        about: line(&t["description"]).chars().take(200).collect(),
+                        whole: t["description"].as_str().unwrap_or("").chars().take(3000).collect::<String>().into(),
+                        off: has(off, t["name"].as_str().unwrap_or("")),
+                        server: t["group"].as_str().and_then(|g| g.strip_prefix("mcp:")).unwrap_or("").into(),
+                        reads: t["readOnly"] == true,
+                    })
                     .collect();
+                self.trusts = r["mcp"]["trusts"] == true;
                 self.skills =
                     r["skills"].as_array().into_iter().flatten().map(|s| Skill { name: text(&s["name"]), about: line(&s["description"]), source: text(&s["source"]), file: text(&s["file"]) }).collect();
                 self.servers = r["mcp"]["servers"].as_object().into_iter().flatten().map(|(name, c)| {
@@ -2632,7 +2665,7 @@ impl Brain {
                     let mut written = c.clone();
                     written.as_object_mut().into_iter().for_each(|c| c.retain(|key, _| key != "scope" && key != "disabled"));
                     let config = if r["mcp"]["edits"] == true { serde_json::to_string_pretty(&written).unwrap_or_default() } else { String::new() };
-                    Server { name: name.clone(), what, project: c["scope"] != "全局", plugin: c["fridayPlugin"].as_str().unwrap_or("").into(), off, tools: (!off && !has(unknown, name)).then_some(count), config }
+                    Server { name: name.clone(), what, project: c["scope"] != "全局", plugin: c["fridayPlugin"].as_str().unwrap_or("").into(), off, tools: (!off && !has(unknown, name)).then_some(count), config, trusted: c["autoApprove"] == true }
                 }).collect();
             }
             Req::Secrets => {
@@ -2737,8 +2770,9 @@ impl Brain {
                 self.waiting = false;
                 self.saved = true;
                 self.look_tools();
-                for name in r["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
-                    self.check_server(name);
+                self.added = r["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(str::to_string).collect();
+                for name in self.added.clone() {
+                    self.check_server(&name);
                 }
             }
             Req::Check { name } => {
@@ -5475,7 +5509,7 @@ mod tests {
         b.look_tools();
         done(&mut b, "读工具");
         assert!(b.servers.is_empty() && b.tools.iter().any(|t| t.name == "write_file" && !t.off && !t.about.is_empty()), "{:?}", b.tools.len());
-        b.switch_tool("write_file", false);
+        b.switch_tools(vec!["write_file".into()], false);
         done(&mut b, "关工具");
         assert!(b.tools.iter().any(|t| t.name == "write_file" && t.off));
 
@@ -5485,7 +5519,17 @@ mod tests {
         assert!(std::mem::take(&mut b.saved));
         let s = b.servers[0].clone();
         assert!(s.name == "fake" && s.tools > Some(0) && !s.off && !s.project && matches!(b.checked["fake"], Some(Ok(n)) if Some(n) == s.tools));
-        assert!(!b.tools.iter().any(|t| t.name.starts_with("fake__")), "它带来的不在别的工具里");
+        // 它带来的工具认得出是它的、只读；能一个个关，也能信任它（不用重连）
+        let echo = |b: &Brain| b.tools.iter().find(|t| t.name == "fake__echo").map(|t| (t.server.clone(), t.reads, t.off));
+        assert_eq!((echo(&b), b.trusts, s.trusted), (Some(("fake".into(), true, false)), true, false));
+        b.switch_tools(vec!["fake__echo".into(), "fake__没有的".into()], false);
+        b.trust_server("fake", true);
+        done(&mut b, "信任、关它的工具");
+        assert_eq!((echo(&b).unwrap().2, b.servers[0].trusted, b.servers[0].tools), (true, true, s.tools));
+        b.switch_tools(vec!["fake__echo".into(), "fake__没有的".into()], true);
+        b.trust_server("fake", false);
+        done(&mut b, "还原");
+        assert!(!echo(&b).unwrap().2 && !b.servers[0].trusted);
         b.switch_server("fake", false);
         done(&mut b, "关服务");
         assert!(b.servers[0].off && b.servers[0].tools.is_none());

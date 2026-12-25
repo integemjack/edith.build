@@ -71,6 +71,7 @@ mod ring;
 mod roster;
 mod scene3d;
 mod scripts;
+mod servers;
 mod services;
 mod settings;
 mod signin;
@@ -506,8 +507,13 @@ enum Hit {
     ScriptIn(&'static str),
     ScriptMay(&'static str),
     ScriptBefore(usize),
-    /// 改第几个 MCP 服务
+    /// MCP 服务（servers.rs）：点开、改、信不信任、它的工具全开全关、填它缺的第几个密钥、复制连不上的原因
+    Server(usize),
     EditServer(usize),
+    TrustServer(usize),
+    AllTools(bool),
+    ServerSecret(usize),
+    CopyWhy,
     AddPlugin,
     PickPlugin,
     UpdatePlugin(usize),
@@ -556,6 +562,8 @@ enum Hit {
     EditSkill(usize),
     RemoveSkill(usize),
     SwitchTool(usize),
+    /// 点开 / 收起第几个工具的说明
+    OpenTool(usize),
     /// 自带的工具里的一类：点开 / 收起、整类开关
     ToolKind(usize),
     SwitchKind(usize),
@@ -842,6 +850,8 @@ struct State {
     tabs: settings::Last,
     /// 自带的工具点开着哪几类（一类一位）
     kinds: u8,
+    /// 说明展开着的那个工具
+    unfolded: String,
     side: Side,
     words: find::Words,
     find: find::Find,
@@ -3494,6 +3504,7 @@ impl App {
             tab: settings::Tab::General,
             tabs: Default::default(),
             kinds: 0,
+            unfolded: String::new(),
             side,
             words: Default::default(),
             find,

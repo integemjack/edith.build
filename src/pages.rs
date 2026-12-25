@@ -67,6 +67,8 @@ pub enum Kind {
     Prompts(crate::prompts::Shown),
     /// form：在填 MCP 服务那张表，改的是哪个（空的是新加；settings.rs）
     Tools { form: Option<String> },
+    /// 点开的那个 MCP 服务（servers.rs）
+    Server(String),
     /// 写、改一个脚本工具（scripts.rs）
     Script(Box<crate::scripts::Script>),
     /// 填一个密钥：换哪个的（空的是新加）
@@ -348,7 +350,7 @@ impl State {
                     *shown = Default::default();
                     p.fields.clear();
                 }
-                Kind::Tools { form: Some(_) } | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
+                Kind::Tools { form: Some(_) } | Kind::Server(_) | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore(_) | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(..) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -481,7 +483,11 @@ impl State {
         if std::mem::take(&mut self.brain.saved) {
             let models = self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models | Kind::Service(_)));
             if !models {
-                self.back_to_list();
+                // 加好、改好一个服务：到它的详情，看连不连得上
+                match std::mem::take(&mut self.brain.added).as_slice() {
+                    [one] => self.open_server(one),
+                    _ => self.back_to_list(),
+                }
             } else if self.brain.unset {
                 self.close_page();
                 self.say("配好了，可以开始了".into());
@@ -494,6 +500,7 @@ impl State {
             self.say(format!("话里的密钥收进了密钥库，叫 {names}，它只看得到名字"));
         }
         self.follow_def();
+        self.follow_server();
         self.follow_service();
         self.follow_viewer();
         self.follow_fetch();
@@ -653,6 +660,7 @@ impl State {
             Some(Kind::Bring { .. }) => self.draw_bring(area, quads),
             Some(Kind::Sweep(_)) => self.draw_sweep(area, quads),
             Some(Kind::Tools { form: Some(_) }) => self.draw_server_form(area, quads),
+            Some(Kind::Server(_)) => self.draw_server(area, quads),
             Some(Kind::Script(_)) => self.draw_script_form(area, quads),
             Some(Kind::Secret(_)) => self.draw_secret_form(area, quads),
             Some(Kind::Tools { .. }) => self.draw_tools(area, quads),

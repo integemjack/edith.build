@@ -1212,7 +1212,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) {
             return true;
         }
         match hit {
