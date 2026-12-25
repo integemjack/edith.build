@@ -3095,6 +3095,10 @@ impl Brain {
                 let mut live = Live::new(turn);
                 live.step(kind, data, at);
                 self.live.insert(session.to_string(), live);
+                // 第一个字可能好一会儿才来：自己说的这句先露出来
+                if here {
+                    self.mark(Changed::Live);
+                }
                 // 轮到了；来不及塞进上一轮的几句并在这一轮里
                 if let Some(all) = self.waiting_of(session) {
                     all.retain(|w| !w.adding && w.item != turn);
@@ -5026,6 +5030,16 @@ mod tests {
             said("[EDITH 中途退出过，派出去的没做完]\n- 「甲」做完了，结果：好\n- 「乙」没做完。任务：看\n- 「丙」没做完。任务：改\n它们都不在跑了"),
             "EDITH 中途退出了，派出去的没做完：乙、丙"
         );
+    }
+
+    /// 新对话的头一句：模型还没出字，自己说的也马上看得到
+    #[test]
+    fn own_words_show_at_once() {
+        let mut b = Brain::new();
+        b.conv = Some(Conv::new("s".into(), true));
+        b.changed = Changed::No;
+        b.on_event(&json!({ "session": "s", "turn": "t", "type": "turn.started", "at": 1000, "n": 1, "data": { "text": "在吗" } }));
+        assert!(b.changed == Changed::Live && b.messages().0.len() == 1);
     }
 
     #[test]

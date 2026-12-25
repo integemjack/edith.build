@@ -508,7 +508,7 @@ impl State {
 
     fn draw_form(&mut self, form: &Form, url: &str, typed: &str, area: [f32; 4], quads: &mut Vec<Quad>) {
         let title = form.from.as_ref().map_or("接一家服务", |s| s.name.as_str());
-        let note = if form.fixed { "在大脑那台机器上跑，装、删在「本地能力」那页" } else { "兼容 OpenAI 接口的都行；密钥只存在大脑那台机器上" };
+        let note = if form.fixed { "在大脑那台机器上跑，装、删在「本地能力」那页" } else { "OpenAI、Claude 这两种接口的都行；密钥只存在大脑那台机器上" };
         let (x, w, mut y) = self.draw_head(area, 640.0, title, note, quads);
         if form.from.is_none() && form.rows.is_empty() {
             let mut hx = x;
