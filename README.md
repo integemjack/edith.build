@@ -32,6 +32,7 @@ tools/package.sh v0.1.5                     # 打包，Windows 用 tools/package
 | `src/chat.rs`、`src/doc.rs`、`src/shaper.rs` | 长对话：切段、Markdown、后台排版 |
 | `src/aide.rs` | 助手，和它住的 edith-friday |
 | `src/side.rs` | 会话栏：分组、排序、搜索、改别的目录里的会话 |
+| `src/machines.rs`、`src/start.rs`、`src/folders.rs` | 在哪台机器、哪个目录：左下角和左上角的菜单，加远程机器，选远程目录，空会话 |
 | `src/settings.rs`、`src/toolbox.rs`、`src/servers.rs` | 设置的几组几页；自带的工具按类收着；MCP 服务的列表和详情 |
 | `src/roster.rs` | 智能体卡片的列表：按轮排、点开看一个 |
 | `src/agents.rs`、`src/scene3d.rs` | Agent 树的 2D 缩放图和 3D 总览 |

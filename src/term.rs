@@ -150,10 +150,11 @@ impl Drop for Terminal {
 fn shell_for(place: &Place) -> (Option<Shell>, Option<std::path::PathBuf>) {
     match &place.host {
         Some(host) => {
-            let ssh = std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into());
             let there = format!("cd {} 2>/dev/null || echo 工作目录找不到了，现在在家目录; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
-            let args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, &there];
-            (Some(Shell::new(ssh, args.map(str::to_string).to_vec())), None)
+            let mut args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"].map(str::to_string).to_vec();
+            args.extend(crate::machines::find(host).to());
+            args.push(there);
+            (Some(Shell::new(crate::install::program(), args)), None)
         }
         None => {
             let given = std::env::var("EDITH_SHELL").ok().map(|s| Shell::new(s, Vec::new()));

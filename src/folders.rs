@@ -1,24 +1,41 @@
-//! 连远程时一层层点着选目录：起一条 ssh，那头等着念路径，念一个列一个的子目录。
-//! 从头到尾就这一条连接；关掉这页、换了主机就断。
+//! 选远程机器上的目录（弹窗，同 Friday 的）：起一条 ssh，那头等着念路径，念一个列一个的子目录，也能建新的。
+//! 从头到尾就这一条连接；弹窗关掉就断。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
+use crate::composer::Composer;
 use crate::gfx::Quad;
-use crate::pages::Kind;
-use crate::{Hit, NO_CLIP, State, install, look, net};
+use crate::icon::Icon;
+use crate::pages::{Kind, Page};
+use crate::places::Place;
+use crate::text::Src;
+use crate::{Hit, NO_CLIP, State, UserEvent, install, look, machines, net};
 
-/// 那头跑的（在 sh -c '…' 里，不能有单引号）。每行打头的词是记号：登录脚本可能先说别的
-const THERE: &str = r#"while IFS= read -r d; do case "$d" in "~") d=$HOME;; "~/"*) d=$HOME/${d#"~/"};; esac; if cd "$d" 2>/dev/null && ls >/dev/null 2>&1; then echo "EDITH-AT $(pwd)"; for f in */; do [ -d "$f" ] && echo "EDITH-IN ${f%/}"; done; echo EDITH-END; else echo EDITH-NO; fi; done"#;
+/// 那头跑的，家目录底下的说成 ~/（和菜单里记的一样，不会记成两个）。（在 sh -c '…' 里，不能有单引号）。念的是目录，前面带 + 的先建出来。每行打头的词是记号：登录脚本可能先说别的
+const THERE: &str = r#"h=${HOME%/}; while IFS= read -r d; do m=; case "$d" in "+"*) m=1; d=${d#+};; esac; case "$d" in "~") d=${h:-/};; "~/"*) d=$h/${d#"~/"};; esac; if [ "$m" ] && ! mkdir "$d" 2>/dev/null; then echo EDITH-CANT; continue; fi; if cd "$d" 2>/dev/null && ls >/dev/null 2>&1; then p=$(pwd); case "$h:$p/" in :*) ;; *:"$h"/*) p="~${p#"$h"}";; esac; echo "EDITH-AT $p"; for f in */; do [ -d "$f" ] && echo "EDITH-IN ${f%/}"; done; echo EDITH-END; else echo EDITH-NO; fi; done"#;
 /// 一层最多列几个
 const MOST: usize = 500;
-const ROW: f32 = 34.0;
+const ROW: f32 = 30.0;
+
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
+pub enum Do {
+    /// 进第几个、往上一层
+    Into(usize),
+    Up,
+    /// 写新目录的名字、不写了；建它
+    New(bool),
+    Make,
+    /// 就选现在这个
+    Take,
+}
 
 enum Said {
     At(String, Vec<String>),
-    /// 进不去
+    /// 进不去；建不了
     No,
+    Cant,
     /// 断了，为什么
     Gone(String),
 }
@@ -32,6 +49,8 @@ pub struct Folders {
     closed: bool,
     pub locked: bool,
     waiting: bool,
+    /// 正在写新目录的名字
+    pub making: bool,
     child: Child,
     to: ChildStdin,
     rx: Receiver<Said>,
@@ -60,6 +79,7 @@ impl Folders {
                     }
                     ("EDITH-END", _) => Said::At(std::mem::take(&mut at), std::mem::take(&mut dirs)),
                     ("EDITH-NO", _) => Said::No,
+                    ("EDITH-CANT", _) => Said::Cant,
                     _ => continue,
                 };
                 if tx.send(said).is_err() {
@@ -75,7 +95,7 @@ impl Folders {
             }
         });
         let to = child.stdin.take().unwrap();
-        let mut folders = Folders { host: host.into(), at: String::new(), dirs: Vec::new(), note: String::new(), closed: false, locked: false, waiting: false, child, to, rx };
+        let mut folders = Folders { host: host.into(), at: String::new(), dirs: Vec::new(), note: String::new(), closed: false, locked: false, waiting: false, making: false, child, to, rx };
         folders.go(dir);
         Ok(folders)
     }
@@ -92,6 +112,17 @@ impl Folders {
         self.go(&path);
     }
 
+    /// 在这一层建一个，建好了就进去；名字不能用的回 false
+    fn make(&mut self, name: &str) -> bool {
+        if name.contains(['/', '\n']) || [".", ".."].contains(&name) {
+            self.note = "名字里不能有 /".into();
+            return false;
+        }
+        let path = format!("+{}/{name}", self.at.trim_end_matches('/'));
+        self.go(&path);
+        true
+    }
+
     /// 那头说了什么；到了新的地方回 true
     pub fn listen(&mut self) -> bool {
         let mut moved = false;
@@ -100,6 +131,7 @@ impl Folders {
             match said {
                 Said::At(at, dirs) => (self.at, self.dirs, moved) = (at, dirs, true),
                 Said::No => self.note = "进不去：没有这个目录，或者没有权限".into(),
+                Said::Cant => self.note = "建不了：已经有了，或者没有权限".into(),
                 Said::Gone(why) => {
                     self.closed = true;
                     self.locked = install::wants_password(&why);
@@ -121,87 +153,146 @@ impl Drop for Folders {
 impl State {
     pub fn folders(&mut self) -> Option<&mut Folders> {
         match self.page.as_mut().map(|p| &mut p.kind) {
-            Some(Kind::Place { folders, .. }) => folders.as_mut(),
+            Some(Kind::Folders(f)) => Some(f),
             _ => None,
         }
     }
 
-    /// 点了「浏览」：从填着的目录开始
-    pub fn look_folders(&mut self, wake: impl Fn() + Send + 'static) {
-        let Some(p) = self.page.as_ref().filter(|p| p.fields.len() > 1) else { return };
-        let (host, dir) = (p.fields[0].text.trim().to_string(), p.fields[1].text.trim().to_string());
-        if host.is_empty() {
-            return self.say("先填主机，或者点下面的一台".into());
-        }
-        if let Some(f) = self.folders().filter(|f| f.host == host && !f.closed) {
-            return f.go(&dir);
-        }
-        match Folders::open(&host, &dir, wake) {
+    /// 弹出来选那台上的目录，从 dir 开始
+    pub fn open_folders(&mut self, host: &str, dir: &str) {
+        self.brain.page_error.clear();
+        let proxy = self.proxy.clone();
+        match Folders::open(host, dir, move || _ = proxy.send_event(UserEvent::Wake)) {
             Ok(new) => {
-                let p = self.page.as_mut().unwrap();
-                p.scroll = 0.0;
-                if let Kind::Place { folders, .. } = &mut p.kind {
-                    *folders = Some(new);
-                }
+                let mut p = Page::new(Kind::Folders(new));
+                p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
+                p.fields[0].set(dir);
+                self.sheet(p);
             }
             Err(e) => self.say(e),
         }
     }
 
-    pub fn step_folder(&mut self, i: Option<usize>) {
-        if let Some(f) = self.folders().filter(|f| !f.waiting) {
-            let name = i.map_or(Some(String::new()), |i| f.dirs.get(i).cloned());
-            if let Some(name) = name {
-                f.step(&name);
+    /// 弹窗里点了什么；选好了的回那个目录
+    pub fn press_folders(&mut self, what: Do) -> Option<Place> {
+        let Some(Page { kind: Kind::Folders(f), fields, focus, .. }) = self.page.as_mut() else { return None };
+        match what {
+            Do::Into(i) if !f.waiting => {
+                if let Some(name) = f.dirs.get(i).cloned() {
+                    f.step(&name);
+                }
             }
+            Do::Up if !f.waiting => f.step(""),
+            Do::New(on) => {
+                (f.making, *focus) = (on, usize::from(on));
+                fields[1].take();
+            }
+            Do::Make if !f.waiting => {
+                let name = fields[1].text.trim().to_string();
+                if !name.is_empty() && f.make(&name) {
+                    (f.making, *focus) = (false, 0);
+                    fields[1].take();
+                }
+            }
+            Do::Take => {
+                let typed = fields[0].text.trim();
+                let dir = if typed.is_empty() { f.at.clone() } else { typed.to_string() };
+                let host = f.host.clone();
+                if dir.is_empty() {
+                    return None;
+                }
+                self.close_page();
+                return Some(Place { host: Some(host), dir });
+            }
+            _ => {}
         }
+        None
     }
 
-    /// 主机下面的目录：现在在哪、上一层、里面有哪些
-    pub fn draw_folders(&mut self, x: f32, y: f32, w: f32, bottom: f32, quads: &mut Vec<Quad>) {
-        let go = if self.give_note().is_some() { "看看" } else { "连接" };
+    /// 回车：在写新目录的名字就建它；改过路径就去那里看看，没改就是选它
+    pub fn enter_folders(&mut self) -> Option<Place> {
+        let Some(Page { kind: Kind::Folders(f), fields, focus, .. }) = self.page.as_mut() else { return None };
+        if *focus == 1 {
+            return self.press_folders(Do::Make);
+        }
+        let typed = fields[0].text.trim().to_string();
+        if typed == f.at && !f.waiting {
+            return self.press_folders(Do::Take);
+        }
+        f.go(&typed);
+        None
+    }
+
+    pub fn draw_folders(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
         let Some(f) = self.folders() else { return };
         let moved = f.listen();
-        let (at, dirs, waiting, locked) = (f.at.clone(), f.dirs.clone(), f.waiting, f.locked);
-        let note = if !f.note.is_empty() {
-            (f.note.clone(), look::RED)
+        let (at, dirs, waiting, locked, making) = (f.at.clone(), f.dirs.clone(), f.waiting, f.locked, f.making);
+        let title = format!("选 {} 上的目录", machines::title(&f.host));
+        let (note, color) = if !f.note.is_empty() {
+            (f.note.clone(), look::AMBER)
         } else if waiting {
-            (if at.is_empty() { format!("正在连 {}…", f.host) } else { "正在读…".into() }, look::DIM)
+            (if at.is_empty() { "正在连…" } else { "正在读…" }.into(), look::DIM)
         } else if dirs.is_empty() {
-            (format!("里面没有子目录，点「{go}」就用这个"), look::DIM)
+            ("里面没有子目录".into(), look::DIM)
         } else {
-            (format!("点进要用的那个，再点「{go}」"), look::DIM)
+            (String::new(), look::DIM)
         };
         if moved && let Some(p) = self.page.as_mut() {
             p.scroll = 0.0;
-            p.fields[1].set(&at);
+            p.fields[0].set(&at);
         }
-        let left = if at.is_empty() || at == "/" { x + w } else { self.buttons(x + w, y - 4.0, &[("上一层", look::FILL2, Hit::Folder(usize::MAX))], NO_CLIP, quads) };
-        let mut top = y;
-        for line in crate::wrap(&note.0, 12.5, left - x - 10.0).iter().take(4) {
-            self.words(line, 12.5, false, x, top + 1.0, left - x - 10.0, NO_CLIP, note.1);
-            top += 19.0;
+        let inner = (w - 80.0).min(520.0);
+        // 写新目录名字的那行占单子的地方：弹窗不变高
+        let more = if making { 44.0 } else { 0.0 };
+        let list = (h - 220.0).clamp(140.0, 300.0) - more;
+        let [x, mut y] = self.small_box(w, h, [inner + 40.0, 160.0 + list + more], &title, quads);
+        let mut all: Vec<(&str, u32, Hit)> = vec![("上一层", look::FILL2, Hit::Folders(Do::Up)), ("新建目录", look::FILL2, Hit::Folders(Do::New(!making)))];
+        if at.is_empty() || at == "/" {
+            all.remove(0);
         }
-        top += 13.0;
+        let left = self.buttons(x + inner, y + 4.0, &all, NO_CLIP, quads);
+        self.draw_field(0, [x, y, left - x - 2.0, 36.0], "那台上的目录，如 ~/项目", NO_CLIP, quads);
+        y += 44.0;
+        if making {
+            let left = self.buttons(x + inner, y + 4.0, &[("取消", look::FILL2, Hit::Folders(Do::New(false))), ("创建", look::TINT, Hit::Folders(Do::Make))], NO_CLIP, quads);
+            self.draw_field(1, [x, y, left - x - 2.0, 36.0], "新目录叫什么", NO_CLIP, quads);
+            y += more;
+        }
+        let r = [x, y, inner, list];
+        quads.push(Quad::fill(r, look::FILL2, 10.0, NO_CLIP));
+        let clip = [x, y + 4.0, x + inner, y + list - 4.0];
+        // 不到一屏的话写在单子中间，出了错的写在上面
+        let mut ty = y + if dirs.is_empty() { (list - 60.0) / 2.0 } else { 10.0 };
+        let lines = if note.is_empty() { Vec::new() } else { crate::wrap(&note, 12.5, inner - 28.0) };
+        let shows = dirs.is_empty() || color == look::AMBER;
+        for line in lines.iter().take(4).filter(|_| shows) {
+            self.words(line, 12.5, false, x + 14.0, ty, inner - 28.0, clip, color);
+            ty += 19.0;
+        }
         if locked {
-            self.button(x, top, "用密码登录一次", look::TINT, look::INK, Hit::OpenLogin, quads);
+            self.button(x + 14.0, ty + 8.0, "用密码登录一次", look::TINT, look::INK, Hit::OpenLogin, quads);
         }
-        let clip = [x - 10.0, top, x + w + 10.0, bottom - 16.0];
+        let top = if dirs.is_empty() || lines.is_empty() || !shows { clip[1] } else { ty + 6.0 };
+        let clip = [clip[0], top, clip[2], clip[3]];
         let shown = dirs.len().min(MOST);
         let mut ry = top - self.scrolled(top, clip[3], shown as f32 * ROW);
-        self.card([x, ry, w, shown as f32 * ROW], ROW, clip, quads);
         for (i, name) in dirs.iter().enumerate().take(shown) {
             if ry + ROW > top && ry < clip[3] {
-                let r = [x + 4.0, ry + 2.0, w - 8.0, ROW - 4.0];
+                let r = [x + 4.0, ry, inner - 8.0, ROW];
                 if self.over(r) && self.mouse.1 > top && self.mouse.1 < clip[3] {
-                    quads.push(Quad::fill(r, look::FILL2, 6.0, clip));
+                    quads.push(Quad::fill(r, look::FILL3, 6.0, clip));
                 }
-                self.words(name, 13.5, false, x + 14.0, ry + 7.0, w - 50.0, clip, if waiting { look::DIM } else { look::INK });
-                self.words("›", 15.0, false, x + w - 22.0, ry + 5.0, 14.0, clip, look::FAINT);
-                self.hit_in(r, clip, Hit::Folder(i));
+                self.text.push(Src::Icon(Icon::Folder, 15), x + 14.0, ry + 7.5, clip, look::SOFT);
+                self.words(name, 13.0, false, x + 38.0, ry + 6.0, inner - 72.0, clip, if waiting { look::DIM } else { look::INK });
+                self.text.push(Src::Icon(Icon::Right, 12), x + inner - 24.0, ry + 9.0, clip, look::FAINT);
+                self.hit_in(r, clip, Hit::Folders(Do::Into(i)));
             }
             ry += ROW;
         }
+        self.seat_rails(x + inner);
+        self.end_page();
+        y += list + 20.0;
+        self.buttons(x + inner, y, &[("取消", look::FILL2, Hit::ClosePicker), ("选这个目录", look::TINT, Hit::Folders(Do::Take))], NO_CLIP, quads);
     }
 }
 
@@ -238,17 +329,32 @@ mod tests {
         let mut sorted: Vec<&str> = names.split('|').collect();
         sorted.sort();
         names = sorted.join("|");
-        assert_eq!((at.as_str(), names.as_str()), ("/home", "-b|it's|甲 乙"));
+        assert_eq!((at.as_str(), names.as_str()), ("~", "-b|it's|甲 乙"));
         f.step("甲 乙");
-        assert_eq!(wait(&mut f), ("/home/甲 乙".into(), "里面".into(), String::new()));
+        assert_eq!(wait(&mut f), ("~/甲 乙".into(), "里面".into(), String::new()));
         f.step("");
-        assert_eq!(wait(&mut f).0, "/home");
+        assert_eq!(wait(&mut f).0, "~");
         f.go("~/it's");
-        assert_eq!(wait(&mut f), ("/home/it's".into(), String::new(), String::new()));
+        assert_eq!(wait(&mut f), ("~/it's".into(), String::new(), String::new()));
+        // 家目录外面的照写全
+        f.go("~/..");
+        assert_eq!((f.waiting, wait(&mut f).0.as_str()), (true, ""));
+        // 建一个就进去；已经有的、名字里有斜杠的建不了
+        f.go("~");
+        wait(&mut f);
+        assert!(f.make("新 的"));
+        assert_eq!(wait(&mut f), ("~/新 的".into(), String::new(), String::new()));
+        f.step("");
+        wait(&mut f);
+        assert!(f.make("新 的") && !f.make("a/b"));
+        f.waiting = true;
+        assert!(wait(&mut f).2.contains("已经有了"));
+        f.go("~/it's");
+        wait(&mut f);
         // 进不去的：留在原来那儿，说一声
         f.go("/没有这个");
         let (at, _, note) = wait(&mut f);
-        assert!(at == "/home/it's" && note.contains("进不去"));
+        assert!(at == "~/it's" && note.contains("进不去"));
         drop(f);
         assert_eq!(std::fs::read_to_string(root.join("log")).unwrap().lines().count(), 1);
         std::fs::write(&fake, "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n").unwrap();

@@ -7,7 +7,8 @@ use std::process::Stdio;
 use crate::composer::Composer;
 use crate::gfx::Quad;
 use crate::pages::{Kind, Page};
-use crate::{install, look, net, Hit, State, UserEvent, NO_CLIP};
+use crate::machines::{self, Machine};
+use crate::{install, look, net, wrap, Hit, State, UserEvent, NO_CLIP};
 
 const SECRET: &str = "EDITH_ASKPASS";
 
@@ -41,9 +42,8 @@ echo "EDITH-SETUP installed key"
 exit 0"#;
 
 /// 连那台时 ssh 会用哪把密钥：设置里写了的、平常的那几把里挑有公钥的；一把都没有就生成一把
-fn key_file(host: &str, home: &Path) -> Result<PathBuf, String> {
-    let (program, _) = install::ssh(host, "");
-    let told = net::command(program).args(["-G", "--", host]).stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+fn key_file(to: &Machine, home: &Path) -> Result<PathBuf, String> {
+    let told = net::command(install::program()).arg("-G").args(to.to()).stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let usual = home.join(".ssh/id_ed25519");
     let mut all: Vec<PathBuf> = told
         .lines()
@@ -77,28 +77,33 @@ fn key_file(host: &str, home: &Path) -> Result<PathBuf, String> {
 }
 
 /// 把公钥放过去，再不带密码登录一次看看
-pub fn put_key(host: &str, password: &str, home: &Path) -> Result<(), String> {
-    let public = key_file(host, home)?;
-    let said = install::there(host, PUT_KEY, Some(&public), Some(password))?;
+pub fn put_key(to: &Machine, password: &str, home: &Path) -> Result<(), String> {
+    let public = key_file(to, home)?;
+    let said = install::there(to, PUT_KEY, Some(&public), Some(password))?;
     if said.installed != "key" {
         return Err(format!("公钥没放成：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
     }
-    install::there(host, "echo EDITH-SETUP installed ok", None, None)
+    install::there(to, "echo EDITH-SETUP installed ok", None, None)
         .map(|_| ())
         .map_err(|_| format!("公钥放过去了，还是登录不了。{} 有口令的话，先在终端里跑一次 ssh-add；没有的话，那台可能不让用密钥登录", public.with_extension("").display()))
 }
 
 impl State {
-    /// 点了「用密码登录一次」。从选目录那页来的把那页留着，登录好了回去接着选
+    /// 点了「用密码登录一次」。从选远程目录那个弹窗来的把它留着，登录好了回去接着选
     pub fn open_login(&mut self) {
         let looking = self.folders().map(|f| f.host.clone());
         let Some(host) = looking.or_else(|| self.place.as_ref()?.host.clone()) else { return };
         self.brain.page_error.clear();
-        let from = self.page.take().map(Box::new);
-        let mut p = Page::new(Kind::Login { host, from, busy: false });
+        let from = self.in_sheet();
+        let under = if from { self.page.take().map(Box::new) } else { None };
+        let mut p = Page::new(Kind::Login { host, from: under, busy: false });
         p.fields = vec![Composer::new(&mut self.text.fs, 14.0)];
         p.fields[0].secret = true;
-        self.page = Some(p);
+        if from {
+            self.page = Some(p);
+        } else {
+            self.sheet(p);
+        }
     }
 
     pub fn login(&mut self) {
@@ -110,7 +115,7 @@ impl State {
         self.brain.page_error.clear();
         let (host, password, proxy) = (host.clone(), fields[0].take(), self.proxy.clone());
         std::thread::spawn(move || {
-            let done = put_key(&host, &password, &std::env::home_dir().unwrap_or_default());
+            let done = put_key(&machines::find(&host), &password, &std::env::home_dir().unwrap_or_default());
             let _ = proxy.send_event(UserEvent::LoggedIn(host, done));
         });
     }
@@ -122,14 +127,11 @@ impl State {
             Ok(()) => {
                 if here {
                     self.leave_login();
-                    if self.picking_place() {
-                        let proxy = self.proxy.clone();
-                        self.look_folders(move || {
-                            let _ = proxy.send_event(UserEvent::Wake);
-                        });
+                    if let Some(at) = self.page.as_ref().filter(|p| matches!(p.kind, Kind::Folders(_))).map(|p| p.fields[0].text.clone()) {
+                        self.open_folders(host, &at);
                     }
                 }
-                self.page.is_none() && self.place.as_ref().is_some_and(|p| p.host.as_deref() == Some(host)) && !self.brain.has_conn()
+                !self.in_sheet() && self.host() == host && !self.brain.has_conn()
             }
             Err(e) if here => {
                 self.brain.page_error = e;
@@ -148,24 +150,29 @@ impl State {
     pub fn leave_login(&mut self) {
         let Some(Page { kind: Kind::Login { from, .. }, .. }) = self.page.take() else { return };
         self.brain.page_error.clear();
-        self.page = from.map(|p| *p);
+        self.page = from.map_or_else(|| self.back.take(), |p| Some(*p));
     }
 
-    pub fn draw_login(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn draw_login(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
         let Some(Kind::Login { host, busy, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let (host, busy) = (host.clone(), *busy);
-        let (x, w, y) = self.draw_head(area, 600.0, &format!("登录 {host}"), "密码只用这一次，不存：把这台电脑的公钥放过去，以后就不用密码了", quads);
-        self.draw_field(0, [x, y, w, 36.0], "那台机器上的密码", NO_CLIP, quads);
-        let r = self.button(x, y + 50.0, "登录", look::TINT, look::INK, Hit::Login, quads);
-        let mut bx = r[0] + r[2] + 8.0;
-        // 开着一个目录时标题那行有叉
-        if self.place.is_none() {
-            bx += self.button(bx, y + 50.0, "取消", look::FILL2, look::SOFT, Hit::LeaveLogin, quads)[2] + 8.0;
+        let (title, busy) = (format!("登录 {}", machines::title(host)), *busy);
+        const INNER: f32 = 440.0;
+        let note = wrap("密码只用这一次、不存：登录后把这台电脑的公钥放过去（没有就生成一把），以后用密钥登录。", 12.5, INNER);
+        let (said, color) = if busy { ("正在登录…".into(), look::DIM) } else { (self.brain.page_error.clone(), look::AMBER) };
+        let said = if said.is_empty() { Vec::new() } else { wrap(&said, 12.5, INNER) };
+        let below = if said.is_empty() { 0.0 } else { said.len() as f32 * 18.0 + 8.0 };
+        let [x, mut y] = self.small_box(w, h, [INNER + 40.0, 156.0 + note.len() as f32 * 18.0 + below], &title, quads);
+        for l in &note {
+            self.words(l, 12.5, false, x, y, INNER, NO_CLIP, look::DIM);
+            y += 18.0;
         }
-        if busy {
-            self.words("正在登录…", 12.5, false, bx + 4.0, y + 56.0, 200.0, NO_CLIP, look::DIM);
+        self.draw_field(0, [x, y + 8.0, INNER, 36.0], "这台机器的登录密码", NO_CLIP, quads);
+        y += 44.0 + if said.is_empty() { 0.0 } else { 8.0 };
+        for l in &said {
+            self.words(l, 12.5, false, x, y, INNER, NO_CLIP, color);
+            y += 18.0;
         }
-        self.draw_page_error(x, y + 90.0, w);
+        self.buttons(x + INNER, y + 16.0, &[("取消", look::FILL2, Hit::ClosePicker), ("登录", if busy { look::FILL2 } else { look::TINT }, Hit::Login)], NO_CLIP, quads);
     }
 }
 
@@ -199,11 +206,12 @@ mod tests {
         .unwrap();
         std::process::Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
         unsafe { std::env::set_var("EDITH_SSH", &fake) };
+        let to = Machine { host: "there".into(), ..Machine::default() };
 
-        assert_eq!(put_key("there", "错的", &here), Err("密码不对，或者那台不让用密码登录".into()));
+        assert_eq!(put_key(&to, "错的", &here), Err("密码不对，或者那台不让用密码登录".into()));
         let made = std::fs::read_to_string(here.join(".ssh/id_ed25519.pub")).unwrap();
-        assert_eq!(put_key("there", "对的", &here), Ok(()));
-        assert_eq!(put_key("there", "对的", &here), Ok(())); // 再来一次不会放两份
+        assert_eq!(put_key(&to, "对的", &here), Ok(()));
+        assert_eq!(put_key(&to, "对的", &here), Ok(())); // 再来一次不会放两份
         assert_eq!(std::fs::read_to_string(there.join(".ssh/authorized_keys")).unwrap(), format!("ssh-ed25519 AAAA old\n{made}"));
         assert_eq!(std::fs::read_to_string(here.join(".ssh/id_ed25519.pub")).unwrap(), made, "没有重新生成");
         assert!(!PUT_KEY.contains('\''));

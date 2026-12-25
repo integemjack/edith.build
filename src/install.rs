@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::machines::{self, Machine};
 use crate::net::{self, Package};
 
 const RELEASES: &str = "https://github.com/integemjack/edith/releases";
@@ -129,13 +130,26 @@ t="$d/.versions"; { grep -v "^edith " "$t" 2>/dev/null; echo "edith @TAG@"; } > 
 echo "EDITH-SETUP installed @TAG@"
 exit 0"#;
 
-/// 连远程用的 ssh（测试时换成假的）和它的参数；没连过的机器记下它的主机密钥，和记着的不一样就不连。script 是交给那台登录 shell 的一整句
+/// 连远程用的 ssh 和它的参数；没连过的机器记下它的主机密钥，和记着的不一样就不连。script 是交给那台登录 shell 的一整句
 pub fn ssh(host: &str, script: &str) -> (String, Vec<String>) {
-    // -C 压着传：Ubuntu 的 sshd 只压得掉三成左右，也有用
-    // -- 之后才是主机：名字以 - 开头的不会被当成 ssh 的选项
-    let args = ["-T", "-C", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", host, script];
-    (std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into()), args.map(str::to_string).to_vec())
+    dial(&machines::find(host), script)
 }
+
+pub fn dial(to: &Machine, script: &str) -> (String, Vec<String>) {
+    // -C 压着传：Ubuntu 的 sshd 只压得掉三成左右，也有用
+    let mut args = ["-T", "-C", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"].map(str::to_string).to_vec();
+    args.extend(to.to());
+    args.push(script.into());
+    (program(), args)
+}
+
+/// 起哪个 ssh（测试时换成假的）
+pub fn program() -> String {
+    std::env::var("EDITH_SSH").unwrap_or_else(|_| "ssh".into())
+}
+
+/// `explain` 说不认密钥时的那几个字
+pub const DENIED: &str = "不认这台电脑的密钥";
 
 /// 不认这台电脑的密钥
 pub fn denied(why: &str) -> bool {
@@ -152,22 +166,23 @@ pub fn explain(host: &str, why: &str) -> Option<String> {
     let has = |all: &[&str]| all.iter().any(|w| why.contains(w));
     Some(match () {
         _ if has(&["Could not resolve hostname", "Name or service not known"]) => format!("找不到 {host} 这台机器：名字写错了，或者现在没有网"),
-        _ if has(&["Connection refused"]) => format!("{host} 没开 SSH，或者端口不对（在 ~/.ssh/config 里写端口）"),
+        _ if has(&["Connection refused"]) => format!("{host} 没开 SSH，或者端口不对（端口写在地址后面：主机:端口）"),
         _ if has(&["timed out", "No route to host", "Network is unreachable", "Host is down"]) => format!("{host} 没回应：看看它开着没有，是不是在同一个网里"),
         _ if has(&["Connection closed by", "Connection reset", "kex_exchange_identification"]) => format!("{host} 一连上就断了：端口后面不是 SSH，或者被防火墙、代理挡了（{why}）"),
         _ if has(&["Host key verification failed"]) => format!("{host} 的主机密钥和上次记下的不一样，没有连。那台重装过系统的话，从 ~/.ssh/known_hosts 里删掉它那一行再连；没重装过，可能不是原来那台"),
         _ if denied(why) => {
             // 没写用户名时 ssh 用的是哪个，从它说的「谁@哪: Permission denied」里看
             let who = why.split('@').next().filter(|_| !host.contains('@')).map(|user| format!("（登录名用的 {user}，不对就写成 名字@{host}）"));
-            format!("{host} 不认这台电脑的密钥{}", who.unwrap_or_default())
+            format!("{host} {DENIED}{}", who.unwrap_or_default())
         }
         _ => return None,
     })
 }
 
 /// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥
-pub fn there(host: &str, script: &str, input: Option<&Path>, password: Option<&str>) -> Result<Said, String> {
-    let (program, mut args) = ssh(host, &format!("sh -c '{script}'"));
+pub fn there(to: &Machine, script: &str, input: Option<&Path>, password: Option<&str>) -> Result<Said, String> {
+    let host = to.host.as_str();
+    let (program, mut args) = dial(to, &format!("sh -c '{script}'"));
     if password.is_some() {
         // 写在前面的算数
         let only = ["BatchMode=no", "NumberOfPasswordPrompts=1", "PubkeyAuthentication=no", "PreferredAuthentications=password,keyboard-interactive"];
@@ -212,7 +227,7 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
     let (platform, have) = match host {
         None => (net::here(), if local().is_some() { local_version() } else { String::new() }),
         Some(host) => {
-            let said = there(host, INSPECT, None, None)?;
+            let said = there(&machines::find(host), INSPECT, None, None)?;
             (net::platform(&said.system, &said.machine), said.have)
         }
     };
@@ -253,7 +268,7 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
             done?;
         }
         Some(host) => {
-            let said = there(host, &DEPLOY.replace("@TAG@", &package.tag), Some(&file), None)?;
+            let said = there(&machines::find(host), &DEPLOY.replace("@TAG@", &package.tag), Some(&file), None)?;
             if said.installed != package.tag {
                 return Err(format!("在 {host} 上装 edith 没成功：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
             }

@@ -411,7 +411,7 @@ impl State {
         let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
         let host = self.place.as_ref().and_then(|p| p.host.clone()).unwrap_or_default();
         let (title, note) = if carry {
-            (format!("从这台电脑带到 {host}"), "拷一份过去，那台已经有的不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务、插件要的程序那台也得有")
+            (format!("从这台电脑带到 {}", crate::machines::title(&host)), "拷一份过去，那台已经有的不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务、插件要的程序那台也得有")
         } else {
             ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Claude Code 的技能和命令本来就能用，不用导入")
         };

@@ -307,15 +307,8 @@ impl Kept {
         if self.data == self.saved {
             return;
         }
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(self.file.parent().unwrap())?;
-            let part = self.file.with_extension("part");
-            std::fs::write(&part, serde_json::to_vec_pretty(&self.data)?)?;
-            std::fs::rename(&part, &self.file)
-        };
-        match write() {
-            Ok(()) => self.saved = self.data.clone(),
-            Err(e) => eprintln!("记不下草稿和窗口：{e}"),
+        if crate::places::write(&self.file, &self.data) {
+            self.saved = self.data.clone();
         }
     }
 }

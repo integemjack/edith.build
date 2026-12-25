@@ -1,4 +1,5 @@
 //! 从按钮往上弹的菜单：加号、选模型、思考，还有上下文用了多少。
+//! 侧边栏上也有两个：左上角换目录，左下角换机器（machines.rs）。
 //! 接了几家服务时，选模型的先列各家（还剩多少、正用着的打勾），停上去在旁边展开它的模型（同 Friday）；只有一家就直接列模型。
 
 use std::time::{Duration, Instant};
@@ -6,8 +7,10 @@ use std::time::{Duration, Instant};
 use crate::brain::{self, Model, Pref};
 use crate::gfx::{NO_CLIP, Quad, rgba, rim};
 use crate::icon::Icon;
+use crate::machines::{self, After, Do};
+use crate::places::{Place, titles};
 use crate::text::Src;
-use crate::{Choice, HEAD, HEADER_H, Hit, State, inside, look, usage};
+use crate::{Choice, HEAD, HEADER_H, Hit, State, UserEvent, inside, look, usage};
 
 /// 往旁边那块移的时候擦过别家，先不换；停下这么久才算要看这家
 const AIM: Duration = Duration::from_millis(250);
@@ -32,6 +35,18 @@ pub struct Menu {
     /// 鼠标上次在哪；擦过别的行时，哪行、从什么时候起
     last: (f32, f32),
     aim: Option<(usize, Instant)>,
+}
+
+impl Menu {
+    /// 是不是从这个按钮弹出来的（同一个菜单有两个地方能弹）
+    pub fn is_from(&self, pref: Pref, r: [f32; 4]) -> bool {
+        self.pref == pref && self.from[..2] == r[..2]
+    }
+
+    /// 不挨着输入框的：画在最上面，窗口里哪都放得下
+    pub fn roams(&self) -> bool {
+        matches!(self.pref, Pref::Machine | Pref::Dir)
+    }
 }
 
 struct Side {
@@ -65,11 +80,18 @@ struct Line {
     /// 走到了
     lit: bool,
     hit: Option<Hit>,
+    /// 走到时后面的 ×：从列表里去掉
+    drop: Option<Hit>,
+}
+
+/// 小标题多高；没有字的是一道线
+fn head_h(label: &str) -> f32 {
+    if label.is_empty() { 9.0 } else { 26.0 }
 }
 
 impl Line {
     fn tall(&self) -> f32 {
-        if self.head { 26.0 } else if self.detail.is_empty() { 30.0 } else { 46.0 }
+        if self.head { head_h(&self.label) } else if self.detail.is_empty() { 30.0 } else { 46.0 }
     }
 
     /// 还能往旁边展开
@@ -164,21 +186,62 @@ impl State {
         let on = self.ticked(pref, i, now);
         let icon = match pref {
             Pref::Plus if i == 0 => Some((Icon::Clip, look::SOFT)),
-            _ => on.then_some((Icon::Check, look::ACCENT)),
+            _ if on => Some((Icon::Check, look::ACCENT)),
+            Pref::Machine => Some((State::machine_icon(value), look::SOFT)),
+            Pref::Dir => Some((if value == machines::ADD { Icon::Plus } else { Icon::Folder }, look::SOFT)),
+            _ => None,
         };
+        let drop = match pref {
+            Pref::Machine => machines::all().iter().position(|m| m.host == *value).map(|n| Hit::Machine(Do::Drop(n))),
+            Pref::Dir if !on => self.places.recent.iter().position(|p| p.dir == *value && p.host.as_deref().unwrap_or("") == self.host()).map(Hit::Forget),
+            _ => None,
+        };
+        let warn = pref == Pref::Dir && self.gone.contains(value);
         let model = self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::For(_)));
         let detail = model.map_or(detail.clone(), about);
-        Line { label: label.clone(), detail, icon, on, fresh: model.is_some_and(|m| m.fresh), lit, hit: Some(Hit::Pick(i)), ..Line::default() }
+        let label = if warn { format!("{label}（已不在）") } else { label.clone() };
+        Line { label, detail, warn, icon, on, fresh: model.is_some_and(|m| m.fresh), lit, hit: Some(Hit::Pick(i)), drop, ..Line::default() }
     }
 
     pub fn open_menu(&mut self, pref: Pref, from: [f32; 4]) {
         let (list, now) = self.choices(pref);
         let sel = self.menu_rows(pref, &list).iter().position(|r| matches!(r, Row::One(i) if *i == now) || matches!(r, Row::Shop(_, has) if has.contains(&now)));
         self.menu = Some(Menu { pref, from, sel: sel.unwrap_or(0), scroll: 0.0, shown: 0.0, rolled: false, side: None, last: self.mouse, aim: None });
+        if pref == Pref::Dir && self.host().is_empty() {
+            self.look_gone();
+        }
         if matches!(pref, Pref::Engine | Pref::For(_)) {
             self.look_for_new();
         }
         self.menu_go(0);
+    }
+
+    /// 哪几个目录不在了：盘可能慢，另开一个线程看
+    fn look_gone(&self) {
+        let dirs: Vec<String> = self.places.recent.iter().filter(|p| p.host.is_none()).map(|p| p.dir.clone()).collect();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let gone = dirs.into_iter().filter(|d| !std::path::Path::new(d).is_dir()).collect();
+            let _ = proxy.send_event(UserEvent::Gone(gone));
+        });
+    }
+
+    /// 最近的目录：这台机器上的
+    pub fn dir_choices(&self) -> (Vec<Choice>, usize) {
+        let mut list = vec![(machines::ADD.to_string(), "选择目录…".to_string(), String::new())];
+        let here: Vec<Place> = self.places.recent.iter().filter(|p| p.host.as_deref().unwrap_or("") == self.host()).cloned().collect();
+        if !here.is_empty() {
+            list.push((HEAD.into(), "最近".into(), String::new()));
+        }
+        list.extend(here.iter().zip(titles(&here)).map(|(p, title)| (p.dir.clone(), title, p.brief(46))));
+        let now = list.iter().skip(2).position(|c| self.place.as_ref().is_some_and(|p| p.dir == c.0));
+        (list, now.map_or(usize::MAX, |n| n + 2))
+    }
+
+    /// 弹出换目录的菜单：侧边栏收着时从左上角弹
+    pub fn open_dirs(&mut self) {
+        let from = self.hits.iter().find(|h| h.1 == Hit::Menu(Pref::Dir)).map_or([12.0, 0.0, 0.0, HEADER_H], |h| h.0);
+        self.open_menu(Pref::Dir, from);
     }
 
     /// 弹着的菜单（画在上面那层）
@@ -217,7 +280,9 @@ impl State {
         let only = flat.map(|has| self.shop_lead(&list, &has).clone());
         let top = only.as_ref().map_or(0.0, |m| self.shop_usage_h(m, SIDE_W - 28.0));
         let w = self.menu_w(&lines).max(if top > 0.0 { SIDE_W } else { 0.0 });
-        let r = self.seat_menu(from, [w, lines.iter().map(Line::tall).sum::<f32>() + top + 12.0]);
+        // 左下角的不比那个按钮窄
+        let w = if m.pref == Pref::Machine { w.max(from[2]) } else { w };
+        let r = self.seat_menu(m.roams(), from, [w, lines.iter().map(Line::tall).sum::<f32>() + top + 12.0]);
         m.shown = r[3] - top - 12.0;
         m.scroll = self.draw_block(&lines, r, top, only.as_ref(), m.scroll, inner, quads);
         // 旁边展开着的
@@ -250,16 +315,16 @@ impl State {
         }
     }
 
-    /// 菜单放哪：输入框那排的往上弹；设置里的和按钮右边齐着，底下放得下就往下
-    fn seat_menu(&self, from: [f32; 4], [w, h]: [f32; 2]) -> [f32; 4] {
+    /// 菜单放哪：输入框那排的往上弹；设置里的和按钮右边齐着、侧边栏的和左边齐着，底下放得下就往下
+    fn seat_menu(&self, roams: bool, from: [f32; 4], [w, h]: [f32; 2]) -> [f32; 4] {
         let above = (from[1] - HEADER_H - 18.0).max(58.0);
-        if !self.in_sheet() {
+        if !self.in_sheet() && !roams {
             let [left, _, wide, _] = self.chat_rect;
             let h = h.min(above);
             return [from[0].min(left + wide - w - 8.0).max(left + 8.0), from[1] - h - 6.0, w, h];
         }
         let (whole_w, whole_h) = self.logical();
-        let x = (from[0] + from[2] - w).min(whole_w - w - 8.0).max(8.0);
+        let x = if roams { from[0] } else { from[0] + from[2] - w }.min(whole_w - w - 8.0).max(8.0);
         let below = whole_h - from[1] - from[3] - 12.0;
         if h <= below || below >= above {
             return [x, from[1] + from[3] + 4.0, w, h.min(below)];
@@ -271,7 +336,7 @@ impl State {
     /// 第一级里第 n 行多高
     fn row_h(&self, rows: &[Row], list: &[Choice], n: usize) -> f32 {
         match &rows[n] {
-            Row::One(i) if list[*i].0 == HEAD => 26.0,
+            Row::One(i) if list[*i].0 == HEAD => head_h(&list[*i].1),
             Row::One(i) => {
                 let model = self.model_at(list, *i).map(about);
                 if model.unwrap_or(list[*i].2.clone()).is_empty() { 30.0 } else { 46.0 }
@@ -283,7 +348,7 @@ impl State {
     fn menu_w(&mut self, lines: &[Line]) -> f32 {
         let wide = lines.iter().fold(120.0f32, |w, l| w.max(self.text.label(&l.label, 13.5, false, None).1).max(self.text.label(&l.detail, 11.5, false, None).1));
         let side = |is: fn(&Line) -> bool, w: f32| if lines.iter().any(is) { w } else { 0.0 };
-        wide.min(360.0) + 52.0 + side(|l| l.fresh, 30.0) + side(Line::more, 14.0)
+        wide.min(360.0) + 52.0 + side(|l| l.fresh, 30.0) + side(Line::more, 14.0) + side(|l| l.drop.is_some(), 26.0)
     }
 
     /// 画一块菜单：上面 top 高是额度（model 是哪家的），下面一行一项。dim：走到的那行淡一点（正走在旁边那块里）。返回滚到哪了
@@ -307,6 +372,10 @@ impl State {
             if ry + row <= clip[1] || ry >= clip[3] {
                 continue;
             }
+            if l.head && l.label.is_empty() {
+                quads.push(Quad::fill([x + 12.0, ry + 4.0, w - 24.0, 1.0], look::FILL3, 0.0, clip));
+                continue;
+            }
             if l.head {
                 let (k, _, lh) = self.text.label(&l.label, 11.5, true, None);
                 self.text.push(Src::Label(k), x + 14.0, ry + row - lh - 3.0, clip, look::DIM);
@@ -324,7 +393,7 @@ impl State {
             if let Some((icon, color)) = l.icon {
                 self.text.push(Src::Icon(icon, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, ink(color));
             }
-            let end = if l.more() { 14.0 } else { 0.0 };
+            let end = if l.more() { 14.0 } else if l.drop.is_some() { 26.0 } else { 0.0 };
             let (k, lw, lh) = self.text.label(&l.label, 13.5, false, Some(w - 48.0 - end - if l.fresh { 30.0 } else { 0.0 }));
             self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, ink(look::INK));
             if l.fresh {
@@ -339,6 +408,12 @@ impl State {
             }
             self.picked(r, l.on);
             if let Some(hit) = l.hit {
+                self.hit_in(r, clip, hit);
+            }
+            if let Some(hit) = l.drop.filter(|_| l.lit) {
+                let r = [x + w - 32.0, ry + (row - 22.0) / 2.0, 22.0, 22.0];
+                self.text.push(Src::Icon(Icon::Close, 12), r[0] + 5.0, r[1] + 5.0, clip, look::BG);
+                self.explain(if matches!(hit, Hit::Forget(_)) { "从最近里去掉" } else { "从列表移除；那台上的 EDITH 和会话都还在" }, r, clip);
                 self.hit_in(r, clip, hit);
             }
         }
@@ -399,22 +474,32 @@ impl State {
         }
     }
 
-    /// 点着了菜单里的：要去选附件的回 true。点一家是展开它，点别处收起来
-    pub fn press_menu(&mut self, hit: Option<Hit>) -> bool {
+    /// 点着了菜单里的；点一家是展开它，点别处收起来
+    pub fn press_menu(&mut self, hit: Option<Hit>) -> After {
         match hit {
             Some(Hit::Pick(i)) => return self.pick(i),
             Some(Hit::Shop(row)) => {
-                let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return false };
+                let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return After::Nothing };
                 let list = self.choices(pref).0;
                 let rows = self.menu_rows(pref, &list);
                 self.walk_menu(row, &rows);
+            }
+            // 去掉一个：菜单还开着
+            Some(Hit::Forget(i)) => {
+                self.places.forget(i);
+                self.menu_go(0);
+            }
+            Some(Hit::Machine(Do::Drop(i))) => {
+                let after = self.drop_machine(i);
+                self.menu_go(0);
+                return after;
             }
             Some(Hit::ShopLogin(row)) => self.shop_login(row),
             // 点在菜单的空白处（额度那块）
             Some(Hit::Sheet) => {}
             _ => self.menu = None,
         }
-        false
+        After::Nothing
     }
 
     fn shop_login(&mut self, row: usize) {
@@ -456,11 +541,11 @@ impl State {
     }
 
     /// 回车：走到的那项
-    pub fn menu_enter(&mut self) -> bool {
-        if self.menu_into(true) {
-            return false;
+    pub fn menu_enter(&mut self) -> After {
+        match self.menu_at().filter(|_| !self.menu_into(true)) {
+            Some(hit) => self.press_menu(Some(hit)),
+            None => After::Nothing,
         }
-        self.menu_at().is_some_and(|hit| self.press_menu(Some(hit)))
     }
 
     /// 走到哪项上了

@@ -1,6 +1,6 @@
 //! 把一段会话带到别的机器、别的目录接着聊：会话列表上点「带走」，选好地方，先看要带什么，再带过去；带完能直接去那边接着聊。
 //! 带是大脑的程序做的：这头的 `edith --give` 接到那头的 `edith --take` 上（和带配置一样，见 bring.rs），东西不经过界面。
-//! 选地方就是「打开一个目录」那页（pages.rs），多一段要带的。
+//! 选地方就是「打开一个目录」那页（start.rs），多一段要带的。
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,11 +10,10 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::bring::{Flow, STOPPED, pipe};
-use crate::composer::Composer;
 use crate::files::bytes;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
-use crate::places::{Place, ssh_hosts};
+use crate::places::Place;
 use crate::{Hit, Opts, State, UserEvent, edith_command, look};
 
 const ROW: f32 = crate::settings::ROW;
@@ -181,7 +180,7 @@ fn missed(done: &Value) -> Option<String> {
 impl State {
     fn giving(&mut self) -> Option<&mut Give> {
         match self.page.as_mut().map(|p| &mut p.kind) {
-            Some(Kind::Place { give, .. }) => give.as_deref_mut(),
+            Some(Kind::Place { give }) => give.as_deref_mut(),
             _ => None,
         }
     }
@@ -198,9 +197,7 @@ impl State {
                 let over = self.over.as_ref().filter(|over| over.give.id == s.id);
                 let give = over.map_or_else(|| Give { id: s.id.clone(), title: s.title.clone(), ..Give::default() }, |over| over.give.again());
                 self.close_page();
-                let mut p = Page::new(Kind::Place { hosts: ssh_hosts(), folders: None, give: Some(Box::new(give)) });
-                p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
-                self.page = Some(p);
+                self.page = Some(Page::new(Kind::Place { give: Some(Box::new(give)) }));
             }
             Do::Take => self.hand_over(o, true),
             Do::Stop => {
@@ -226,10 +223,6 @@ impl State {
         if self.place.as_ref() == Some(&to) {
             self.brain.page_error = "就是现在这个目录，换一个".into();
             return;
-        }
-        if let Some(p) = self.page.as_mut() {
-            p.fields[0].set(to.host.as_deref().unwrap_or(""));
-            p.fields[1].set(&to.dir);
         }
         if let Some(g) = self.giving() {
             g.to = to;

@@ -176,6 +176,7 @@ fn plain(hit: Hit) -> &'static str {
         Hit::ClosePicker | Hit::CloseFind => "关掉",
         Hit::DropFile(_) => "去掉这个附件",
         Hit::Forget(_) => "从最近里去掉",
+        Hit::Machine(crate::machines::Do::Drop(_)) => "从列表移除",
         Hit::Composer => "给 EDITH 的话",
         Hit::Field(crate::pages::RENAME) => "新名字",
         Hit::Field(crate::pages::SEARCH) => "搜索对话",
@@ -235,6 +236,7 @@ impl State {
         let mut bits: Vec<Bit> = Vec::new();
         let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
         let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
+        let in_menu = |hit: Hit| matches!(hit, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) | Hit::Context(_));
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
             let (text, w, h, key) = match it.src {
                 Src::Label(k) => {
@@ -266,10 +268,14 @@ impl State {
                 // 浮在上面的（单数层）不归它盖着的输入框
                 .filter(|i| it.layer % 2 == 0 || !matches!(stops[*i].1, Hit::Composer | Hit::Field(0)))
                 .filter(|i| !matches!(stops[*i].1, Hit::Said(m) if !matches!(said.get(&m), Some(Target::Toggle(_)))))
-                .min_by(|a, b| (stops[*a].0[2] * stops[*a].0[3]).total_cmp(&(stops[*b].0[2] * stops[*b].0[3])));
+                // 菜单里的字先归菜单，它盖着的那些小按钮再小也不是
+                .min_by(|a, b| {
+                    let of = |i: usize| (it.layer % 2 == 0 || !in_menu(stops[i].1), stops[i].0[2] * stops[i].0[3]);
+                    of(*a).partial_cmp(&of(*b)).unwrap_or(std::cmp::Ordering::Equal)
+                });
             if let Some(i) = owner {
                 // 菜单盖着的字（单数层是浮在上面的）不算菜单的
-                if it.layer % 2 == 0 && matches!(stops[i].1, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) | Hit::Context(_)) {
+                if it.layer % 2 == 0 && in_menu(stops[i].1) {
                     continue;
                 }
                 words[i].push(((top / 12.0) as i32, left as i32, text));
@@ -529,6 +535,7 @@ impl State {
             n.set_label(match i {
                 2 if self.page.is_some() => "这一页",
                 5 if self.asking.is_some() => "要你确认",
+                5 if self.page.as_ref().is_some_and(crate::pages::Page::is_small) => "弹窗",
                 _ => GROUPS[i],
             });
             n.set_children(kids);

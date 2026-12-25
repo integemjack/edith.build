@@ -45,6 +45,7 @@ mod improve;
 mod print;
 mod prompts;
 mod qr;
+mod start;
 mod store;
 mod sweep;
 mod kept;
@@ -53,6 +54,7 @@ mod local;
 mod login;
 mod hooks;
 mod hunt;
+mod machines;
 mod marks;
 mod memories;
 mod menus;
@@ -176,6 +178,10 @@ enum UserEvent {
     Installed(Option<String>, install::Want, Result<Option<String>, String>),
     /// 用密码登录、放公钥：哪台、成了没有
     LoggedIn(String, Result<(), String>),
+    /// 加的那台机器进得去没有
+    Added(machines::Machine, Result<(), String>),
+    /// 这几个目录不在了
+    Gone(Vec<String>),
     /// 别的目录里的会话改好了（side.rs）
     Managed(proto::Answer),
     /// 客户端的新版本准备好了
@@ -350,18 +356,15 @@ enum Hit {
     Unqueue(usize),
     Answer(&'static str),
     Connect,
-    /// 用密码登录一次：打开那页、登录、不登了
+    /// 用密码登录一次：打开那个弹窗、登录
     OpenLogin,
     Login,
-    LeaveLogin,
-    /// 选目录那页：打开它、关掉它、系统的选文件夹窗口、连远程、最近的第几个、忘掉第几个、第几台机器、第几个输入框
-    Picker,
+    /// 关掉开着的那页、系统的选文件夹窗口、添加远程机器那个弹窗里的、选远程目录那个里的
     ClosePicker,
     Browse,
-    Go,
-    /// 在那台上看目录、进第几个（MAX 是上一层）
-    Look,
-    Folder(usize),
+    Machine(machines::Do),
+    Folders(folders::Do),
+    /// 最近的第几个、忘掉第几个、第几台机器、第几个输入框
     Recent(usize),
     Forget(usize),
     Host(usize),
@@ -904,6 +907,8 @@ struct State {
     laid: Option<([usize; 4], Option<[f32; 4]>)>,
     cursor: CursorIcon,
     menu: Option<menus::Menu>,
+    /// 最近的目录里不在了的（弹那个菜单时去看）
+    gone: Vec<String>,
     popup: Option<context::Popup>,
     /// 正在改历史第几条、改之前输入框里的草稿和挂着的附件
     editing: Option<(usize, String, Vec<Attachment>)>,
@@ -1228,11 +1233,23 @@ impl State {
         if self.give_note().is_some() { self.give_to(place, o) } else { self.go_to(place, o, proxy) }
     }
 
-    /// 换到另一个目录：断开这边的，从头来
-    fn go_to(&mut self, place: Place, o: &Opts, proxy: &Post) {
+    /// 菜单里点了的，剩下要做的
+    fn follow_menu(&mut self, after: machines::After, o: &Opts, proxy: &Post) {
+        match after {
+            machines::After::Nothing => {}
+            machines::After::Files => self.pick_files(proxy),
+            machines::After::Browse => self.browse(proxy),
+            machines::After::Go(place) => self.go_to(place, o, proxy),
+            machines::After::Carry => _ = self.press_bring(Hit::Carry, o),
+        }
+    }
+
+    /// 换到另一个目录：断开这边的，从头来。没给的是哪也不在了：回到选目录那页
+    fn go_to(&mut self, place: impl Into<Option<Place>>, o: &Opts, proxy: &Post) {
+        let place = place.into();
         self.park();
         // 同一台机器上助手还是那个：跟它说了一半的留着
-        let kept = self.place.as_ref().is_some_and(|p| p.host == place.host).then(|| self.unsaid());
+        let kept = self.place.as_ref().zip(place.as_ref()).is_some_and(|(old, new)| old.host == new.host).then(|| self.unsaid());
         self.drop_aide();
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
@@ -1247,8 +1264,11 @@ impl State {
         self.side.search.take();
         self.close_find();
         self.pictures.clear();
-        self.place = Some(place);
+        self.place = place;
         self.unpark();
+        if self.place.is_none() {
+            self.pick_place();
+        }
         self.connect(o, proxy);
     }
 
@@ -1262,6 +1282,18 @@ impl State {
         std::thread::spawn(move || {
             if let Some(dir) = pollster::block_on(picked) {
                 let _ = proxy.send_event(UserEvent::Picked(dir.path().to_string_lossy().into_owned()));
+            }
+        });
+    }
+
+    /// 选私钥文件
+    fn pick_key(&self, proxy: &Post) {
+        let ssh = std::env::home_dir().unwrap_or_default().join(".ssh");
+        let dialog = rfd::AsyncFileDialog::new().set_title("选私钥文件").set_parent(&*self.window).set_directory(ssh);
+        let (picked, proxy) = (dialog.pick_file(), proxy.clone());
+        std::thread::spawn(move || {
+            if let Some(file) = pollster::block_on(picked) {
+                let _ = proxy.send_event(UserEvent::Picked(file.path().to_string_lossy().into_owned()));
             }
         });
     }
@@ -1417,6 +1449,9 @@ impl State {
             }
             if !was && let Some(place) = &self.place {
                 self.places.opened(place);
+                if let Some(host) = &place.host {
+                    machines::met(host);
+                }
             }
             self.keep_new(o, proxy);
         }
@@ -1662,21 +1697,28 @@ impl State {
                 }
                 return (all, 0);
             }
+            Pref::Machine => return self.machine_choices(),
+            Pref::Dir => return self.dir_choices(),
             Pref::Context => return (Vec::new(), usize::MAX), // 自己画（menus.rs）
         };
         let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
         (list, at)
     }
 
-    /// 选了菜单里第 i 项；要去选附件的回 true
-    fn pick(&mut self, mut i: usize) -> bool {
-        let Some(mut menu) = self.menu.take() else { return false };
-        if menu.pref == Pref::Plus {
-            let Some(at) = self.plus(i) else { return i == 0 };
-            (menu.pref, i) = at;
+    /// 选了菜单里第 i 项
+    fn pick(&mut self, mut i: usize) -> machines::After {
+        let Some(mut menu) = self.menu.take() else { return machines::After::Nothing };
+        match menu.pref {
+            Pref::Machine => return self.choices(menu.pref).0.get(i).map_or(machines::After::Nothing, |c| self.choose_machine(&c.0)),
+            Pref::Dir => return self.choices(menu.pref).0.get(i).map_or(machines::After::Nothing, |c| self.choose_dir(&c.0)),
+            Pref::Plus => match self.plus(i) {
+                Some(at) => (menu.pref, i) = at,
+                None => return if i == 0 { machines::After::Files } else { machines::After::Nothing },
+            },
+            _ => {}
         }
         self.choose(menu.pref, i);
-        false
+        machines::After::Nothing
     }
 
     fn choose(&mut self, pref: Pref, i: usize) {
@@ -1690,7 +1732,7 @@ impl State {
         }
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
         match pref {
-            Pref::Context => {}
+            Pref::Context | Pref::Machine | Pref::Dir => {}
             Pref::For(job) => self.assign(job, value),
             _ => self.brain.choose(pref, value),
         }
@@ -1758,7 +1800,7 @@ impl State {
     fn draw_options_row(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
         let y = cr[1] + cr[3] + 5.0;
         let under = |st: &State, r: [f32; 4], hit: Hit, quads: &mut Vec<Quad>| {
-            let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.pref == p && p != Pref::Plus);
+            let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.is_from(p, r) && p != Pref::Plus);
             if open || (st.menu.is_none() && inside(r, st.mouse.0, st.mouse.1)) {
                 quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
             }
@@ -1773,6 +1815,18 @@ impl State {
             r[2] + 2.0
         };
         let mut x = cr[0] + 6.0;
+        // 还没说话：在哪个目录里干（同 Friday）；说了话就不能换了
+        if let Some(place) = self.place.as_ref().filter(|_| self.brain.conv.is_none() && self.alone.is_none()) {
+            let (dir, hit) = (place.name(), Hit::Menu(Pref::Dir));
+            let (k, lw, lh) = self.text.label(&format!("{dir} ▾"), 12.5, false, Some(150.0));
+            let r = [x, y, lw + 36.0, 26.0];
+            under(self, r, hit, quads);
+            self.text.push(Src::Icon(icon::Icon::Folder, 14), x + 8.0, y + 6.0, NO_CLIP, look::DIM);
+            self.text.push(Src::Label(k), x + 28.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+            self.name(&format!("工作目录：{dir}"), r, None);
+            self.hits.push((r, hit));
+            x += r[2] + 2.0;
+        }
         let name = |st: &State, pref: Pref| {
             let (list, at) = st.choices(pref);
             list.get(at).map(|c| c.1.clone())
@@ -2375,8 +2429,7 @@ impl State {
             None => "还没打开目录".into(),
             _ if self.setup.is_some() => self.setup.clone().unwrap(),
             _ if !self.brain.status.is_empty() => self.brain.status.clone(),
-            Some(Place { host: Some(host), .. }) => format!("● {host} · {}", self.brain.server),
-            _ => format!("● {}", self.brain.server),
+            _ => format!("已连接 · {}", self.brain.server.rsplit(" · ").next().unwrap_or("")),
         };
         (line, self.brain.connected() && self.brain.status.is_empty())
     }
@@ -2392,15 +2445,16 @@ impl State {
         let wash = self.wash();
         quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, if self.gpu.clear { gfx::sheer(look::SIDE, look::sheer()) } else { rgba(look::SIDE, 1.0) }, 0.0, NO_CLIP));
         quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, wash(look::FILL2), 0.0, NO_CLIP));
-        let name = self.place.as_ref().map_or("选一个目录".into(), Place::name);
+        let name = self.place.as_ref().map_or("选目录".into(), Place::name);
         let left = frame::left() / self.zoom;
         let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - left - 62.0));
         let r = [left, HEAD_Y, lw + 18.0, 28.0];
-        if self.picking_place() || self.over(r) {
+        if self.over(r) || self.menu.as_ref().is_some_and(|m| m.is_from(Pref::Dir, r)) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
         self.text.push(Src::Label(k), left + 9.0, (HEADER_H - lh) / 2.0, clip, look::INK);
-        self.hits.push((r, Hit::Picker));
+        self.hint(&self.place.as_ref().map_or(String::new(), Place::short), r, clip);
+        self.hits.push((r, Hit::Menu(Pref::Dir)));
         // 新对话
         let r = [SIDEBAR_W - 41.0, HEAD_Y, 32.0, 28.0];
         if self.over(r) {
@@ -2409,27 +2463,32 @@ impl State {
         self.text.push(Src::Icon(icon::Icon::Compose, 18), r[0] + 7.0, r[1] + 5.0, clip, look::SOFT);
         self.explain("新对话", r, clip);
         self.hits.push((r, Hit::New));
-        let news = h - 36.0 - if self.update.is_some() { 46.0 } else { 0.0 };
+        // 断了：写在最下面那行上面，点了再连
+        let cut = !self.brain.has_conn() && self.place.is_some() && self.setup.is_none();
+        let floor = h - 36.0 - if cut { 42.0 } else { 0.0 };
+        let news = floor - if self.update.is_some() { 46.0 } else { 0.0 };
         let bottom = news - if self.update.is_some() { 2.0 } else { 0.0 } - if self.has_news() { 44.0 } else { 0.0 };
         self.draw_conversations(bottom, quads);
         let n = self.hits.len();
         self.zones.iter_mut().filter(|z| z.place == ring::Place::Side).for_each(|z| z.hits.end = n);
         self.draw_news(news - 40.0, quads);
-        // 底部：新版本、连接状态
+        // 底部：新版本、断了、在哪台机器
         if let Some(tag) = self.update.as_ref().map(|u| u.tag.clone()) {
             let (k, lw, lh) = self.text.label(&format!("重启更新到 {tag}"), 12.5, true, Some(SIDEBAR_W - 44.0));
-            let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
+            let r = [8.0, floor - 42.0, SIDEBAR_W - 17.0, 34.0];
             quads.push(Quad::fill(r, look::TINT, 10.0, clip));
             self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
             self.hits.push((r, Hit::Update));
         }
-        let (line, fine) = self.state_line();
-        let (k, _, lh) = self.text.label(&line, 11.5, false, Some(SIDEBAR_W - 74.0));
-        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, wash(look::FILL2), 0.0, clip));
-        let color = if fine { look::GREEN } else { look::AMBER };
-        if !self.brain.has_conn() && self.place.is_some() && self.setup.is_none() {
-            self.hits.push(([0.0, h - 36.0, SIDEBAR_W - 48.0, 36.0], Hit::Connect));
+        if cut {
+            let (k, lw, lh) = self.text.label("没连着，点这里再连", 12.5, false, Some(SIDEBAR_W - 44.0));
+            let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
+            quads.push(Quad::fill(r, look::AMBER_BG, 10.0, clip));
+            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
+            self.hint(&self.state_line().0, r, clip);
+            self.hits.push((r, Hit::Connect));
         }
+        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, wash(look::FILL2), 0.0, clip));
         let r = [SIDEBAR_W - 38.0, h - 32.0, 28.0, 28.0];
         if self.over(r) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
@@ -2437,7 +2496,7 @@ impl State {
         self.text.push(Src::Icon(icon::Icon::Gear, 17), r[0] + 5.5, r[1] + 5.5, clip, look::SOFT);
         self.explain("设置", r, clip);
         self.hits.push((r, Hit::OpenSettings));
-        self.text.push(Src::Label(k), 14.0, h - 18.0 - lh / 2.0, clip, color);
+        self.draw_machine(h, quads);
     }
 
     fn render(&mut self, o: &Opts, proxy: &Post) -> bool {
@@ -2489,7 +2548,9 @@ impl State {
             std::mem::swap(&mut self.page, &mut self.back);
             self.behind = true;
         }
-        if sheet || asked {
+        // 侧边栏上弹的菜单在最上面，也盖着底下的
+        let roams = !sheet && self.menu.as_ref().is_some_and(menus::Menu::roams);
+        if sheet || asked || roams {
             self.mouse = (-1.0, -1.0);
         }
 
@@ -2709,8 +2770,7 @@ impl State {
             }
         }
         if !picking && self.brain.conv.is_none() && self.brain.connected() {
-            let (k, lw, _) = self.text.label(if self.folded || self.brain.summaries.is_empty() { "直接在下面说话开始新对话" } else { "左边选一段会话，或者直接在下面说话开始新对话" }, 14.0, false, None);
-            self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, low + (h - low) * 0.42, NO_CLIP, look::FAINT);
+            self.draw_empty([cx, head, cw, above - head], &mut under);
         }
         if !picking {
             under.push(Quad::fill(cr, look::FILL1, 16.0, NO_CLIP));
@@ -2735,8 +2795,8 @@ impl State {
             }
             self.draw_options(cr, &mut under);
             self.text.top = true;
-            // 设置里弹的在最上面那层画
-            if !sheet {
+            // 设置里、侧边栏上弹的在最上面那层画
+            if !sheet && !roams {
                 self.draw_menu(&mut over);
             }
             self.draw_words(cr, &mut over);
@@ -2748,7 +2808,7 @@ impl State {
         if self.at_aide() && !self.in_sheet() && !cover {
             let r = self.aide_field(self.split_aide(area).0);
             self.text.top = true;
-            if !sheet {
+            if !sheet && !roams {
                 self.draw_menu(&mut over);
             }
             self.draw_words(r, &mut over);
@@ -2884,7 +2944,7 @@ impl State {
             self.update_ime_area();
         }
         self.text.top = true;
-        if sheet && self.menu.is_some() {
+        if roams || sheet && self.menu.is_some() {
             self.mouse = mouse;
             self.draw_menu(&mut top);
         }
@@ -3383,6 +3443,9 @@ impl App {
         self.opened += 1;
         let post = Post { proxy: self.proxy.clone(), win: self.opened };
         let places = Places::load(self.o.config.as_deref());
+        if from.is_none() {
+            machines::load(&places.dir(), &places.recent);
+        }
         let kept = from.map_or_else(|| Rc::new(RefCell::new(kept::Kept::load(&places.dir()))), |i| self.windows[i].kept.clone());
         let mut o = if from.is_some() { self.o.quiet(self.opened) } else { self.o.clone() };
         if let Some(c) = only {
@@ -3566,6 +3629,7 @@ impl App {
             laid: None,
             cursor: CursorIcon::Default,
             menu: None,
+            gone: Vec::new(),
             popup: None,
             editing: None,
             over_msg: None,
@@ -3674,9 +3738,15 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         st.connect(&o, &post);
                     }
                 }
+                Some(UserEvent::Added(m, done)) => {
+                    if let Some(place) = st.added(m, done) {
+                        st.go_to(place, &o, &post);
+                    }
+                }
+                Some(UserEvent::Gone(dirs)) => st.gone = dirs,
                 Some(UserEvent::Managed(done)) => st.managed(done),
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
-                Some(UserEvent::Picked(dir)) if st.picked_store(&dir) || st.picked_plugin(&dir) => {}
+                Some(UserEvent::Picked(dir)) if st.picked_store(&dir) || st.picked_plugin(&dir) || st.picked_key(&dir) => {}
                 Some(UserEvent::Picked(dir)) => st.choose_place(local(&dir), &o, &post),
                 _ => {}
             }
@@ -3975,9 +4045,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                         // 菜单开着：点哪都先收起来
                         if st.menu.is_some() {
-                            if st.press_menu(hit) {
-                                st.pick_files(&post);
-                            }
+                            let after = st.press_menu(hit);
+                            st.follow_menu(after, &o, &post);
                             st.window.request_redraw();
                             return;
                         }
@@ -4055,7 +4124,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             }
                             Some(Hit::Attach) => st.pick_files(&post),
                             Some(Hit::Menu(pref)) => {
-                                let from = st.hits.iter().find(|h| h.1 == Hit::Menu(pref)).map_or([0.0; 4], |h| h.0);
+                                let from = st.hits.iter().rev().find(|h| h.1 == Hit::Menu(pref) && inside(h.0, mx, my)).map_or([0.0; 4], |h| h.0);
                                 st.open_menu(pref, from);
                                 st.retry_aide();
                             }
@@ -4103,8 +4172,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::New) => {
                                 st.new_conversation();
                             }
-                            Some(Hit::Picker) if !st.picking_place() => st.pick_place(),
-                            Some(Hit::Picker | Hit::ClosePicker) => st.close_page(),
+                            Some(Hit::ClosePicker) => st.close_page(),
                             Some(Hit::Browse) => st.browse(&post),
                             Some(Hit::Give(give::Do::Follow)) => {
                                 if let Some((place, id)) = st.given_place() {
@@ -4112,19 +4180,15 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                     st.wanted = Some(id);
                                 }
                             }
-                            Some(Hit::Go) => {
-                                if let Some(place) = st.typed_place() {
+                            Some(Hit::Machine(machines::Do::Key)) => st.pick_key(&post),
+                            Some(Hit::Machine(what)) => st.press_machine(what),
+                            Some(Hit::Folders(what)) => {
+                                if let Some(place) = st.press_folders(what) {
                                     st.choose_place(place, &o, &post);
                                 }
                             }
-                            Some(Hit::Look) => {
-                                let p = post.clone();
-                                st.look_folders(move || {
-                                    let _ = p.send_event(UserEvent::Wake);
-                                });
-                            }
                             Some(Hit::Recent(i)) => {
-                                if let Some(place) = st.places.recent.get(i).cloned() {
+                                if let Some(place) = st.places.recent.get(i).filter(|p| st.page.is_some() || st.place.as_ref() != Some(p)).cloned() {
                                     st.choose_place(place, &o, &post);
                                 }
                             }
@@ -4344,9 +4408,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     Key::Named(NamedKey::ArrowUp) if st.menu.is_some() => st.menu_go(-1),
                     Key::Named(NamedKey::ArrowDown) if st.menu.is_some() => st.menu_go(1),
                     Key::Named(NamedKey::Enter) if st.menu.is_some() => {
-                        if st.menu_enter() {
-                            st.pick_files(&post);
-                        }
+                        let after = st.menu_enter();
+                        st.follow_menu(after, &o, &post);
                     }
                     Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) if st.menu.is_some() => _ = st.menu_into(*key == NamedKey::ArrowRight),
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,

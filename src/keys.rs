@@ -180,7 +180,7 @@ impl State {
             Act::Files if self.brain.manage => self.toggle_card(Card::Files),
             Act::Agents => self.toggle_card(Card::Tree),
             Act::Fold => self.fold(!self.folded),
-            Act::Open if !self.picking_place() && self.alone.is_none() => self.pick_place(),
+            Act::Open if self.alone.is_none() => self.open_dirs(),
             Act::Settings if self.alone.is_none() => self.open_settings(),
             _ => {}
         }

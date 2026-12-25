@@ -13,13 +13,13 @@ use crate::composer::Composer;
 use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
-use crate::places::{self, Place};
+use crate::places::Place;
 use crate::settings::TELL;
 use crate::side::Side;
 use crate::icon::Icon;
 use crate::text::Src;
 use crate::web::{Keys, Web};
-use crate::{local, reveal, wrap, Hit, Hold, State, HEAD_Y};
+use crate::{reveal, wrap, Hit, Hold, State, HEAD_Y};
 
 /// 侧边栏的两个输入框（页上的从 0 数）
 pub const SEARCH: usize = 100;
@@ -35,9 +35,11 @@ const BACK: usize = 200;
 pub enum Kind {
     /// 设置：通用
     General,
-    /// 下面列着谁的目录（folders.rs）
-    /// 要带走一段会话时 give 里是它（give.rs）
-    Place { hosts: Vec<String>, folders: Option<crate::folders::Folders>, give: Option<Box<crate::give::Give>> },
+    /// 从哪里开始（start.rs）；要带走一段会话时 give 里是它（give.rs）
+    Place { give: Option<Box<crate::give::Give>> },
+    /// 弹窗：添加远程机器（machines.rs）、选那台上的目录（folders.rs）
+    Machine(crate::machines::Adding),
+    Folders(crate::folders::Folders),
     /// 子智能体和命令（settings.rs）
     Agents,
     /// 在填的那个子智能体、命令、技能：哪一样、原来叫什么（空的是新加）
@@ -116,7 +118,12 @@ impl Page {
 
     /// 设置里的（弹窗），不是占着对话那块的
     pub fn in_sheet(&self) -> bool {
-        !matches!(self.kind, Kind::Place { .. } | Kind::Login { .. } | Kind::Aide)
+        !matches!(self.kind, Kind::Place { .. } | Kind::Aide)
+    }
+
+    /// 自己一个小弹窗，不在设置里（machines.rs、folders.rs、login.rs）
+    pub fn is_small(&self) -> bool {
+        matches!(self.kind, Kind::Machine(_) | Kind::Folders(_) | Kind::Login { .. })
     }
 
     /// 左边一组的头一页，不是从里面点开的
@@ -226,10 +233,6 @@ impl State {
         }
     }
 
-    pub fn picking_place(&self) -> bool {
-        self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Place { .. }))
-    }
-
     /// 设置开着
     pub fn in_sheet(&self) -> bool {
         self.page.as_ref().is_some_and(Page::in_sheet)
@@ -305,7 +308,8 @@ impl State {
             return None;
         }
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Place { .. }) => return self.typed_place(),
+            Some(Kind::Folders(_)) => return self.enter_folders(),
+            Some(Kind::Machine(_)) => self.press_machine(crate::machines::Do::Save),
             Some(Kind::Login { .. }) => self.login(),
             Some(Kind::Service(_)) => self.typed_service(),
             Some(Kind::Fine { .. }) => self.save_fine(),
@@ -341,8 +345,10 @@ impl State {
             match &mut p.kind {
                 Kind::Service(_) if self.brain.unset => self.close_page(),
                 Kind::Login { .. } => self.leave_login(),
-                Kind::Place { folders, .. } if folders.is_some() => *folders = None,
-                Kind::Place { give: Some(g), .. } if g.looked() => g.back(),
+                Kind::Folders(f) if f.making => {
+                    (f.making, p.focus) = (false, 0);
+                }
+                Kind::Place { give: Some(g) } if g.looked() => g.back(),
                 Kind::Memory { open, .. } if open.is_some() => *open = None,
                 Kind::Improve(shown) if shown.filling() => {
                     *shown = Default::default();
@@ -416,14 +422,8 @@ impl State {
                 let (x, y) = self.mouse;
                 self.press_text(Hold::Field(i), x, y);
             }
-            Hit::Folder(i) => self.step_folder((i < usize::MAX).then_some(i)),
             Hit::Host(i) => {
-                if let Some(Page { kind: Kind::Place { hosts, folders, .. }, fields, focus, .. }) = self.page.as_mut() {
-                    fields[0].set(&hosts[i].clone());
-                    fields[1].take();
-                    *folders = None;
-                    *focus = 1;
-                }
+                if self.in_sheet() { self.fill_host(i) } else { self.look_on(i) }
             }
             Hit::Keep => {}
             Hit::Models => self.open_tab(crate::settings::Tab::Models),
@@ -433,7 +433,6 @@ impl State {
             Hit::Preset(i) => self.preset(i),
             Hit::OpenLogin => self.open_login(),
             Hit::Login => self.login(),
-            Hit::LeaveLogin => self.leave_login(),
             Hit::KeyPage(i) => self.key_page(i),
             Hit::SaveModel => self.save_fine(),
             Hit::Fine(part, to) => {
@@ -631,6 +630,11 @@ impl State {
     pub fn draw_page(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         self.draw_kind(area, quads);
         self.seat_rails(area[0] + area[2]);
+        self.end_page();
+    }
+
+    /// 能滚的那块画完了：键盘走到的按它算
+    pub fn end_page(&mut self) {
         let n = self.hits.len();
         self.zones.iter_mut().filter(|z| z.place == ring::Place::Page).for_each(|z| z.hits.end = n);
     }
@@ -639,7 +643,6 @@ impl State {
         match self.page.as_ref().map(|p| &p.kind) {
             Some(Kind::General) => self.draw_general(area, quads),
             Some(Kind::Place { .. }) => self.draw_places(area, quads),
-            Some(Kind::Login { .. }) => self.draw_login(area, quads),
             Some(Kind::Models) => self.draw_models(area, quads),
             Some(Kind::Service(_)) => self.draw_service(area, quads),
             Some(Kind::Fine { .. }) => self.draw_fine(area, quads),
@@ -672,99 +675,8 @@ impl State {
             Some(Kind::Channel(_)) => self.draw_channel_form(area, quads),
             Some(Kind::Room(_)) => self.draw_room(area, quads),
             Some(Kind::AideMore) => self.draw_more(area, quads),
-            None => {}
-        }
-    }
-
-    // ---------------- 选目录 ----------------
-
-    pub fn pick_place(&mut self) {
-        let mut p = Page::new(Kind::Place { hosts: places::ssh_hosts(), folders: None, give: None });
-        p.fields = (0..2).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
-        self.page = Some(p);
-    }
-
-    /// 填好了：有主机就是远程，没有就是本机的
-    pub fn typed_place(&self) -> Option<Place> {
-        let p = self.page.as_ref().filter(|p| matches!(p.kind, Kind::Place { .. }))?;
-        let (host, dir) = (p.fields[0].text.trim(), p.fields[1].text.trim());
-        match (host, dir) {
-            ("", "") => None,
-            ("", dir) => Some(local(dir)),
-            (host, dir) => Some(Place { host: Some(host.into()), dir: if dir.is_empty() { "~".into() } else { dir.into() } }),
-        }
-    }
-
-    fn draw_places(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        if self.give_found() {
-            return self.draw_give(area, quads);
-        }
-        let clip = [area[0], area[1], area[0] + area[2], area[1] + area[3]];
-        let give = self.give_note();
-        let (title, note, go) = match give {
-            Some(_) => ("带到哪里", "选那边的目录，没有的会建一个；带之前先看要带什么", "看看"),
-            None => ("打开一个目录", "EDITH 在这个目录里读写文件、跑命令；会话存在那台机器上，和 Friday 看到的是同一批", "连接"),
-        };
-        let (x, w, y) = self.draw_head(area, 600.0, title, note, quads);
-        let mut y = self.draw_page_error(x, y, w) + if self.brain.page_error.is_empty() { 0.0 } else { 14.0 };
-        if let Some(note) = give.filter(|note| !note.is_empty()) {
-            self.words(note, 13.0, false, x, y, w, clip, look::DIM);
-            return;
-        }
-        self.words("这台电脑", 13.0, true, x, y, w, clip, look::SOFT);
-        y += 26.0;
-        self.button(x, y, "选文件夹…", look::TINT, look::INK, Hit::Browse, quads);
-        y += 52.0;
-        self.words("别的机器（经 SSH）", 13.0, true, x, y, w, clip, look::SOFT);
-        y += 26.0;
-        let (go_w, look_w) = (48.0, 28.0);
-        let first = w * 0.32;
-        self.draw_field(0, [x, y, first, 36.0], "主机，如 user@1.2.3.4", clip, quads);
-        self.draw_field(1, [x + first + 8.0, y, w - first - look_w - go_w - 20.0, 36.0], "那台上的目录，如 ~/项目", clip, quads);
-        self.button(x + w - go_w - look_w - 4.0, y + 4.0, "浏览", look::FILL2, look::SOFT, Hit::Look, quads);
-        self.button(x + w - go_w, y + 4.0, go, look::TINT, look::INK, Hit::Go, quads);
-        y += 46.0;
-        let hosts = match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Place { hosts, .. }) => hosts.clone(),
-            _ => Vec::new(),
-        };
-        let mut hx = x;
-        for (i, host) in hosts.iter().enumerate() {
-            let (_, lw, _) = self.text.label(host, 13.0, false, None);
-            if hx + lw + 22.0 > x + w {
-                break;
-            }
-            hx += self.button(hx, y, host, look::FILL1, look::DIM, Hit::Host(i), quads)[2] + 6.0;
-        }
-        y += if hosts.is_empty() { 14.0 } else { 48.0 };
-        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Place { folders: Some(_), .. })) {
-            return self.draw_folders(x, y, w, area[1] + area[3], quads);
-        }
-        if self.places.recent.is_empty() {
-            return;
-        }
-        self.words("最近", 13.0, true, x, y, w, clip, look::SOFT);
-        y += 26.0;
-        for (i, p) in self.places.recent.clone().iter().enumerate() {
-            if give.is_some() && self.place.as_ref() == Some(p) {
-                continue;
-            }
-            if y + 46.0 > clip[3] - 12.0 {
-                break;
-            }
-            let r = [x - 10.0, y, w + 20.0, 44.0];
-            let over = self.over(r);
-            if over || self.place.as_ref() == Some(p) {
-                quads.push(Quad::fill(r, if over { look::FILL2 } else { look::FILL1 }, 10.0, NO_CLIP));
-            }
-            self.words(&p.name(), 14.0, false, x, y + 4.0, w, clip, look::INK);
-            self.words(&p.detail(), 11.5, false, x, y + 25.0, w - 40.0, clip, look::FAINT);
-            self.hits.push((r, Hit::Recent(i)));
-            if over {
-                self.text.push(Src::Icon(Icon::Close, 16), x + w - 18.0, y + 14.0, clip, look::DIM);
-                self.hits.push(([x + w - 26.0, y + 6.0, 32.0, 32.0], Hit::Forget(i)));
-            }
-            y += 46.0;
+            // 小弹窗自己画
+            Some(Kind::Machine(_) | Kind::Folders(_) | Kind::Login { .. }) | None => {}
         }
     }
 

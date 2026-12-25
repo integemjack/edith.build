@@ -71,9 +71,12 @@ pub enum Icon {
     Select,
     Info,
     Warn,
+    Computer,
+    Server,
+    Updown,
 }
 
-pub const ALL: [Icon; 66] = [
+pub const ALL: [Icon; 69] = [
     Icon::Gear, Icon::Robot, Icon::Chip, Icon::Brain, Icon::Puzzle, Icon::Sparkles, Icon::Close, Icon::Compose, Icon::Minimize, Icon::Maximize,
     Icon::Restore, Icon::Up, Icon::Back, Icon::Expand, Icon::Fold, Icon::Left, Icon::Right, Icon::Down, Icon::Mic, Icon::List, Icon::Chat,
     Icon::Terminal, Icon::Folder, Icon::Clip, Icon::Plus, Icon::Pencil, Icon::Trash, Icon::File, Icon::Eye, Icon::Refresh, Icon::Download, Icon::Stop,
@@ -81,6 +84,7 @@ pub const ALL: [Icon; 66] = [
     Icon::Star, Icon::Archive, Icon::Search, Icon::Check, Icon::EyeOff, Icon::Unpin,
     Icon::Bolt,
     Icon::Side, Icon::Globe, Icon::Key, Icon::Image, Icon::Clock, Icon::More, Icon::Dock, Icon::Hand, Icon::Ask, Icon::Sort, Icon::Dots, Icon::Cut, Icon::Paste, Icon::Select, Icon::Info, Icon::Warn,
+    Icon::Computer, Icon::Server, Icon::Updown,
 ];
 
 impl Icon {
@@ -163,6 +167,9 @@ impl Icon {
             Icon::Hand => "M8 12.5V6.4A1.3 1.3 0 0 1 10.6 6.4V11 M10.6 10.5V4.8A1.3 1.3 0 0 1 13.2 4.8V10.5 M13.2 10.8V5.8A1.3 1.3 0 0 1 15.8 5.8V11.5 M15.8 11.5V8.2A1.3 1.3 0 0 1 18.4 8.2V14.5A6 6 0 0 1 12.4 20.5C9.6 20.5 8.4 19.4 7.2 17.4L4.7 13.4A1.3 1.3 0 0 1 6.9 12L8 13.6",
             Icon::Info => "M20.5 12A8.5 8.5 0 1 1 3.5 12A8.5 8.5 0 1 1 20.5 12Z M12 11.2V16.4 M12 7.9V8",
             Icon::Warn => "M10.6 5.2A1.6 1.6 0 0 1 13.4 5.2L20.3 17.1A1.6 1.6 0 0 1 18.9 19.5H5.1A1.6 1.6 0 0 1 3.7 17.1Z M12 10V13.8 M12 16.5V16.6",
+            Icon::Computer => "M5.5 4.5H18.5A2 2 0 0 1 20.5 6.5V14A2 2 0 0 1 18.5 16H5.5A2 2 0 0 1 3.5 14V6.5A2 2 0 0 1 5.5 4.5Z M12 16V20 M8 20H16",
+            Icon::Server => "M6 4H18A2 2 0 0 1 20 6V9.5A2 2 0 0 1 18 11.5H6A2 2 0 0 1 4 9.5V6A2 2 0 0 1 6 4Z M6 12.5H18A2 2 0 0 1 20 14.5V18A2 2 0 0 1 18 20H6A2 2 0 0 1 4 18V14.5A2 2 0 0 1 6 12.5Z M7.5 7.75H7.6 M7.5 16.25H7.6 M12 7.75H16.5 M12 16.25H16.5",
+            Icon::Updown => "M7.5 9.5L12 5L16.5 9.5 M7.5 14.5L12 19L16.5 14.5",
             Icon::Ask => "M20.5 12A8.5 8.5 0 1 1 3.5 12A8.5 8.5 0 1 1 20.5 12Z M9.4 9.6A2.7 2.7 0 1 1 13.3 11.9C12.4 12.4 12 12.9 12 13.8 M12 16.9V17",
             Icon::Sort => "M4 7H20 M7 12H17 M10 17H14",
             Icon::Cut => "M8.5 6A2.5 2.5 0 1 1 3.5 6A2.5 2.5 0 1 1 8.5 6Z M8.5 18A2.5 2.5 0 1 1 3.5 18A2.5 2.5 0 1 1 8.5 18Z M20 4L8.1 15.9 M14.5 14.5L20 20 M8.1 8.1L12 12",

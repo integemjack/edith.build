@@ -367,6 +367,9 @@ impl State {
 
     /// 弹窗：后面的压暗，左栏几组，右边标题行、当前那页
     pub fn draw_sheet(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        if self.page.as_ref().is_some_and(Page::is_small) {
+            return self.draw_small(w, h, quads);
+        }
         let (sw, sh) = ((w - 80.0).min(1040.0), (h - 80.0).min(740.0));
         let (x, y) = (((w - sw) / 2.0).round(), ((h - sh) / 2.0).round());
         let split = x + LEFT;
@@ -394,7 +397,8 @@ impl State {
         let tx = split + 24.0;
         let at = tx + self.words(title, 16.0, true, tx, y + (HEAD - 22.0) / 2.0, 200.0, NO_CLIP, look::INK) + 20.0;
         if pages.len() > 1 {
-            self.segments(at, y + 12.0, pages, quads);
+            let pages: Vec<(Hit, &str)> = pages.iter().map(|p| (Hit::Settings(p.0), p.1)).collect();
+            self.segments(at, y + 12.0, &pages, Hit::Settings(self.tab), quads);
         }
         self.corner(x + sw - 14.0, y + 12.0, "关闭", Hit::ClosePicker, look::SOFT, quads);
 
@@ -409,19 +413,31 @@ impl State {
         self.draw_rails(rails, quads);
     }
 
-    /// 标题后面的分段按钮
-    fn segments(&mut self, x: f32, y: f32, pages: &[(Tab, &str)], quads: &mut Vec<Quad>) {
+    /// 小弹窗：各画各的，滚动条、键盘走的那块一起算
+    fn draw_small(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        let rails = self.rail_count();
+        match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Machine(_)) => self.draw_adding(w, h, quads),
+            Some(Kind::Folders(_)) => self.draw_folders(w, h, quads),
+            _ => self.draw_login(w, h, quads),
+        }
+        self.draw_rails(rails, quads);
+    }
+
+    /// 几个里挑一个的分段按钮
+    pub fn segments(&mut self, x: f32, y: f32, pages: &[(Hit, &str)], now: Hit, quads: &mut Vec<Quad>) {
         let wide: Vec<f32> = pages.iter().map(|p| self.text.label(p.1, 13.0, false, None).1 + 24.0).collect();
         quads.push(Quad::fill([x, y, wide.iter().sum::<f32>() + 4.0, 28.0], look::FILL1, 14.0, NO_CLIP));
         let mut at = x + 2.0;
-        for (&(tab, name), w) in pages.iter().zip(wide) {
+        for (&(hit, name), w) in pages.iter().zip(wide) {
             let r = [at, y + 2.0, w, 24.0];
-            let on = tab == self.tab;
+            let on = hit == now;
             if on || self.over(r) {
                 quads.push(Quad::fill(r, if on { look::FILL3 } else { look::FILL2 }, 12.0, NO_CLIP));
             }
             self.words(name, 13.0, false, at + 12.0, y + 5.0, w, NO_CLIP, if on { look::INK } else { look::SOFT });
-            self.hits.push((r, Hit::Settings(tab)));
+            self.picked(r, on);
+            self.hits.push((r, hit));
             at += w;
         }
     }
@@ -548,7 +564,7 @@ impl State {
         self.card([x, y, w, if host.is_some() { row * 3.0 } else { row * 2.0 }], row, clip, quads);
         if let Some(host) = host {
             let left = self.buttons(x + w - 14.0, y + 12.0, &[("看看缺什么", look::FILL3, Hit::Carry)], clip, quads);
-            self.words(&format!("把这台电脑的带到 {host}"), 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
+            self.words(&format!("把这台电脑的带到 {}", crate::machines::title(&host)), 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
             self.words("模型、在线服务和密钥（换过的能更新）、记忆、MCP 服务、插件、技能、命令、子智能体；别的已经有的不动", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
             y += row;
         }
@@ -587,7 +603,7 @@ impl State {
         let title = format!("存储 · {}", bytes(space.total()));
         self.words(&title, 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         if let Some(free) = space.free {
-            self.text_right(&format!("{}所在的盘还剩 {}", host.map_or(String::new(), |h| format!("{h} 上")), bytes(free)), x + w, y + 15.0, clip, look::FAINT);
+            self.text_right(&format!("{}所在的盘还剩 {}", host.map_or(String::new(), |h| format!("{} 上", crate::machines::title(&h))), bytes(free)), x + w, y + 15.0, clip, look::FAINT);
         }
         y += 40.0;
         self.card([x, y, w, (rows.len() + 1) as f32 * row], row, clip, quads);

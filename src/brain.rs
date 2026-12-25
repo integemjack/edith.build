@@ -331,6 +331,9 @@ pub enum Pref {
     Thinking,
     Engine,
     Team,
+    /// 在哪台机器（machines.rs）、哪个目录
+    Machine,
+    Dir,
     /// 只看不选：上下文用了多少
     Context,
     /// 输入框里的加号：附件、权限、模式
@@ -367,7 +370,7 @@ impl Pref {
             Pref::Thinking => "thinking",
             Pref::Engine => "engine",
             Pref::Team => "team",
-            Pref::Context | Pref::Plus | Pref::For(_) => "",
+            _ => "",
         }
     }
 }
@@ -1366,7 +1369,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
-            Pref::Context | Pref::Plus | Pref::For(_) => return,
+            Pref::Context | Pref::Plus | Pref::Machine | Pref::Dir | Pref::For(_) => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个

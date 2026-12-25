@@ -14,7 +14,7 @@ const SIZE: u8 = 17;
 
 fn icon(word: &str, hit: Hit) -> Option<Icon> {
     // 填完一张表、空页中间的那一个：是这页的主要按钮，写字；它问你的选项叫什么就写什么
-    if matches!(hit, Hit::AideChoose(_) | Hit::Go | Hit::AideInstall | Hit::AideRetry) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
+    if matches!(hit, Hit::AideChoose(_) | Hit::AideInstall | Hit::AideRetry) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
         return None;
     }
     Some(match word.trim_end_matches('…') {
@@ -31,7 +31,7 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "文件" | "浏览" | "选一个" | "换个地方" | "在访达里看" | "看它在哪" => Icon::Folder,
         "智能体" => Icon::Robot,
         "附件" => Icon::Clip,
-        "加一个" | "接一家服务" | "新建子会话" | "写一个" | "记一条" | "+" | "大一点" => Icon::Plus,
+        "加一个" | "接一家服务" | "新建子会话" | "新建目录" | "写一个" | "记一条" | "+" | "大一点" => Icon::Plus,
         "−" | "小一点" => Icon::Minimize,
         "改" | "写" | "填" | "填密钥" | "编辑" | "改名" | "重命名" | "改全局的" => Icon::Pencil,
         "删掉" | "删除" | "删掉选着的" | "清掉" | "清空" | "丢掉" => Icon::Trash,
@@ -221,6 +221,6 @@ mod tests {
         // 真要删的那一下、填表的、批准、选目录的主要按钮照旧写字
         assert_eq!(s("删掉", Hit::Keep, look::RED_BG), None);
         assert!(["留着", "保存", "取消", "允许", "拒绝", "加 SChat"].iter().all(|l| s(l, Hit::Keep, look::FILL3).is_none()));
-        assert_eq!((s("打开", Hit::Go, look::TINT), s("打开", Hit::OpenFile, look::TINT)), (None, Some((Icon::Out, ""))));
+        assert_eq!(s("打开", Hit::OpenFile, look::TINT), Some((Icon::Out, "")));
     }
 }

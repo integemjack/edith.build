@@ -1,12 +1,31 @@
 //! 打开过的地方：本机的目录、某台机器（ssh）上的目录。一个窗口开着一个；记在这台的配置里，下次接着开上次的。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::machines;
 
 /// 路径最后一段的名字：两种斜杠都认（那台可能是 Windows）
 pub fn leaf(path: &str) -> &str {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+/// 读配置目录里的一份；没有、读不懂的是 None
+pub fn read<T: DeserializeOwned>(file: &Path) -> Option<T> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+
+/// 先写旁边再换上：写到一半断了不会丢掉原来的。写成了回 true
+pub fn write(file: &Path, what: &impl Serialize) -> bool {
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        let part = file.with_extension("part");
+        std::fs::write(&part, serde_json::to_vec_pretty(what)?)?;
+        std::fs::rename(&part, file)
+    };
+    write().map_err(|e| eprintln!("记不下 {}：{e}", file.display())).is_ok()
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -23,17 +42,39 @@ impl Place {
         if last.is_empty() { self.dir.clone() } else { last.to_string() }
     }
 
-    pub fn detail(&self) -> String {
+    /// 路径，家目录写成 ~
+    pub fn short(&self) -> String {
         let home = std::env::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
-        let dir = match self.dir.strip_prefix(&home) {
+        match self.dir.strip_prefix(&home) {
             Some(rest) if self.host.is_none() && !home.is_empty() && (rest.is_empty() || rest.starts_with(['/', '\\'])) => format!("~{rest}"),
             _ => self.dir.clone(),
-        };
-        match &self.host {
-            Some(host) => format!("{host} · {dir}"),
-            None => dir,
         }
     }
+
+    /// 路径太长的只留后面几层：前面都差不多，后面才看得出是哪个
+    pub fn brief(&self, most: usize) -> String {
+        let whole = self.short();
+        let long = |s: &str| s.chars().count() > most;
+        if !long(&whole) {
+            return whole;
+        }
+        let cuts = whole.char_indices().filter(|c| ['/', '\\'].contains(&c.1)).map(|c| &whole[c.0..]);
+        format!("…{}", cuts.clone().find(|rest| !long(rest) && rest.len() > 1).or(cuts.last()).unwrap_or(&whole))
+    }
+
+    pub fn detail(&self) -> String {
+        match &self.host {
+            Some(host) => format!("{} · {}", machines::title(host), self.short()),
+            None => self.short(),
+        }
+    }
+}
+
+/// 列在一起时叫什么：同名的后面写上一层是哪个（同 Friday）
+pub fn titles(all: &[Place]) -> Vec<String> {
+    let twin = |p: &Place| all.iter().filter(|o| o.name() == p.name()).count() > 1;
+    let above = |p: &Place| leaf(p.dir.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']).map_or("", |d| d.0)).to_string();
+    all.iter().map(|p| if twin(p) && !above(p).is_empty() { format!("{}（{}）", p.name(), above(p)) } else { p.name() }).collect()
 }
 
 pub struct Places {
@@ -55,13 +96,13 @@ impl Places {
             }
         });
         let file = dir.join("places.json");
-        let recent = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let recent = read(&file).unwrap_or_default();
         Places { file, recent }
     }
 
     /// 别的窗口可能也记过了：改之前先读一遍
     fn reread(&mut self) {
-        if let Some(now) = std::fs::read_to_string(&self.file).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+        if let Some(now) = read(&self.file) {
             self.recent = now;
         }
     }
@@ -80,7 +121,14 @@ impl Places {
         self.recent.retain(|p| p != place);
         self.recent.insert(0, place.clone());
         self.recent.truncate(20);
-        self.save();
+        write(&self.file, &self.recent);
+    }
+
+    /// 那台机器不要了：它上面的都不记了
+    pub fn forget_host(&mut self, host: &str) {
+        self.reread();
+        self.recent.retain(|p| p.host.as_deref() != Some(host));
+        write(&self.file, &self.recent);
     }
 
     pub fn forget(&mut self, i: usize) {
@@ -88,7 +136,7 @@ impl Places {
             let gone = self.recent.remove(i);
             self.reread();
             self.recent.retain(|p| *p != gone);
-            self.save();
+            write(&self.file, &self.recent);
         }
     }
 
@@ -101,19 +149,6 @@ impl Places {
         let _ = std::fs::create_dir_all(self.dir());
         if let Err(e) = std::fs::write(self.dir().join("look"), name) {
             eprintln!("记不下配色：{e}");
-        }
-    }
-
-    fn save(&self) {
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(self.file.parent().unwrap())?;
-            // 先写旁边再换上：写到一半断了不会丢掉原来的
-            let part = self.file.with_extension("part");
-            std::fs::write(&part, serde_json::to_vec_pretty(&self.recent)?)?;
-            std::fs::rename(&part, &self.file)
-        };
-        if let Err(e) = write() {
-            eprintln!("记不下打开过的目录：{e}");
         }
     }
 }
@@ -157,6 +192,14 @@ mod tests {
         assert_eq!(again.recent, [at("/a", None), at("/b", None), at("/a", Some("m"))]);
         assert_eq!((at("/x/项目/", None).name(), at("/", None).name(), at("~/p", Some("m")).detail()), ("项目".into(), "/".into(), "m · ~/p".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tells_twins_apart() {
+        let all: Vec<Place> = ["/a/web", "/b/web/", "/b/shop", "/web", "/"].iter().map(|d| Place { host: None, dir: d.to_string() }).collect();
+        assert_eq!(titles(&all), ["web（a）", "web（b）", "shop", "web", "/"]);
+        let brief = |dir: &str| Place { host: Some("m".into()), dir: dir.into() }.brief(10);
+        assert_eq!((brief("/a/b/shop").as_str(), brief("/long/way/down/shop").as_str(), brief("/x/很长很长很长很长很长的名字").as_str()), ("/a/b/shop", "…/down/shop", "…/很长很长很长很长很长的名字"));
     }
 
     #[test]
