@@ -354,7 +354,7 @@ impl Kept {
 
 impl State {
     /// 输入框里的字算谁的
-    fn draft_key(&self) -> String {
+    pub fn draft_key(&self) -> String {
         match (self.brain.current(), &self.place) {
             // 等着打开的那段：这会儿打的字就是给它的
             _ if self.to_open().is_some() => self.to_open().unwrap_or_default(),
@@ -408,6 +408,15 @@ impl State {
         }
         if self.composer.preedit.is_none() && self.not_yet().is_none() && let Some(e) = self.eager.take() {
             self.send_as(e.text, e.later);
+        }
+    }
+
+    /// 发出去了：存着的那份也去掉（新对话一发就有了自己的编号，不去掉就留给了下一段新对话）
+    pub fn done_with(&mut self, key: &str) {
+        let mut kept = self.kept.borrow_mut();
+        if !kept.draft(key).is_empty() {
+            kept.put(key, "");
+            kept.save();
         }
     }
 

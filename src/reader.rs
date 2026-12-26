@@ -362,7 +362,8 @@ impl State {
                     let at = f.map_or([0; 2], |f| f.ends());
                     write_out(&mut n, key, &text, at.map(|b| if secret { f.map_or(0, |f| f.text[..b].chars().count() * "•".len()) } else { b }), &mut runs);
                     n.set_value(text);
-                    n.set_label(Some(plain(hit).to_string()).filter(|s| !s.is_empty()).or_else(|| beside(r, group).filter(|_| hit != Hit::Field(crate::find::FIND))).unwrap_or_else(|| [&hint, f.map_or(&hint, |f| &f.hint)].into_iter().find(|h| !h.is_empty()).map_or("填字的格子".into(), String::clone)));
+                    let to_aide = hit == Hit::Field(0) && many && self.at_aide() && !self.in_sheet();
+                    n.set_label(Some(if to_aide { "给助手的话" } else { plain(hit) }.to_string()).filter(|s| !s.is_empty()).or_else(|| beside(r, group).filter(|_| hit != Hit::Field(crate::find::FIND))).unwrap_or_else(|| [&hint, f.map_or(&hint, |f| &f.hint)].into_iter().find(|h| !h.is_empty()).map_or("填字的格子".into(), String::clone)));
                     if !hint.is_empty() {
                         n.set_placeholder(hint);
                     }

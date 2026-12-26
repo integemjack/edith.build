@@ -21,7 +21,7 @@ class Model(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        self.reply(json.dumps({"data": [{"id": "m1", "context_length": 200000}]}).encode(), "application/json")
+        self.reply(json.dumps({"data": [{"id": "whisper-1"} if "/ear/" in self.path else {"id": "m1", "context_length": 200000}]}).encode(), "application/json")
 
     def reply(self, body, kind):
         self.send_response(200)
@@ -31,6 +31,10 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if "/ear/" in self.path:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            Model.heard = getattr(Model, "heard", 0) + 1
+            return self.reply(json.dumps({"text": ["", "先看看排版的样子。", "再把门打开。"][min(Model.heard, 2)]}, ensure_ascii=False).encode(), "application/json")
         asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
         text = lambda m: m["content"] if isinstance(m["content"], str) else (m["content"] or [{}])[0].get("text", "")
         last = max(i for i, m in enumerate(asked) if m["role"] == "user")

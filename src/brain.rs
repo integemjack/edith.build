@@ -1116,6 +1116,11 @@ impl Brain {
         self.conv.as_ref().is_none_or(|c| c.blank)
     }
 
+    /// 还没说过话：一段都没开着，或者开了新的还空着
+    pub fn fresh(&self) -> bool {
+        self.blank() && self.messages().0.is_empty()
+    }
+
     pub fn title(&self) -> String {
         let Some(id) = self.current() else { return String::new() };
         self.summaries.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_else(|| if self.parent().is_some() { "新的子会话" } else { "新对话" }.into())

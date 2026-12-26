@@ -708,7 +708,8 @@ impl Aide {
                 }
             }
             (Ask::Say(..), Ok(_)) => {}
-            (Ask::Commands, Ok(v)) => self.commands = v["commands"].as_array().into_iter().flatten().map(Command::of).collect(),
+            // 都是助手这里的：不用写从哪来
+            (Ask::Commands, Ok(v)) => self.commands = v["commands"].as_array().into_iter().flatten().map(|c| Command { from: String::new(), ..Command::of(c) }).collect(),
             // 旧的网关没有：不弹单子
             (Ask::Commands, Err(_)) => {}
             (Ask::Usage(url, secret), r) => self.usage.told((url, secret), r.ok().as_ref()),

@@ -97,6 +97,7 @@ impl State {
     /// 打了「/loop …」：交给助手那头，等连上再送
     pub fn send_loop(&mut self, text: String) {
         self.composer.take();
+        self.done_with(&self.draft_key());
         self.retry_aide();
         self.brain.time(text);
         self.chat.at_bottom = true;
@@ -130,7 +131,7 @@ impl State {
     /// 没有东西可列时说什么
     pub fn loop_note(&self) -> String {
         match &self.aide.loops {
-            Some(_) => "还没有。在对话里打「/loop 每天9:00 看看邮件」就建一个".into(),
+            Some(_) => "还没有。在对话里、跟助手说话时打「/loop 每天9:00 看看邮件」就建一个".into(),
             None => self.aide_note(),
         }
     }

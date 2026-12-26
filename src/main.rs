@@ -1674,6 +1674,7 @@ impl State {
         if self.editing.is_none() && loops::is_loop(&text) {
             return self.send_loop(text);
         }
+        let key = self.draft_key();
         let sent = match self.editing.as_ref().map(|e| e.0) {
             Some(at) => self.brain.resend(at, text),
             None => self.brain.send(text, later),
@@ -1682,6 +1683,7 @@ impl State {
             return;
         }
         self.composer.take();
+        self.done_with(&key);
         // 改的那句发出去了：之前的草稿、附件还回来
         if let Some((_, draft, held)) = self.editing.take() {
             self.brain.files = held;
@@ -1891,7 +1893,7 @@ impl State {
         };
         let mut x = cr[0] + 6.0;
         // 还没说话：在哪个目录里干（同 Friday）；说了话就不能换了
-        if let Some(place) = self.place.as_ref().filter(|_| self.brain.conv.is_none() && self.alone.is_none()) {
+        if let Some(place) = self.place.as_ref().filter(|_| self.brain.fresh() && self.brain.parent().is_none() && self.alone.is_none()) {
             let (dir, whole, hit) = (place.name(), place.short(), Hit::Menu(Pref::Dir));
             let (k, lw, lh) = self.text.label(&format!("{dir} ▾"), 12.5, false, Some(150.0));
             let r = [x, y, lw + 36.0, 26.0];
@@ -2818,7 +2820,7 @@ impl State {
             }
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
-        if !picking && self.brain.conv.is_none() && !self.brain.has_conn() {
+        if !picking && self.brain.fresh() && !self.brain.has_conn() {
             let text = self.setup.clone().unwrap_or_else(|| self.brain.status.clone());
             let lines = wrap(&text, 14.0, (cw - 80.0).min(620.0));
             if self.setup.is_none() {
@@ -2838,7 +2840,7 @@ impl State {
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, low + (h - low) * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
             }
         }
-        if !picking && self.brain.conv.is_none() && self.brain.connected() {
+        if !picking && self.brain.fresh() && self.brain.connected() {
             self.draw_empty([cx, head, cw, above - head], &mut under);
         }
         if !picking {
@@ -3187,6 +3189,7 @@ impl State {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.text.trim();
+        self.settle_cursor();
         self.keep_spinning();
         if let Some(b) = o.bench.as_deref()
             && self.bench_done(b, o)
@@ -3371,38 +3374,51 @@ impl State {
         self.hold = Hold::Chat(target);
     }
 
+    /// 鼠标在这里该是什么样子
+    fn cursor_at(&self, x: f32, y: f32) -> CursorIcon {
+        let hit = self.hits.iter().rev().find(|h| inside(h.0, x, y));
+        match hit.map(|h| h.1) {
+            _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
+            // 右键菜单盖着底下的
+            Some(_) if hit.is_some_and(|h| self.in_popup(h.0)) => CursorIcon::Pointer,
+            _ if self.popup.is_some() => CursorIcon::Default,
+            Some(Hit::Sheet | Hit::Web(web::Do::Page)) => CursorIcon::Default,
+            _ if self.side_edge(x, y) => CursorIcon::ColResize,
+            _ if self.card_cursor(x, y).is_some() => self.card_cursor(x, y).unwrap(),
+            _ if self.file_edge(x, y) => CursorIcon::ColResize,
+            _ if self.rail_at(x, y).is_some() => CursorIcon::Default,
+            Some(Hit::Composer | Hit::Field(_) | Hit::Code) => CursorIcon::Text,
+            Some(_) => CursorIcon::Pointer,
+            None if self.card_on(Card::Term) && inside(self.terms.rect, x, y) => CursorIcon::Text,
+            None if y < HEADER_H || (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
+            None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
+            None if self.chat.on_words(x, y) => CursorIcon::Text,
+            None => CursorIcon::Default,
+        }
+    }
+
+    /// 鼠标没动、底下的东西换了（弹窗出来、收起来，翻了页）：样子跟着换
+    fn settle_cursor(&mut self) {
+        let icon = self.cursor_at(self.mouse.0, self.mouse.1);
+        if self.hold == Hold::None && self.wear(icon) {
+            self.window.request_redraw();
+        }
+    }
+
+    /// 换鼠标的样子；能拖的那条线要跟着亮起来、暗下去的回 true
+    fn wear(&mut self, icon: CursorIcon) -> bool {
+        if icon == self.cursor {
+            return false;
+        }
+        self.window.set_cursor(icon);
+        [icon, std::mem::replace(&mut self.cursor, icon)].contains(&CursorIcon::ColResize)
+    }
+
     /// 动了鼠标；要重画回 true
     fn moved(&mut self, x: f32, y: f32) -> bool {
         self.move_on_web(x, y);
-        let icon = if self.hold != Hold::None {
-            self.cursor
-        } else {
-            let hit = self.hits.iter().rev().find(|h| inside(h.0, x, y));
-            match hit.map(|h| h.1) {
-                _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
-                // 右键菜单盖着底下的
-                Some(_) if hit.is_some_and(|h| self.in_popup(h.0)) => CursorIcon::Pointer,
-                _ if self.popup.is_some() => CursorIcon::Default,
-                Some(Hit::Sheet | Hit::Web(web::Do::Page)) => CursorIcon::Default,
-                _ if self.side_edge(x, y) => CursorIcon::ColResize,
-                _ if self.card_cursor(x, y).is_some() => self.card_cursor(x, y).unwrap(),
-                _ if self.file_edge(x, y) => CursorIcon::ColResize,
-                _ if self.rail_at(x, y).is_some() => CursorIcon::Default,
-                Some(Hit::Composer | Hit::Field(_) | Hit::Code) => CursorIcon::Text,
-                Some(_) => CursorIcon::Pointer,
-                None if self.card_on(Card::Term) && inside(self.terms.rect, x, y) => CursorIcon::Text,
-                None if y < HEADER_H || (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
-                None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
-                None if self.chat.on_words(x, y) => CursorIcon::Text,
-                None => CursorIcon::Default,
-            }
-        };
-        // 能拖的那条线亮起来、暗下去
-        let edge = icon != self.cursor && [icon, self.cursor].contains(&CursorIcon::ColResize);
-        if icon != self.cursor {
-            self.cursor = icon;
-            self.window.set_cursor(icon);
-        }
+        let icon = if self.hold != Hold::None { self.cursor } else { self.cursor_at(x, y) };
+        let edge = self.wear(icon);
         let on_rail = self.rail_at(x, y).map(|r| r.of);
         let slid = on_rail != std::mem::replace(&mut self.on_rail, on_rail);
         match self.hold.clone() {
@@ -3427,8 +3443,7 @@ impl State {
             }
             Hold::Row(..) => {
                 let icon = if self.dragging_row().is_some() { CursorIcon::Grabbing } else { self.cursor };
-                self.cursor = icon;
-                self.window.set_cursor(icon);
+                self.wear(icon);
                 true
             }
             Hold::Rail(..) => {

@@ -86,8 +86,8 @@ impl State {
     pub fn draw_empty(&mut self, [x, y, w, h]: [f32; 4], quads: &mut Vec<Quad>) {
         let host = self.place.as_ref().and_then(|p| p.host.clone());
         let mut dirs: Vec<(usize, Place)> = self.places.recent.iter().cloned().enumerate().filter(|(_, p)| p.host == host).take(FEW).collect();
-        // 只有现在这一个：没什么可换的
-        if dirs.len() < 2 || w < 280.0 {
+        // 只有现在这一个：没什么可换的；子会话跟着主会话
+        if dirs.len() < 2 || w < 280.0 || self.brain.parent().is_some() {
             dirs.clear();
         }
         let two = w >= 560.0;
