@@ -127,8 +127,10 @@ def start(*more, size="1000x690", env={}):
     global app
     args = [APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more]
     app = Mac(args) if MAC else subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EDITH_IME_LOG": "1", **env})
-    for _ in range(60):
-        if app.poll() is not None or "EDITH " in do("tree", quiet=True):
+    for tried in range(60):
+        # 模型列出来了才算连上：没连上时发话不收。一个都没接的也写着「加一个模型」，多等几秒
+        tree = do("tree", quiet=True)
+        if app.poll() is not None or "m1" in tree or (tried > 10 and "加一个模型" in tree):
             return
         time.sleep(0.5)
     print("一直没连上")

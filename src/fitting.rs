@@ -105,14 +105,14 @@ impl State {
         let there = if self.host().is_empty() { "这台".to_string() } else { format!("「{}」", crate::machines::title(self.host())) };
         let voice = self.aide.speech();
         // 后台程序还没装、刚起来时不知道多大：那也得先说一声是个大的
-        let size = voice["downloadSizeText"].as_str().filter(|s| !s.is_empty()).unwrap_or("将近 2 GB");
+        let size = voice["downloadSizeText"].as_str().filter(|s| !s.is_empty()).map_or("将近 2 GB".into(), |s| format!("要下 {s}"));
         let program = if self.aide.missing { "后台程序（四十多 MB）" } else { "" };
         let and = if program.is_empty() { "" } else { "和" };
         // 已经开着的不用说这句
         let still = if self.aide.enabled() { "" } else { "不会打开助手。" };
         Some(match need {
             Need::Voice if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字、念出回答都要用它，{there}装着，关了。"), "打开"),
-            Need::Voice => ("装上语音？", format!("说话变成字、念出回答都要用它。会在{there}装上{program}{and}本地语音（要下 {size}），在后台装，好了说一声。{still}"), "下载安装"),
+            Need::Voice => ("装上语音？", format!("说话变成字、念出回答都要用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}"), "下载安装"),
             Need::Loop(..) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
         })
     }

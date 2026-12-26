@@ -1522,6 +1522,9 @@ impl State {
             self.open(&id);
             self.say("另开了一段，原来那段还在".into());
         }
+        if let Some(timed) = self.brain.timed.take() {
+            self.aide.looping = Some(timed);
+        }
         if let Some(why) = self.brain.refused.take() {
             self.say(why);
         }

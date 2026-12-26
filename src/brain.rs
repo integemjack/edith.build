@@ -744,6 +744,8 @@ enum Req {
     Older { id: String, before: usize },
     Agents { id: String },
     Create { id: String, say: Say },
+    /// 只建出来，不说话：给它定时用
+    Made { id: String, text: String },
     Sense { say: Say },
     /// 发之前先问这段会话选的权限模式、模型（还没报来就发，会当成什么都没选）
     Ready { id: String, say: Say },
@@ -899,6 +901,8 @@ pub struct Brain {
     mixed: Vec<(String, String)>,
     /// 没发出去的话：还给输入框
     pub returned: Option<String>,
+    /// 建好了、等着定时的：(会话, 「/loop …」)
+    pub timed: Option<(String, String)>,
     /// 停下时别的会话没轮到的话：（会话，话），放进那段的草稿
     pub unsaid: Vec<(String, String)>,
     /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
@@ -1027,6 +1031,7 @@ impl Brain {
             refused: None,
             mixed: Vec::new(),
             returned: None,
+            timed: None,
             unsaid: Vec::new(),
             models: Vec::new(),
             default_model: String::new(),
@@ -1670,15 +1675,31 @@ impl Brain {
         let conv = self.conv.as_ref().unwrap();
         let id = conv.id.clone();
         if conv.blank {
-            let mut params = json!({ "id": id, "cwd": self.workspace });
-            if let Some(parent) = &conv.under {
-                params["parent"] = json!(parent);
-            }
-            self.request("sessions.create", params, Req::Create { id, say });
+            self.create(Req::Create { id, say });
         } else {
             self.sense(&id, say);
         }
         true
+    }
+
+    /// 打开着的还没说过话：先在那头建出来
+    fn create(&mut self, req: Req) {
+        let conv = self.conv.as_ref().unwrap();
+        let mut params = json!({ "id": conv.id, "cwd": self.workspace });
+        if let Some(parent) = &conv.under {
+            params["parent"] = json!(parent);
+        }
+        self.request("sessions.create", params, req);
+    }
+
+    /// 给打开着的这段定时（text 是「/loop …」）：没说过话的先建出来，建好了记在 timed
+    pub fn time(&mut self, text: String) {
+        if self.conv.is_none() {
+            self.new_conversation();
+        }
+        let conv = self.conv.as_ref().unwrap();
+        let id = conv.id.clone();
+        if conv.blank { self.create(Req::Made { id, text }) } else { self.timed = Some((id, text)) }
     }
 
     fn sense(&mut self, id: &str, say: Say) {
@@ -2285,6 +2306,8 @@ impl Brain {
                     self.silent = why == crate::proto::SILENT;
                     // 不知道到没到的话：还回来，免得丢了
                     let unsent: Vec<Say> = self.sending().into_iter().cloned().collect();
+                    let timed = self.pending.values().find_map(|req| if let Req::Made { text, .. } = req { Some(text.clone()) } else { None });
+                    self.returned = timed.or(self.returned.take());
                     self.pending.clear();
                     if let Some(first) = unsent.first() {
                         let text = unsent.iter().map(|s| s.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
@@ -2450,11 +2473,12 @@ impl Brain {
             }
             Err((_, msg)) => {
                 self.status = format!("出错：{msg}");
-                if matches!(req, Req::Create { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
+                if matches!(req, Req::Create { .. } | Req::Made { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
                     self.refused = Some(msg);
                 }
                 match req {
                     Req::List => self.listing = false,
+                    Req::Made { text, .. } => self.returned = Some(text),
                     Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
                     Req::Put { file, .. } => {
                         self.files.retain(|f| f.id != file);
@@ -2564,6 +2588,12 @@ impl Brain {
                     self.timeline += 1;
                     self.mark(Changed::Live);
                 }
+            }
+            Req::Made { id, text } => {
+                if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
+                    c.blank = false;
+                }
+                self.timed = Some((id, text));
             }
             Req::Create { id, say } => {
                 if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
@@ -5430,6 +5460,18 @@ mod tests {
         assert_eq!(std::fs::read(&paths[2]).unwrap(), shot);
         say(&mut b, "只聊天");
         assert!(b.files.is_empty());
+        let first = b.current().unwrap().to_string();
+        // 给新对话定时：没说过话的先建出来；说过的直接就行
+        b.new_conversation();
+        b.time("/loop 10m 看看".into());
+        assert!(b.timed.is_none());
+        until(&mut [&mut b], "建出来", |b| b[0].timed.is_some());
+        let made = b.timed.take().unwrap();
+        assert!(made == (b.current().unwrap().into(), "/loop 10m 看看".into()) && !b.blank());
+        b.time("/loop".into());
+        assert_eq!(b.timed.take(), Some((made.0, "/loop".into())));
+        b.open(&first);
+        until(&mut [&mut b], "回来", |b| b[0].conv.as_ref().unwrap().loaded);
         // 看图的开关没定过，后台还会拿一张小图核对：不看那一次
         let sent = requests(&w).iter().map(|r| r["messages"].to_string()).find(|m| m.contains("只聊天")).unwrap();
         assert!(sent.contains("data:image/png;base64,") && sent.contains("说明.txt") && sent.contains("大的.bin"), "{}", &sent[..sent.len().min(3000)]);

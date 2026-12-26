@@ -179,6 +179,11 @@ pub fn explain(host: &str, why: &str) -> Option<String> {
     })
 }
 
+/// 那台没有 edith 这个程序（各种 shell 的说法）
+pub fn lacking(why: &str) -> bool {
+    why.contains("edith") && ["No such file", "no such file", "not found", "没有那个文件"].iter().any(|w| why.contains(w))
+}
+
 /// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥
 pub fn there(to: &Machine, script: &str, input: Option<&Path>, password: Option<&str>) -> Result<Said, String> {
     let host = to.host.as_str();

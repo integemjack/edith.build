@@ -24,6 +24,8 @@ const GAP: Duration = Duration::from_secs(3);
 /// 人回到窗口来：上次问过这么久了就再问一次
 const STALE: Duration = Duration::from_secs(60);
 
+pub const BARE: &str = "还没装 EDITH";
+
 /// 第几次没连上：隔多久再试
 fn later(tries: u32) -> Duration {
     Duration::from_secs((5 << tries.min(7)).min(600))
@@ -62,13 +64,13 @@ struct Line {
     /// 那台的助手程序；没装的是 bare：只列会话
     conn: Option<Conn>,
     bare: bool,
-    /// 正在问有哪些会话、上次什么时候问到的
+    /// 正在问有哪些会话、上次什么时候问完的（没连上也算：不能人一回来就连一次）
     asking: bool,
     looked: Option<Instant>,
     /// 什么时候（再）去问；一连几次没连上了
     due: Option<Instant>,
     tries: u32,
-    /// 为什么没连上；人不管就好不了的（不认密钥）不再自己试
+    /// 为什么没连上；人不管就好不了的（不认密钥、那台没装 EDITH）不再自己试
     trouble: String,
     stuck: bool,
 }
@@ -247,9 +249,11 @@ impl Fleet {
                 }
                 Err(why) if look => {
                     let host = host.unwrap_or_default();
-                    line.trouble = install::explain(&host, &why).unwrap_or(why);
-                    // 不认密钥、主机密钥对不上：再试也一样，试多了那台还会把人挡在外面
-                    line.stuck = line.trouble.contains(install::DENIED) || line.trouble.contains("known_hosts");
+                    let lacking = install::lacking(&why);
+                    line.trouble = if lacking { BARE.into() } else { install::explain(&host, &why).unwrap_or(why) };
+                    line.looked = Some(Instant::now());
+                    // 不认密钥、主机密钥对不上：再试也一样，试多了那台还会把人挡在外面。没装的（从 Friday 搬来的常这样）等人过去装
+                    line.stuck = lacking || line.trouble.contains(install::DENIED) || line.trouble.contains("known_hosts");
                     line.fail();
                     if line.stuck {
                         line.due = None;
@@ -393,6 +397,18 @@ mod tests {
         f.lines[0].looked = None; // 隔久了
         f.nudge();
         assert!(f.lines[1].due.is_none() && f.lines[0].due.is_some_and(|at| at <= Instant::now()));
+        // 刚试过没连上：人来回切窗口不追着连
+        say(&mut f, "x", Err("ssh: connect to host x port 22: Operation timed out".into()));
+        f.poll(&o);
+        let later = f.lines[0].due;
+        f.nudge();
+        assert!(f.lines[0].due == later);
+        // 那台没装 EDITH：等人过去装，不自己试
+        say(&mut f, "x", Err("bash: line 1: /root/.edith/bin/edith: No such file or directory".into()));
+        f.poll(&o);
+        f.lines[0].looked = None;
+        f.nudge();
+        assert_eq!((f.trouble("x"), f.lines[0].due), (BARE, None));
         // 断开的：窗口再过去才又连
         f.leave("x");
         assert!(f.away.contains("x"));

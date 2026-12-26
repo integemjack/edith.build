@@ -286,6 +286,10 @@ impl State {
             y += ROW;
         }
 
+        // 没装：上面说过了，也没有能列的
+        if self.aide.absent() {
+            return;
+        }
         let error = self.aide.powers["indexError"].as_str().unwrap_or("").to_string();
         let looking = self.aide.powers["refreshing"] == true;
         let lw = self.words("本地能力", 13.0, true, x, y + 14.0, w, clip, look::SOFT);

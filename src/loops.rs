@@ -88,7 +88,7 @@ fn detail(t: &Value) -> String {
         parts.push(text("targetLabel").into());
     }
     if !text("lastResult").is_empty() {
-        parts.push(format!("上次：{}", text("lastResult").split_whitespace().collect::<Vec<_>>().join(" ")));
+        parts.push(format!("上次：{}", text("lastResult").lines().map(crate::roster::plain).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")));
     }
     parts.join(" · ")
 }
@@ -96,12 +96,13 @@ fn detail(t: &Value) -> String {
 impl State {
     /// 打了「/loop …」：交给助手那头，等连上再送
     pub fn send_loop(&mut self, text: String) {
-        let Some(id) = self.brain.current().filter(|_| self.brain.connected()).map(str::to_string) else {
-            return self.say("先在这里说一句话，再给这段会话定时".into());
-        };
+        // 没连上就不收，同平常发一句
+        if !self.brain.connected() {
+            return;
+        }
         self.composer.take();
         self.retry_aide();
-        self.aide.looping = Some((id, text));
+        self.brain.time(text);
         self.chat.at_bottom = true;
     }
 
@@ -201,7 +202,7 @@ mod tests {
         ]
         .map(|t| schedule(&t));
         assert_eq!(said, ["自己定节奏", "每 10 分钟", "每 2 小时", "每天一次", "每 3 天", "每天 9:00", "工作日 9:30", "每周一、三 10:05"]);
-        assert_eq!(detail(&json!({ "paused": true, "nextRun": "2026-12-23T01:00:00Z", "runCount": 2, "targetLabel": "会话：甲", "lastResult": "都\n过了" })), "暂停了 · 跑过 2 次 · 会话：甲 · 上次：都 过了");
+        assert_eq!(detail(&json!({ "paused": true, "nextRun": "2026-12-23T01:00:00Z", "runCount": 2, "targetLabel": "会话：甲", "lastResult": "**都**\n过了" })), "暂停了 · 跑过 2 次 · 会话：甲 · 上次：都 过了");
         let once = json!({ "paused": true, "trigger": { "kind": "once" }, "history": [{ "status": "missed" }], "lastResult": "错过了" });
         assert_eq!(detail(&once), "没做成 · 上次：错过了");
         assert!(detail(&json!({ "nextRun": "2026-12-23T01:00:00Z" })).starts_with("下次 "));

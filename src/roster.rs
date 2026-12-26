@@ -154,7 +154,7 @@ fn lay(all: &[Rec], asks: &[(i64, String)], flipped: &HashSet<i64>, shut: &HashS
 }
 
 /// Markdown 的记号去掉，只留字
-fn plain(line: &str) -> String {
+pub fn plain(line: &str) -> String {
     let line = line.trim_end();
     let bare = match () {
         _ if line.starts_with("```") => "",

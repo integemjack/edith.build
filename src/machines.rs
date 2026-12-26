@@ -206,6 +206,7 @@ impl State {
         let about = |host: &str| match () {
             _ if host == here && cut => "没连着".into(),
             _ if host == here => self.state_line().0,
+            _ if fleet.trouble(host) == crate::fleet::BARE => crate::fleet::BARE.into(),
             _ if !fleet.trouble(host).is_empty() => "没连上".into(),
             _ => self.last_on(host).map_or(String::new(), |p| p.brief(34)),
         };

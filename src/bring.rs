@@ -220,7 +220,7 @@ fn why((ok, stdout, stderr): (bool, Vec<u8>, Vec<u8>), whose: &str) -> Result<Ve
     }
     let said = String::from_utf8_lossy(&stderr);
     let said = said.trim().lines().last().unwrap_or("什么都没说").trim_start_matches("edith：").to_string();
-    if said.contains("edith") && ["No such file", "not found", "没有那个文件"].iter().any(|w| said.contains(w)) {
+    if install::lacking(&said) {
         return Err(format!("{whose}还没装 EDITH：先打开一次那台上的目录，会自己装"));
     }
     Err(if said.contains("不认识的选项") { format!("{whose}的 edith 旧了，还不会这个：等它更新") } else { format!("{whose}：{said}") })
