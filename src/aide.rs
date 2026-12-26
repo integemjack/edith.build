@@ -295,6 +295,8 @@ pub struct Aide {
     changed: Changed,
     /// 问过能装哪些了（本地语音装没装）
     pub powered: bool,
+    /// 查过了：没有给那种机器的本地语音（Windows arm64、Intel Mac……）
+    pub voiceless: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
     returned: Option<(String, Vec<Attachment>)>,
     pub draft: String,
@@ -543,7 +545,7 @@ impl Aide {
         self.asked.clear();
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
-        (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.seen) = (false, false, false, false, false, None);
+        (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.voiceless, self.seen) = (false, false, false, false, false, false, None);
         (self.stored, self.sized, self.marked, self.watching) = (false, false, false, None);
         match conn {
             Ok(conn) => {

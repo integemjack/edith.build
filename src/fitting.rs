@@ -3,6 +3,8 @@
 //! - 打了「/loop …」：后台程序，装好就把这句交给它
 //! - 设置里归后台程序管的各页（定时任务、插件、钩子……）：那一行旁边就有「装上」（`draw_lack`）
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 use crate::aide::Ask;
@@ -26,11 +28,15 @@ pub struct Fitting {
     need: Need,
     /// 在哪台装：换了机器就不等了（那边照样装完）
     host: String,
-    /// 叫它取过一次能装哪些了、叫它装过（打开过）了、看到它在下了
-    looked: bool,
+    /// 什么时候叫它取的能装哪些、看到它在取了；叫它装过（打开过）了、看到它在下了
+    looked: Option<Instant>,
+    busy: bool,
     sent: bool,
     seen: bool,
 }
+
+/// 叫它取能装哪些，这么久还是空的就是没有（正在取的那一下可能没报到这里）
+const LONG: Duration = Duration::from_secs(5);
 
 /// 接下来怎么办
 #[derive(Debug, PartialEq)]
@@ -43,12 +49,14 @@ enum Then {
     Done,
     /// 在别处按了取消
     Stop,
+    /// 没有给这种机器的
+    Lacking,
     Fail(String),
 }
 
 impl Fitting {
     fn new(need: Need, host: &str) -> Fitting {
-        Fitting { need, host: host.into(), looked: false, sent: false, seen: false }
+        Fitting { need, host: host.into(), looked: None, busy: false, sent: false, seen: false }
     }
 
     /// all：那台能装哪些、装得怎么样了。叫它取、叫它装之后，之前报来的不算（调用的人清掉）
@@ -62,9 +70,15 @@ impl Fitting {
         let Some(voice) = list.iter().find(|p| p["id"] == "voice") else {
             // 后台程序刚起来，过一会儿才自己去取；取到了没有它，就是这台机器用不了
             return match said(&all["indexError"]) {
-                _ if all["refreshing"] == true => Then::Wait,
-                _ if !list.is_empty() => Then::Fail("这台机器用不了".into()),
-                _ if !std::mem::replace(&mut self.looked, true) => Then::Look,
+                _ if all["refreshing"] == true => {
+                    self.busy = self.looked.is_some();
+                    Then::Wait
+                }
+                None if !list.is_empty() || self.busy || self.looked.is_some_and(|at| at.elapsed() > LONG) => Then::Lacking,
+                _ if self.looked.is_none() => {
+                    self.looked = Some(Instant::now());
+                    Then::Look
+                }
                 Some(why) => Then::Fail(why),
                 None => Then::Wait,
             };
@@ -111,6 +125,11 @@ impl State {
         // 已经开着的不用说这句
         let still = if self.aide.enabled() { "" } else { "不会打开助手。" };
         Some(match need {
+            Need::Voice if self.aide.voiceless => (
+                "没有能用的本地语音",
+                format!("还没有给{}这种机器做的本地语音，说话变成字、跟助手说话都用不了。念出回答可以用在线的：接一家能念话的服务就行。", if self.host().is_empty() { "" } else { &there }),
+                "看能接哪家",
+            ),
             Need::Voice if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字、念出回答都要用它，{there}装着，关了。"), "打开"),
             Need::Voice => ("装上语音？", format!("说话变成字、念出回答都要用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}"), "下载安装"),
             Need::Loop(..) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
@@ -120,6 +139,11 @@ impl State {
     /// 答应了
     pub fn fit(&mut self, o: &Opts) {
         let Some(need) = self.need.take() else { return };
+        if need == Need::Voice && self.aide.voiceless {
+            self.open_tab(crate::settings::Tab::Powers);
+            self.press_abilities(Hit::Abilities);
+            return;
+        }
         if self.aide.absent() {
             self.install_aide(o);
         }
@@ -159,12 +183,21 @@ impl State {
         }
         let Some(f) = &mut self.fitting else { return };
         let (what, method, params) = match f.next(&self.aide.powers) {
-            Then::Wait => return,
+            // 它不再报什么的话，到点了自己再看一眼
+            Then::Wait => {
+                let due = f.looked.map(|at| at + LONG + Duration::from_millis(50)).filter(|at| *at > Instant::now());
+                due.into_iter().for_each(|at| self.wake_by(at));
+                return;
+            }
             Then::Look => ("看有什么能装", "powers.refresh", json!({})),
             Then::Install => ("装能力", "powers.install", json!({ "id": "voice" })),
             Then::Enable => ("打开能力", "powers.setEnabled", json!({ "id": "voice", "enabled": true })),
             Then::Done => return self.fitted(),
             Then::Stop => return self.fitting = None,
+            Then::Lacking => {
+                (self.fitting, self.aide.voiceless) = (None, true);
+                return self.want(Need::Voice);
+            }
             Then::Fail(why) => return self.unfit(format!("没装成：{why}")),
         };
         // 之前报来的不算了，等它报新的
@@ -225,7 +258,14 @@ mod tests {
         let said = run(&[Value::Null, empty(false, ""), empty(false, ""), empty(true, ""), voice("notInstalled", ""), voice("downloading", ""), voice("installed", "0.5.0")]);
         assert_eq!(said, [Then::Wait, Then::Look, Then::Wait, Then::Wait, Then::Install, Then::Wait, Then::Done]);
         assert_eq!(run(&[empty(false, "上回的"), empty(false, "没有网")]), [Then::Look, Then::Fail("没有网".into())]);
-        assert_eq!(run(&[json!({ "powers": [{ "id": "llm" }] })]), [Then::Fail("这台机器用不了".into())]);
+        assert_eq!(run(&[json!({ "powers": [{ "id": "llm" }] })]), [Then::Lacking]);
+        // 一个能装的都没有（Windows arm64）：取过了还是空的，不再一直等
+        assert_eq!(run(&[empty(false, ""), empty(true, ""), empty(false, "")]), [Then::Look, Then::Wait, Then::Lacking]);
+        // 「正在取」没报到这里的，到点了也算
+        let mut late = Fitting::new(Need::Voice, "");
+        late.next(&empty(false, ""));
+        late.looked = Instant::now().checked_sub(LONG * 2);
+        assert!(late.looked.is_none() || late.next(&empty(false, "")) == Then::Lacking);
         // 上回没装成的：再叫一次，这回的结果才算
         assert_eq!(run(&[voice("failed", ""), voice("downloading", ""), voice("failed", "")]), [Then::Install, Then::Wait, Then::Fail("盘满了".into())]);
         // 装着、关了的：打开就行
