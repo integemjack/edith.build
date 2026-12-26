@@ -165,8 +165,8 @@ impl State {
                 format!("还没有给{kind}这种机器做的本地语音。接一家在线的服务，说话变成字、念出回答都能用；跟助手说话还用不了。"),
                 "看能接哪家",
             ),
-            _ if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字、念出回答都要用它，{there}装着，关了。{online}"), "打开"),
-            _ => ("装上语音？", format!("说话变成字、念出回答都要用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}{online}"), "下载安装"),
+            _ if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字要用它，念出回答也会用它，{there}装着，关了。{online}"), "打开"),
+            _ => ("装上语音？", format!("说话变成字要用它，念出回答也会用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}{online}"), "下载安装"),
         })
     }
 

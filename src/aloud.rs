@@ -1,7 +1,8 @@
 //! 念一条回答：鼠标移到回答上，点下面的「念」，再点一下（或按 Esc）停。
 //! 那台用助手的音色分段念（edith-friday 的 voice.read：代码、公式、网址不念），快放完了再要下一段。
+//! 那台没装本地语音、也没有在线的能念：用这台系统自带的声音（mouth.rs），系统也没有才问装不装。
 
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde_json::json;
 
@@ -9,7 +10,7 @@ use crate::aide::Ask;
 use crate::brain::{Block, Msg};
 use crate::voice::{self, Talk, Told};
 use crate::fitting::Need;
-use crate::{Opts, State, UserEvent};
+use crate::{Opts, State, UserEvent, mouth};
 
 pub struct Reading {
     /// 哪段会话的哪一条：换走了就停
@@ -22,7 +23,19 @@ pub struct Reading {
     parts: usize,
     waiting: bool,
     sound: Option<(Talk, Receiver<Said>)>,
+    system: Option<System>,
 }
+
+/// 用这台系统自带的声音念
+struct System {
+    parts: Vec<String>,
+    tongue: &'static str,
+    /// 系统也念不了时怎么说；空的是问装不装语音
+    why: String,
+    done: (Sender<Pcm>, Receiver<Pcm>),
+}
+
+type Pcm = Result<Vec<u8>, String>;
 
 /// 喇叭那边说的
 enum Said {
@@ -44,6 +57,15 @@ pub fn joined(blocks: &[Block]) -> String {
     texts.join("\n\n")
 }
 
+impl Reading {
+    /// 换成系统自带的，从头念
+    fn by_system(&mut self, why: String) {
+        let words = mouth::words(&self.text);
+        (self.asked, self.waiting) = (0, false);
+        self.system = Some(System { parts: mouth::parts(&words), tongue: mouth::tongue(&words), why, done: channel() });
+    }
+}
+
 impl State {
     /// 念第几条；正在念它就停
     pub fn read_aloud(&mut self, mi: usize) {
@@ -59,7 +81,7 @@ impl State {
         self.aide.trying = None;
         self.aide.tries += 1;
         let of = self.brain.current().map(str::to_string);
-        self.reading = Some(Reading { of, msg: id, text, turn: self.aide.tries, asked: 0, parts: 1, waiting: false, sound: None });
+        self.reading = Some(Reading { of, msg: id, text, turn: self.aide.tries, asked: 0, parts: 1, waiting: false, sound: None, system: None });
     }
 
     /// 在念这条时按钮上写什么
@@ -75,52 +97,60 @@ impl State {
             self.reading = None;
             return;
         }
-        if r.asked == 0 && !self.aide.connected() {
-            if self.aide.sender().is_none() && !self.aide.status.is_empty() {
-                self.reading = None;
-                return if self.aide.missing { self.want(Need::Voice) } else { self.say(self.aide.status.clone()) };
+        if r.system.is_none() && r.asked == 0 && !self.aide.connected() {
+            if self.aide.sender().is_some() || self.aide.status.is_empty() {
+                return self.reach_aide(o);
             }
-            return self.reach_aide(o);
+            r.by_system(if self.aide.missing { String::new() } else { self.aide.status.clone() });
+        }
+        let got = match &r.system {
+            Some(s) => s.done.1.try_recv().ok().map(|pcm| pcm.map(|pcm| (s.parts.len(), pcm)).map_err(|e| (0, e))),
+            None => reply.filter(|n| n.0 == r.turn).map(|(_, result)| {
+                result.map(|v| {
+                    let rate = v["sampleRate"].as_u64().map_or(voice::SAID, |r| r as u32);
+                    (v["parts"].as_u64().unwrap_or(1) as usize, voice::retimed(&crate::proto::bytes(&v["pcm"]), rate))
+                })
+            }),
+        };
+        match got {
+            Some(Ok((parts, pcm))) => {
+                (r.waiting, r.parts) = (false, parts);
+                let proxy = self.proxy.clone();
+                let (talk, _) = r.sound.get_or_insert_with(|| {
+                    let (tx, rx) = channel();
+                    let talk = Talk::start(false, true, move |told| {
+                        let _ = tx.send(match told {
+                            Told::Low => Said::Low,
+                            Told::Playing(false) => Said::Over,
+                            Told::Failed(why) => Said::Failed(why),
+                            _ => return,
+                        });
+                        let _ = proxy.send_event(UserEvent::Wake);
+                    });
+                    (talk, rx)
+                });
+                talk.play(&pcm);
+            }
+            // 在线的也没挑、那台太旧：用系统自带的
+            Some(Err((_, e))) if r.system.is_none() && e.contains("没有可用的提供方") => r.by_system(String::new()),
+            Some(Err((-32601, _))) => r.by_system("那台的助手程序太旧，还不能念".into()),
+            Some(Err((_, e))) => {
+                let r = self.reading.take().unwrap();
+                return match r.system {
+                    Some(s) if r.sound.is_none() && s.why.is_empty() => self.want(Need::Voice),
+                    Some(s) if r.sound.is_none() => self.say(s.why),
+                    _ if e.contains("能念的") => self.say(e),
+                    // 后面是说给智能体听的
+                    _ => self.say(format!("没念成：{}", e.split("。没有别的").next().unwrap_or(""))),
+                };
+            }
+            None => {}
+        }
+        if r.system.as_ref().is_some_and(|s| s.parts.is_empty()) {
+            self.reading = None;
+            return self.say("这条里没有能念的".into());
         }
         let mut more = r.asked == 0;
-        if let Some((_, result)) = reply.filter(|n| n.0 == r.turn) {
-            match result {
-                Ok(v) => {
-                    r.waiting = false;
-                    r.parts = v["parts"].as_u64().unwrap_or(1) as usize;
-                    let pcm = crate::proto::bytes(&v["pcm"]);
-                    let pcm = voice::retimed(&pcm, v["sampleRate"].as_u64().map_or(voice::SAID, |r| r as u32));
-                    let proxy = self.proxy.clone();
-                    let (talk, _) = r.sound.get_or_insert_with(|| {
-                        let (tx, rx) = channel();
-                        let talk = Talk::start(false, true, move |told| {
-                            let _ = tx.send(match told {
-                                Told::Low => Said::Low,
-                                Told::Playing(false) => Said::Over,
-                                Told::Failed(why) => Said::Failed(why),
-                                _ => return,
-                            });
-                            let _ = proxy.send_event(UserEvent::Wake);
-                        });
-                        (talk, rx)
-                    });
-                    talk.play(&pcm);
-                }
-                Err((code, e)) => {
-                    self.reading = None;
-                    // 在线的也没挑：装本地的
-                    if e.contains("没有可用的提供方") {
-                        return self.want(Need::Voice);
-                    }
-                    return self.say(match e {
-                        _ if code == -32601 => "那台的助手程序太旧，还不能念".into(),
-                        e if e.contains("能念的") => e,
-                        // 后面是说给智能体听的
-                        e => format!("没念成：{}", e.split("。没有别的").next().unwrap_or("")),
-                    });
-                }
-            }
-        }
         while let Some(said) = r.sound.as_ref().and_then(|s| s.1.try_recv().ok()) {
             match said {
                 Said::Low => more = true,
@@ -137,7 +167,15 @@ impl State {
             }
         }
         if more && !r.waiting && r.asked < r.parts {
-            self.aide.ask("voice.read", json!({ "text": r.text, "part": r.asked }), Ask::Read(r.turn));
+            if let Some(s) = &r.system {
+                let (words, tongue, done, proxy) = (s.parts[r.asked].clone(), s.tongue, s.done.0.clone(), self.proxy.clone());
+                std::thread::spawn(move || {
+                    let _ = done.send(mouth::say(&words, tongue));
+                    let _ = proxy.send_event(UserEvent::Wake);
+                });
+            } else {
+                self.aide.ask("voice.read", json!({ "text": r.text, "part": r.asked }), Ask::Read(r.turn));
+            }
             (r.waiting, r.asked) = (true, r.asked + 1);
         }
     }

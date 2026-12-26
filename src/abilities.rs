@@ -104,6 +104,7 @@ fn about(kind: &Value) -> (String, bool) {
     match () {
         _ if now.is_null() && waiting(kind) => ("正在看那几家有哪些模型…".into(), false),
         _ if now.is_null() && note == SILENT => ("接上的那几家一直没回话，看看网络和密钥".into(), true),
+        _ if now.is_null() && kind["kind"] == "speech" && crate::mouth::OWN => ("还没有能用的，念回答先用系统自带的声音；接一家服务、装本地能力会更自然".into(), false),
         // 那头写的是 Friday 里的页名，这里说自己的
         _ if now.is_null() && kind["connections"].as_array().is_some_and(|c| !c.is_empty()) => ("接上的那几家没有能做这个的".into(), false),
         _ if now.is_null() => ("还没有能用的：接一家服务，或者装本地能力".into(), false),
@@ -334,13 +335,16 @@ mod tests {
     #[test]
     fn says_what_each_uses() {
         let now = json!({ "id": "a|m", "label": "甲 · m" });
-        let kind = |choice: &str, current: &Value, note: &str, connected: usize| json!({ "kind": "speech", "choice": choice, "current": current, "note": note,
+        let kind = |choice: &str, current: &Value, note: &str, connected: usize| json!({ "kind": "image", "choice": choice, "current": current, "note": note,
             "connections": vec![json!({}); connected], "candidates": [now] });
         assert_eq!(about(&kind("", &now, "", 1)), ("用着 甲 · m".into(), false));
         assert_eq!(about(&kind("a|m", &now, "", 1)), (String::new(), false));
         assert_eq!(about(&kind("b|x", &now, "选的不在了", 1)), ("选的不在了".into(), true));
         assert_eq!(about(&kind("", &Value::Null, "到 设置 › 服务与密钥 添加", 0)).0, "还没有能用的：接一家服务，或者装本地能力");
         assert_eq!(about(&kind("", &Value::Null, "没认出", 2)).0, "接上的那几家没有能做这个的");
+        let mut speech = kind("", &Value::Null, "没认出", 2);
+        speech["kind"] = json!("speech");
+        assert_eq!(about(&speech).0.contains("系统自带"), crate::mouth::OWN);
         let ids = |choice| offers(&kind(choice, &now, "", 1)).into_iter().map(|c| c.0).collect::<Vec<_>>();
         assert_eq!((ids("a|m"), ids("b|x")), (vec!["".to_string(), "a|m".into()], vec!["".to_string(), "b|x".into(), "a|m".into()]));
 
