@@ -56,6 +56,8 @@ pub enum Line {
     Cap(String),
     /// 居中的一行；true 是两边带线的（哪一天）
     Middle(String, bool),
+    /// 居中的一个按钮：写什么、点了是哪件事
+    Press(String, String),
     /// 用户的话带的附件（路径）
     File(String),
     /// 回答里单独一行的图（大脑那台上的路径、说明）
@@ -142,6 +144,8 @@ const CAP_GAP: f32 = BUBBLE_PAD[1] + 3.0;
 
 /// 附件那行的键（Piece::action）
 pub const FILE: &str = "file:";
+/// 按钮点的是「这句是我说的」：后面跟着是哪一条
+pub const MINE: &str = "mine:";
 
 /// 一行之后还在什么里面
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -221,6 +225,8 @@ pub enum Kind {
     Cap,
     /// 居中的一行，两边带不带线
     Middle(bool),
+    /// 居中的一个按钮
+    Press,
 }
 
 /// 图在对话里占多大（不等读到就定好，读到了不会把下面的顶开）
@@ -263,7 +269,7 @@ impl Piece {
                 let (x, cw) = table.columns(w - q).get(*col).copied().unwrap_or((0.0, 40.0));
                 (q + x, cw + 1.0)
             }
-            Kind::Rule | Kind::Cap | Kind::Middle(_) => (q, w - q),
+            Kind::Rule | Kind::Cap | Kind::Middle(_) | Kind::Press => (q, w - q),
             Kind::Row(row) => (ROW_TEXT, w - ROW_TEXT - row.tail()),
             Kind::Detail => (ROW_TEXT, w - ROW_TEXT - ROW_PAD),
         };
@@ -278,6 +284,7 @@ impl Piece {
             Kind::Row(_) => (ROW_V, ROW_V),
             Kind::Detail => (2.0, 8.0),
             Kind::Cap => (0.0, CAP_GAP),
+            Kind::Press => (10.0, 6.0),
             _ => (0.0, 0.0),
         }
     }
@@ -289,6 +296,7 @@ impl Piece {
             Kind::Code { indent, .. } => (q + indent, w - q - indent),
             Kind::Cell { table, .. } => (q, table.total(w - q)),
             Kind::Row(_) => (0.0, w),
+            Kind::Press => (self.x + (self.w - self.line_w) / 2.0 - 12.0, self.line_w + 24.0),
             _ => (self.x, self.w),
         }
     }
@@ -986,6 +994,12 @@ impl<'a> Builder<'a> {
             Line::Middle(t, rule) => {
                 let base = sans(12.0, 18.0, look::DIM);
                 self.start(Kind::Middle(*rule), 0.0, 0).lines.push((t.clone(), AttrsList::new(&base), Some(Align::Center)));
+                Ctx::None
+            }
+            Line::Press(label, key) => {
+                let d = self.start(Kind::Press, 0.0, 0);
+                d.action = Some(key.clone());
+                d.lines.push((label.clone(), AttrsList::new(&sans(12.5, 18.0, look::INK)), Some(Align::Center)));
                 Ctx::None
             }
             Line::File(path) => {

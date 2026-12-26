@@ -238,6 +238,8 @@ impl State {
         let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
         let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_)) || self.in_popup(s.0)).collect();
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
+            // 居中的几个字从栏的左边记起：往里挪到它真在的地方
+            let mut shift = 0.0;
             let (text, w, h, key) = match it.src {
                 Src::Label(k) => {
                     let Some(l) = self.text.labels.get(&k) else { continue };
@@ -245,6 +247,9 @@ impl State {
                 }
                 Src::Piece(i, k) => {
                     let Some(p) = self.chat.segs.get(i).and_then(|s| s.pieces.get(k)) else { continue };
+                    if matches!(p.kind, Kind::Middle(_) | Kind::Press) {
+                        shift = (p.w - p.line_w) / 2.0;
+                    }
                     let text = match &p.kind {
                         // 右边写着字的（等你确认、没批准）自己会念
                         Kind::Row(row) => {
@@ -257,7 +262,7 @@ impl State {
                 }
                 _ => continue,
             };
-            let (left, right) = (it.x.max(it.clip[0]), (it.x + w).min(it.clip[2]));
+            let (left, right) = ((it.x + shift).max(it.clip[0]), (it.x + shift + w).min(it.clip[2]));
             let (top, bottom) = (it.y.max(it.clip[1]), (it.y + h).min(it.clip[3]));
             if text.trim().is_empty() || bottom - top < 4.0 || right <= left {
                 continue;

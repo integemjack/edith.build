@@ -108,7 +108,16 @@ impl Entry {
             // 在想：输入框上面那条说着（doing.rs）
             "assistant" if self.text.is_empty() && self.streaming => return None,
             "assistant" => vec![Block::Text(self.text.clone())],
-            "notice" => vec![Block::Middle(self.text.trim().to_string(), false)],
+            "notice" => {
+                let mut all = vec![Block::Middle(self.text.trim().to_string(), false)];
+                // 声纹没认出来的那句：其实是你（嗓子哑了、换了麦克风），点一下记住
+                if self.data["voiceConfirmed"] == true {
+                    all.push(Block::Middle("记住了：14 天内都认得这个声音".into(), false));
+                } else if self.data["voiceprintVector"].as_array().is_some_and(|v| !v.is_empty()) {
+                    all.push(Block::Press("是我说的".into(), format!("{}{}", crate::doc::MINE, self.id)));
+                }
+                all
+            }
             // 一行能说完的画一行，长的收着
             _ => {
                 let mut lines = self.text.lines().filter(|l| !l.trim().is_empty());
@@ -554,6 +563,11 @@ impl Aide {
         }
         had.push_str(&text);
         kept.extend(files);
+    }
+
+    /// 那句没认出来的是你说的：记住这个声音
+    pub fn was_me(&mut self, id: &str) {
+        self.tell("记住声音", "assistant.voice.confirm", json!({ "id": id }));
     }
 
     pub fn tell(&mut self, what: &'static str, method: &str, params: Value) {
@@ -1831,6 +1845,16 @@ for line in sys.stdin:
         assert_eq!(a.ticked(), ["乙"]);
         assert_eq!(a.skip(), Some(("4".into(), vec!["甲".into(), String::new()])));
         assert!(a.ticked().is_empty());
+    }
+
+    /// 声纹没认出来的那句能点「是我说的」；点过了的、别的说明没有按钮
+    #[test]
+    fn a_voice_it_did_not_know() {
+        let of = |data: Value| Entry::new(&json!({ "id": "n1", "kind": "notice", "text": "旁边的人说：跑一遍", "data": data })).msg().unwrap().blocks;
+        let kinds = |data: Value| of(data).iter().map(|b| match b { Block::Press(label, key) => format!("{label} {key}"), Block::Middle(t, _) => t.clone(), _ => "?".into() }).collect::<Vec<_>>();
+        assert_eq!(kinds(json!({ "voiceprintVector": [0.1, 0.2], "heard": "跑一遍" })), ["旁边的人说：跑一遍", "是我说的 mine:n1"]);
+        assert_eq!(kinds(json!({ "voiceConfirmed": true })), ["旁边的人说：跑一遍", "记住了：14 天内都认得这个声音"]);
+        assert_eq!(kinds(json!({ "voiceprintVector": [] })).len() + kinds(json!({})).len(), 2);
     }
 
     #[test]

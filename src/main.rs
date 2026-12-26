@@ -3565,6 +3565,7 @@ impl State {
                     self.view_file(path);
                 }
             }
+            Target::Toggle(key) if key.starts_with(doc::MINE) => self.aide.was_me(&key[doc::MINE.len()..]),
             Target::Toggle(key) => {
                 if !self.open.remove(&key) {
                     self.chat.opened = Some(key.clone());

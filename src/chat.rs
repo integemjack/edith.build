@@ -767,6 +767,12 @@ impl Chat {
             if ready {
                 self.shown.push((i, tx, body_y));
                 cards(&seg.pieces, tx, body_y, tw, clip, quads);
+                for p in seg.pieces.iter().filter(|p| matches!(p.kind, Kind::Press)) {
+                    let [x, y, w, h] = press(p, self.text_w(seg));
+                    let r = [tx + x, body_y + y, w, h];
+                    let over = inside(r, self.mouse.0, self.mouse.1) && inside([clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]], self.mouse.0, self.mouse.1);
+                    quads.push(Quad::fill(r, if over { look::TINT } else { look::FILL2 }, 6.0, clip));
+                }
                 let from = self.found.partition_point(|s| s.seg < i);
                 let found = &self.found[from..from + self.found[from..].partition_point(|s| s.seg == i)];
                 draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, found, self.here.map(|h| h.1), text, quads);
@@ -891,6 +897,10 @@ impl Chat {
                 if let Some(key) = &p.action {
                     match p.kind {
                         Kind::Row(_) => add(0.0, p.y - doc::ROW_V, w, p.h + 2.0 * doc::ROW_V, Target::Toggle(key.clone())),
+                        Kind::Press => {
+                            let [x, y, w, h] = press(p, w);
+                            add(x, y, w, h, Target::Toggle(key.clone()));
+                        }
                         _ => add(p.x, p.y, p.line_w + 12.0, p.h, Target::Toggle(key.clone())),
                     }
                 }
@@ -1037,6 +1047,12 @@ pub fn word_at(t: &str, index: usize) -> Range<usize> {
     let start = t[..at].char_indices().rev().take_while(|(_, c)| class(*c) == want).last().map_or(at, |(i, _)| i);
     let end = t[at..].char_indices().find(|(_, c)| class(*c) != want).map_or(t.len(), |(i, _)| at + i);
     start..end
+}
+
+/// 居中的那个按钮占的地方（在段里）
+fn press(p: &Piece, w: f32) -> [f32; 4] {
+    let (x, w) = p.panel(w);
+    [x, p.y - 5.0, w, p.h + 10.0]
 }
 
 /// 点开的那几行连同里面的内容：一张圆角的底，中间接起来
@@ -1341,6 +1357,17 @@ mod tests {
         let [x, y, w, h] = areas[1].0;
         let mid = y + h / 2.0;
         assert_eq!([(x + w / 2.0, mid), (x - 8.0, mid), (x + w + 40.0, mid), (x + w / 2.0, 590.0)].map(|(x, y)| chat.on_words(x, y)), [true, true, false, false]);
+        // 居中的按钮：点得中的就是看得见的那一块
+        chat.push_message(MsgView { id: "h2".into(), user: false, lines: vec![Line::Middle("旁边的人说：跑一遍".into(), false), Line::Press("是我说的".into(), "mine:n1".into())] }, false);
+        let seg = chat.segs.len() - 1;
+        chat.layout_sync(seg, &mut fs, 700.0);
+        chat.shown = vec![(seg, 10.0, 20.0)];
+        let own = chat.areas();
+        let [x, y, w, h] = own[0].0;
+        assert!(own.len() == 1 && own[0].1 == Target::Toggle("mine:n1".into()) && w > 60.0 && w < 120.0 && h == 28.0 && ((x + w / 2.0) - (10.0 + 350.0)).abs() < 20.0, "{own:?}");
+        assert!(chat.target(20.0, y + h / 2.0).is_none());
+        chat.truncate_messages(1);
+        chat.shown = vec![(0, 10.0, 20.0)];
         // 展开以后还认得出是同一个
         let marks: Vec<_> = areas.iter().map(|a| chat.mark(&a.1)).collect();
         chat.update_message(0, MsgView { id: "h1".into(), user: false, lines: [vec![head(true), Line::Note("展开的".into())], body().into()].concat() }, false);

@@ -56,7 +56,7 @@ pub enum Kind {
     Models,
     Service(Box<crate::services::Form>),
     /// 改哪个模型的选项：能不能看图、思考怎么开；从哪页来的
-    Fine { id: String, vision: &'static str, thinking: &'static str, from: Option<Box<Page>> },
+    Fine { id: String, vision: &'static str, thinking: &'static str, tier: &'static str, from: Option<Box<Page>> },
     /// 找一个本地模型来下（local.rs）
     Fetch(crate::hunt::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
@@ -146,10 +146,20 @@ impl Page {
 /// 思考怎么开：存的写法、叫什么
 const THINKING: [(&str, &str); 4] = [("effort", "分低中高"), ("toggle", "只能开关（enable_thinking）"), ("thinkingType", "只能开关（thinking.type）"), ("none", "不会思考")];
 
-/// 细项里挑一个的那两样现在是什么
-fn fine(tune: &serde_json::Value) -> (&'static str, &'static str) {
+/// 算哪一档：存的写法、叫什么
+const TIERS: [(&str, &str); 3] = [("fast", "快"), ("balanced", "均衡"), ("strong", "强")];
+
+/// 细项里挑一个的那几样现在是什么
+fn fine(tune: &serde_json::Value) -> [&'static str; 3] {
     let vision = ["yes", "no"].into_iter().find(|v| tune["vision"] == **v).unwrap_or("auto");
-    (vision, THINKING.iter().map(|t| t.0).find(|t| tune["thinking"] == **t).unwrap_or("auto"))
+    let of = |all: &[(&'static str, &str)], key: &str| all.iter().map(|t| t.0).find(|t| tune[key] == **t).unwrap_or("auto");
+    [vision, of(&THINKING, "thinking"), of(&TIERS, "tier")]
+}
+
+/// 这个模型算哪一档：定过的，没定的照名字猜的；旧的 edith 不说，是空的
+pub fn tier(m: &brain::Model) -> &'static str {
+    let now = if m.tune["tier"] == "auto" { &m.tune["usualTier"] } else { &m.tune["tier"] };
+    TIERS.iter().find(|t| now == t.0).map_or("", |t| t.1)
 }
 
 /// 填在格子里的长度，读回去不差：256000 → 256k，131072 → 131072，0 → 空着
@@ -438,8 +448,12 @@ impl State {
             Hit::KeyPage(i) => self.key_page(i),
             Hit::SaveModel => self.save_fine(),
             Hit::Fine(part, to) => {
-                if let Some(Page { kind: Kind::Fine { vision, thinking, .. }, .. }) = self.page.as_mut() {
-                    *(if part == "vision" { vision } else { thinking }) = to;
+                if let Some(Page { kind: Kind::Fine { vision, thinking, tier, .. }, .. }) = self.page.as_mut() {
+                    *(match part {
+                        "vision" => vision,
+                        "tier" => tier,
+                        _ => thinking,
+                    }) = to;
                 }
             }
             Hit::DefaultModel(i) => {
@@ -694,9 +708,9 @@ impl State {
     fn edit_fine(&mut self, i: usize) {
         let Some(m) = self.brain.models.get(i).cloned() else { return };
         self.brain.page_error.clear();
-        let (vision, thinking) = fine(&m.tune);
+        let [vision, thinking, tier] = fine(&m.tune);
         let from = self.page.take().map(Box::new);
-        let mut p = Page::new(Kind::Fine { id: m.id, vision, thinking, from });
+        let mut p = Page::new(Kind::Fine { id: m.id, vision, thinking, tier, from });
         p.fields = (0..3).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[0].set(&m.title);
         p.fields[1].set(&length(m.tune["contextTokens"].as_u64().unwrap_or(0)));
@@ -711,10 +725,10 @@ impl State {
     }
 
     fn save_fine(&mut self) {
-        let Some(Page { kind: Kind::Fine { id, vision, thinking, .. }, fields, .. }) = &self.page else { return };
+        let Some(Page { kind: Kind::Fine { id, vision, thinking, tier, .. }, fields, .. }) = &self.page else { return };
         let Some(m) = self.brain.models.iter().find(|m| m.id == *id).filter(|_| !self.brain.waiting).cloned() else { return };
         let at = |i: usize| fields[i].text.trim().to_string();
-        let tune = if m.tune.is_object() { json!({ "vision": vision, "thinking": thinking, "contextTokens": at(1), "extraBody": at(2) }) } else { json!({}) };
+        let tune = if m.tune.is_object() { json!({ "vision": vision, "thinking": thinking, "tier": tier, "contextTokens": at(1), "extraBody": at(2) }) } else { json!({}) };
         self.brain.save_model(Some(&m.id), &m.url, "", &m.name, &at(0), "", tune);
     }
 
@@ -727,8 +741,8 @@ impl State {
     }
 
     fn draw_fine(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(Kind::Fine { id, vision, thinking, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let (vision, thinking) = (*vision, *thinking);
+        let Some(Kind::Fine { id, vision, thinking, tier: rank, .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (vision, thinking, rank) = (*vision, *thinking, *rank);
         let Some(m) = self.brain.models.iter().find(|m| m.id == *id).cloned() else { return };
         let (x, w, mut y) = self.draw_head(area, 640.0, &format!("{} 的选项", m.name), "下一句话起生效", quads);
         let label_w = 76.0;
@@ -747,6 +761,14 @@ impl State {
             self.words("思考", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
             let all: Vec<_> = std::iter::once(("auto", auto.as_str())).chain(THINKING).map(|(v, label)| (label, v == thinking, Hit::Fine("thinking", v))).collect();
             y = self.picks(&all, [bx, y, fw], NO_CLIP, quads) + 4.0;
+            // 按活给子智能体挑、额度用完换一个的时候看它
+            let usual = TIERS.iter().find(|t| m.tune["usualTier"] == t.0);
+            if let Some((_, usual)) = usual {
+                let auto = format!("自动：{usual}");
+                self.words("强弱", 13.0, false, x, y + 5.0, label_w, NO_CLIP, look::SOFT);
+                let all: Vec<_> = std::iter::once(("auto", auto.as_str())).chain(TIERS).map(|(v, label)| (label, v == rank, Hit::Fine("tier", v))).collect();
+                y = self.picks(&all, [bx, y, fw], NO_CLIP, quads) + 4.0;
+            }
             let hint = match m.tune["context"].as_u64() {
                 Some(n) => format!("最多装多长，如 {}；空着就按服务报的 {}", if n > 400_000 { "256k" } else { "64k" }, brain::tokens(n)),
                 None => "最多装多长，如 256k、1M；空着就按服务报的".into(),

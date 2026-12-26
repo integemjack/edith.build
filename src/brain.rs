@@ -79,6 +79,8 @@ pub enum Block {
     Note(String),
     /// 居中的一行；true 是两边带线的（哪一天）
     Middle(String, bool),
+    /// 居中的一个按钮：写什么、点了是哪件事
+    Press(String, String),
 }
 
 /// 一次工具调用
@@ -362,6 +364,8 @@ pub enum Job {
     /// 一轮结束整理记忆用的
     Organize,
     Improve,
+    /// 派出去的子智能体用的
+    Staff,
     /// 看图、画图、语音那几样里的第几样
     Tool(usize),
     /// 下载模型那页：怎么排（true）、只看哪类
@@ -864,6 +868,8 @@ pub struct Brain {
     pub stops: Vec<(String, String, bool)>,
     /// 额度用完时：switch 换一个能用的、wait 等恢复（旧的 edith 只会等，是空的）
     pub fallback: String,
+    /// 子智能体用哪个模型：空的和对话一样、auto 按活挑、其余是固定那个；旧的 edith 只会和对话一样，是 None
+    pub staff: Option<String>,
     /// 关掉的几家服务；旧的 edith 不会一家一家地管，是 None
     pub off: Option<Vec<Off>>,
     /// 打开菜单看过那几个新的了：胶囊上不再写「新」，等下一回模型表变了
@@ -1015,6 +1021,7 @@ impl Brain {
             own: None,
             stops: Vec::new(),
             fallback: String::new(),
+            staff: None,
             off: None,
             glanced: false,
             parted: None,
@@ -1838,6 +1845,11 @@ impl Brain {
     /// 额度用完时换一个（switch）还是等（wait）
     pub fn set_fallback(&mut self, mode: &str) {
         self.ask_models("models.fallback", json!({ "mode": mode }), Req::SetModel);
+    }
+
+    /// 子智能体用哪个
+    pub fn set_staff(&mut self, id: &str) {
+        self.ask_models("models.agents", json!({ "id": id }), Req::SetModel);
     }
 
     /// 可不可以自动换到这个
@@ -2669,6 +2681,7 @@ impl Brain {
                     self.list_others();
                 }
                 self.fallback = text(&r["fallback"]);
+                self.staff = r["agents"].as_str().map(str::to_string);
                 let off = |v: &Value| Off {
                     url: text(&v["baseURL"]),
                     secret: text(&v["secret"]),
@@ -3874,6 +3887,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 lines.extend(drawn(t).filter(|p| !told(p)).map(|p| Line::Picture { path: p.to_string(), alt: String::new() }));
             }
             Block::Middle(t, rule) => lines.push(Line::Middle(t.clone(), *rule)),
+            Block::Press(label, key) => lines.push(Line::Press(label.clone(), key.clone())),
             // 出错只写一句，服务端返回的整段话点开看
             Block::Note(t) if t.starts_with(FAILED) => {
                 let why = &t[FAILED.len()..];
@@ -4164,7 +4178,7 @@ mod tests {
     fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
         let text = |l: Line| match l {
             Line::Picture { path, .. } => path,
-            Line::Body(t) | Line::Note(t) | Line::Cap(t) | Line::Middle(t, _) | Line::File(t) => t,
+            Line::Body(t) | Line::Note(t) | Line::Cap(t) | Line::Middle(t, _) | Line::Press(t, _) | Line::File(t) => t,
             Line::Detail { text, .. } => text,
             Line::Row(r) => format!("{}{}{}", r.says(), r.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default(), if r.count.is_empty() { String::new() } else { format!(" · {}", r.count) }),
         };
@@ -4568,6 +4582,42 @@ mod tests {
         assert!(b.resting().is_none() && !said(&b).is_empty());
         b.set_fallback("wait");
         until(&mut [&mut b, &mut late], "两边都知道", |b| b.iter().all(|b| b.fallback == "wait"));
+    }
+
+    /// 派出去的活用哪个模型：设置里挑，两个窗口都知道；按活挑的时候照它算哪一档
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn helpers_can_use_another_model() {
+        let mut w = World::new("staff");
+        w.fresh = true;
+        let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://127.0.0.1:{}/v1", w.port), "model": name, "apiKeySecret": "none" });
+        let engines = [engine("main", "glm-5.4"), engine("other", "glm-4.7-flash")];
+        std::fs::write(w.root.join("home/config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
+        let (mut b, mut other) = (w.client(), w.client());
+        until(&mut [&mut b, &mut other], "模型列表", |b| b.iter().all(|b| b.models.len() == 2));
+        assert_eq!(b.staff.as_deref(), Some(""));
+        assert_eq!(crate::pages::tier(&b.models[1]), "快");
+        b.set_staff("other");
+        until(&mut [&mut b, &mut other], "两边都知道", |b| b.iter().all(|b| b.staff.as_deref() == Some("other")));
+        until(&mut [&mut b], "存好了", |b| !b[0].waiting);
+        let m = b.models[1].clone();
+        b.save_model(Some("other"), &m.url, "", &m.name, "other", "", json!({ "tier": "strong" }));
+        until(&mut [&mut b], "改成强的", |b| crate::pages::tier(&b[0].models[1]) == "强");
+        until(&mut [&mut b], "存好了", |b| !b[0].waiting);
+        b.set_staff("没有的");
+        until(&mut [&mut b], "不认的说一声", |b| !b[0].page_error.is_empty());
+        assert_eq!(b.staff.as_deref(), Some("other"));
+        // 真派一次：派出去的用挑的那个，自己的还是默认的
+        say(&mut b, r#"按活派活 [{"task":"子任务一","work":"look"}]"#);
+        until(&mut [&mut b], "收回来", |b| idle(b[0]) && shows(b[0]).last().unwrap().contains("验收通过"));
+        let sent = std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap();
+        let sent: Vec<Value> = sent.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let of = |child: bool| -> Vec<String> {
+            let is = |r: &&Value| r["messages"][1]["content"].to_string().contains("子任务一") && r["messages"][0].to_string().contains("子 Agent「") == child;
+            sent.iter().filter(is).map(|r| r["model"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(of(true), ["glm-4.7-flash"]);
+        assert!(of(false).len() > 1 && of(false).iter().all(|m| m == "glm-5.4"), "{:?}", of(false));
     }
 
     /// 目录挪走了：在新地方打开，给出原来的几段，点一下接过来

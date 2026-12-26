@@ -3,11 +3,11 @@
 
 use std::time::{Duration, Instant};
 
-use crate::brain::{Brain, Model};
+use crate::brain::{Brain, Job, Model, Pref};
 use crate::composer::Composer;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::icon::Icon;
-use crate::pages::{Kind, Page};
+use crate::pages::{tier, Kind, Page};
 use crate::settings::{Tab, ROW};
 use crate::text::Src;
 use crate::{look, menus, usage, wrap, Hit, State};
@@ -408,15 +408,32 @@ impl State {
         let high: f32 = (0..all.len()).map(tall).sum();
         // 旧的 edith 只会等；就一个模型没得换
         let switch = self.brain.fallback == "switch";
-        let rest = if self.brain.fallback.is_empty() || models.len() < 2 { 0.0 } else { 14.0 + ROW };
+        let several = models.len() > 1;
+        let (swap, staff) = (several && !self.brain.fallback.is_empty(), self.brain.staff.clone().filter(|_| several));
+        let own = if swap { ROW } else { 0.0 } + if staff.is_some() { 50.0 } else { 0.0 };
+        let rest = if own > 0.0 { 14.0 + own } else { 0.0 };
         let mut y = top - self.scrolled(top, bottom, high + rest + self.secrets_height() + 20.0);
         let mut ry = y + high;
         if rest > 0.0 {
             ry += 14.0;
+            self.card([x, ry, w, own], own, clip, quads);
+        }
+        if let Some(now) = &staff {
+            let say = match now.as_str() {
+                "" => "派出去的活和对话用同一个",
+                "auto" => "每个算哪一档写在它的选项里，不对可以改",
+                _ => "派出去的活都用它，对话不变",
+            };
+            self.draw_offer_row([x, ry, w], "子智能体用的模型", say, Pref::For(Job::Staff), clip, quads);
+            ry += 50.0;
+        }
+        if swap {
+            if staff.is_some() {
+                quads.push(Quad::new(x + 14.0, ry, w - 28.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+            }
             let say = if switch { "先换同一档的，包月的先、按量的后；恢复了用回来" } else { "停下等着，恢复了自己接着做" };
             let pick = |on: bool| if on { look::TINT } else { look::FILL3 };
             let two = [("换一个接着做", pick(switch), Hit::Fallback(true)), ("等恢复", pick(!switch), Hit::Fallback(false))];
-            self.card([x, ry, w, ROW], ROW, clip, quads);
             self.draw_row(x, ry, w, "额度用完时", ("", look::DIM), (say, look::FAINT), false, true, &two, clip, quads);
             ry += ROW;
         }
@@ -634,9 +651,10 @@ impl State {
             buttons.push(("设为默认", look::FILL3, Hit::DefaultModel(i)));
         }
         // Claude Code 的活是它自己的智能体干的，不会换到它
-        let swaps = self.brain.fallback == "switch" && self.brain.models.len() > 1 && m.url != "power://claudecode";
+        let picked = self.brain.staff.as_deref() == Some("auto");
+        let swaps = (self.brain.fallback == "switch" || picked) && self.brain.models.len() > 1 && m.url != "power://claudecode";
         if swaps {
-            buttons.push((if m.auto { "别换到它" } else { "可以换到它" }, look::FILL3, Hit::Auto(i)));
+            buttons.push((if m.auto { "别自动用" } else { "可以自动用" }, look::FILL3, Hit::Auto(i)));
         }
         if !m.fixed {
             buttons.push(("选项", look::FILL3, Hit::EditModel(i)));
@@ -648,10 +666,10 @@ impl State {
             if self.heard() {
                 self.unseen(right, y + 3.0, &buttons, clip);
             }
-            let mut about = menus::about(&m);
-            if swaps && !m.auto {
-                about = [about.as_str(), "不自动换上"].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            }
+            // 按活挑的时候：它算哪一档
+            let tier = Some(tier(&m)).filter(|_| picked && swaps).unwrap_or("");
+            let shy = if swaps && !m.auto { "不自动用" } else { "" };
+            let about = [tier, &menus::about(&m), shy].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
             right = self.text_right(&about, right, y + 8.0, clip, look::FAINT);
         }
         let room = right - x - left - 12.0;

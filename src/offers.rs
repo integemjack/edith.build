@@ -12,6 +12,8 @@ use crate::{Choice, Hit, State, look};
 
 /// 替你开的会话怎么做
 const TEAMS: [(&str, &str, &str); 2] = [("delegatesHeavy", "需要时派", "自己做，活多时派子智能体"), ("ultra", "工作流", "先定流程交给子智能体，回来验收")];
+/// 子智能体用哪个模型，除了固定一个
+const STAFF: [(&str, &str, &str); 2] = [("", "和对话一样", ""), ("auto", "按活挑", "查看的用快的，动手的用均衡的，难的用强的")];
 const LEVELS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
 
 /// 助手的这一项没挑时用什么
@@ -79,6 +81,17 @@ impl State {
                 let hook = self.aide.hooks["builtin"].as_array().and_then(|all| all.iter().find(|h| h["usesModel"] == true));
                 (listed(&self.aide.hooks["builtinModels"]), hook.map_or(String::new(), |h| text(h, "model").to_string()))
             }
+            Job::Staff => {
+                let now = self.brain.staff.clone().unwrap_or_default();
+                let mut all: Vec<Choice> = STAFF.map(|(v, label, about)| (v.into(), label.into(), about.into())).into();
+                // Claude Code 的活是它自己的智能体干的，派不了
+                let models: Vec<_> = self.brain.models.iter().filter(|m| m.url != "power://claudecode").collect();
+                if all.iter().all(|c| c.0 != now) && models.iter().all(|m| m.id != now) {
+                    all.push((now.clone(), "选的不在了".into(), "照和对话一样的算".into()));
+                }
+                all.extend(models.into_iter().map(|m| (m.id.clone(), self.brain.model_name(m), left(&m.id))));
+                (all, now)
+            }
             Job::Improve => (listed(&self.aide.improve["models"]), text(&self.aide.improve, "engine").to_string()),
             Job::Tool(i) => self.able_offers(i),
             Job::Hunt(sort) => self.hunt_offers(sort),
@@ -98,6 +111,7 @@ impl State {
                 self.brain.page_error.clear();
                 self.aide.ask("improve.setEngine", json!({ "id": value }), Ask::Improve);
             }
+            Job::Staff => self.brain.set_staff(value),
             Job::Tool(i) => self.able_assign(i, value),
             Job::Hunt(sort) => self.hunt_assign(sort, value),
             Job::Platform => self.platform_assign(value),
