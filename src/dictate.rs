@@ -300,7 +300,7 @@ impl State {
 /// 开麦克风：每一小段有多响告诉 loud，听到的交给 to；麦克风出了毛病从后面这个来
 pub fn listen(post: Post, loud: impl Fn(f32) + Send + 'static, to: impl Fn(&[i16]) + Send + 'static) -> (Talk, Receiver<String>) {
     let (tx, rx) = channel();
-    let talk = Talk::start(true, false, move |told| match told {
+    let talk = Talk::start(true, false, false, move |told| match told {
         Told::Heard(pcm) => {
             loud(crate::print::loud(pcm));
             to(pcm);

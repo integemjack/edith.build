@@ -118,7 +118,7 @@ impl State {
                 let proxy = self.proxy.clone();
                 let (talk, _) = r.sound.get_or_insert_with(|| {
                     let (tx, rx) = channel();
-                    let talk = Talk::start(false, true, move |told| {
+                    let talk = Talk::start(false, true, false, move |told| {
                         let _ = tx.send(match told {
                             Told::Low => Said::Low,
                             Told::Playing(false) => Said::Over,

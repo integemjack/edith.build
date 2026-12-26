@@ -57,8 +57,9 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
 
-# 系统的窗口按钮挪到标题行中间（frame.rs）；winit、rfd 本来就带着它
+# 系统的窗口按钮挪到标题行中间（frame.rs）；winit、rfd 本来就带着它。coreaudio-rs 消回声（echo.rs），cpal 本来就带着它
 [target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = "0.14"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSGraphics", "NSRunningApplication", "NSToolbar", "NSView", "NSVisualEffectView", "NSWindow", "libc"] }
@@ -67,7 +68,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(windows)'.dependencies]
 sys-locale = "0.3"
 # 安装时写注册表、放快捷方式（setup/windows.rs），弹系统通知（notify.rs）；wgpu 本来就带着它
-windows = { version = "0.62", features = ["Data_Xml_Dom", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams", "UI_Notifications", "Win32_Security", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Notifications", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams", "UI_Notifications", "Win32_Media_Audio", "Win32_Media_DxMediaObjects", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Notifications", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62"
 
 # Windows 的程序图标：在 Windows 上编时才用

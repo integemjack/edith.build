@@ -153,6 +153,9 @@ mod os {
 
     /// 用哪个声音；是不是系统里选的那个
     fn voice(tongue: &str) -> Result<(String, bool), String> {
+        // 系统问声音的那几个接口，两个线程一起问会崩
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let chosen: Retained<NSString> = msg_send![class!(NSSpeechSynthesizer), defaultVoice];
             let about: Retained<AnyObject> = msg_send![class!(NSSpeechSynthesizer), attributesForVoice: &*chosen];
@@ -166,9 +169,16 @@ mod os {
                 "ko" => "ko-KR",
                 _ => "en-US",
             };
-            let voice: Option<Retained<AnyObject>> = msg_send![class!(AVSpeechSynthesisVoice), voiceWithLanguage: &*NSString::from_str(place)];
-            let id: Retained<NSString> = msg_send![&*voice.ok_or(super::NONE)?, identifier];
-            Ok((id.to_string(), false))
+            // 管声音的服务刚起来时给的可能没名字：过会儿再要
+            for _ in 0..10 {
+                let voice: Option<Retained<AnyObject>> = msg_send![class!(AVSpeechSynthesisVoice), voiceWithLanguage: &*NSString::from_str(place)];
+                let id: Option<Retained<NSString>> = msg_send![&*voice.ok_or(super::NONE)?, identifier];
+                if let Some(id) = id {
+                    return Ok((id.to_string(), false));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(super::NONE.into())
         }
     }
 

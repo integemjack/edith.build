@@ -36,6 +36,7 @@ mod doing;
 #[cfg(target_os = "linux")]
 mod drops;
 mod ear;
+mod echo;
 mod files;
 mod find;
 mod fitting;
@@ -485,6 +486,8 @@ enum Hit {
     Bottom,
     Zoom(isize),
     Tray,
+    /// 助手念的时候也听着你
+    Listens,
     SetKey(usize),
     ResetKey(usize),
     /// 本地模型、本地能力（local.rs）：下一个、不下了、再试、用、删；装（更新）、取消、开关、删
@@ -4372,6 +4375,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Bottom) => st.chat.at_bottom = true,
                             Some(Hit::Zoom(step)) => st.zoom_by(step),
                             Some(Hit::Tray) => st.kept.borrow_mut().switch_tray(),
+                            Some(Hit::Listens) => st.kept.borrow_mut().switch_deaf(),
                             Some(Hit::Full(on)) => {
                                 st.kept.borrow_mut().show_full(on);
                                 st.brain.changed = st.brain.changed.max(Changed::All);

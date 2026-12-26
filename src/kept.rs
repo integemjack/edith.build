@@ -78,6 +78,8 @@ struct Data {
     /// 别的工具里有新东西时怎么办（bring.rs）：空的是提一句，auto 直接导入，off 不管；提过的不再提
     news: String,
     offered: BTreeSet<String>,
+    /// 助手念的时候不听你（设置 › 助手 › 语音）
+    deaf: bool,
     /// 答应过把录音发给哪几家在线服务（fitting.rs）
     ears: BTreeSet<String>,
 }
@@ -149,6 +151,15 @@ impl Kept {
 
     pub fn tray(&self) -> bool {
         !self.data.no_tray
+    }
+
+    pub fn listens(&self) -> bool {
+        !self.data.deaf
+    }
+
+    pub fn switch_deaf(&mut self) {
+        self.data.deaf ^= true;
+        self.save();
     }
 
     pub fn updates(&self) -> bool {

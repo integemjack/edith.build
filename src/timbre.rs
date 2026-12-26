@@ -221,7 +221,7 @@ impl State {
                     let pcm = crate::proto::bytes(&v["pcm"]);
                     let pcm = voice::retimed(&pcm, v["sampleRate"].as_u64().map_or(voice::SAID, |r| r as u32));
                     let ((tx, over), proxy) = (channel(), self.proxy.clone());
-                    let talk = Talk::start(false, true, move |told| {
+                    let talk = Talk::start(false, true, false, move |told| {
                         let _ = tx.send(match told {
                             Told::Playing(false) => None,
                             Told::Failed(why) => Some(why),

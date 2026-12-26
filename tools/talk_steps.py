@@ -61,6 +61,14 @@ def spans(since):
     return "、".join(f"{a:.1f}–{b:.1f}" for a, b in out) or "没响"
 
 
+def hole(since):
+    """响起来到响完，中间最长静了几秒"""
+    data = open(raw, "rb").read()[since // 2 * 2 :]
+    pcm = array.array("h", data[: len(data) // 2 * 2])
+    on = [i / 100 for i in range(len(pcm) // 240) if max(map(abs, pcm[i * 240 : i * 240 + 240])) > 60]
+    return max((b - a for a, b in zip(on, on[1:])), default=0)
+
+
 def loud(since):
     """从第几个字节起，喇叭里有声音的有几秒"""
     data = open(raw, "rb").read()[since // 2 * 2 :]
@@ -138,6 +146,27 @@ quiet(since)
 print(f"都说完了，它响的是 {spans(since)}", flush=True)
 shot("它答完了还在说")
 shown()
+# 它在念的时候你说话：「嗯」不理；说了事的照念，新的回答来了才换过去，中间不空着；「停」当场停
+since = size()
+answered(tell("我想再看看排版的样子。"), since)
+tell("嗯。")
+time.sleep(0.5)
+begun = size()
+end = tell("登录页的日志里有报错吗？")
+said = (size() - begun) / 48000
+shot("它念着你说完了")
+shown()
+quiet(begun)
+print(f"你说的是 0–{said:.1f} 秒，它响的是 {spans(begun)}，中间最长空了 {hole(begun):.2f} 秒", flush=True)
+shown()
+since = size()
+answered(tell("我想再看看排版的样子。"), since)
+time.sleep(1)
+tell("停。")
+time.sleep(1.5)
+since = size()
+time.sleep(2)
+print(f"叫停以后又响了 {loud(since):.1f} 秒", flush=True)
 do("press:挂断", "sleep:1000")
 shot("挂了")
 data = open(raw, "rb").read()

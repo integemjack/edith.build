@@ -870,9 +870,11 @@ impl Aide {
             }
             "voice.speak" if params["type"] == "start" => self.pace = params["speed"].as_f64().unwrap_or(1.0),
             "voice.speak" => self.parley.iter().for_each(|p| p.speak(&params, self.pace)),
+            // 后面来的是新的回答：正在念的接着念，来了就换
+            "voice.clearAudio" if params["next"] == true => self.talk.iter().for_each(Talk::turn),
             "voice.clearAudio" => self.talk.iter().for_each(Talk::clear),
-            // 喇叭响着就听不见你：你开了口它就先等着
-            "voice.duck" => self.talk.iter().for_each(|t| t.pause(params["on"] == true)),
+            // 你在说：正在念的照念，还没开始的等你说完
+            "voice.duck" => self.talk.iter().for_each(|t| t.wait(params["on"] == true)),
             _ => {}
         }
     }
@@ -899,7 +901,8 @@ impl Aide {
         self.stop_talk();
     }
 
-    fn call(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+    /// both：它念的时候也听着
+    fn call(&mut self, both: bool, wake: impl Fn() + Send + Sync + 'static) {
         let Some(sender) = self.conn.as_ref().map(Conn::sender) else { return };
         let (tx, rx) = channel();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
@@ -911,7 +914,7 @@ impl Aide {
         self.heard = Default::default();
         let (wave, heard) = (self.wave.clone(), self.heard.clone());
         // 先要设备：没有麦克风、不给用的话马上就知道
-        self.talk = Some(Talk::start(true, true, move |told| match told {
+        self.talk = Some(Talk::start(true, true, both, move |told| match told {
             Told::Heard(pcm) => {
                 wave.lock().unwrap().hear(crate::print::loud(pcm), Instant::now());
                 if let Some(own) = &*heard.lock().unwrap() {
@@ -1291,7 +1294,8 @@ impl State {
             return self.say("助手关着：先打开它".into());
         }
         let proxy = self.proxy.clone();
-        self.aide.call(move || {
+        let both = self.kept.borrow().listens();
+        self.aide.call(both, move || {
             let _ = proxy.send_event(UserEvent::Wake);
         });
     }
@@ -1381,7 +1385,8 @@ impl State {
                 _ if !a.talking() || a.parley.is_some() && a.heard.lock().unwrap().is_none() => "正在接通…".into(),
                 _ if !heard.is_empty() => format!("在听：{heard}"),
                 "thinking" => "在想…".into(),
-                "speaking" => "在说…（它说的时候听不到你，要打断点停下）".into(),
+                "speaking" if a.talk.as_ref().is_some_and(Talk::clean) => "在说…（你也可以接着说）".into(),
+                "speaking" => "在说…（这会儿听不到你，要打断点停下）".into(),
                 _ => "在听，直接说就行".into(),
             });
         }
@@ -1659,6 +1664,11 @@ impl State {
         ry = self.draw_voices(x, ry, w, clip, quads);
 
         ry = self.draw_speed([x, ry, w], clip, quads);
+        if self.aide.has_speech() || parley::usual() {
+            let on = self.kept.borrow().listens();
+            let about = "你说完了、新的回答来了才换过去。觉得它声音变小了就关掉（关了要先点「停下」再说）";
+            ry = self.switches(&[(on, "它念的时候也听着你", about, Hit::Listens)], [x, ry, w], clip, quads) + 10.0;
+        }
         ry = self.draw_print([x, ry, w], clip, quads);
         ry = self.draw_channels([x, ry, w], clip, quads) + 14.0;
         self.button_in(x, ry, "更多：名字、另用的模型、放宽权限", look::FILL2, look::INK, Hit::AideMore, clip, quads);
@@ -1821,12 +1831,12 @@ for line in sys.stdin:
         a.ask("loops.remove", json!({ "id": "L1" }), Ask::Loops);
         until(&mut a, "删掉", |a| a.loops.as_ref().is_some_and(Vec::is_empty));
 
-        // 说话：假麦克风一直有声音，听到「你好」，念半秒；念的时候不往那头送
+        // 说话：假麦克风一直有声音，听到「你好」，念半秒；念的时候也听着
         unsafe {
             std::env::set_var("EDITH_MIC", "while head -c 640 /dev/zero; do sleep 0.02; done");
             std::env::set_var("EDITH_SPEAKER", format!("cat > '{}'", said.display()));
         }
-        a.call(|| {});
+        a.call(true, || {});
         until(&mut a, "听到", |a| a.voice["caption"] == "你好");
         let lines = || std::fs::read_to_string(&log).unwrap().lines().map(|l| l.chars().take(60).collect::<String>()).collect::<Vec<_>>();
         until(&mut a, "念完", |_| lines().iter().any(|l| l.contains(r#""playing": false"#)));
@@ -1836,7 +1846,7 @@ for line in sys.stdin:
         let all = lines();
         let at = |what: &str| all.iter().position(|l| l.contains(what)).unwrap();
         let during = &all[at(r#""playing": true"#)..at(r#""playing": false"#)];
-        assert!(during.iter().all(|l| !l.starts_with("voice.feed")), "{during:?}");
+        assert!(during.iter().any(|l| l.starts_with("voice.feed")), "{during:?}");
         let pcm = std::fs::read(&said).unwrap();
         assert_eq!(pcm.chunks_exact(2).filter(|b| b == b"\x10\x20").count(), 12000, "该放的都放了");
 
