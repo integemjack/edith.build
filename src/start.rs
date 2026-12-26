@@ -41,10 +41,10 @@ impl State {
             return;
         }
         // 这台电脑、记着的几台、加一台
-        let names: Vec<String> = machines::all().iter().map(|m| format!("{} 上的…", m.title())).collect();
-        let mut all = vec![("这台电脑上的…", look::TINT, Hit::Browse)];
+        let names: Vec<String> = machines::all().iter().map(|m| format!("{} 上的", m.title())).collect();
+        let mut all = vec![("这台电脑上的", look::TINT, Hit::Browse)];
         all.extend(names.iter().enumerate().map(|(i, n)| (n.as_str(), look::FILL2, Hit::Host(i))));
-        all.push(("添加远程机器…", look::FILL2, Hit::Machine(machines::Do::Add)));
+        all.push(("添加远程机器", look::FILL2, Hit::Machine(machines::Do::Add)));
         let mut bx = x;
         for (label, fill, hit) in all {
             if bx > x && bx + self.button_w(label, hit, fill) > x + w {

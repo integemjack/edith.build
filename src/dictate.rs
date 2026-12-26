@@ -1,5 +1,5 @@
 //! 输入框的语音输入：点「语音」（或按 ⌘D）开始说，字边说边写进输入框，再点一下停；按住 ⌘D 说，松开就停（keys.rs）。
-//! 听写在大脑那台做（edith-friday 接本地语音），走助手那条连接；这边只管麦克风和把字写到哪。
+//! 听写在大脑那台做（edith-friday 接本地语音），走助手那条连接（助手开没开都行，缺了见 fitting.rs）；这边只管麦克风和把字写到哪。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -114,6 +114,9 @@ impl State {
         if self.dictation.is_some() {
             return self.finish_dictation();
         }
+        if self.fitting.is_some() {
+            return self.want_voice();
+        }
         self.retry_aide();
         let spot = Spot { from: self.composer.cursor, to: self.composer.cursor, text: self.composer.text.clone(), ..Default::default() };
         self.aide.dictated = None;
@@ -199,9 +202,8 @@ impl State {
                 };
                 (d.talk, d.told) = (talk, Some(told));
             } else if self.aide.sender().is_none() && !self.aide.status.is_empty() {
-                let why = if self.aide.missing { "语音输入要用助手那份程序：点左上角「助手」装上".into() } else { self.aide.status.clone() };
                 self.dictation = None;
-                return self.say(why);
+                return if self.aide.missing { self.want_voice() } else { self.say(self.aide.status.clone()) };
             } else {
                 self.reach_aide(o);
             }
@@ -226,7 +228,7 @@ impl State {
         if let Some(why) = over {
             self.dictation = None;
             if why.contains("没装本地语音") {
-                self.say("还没装本地语音：点左上角「助手」，在它的设置里装上".into());
+                self.want_voice();
             } else if !why.is_empty() {
                 self.say(format!("语音输入停了：{why}"));
             }

@@ -19,15 +19,14 @@ use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::shapes::Shape;
 use crate::text::Src;
-use crate::{HEADER_H, Hit, Opts, SIDEBAR_W, State, UserEvent, look, machines, when, windows::Want};
+use crate::{HEADER_H, Hit, Opts, State, UserEvent, look, machines, when, windows::Want};
 
 const ROW_H: f32 = 28.0;
 /// 按内容搜到的：下面带着那一句
 const FOUND_H: f32 = 48.0;
 const HEAD_H: f32 = 32.0;
-/// 名字从哪开始（前面那格放它在干什么）；右边的小字、按钮到哪
+/// 名字从哪开始（前面那格放它在干什么）
 const TEXT: f32 = 36.0;
-const RIGHT: f32 = SIDEBAR_W - 19.0;
 /// 一组先列几段、点一次「更多」多列几段
 const FEW: usize = 5;
 const MORE: usize = 10;
@@ -553,11 +552,14 @@ impl State {
     // ---------------- 画 ----------------
 
     pub fn draw_conversations(&mut self, bottom: f32, quads: &mut Vec<Quad>) {
+        // 右边的小字、按钮到哪
+        let wide = self.side();
+        let right = wide - 19.0;
         if self.place.is_none() {
             return;
         }
         let mut y = HEADER_H;
-        self.draw_field(SEARCH, [10.0, y, SIDEBAR_W - 21.0, 30.0], "搜索对话", NO_CLIP, quads);
+        self.draw_field(SEARCH, [10.0, y, wide - 21.0, 30.0], "搜索对话", NO_CLIP, quads);
         y += 36.0;
         // 会话要大脑管得了设置（全权的连接）才谈得上助手
         if self.brain.manage {
@@ -567,34 +569,34 @@ impl State {
         // 这个目录还没有会话，旁边有个找不到了的：多半是改了名、挪过来的
         if self.brain.summaries.is_empty() && self.side.search.text.is_empty() {
             for (i, (dir, count)) in self.brain.strays.clone().into_iter().enumerate() {
-                let r = [8.0, y + 2.0, SIDEBAR_W - 17.0, 50.0];
+                let r = [8.0, y + 2.0, wide - 17.0, 50.0];
                 if self.over(r) {
                     quads.push(self.tint(r, look::FILL1, 6.0, NO_CLIP));
                 }
                 let name = Place { host: None, dir }.name();
-                self.words(&format!("把「{name}」的 {count} 段会话接到这里"), 13.5, false, 18.0, y + 9.0, SIDEBAR_W - 36.0, NO_CLIP, look::ACCENT);
-                self.words("原来的目录找不到了，是挪到这里了吗", 11.5, false, 18.0, y + 30.0, SIDEBAR_W - 36.0, NO_CLIP, look::FAINT);
+                self.words(&format!("把「{name}」的 {count} 段会话接到这里"), 13.5, false, 18.0, y + 9.0, wide - 36.0, NO_CLIP, look::ACCENT);
+                self.words("原来的目录找不到了，是挪到这里了吗", 11.5, false, 18.0, y + 30.0, wide - 36.0, NO_CLIP, look::FAINT);
                 self.hits.push((r, Hit::Adopt(i)));
                 y += 54.0;
             }
         }
         let top = y;
-        let list = [0.0, top, SIDEBAR_W, bottom];
+        let list = [0.0, top, wide, bottom];
         self.brain.look_inside(&self.query());
         let (heads, lines) = self.side_lines();
         self.side.heads = heads;
         if lines.is_empty() && !self.query().is_empty() {
-            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, SIDEBAR_W - 36.0, list, look::FAINT);
+            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, wide - 36.0, list, look::FAINT);
         } else if lines.is_empty() && !self.brain.listed && self.brain.has_conn() {
             // 列表还没到
-            self.bones(crate::bones::Kind::List, [18.0, top, RIGHT - 18.0, bottom - top], list);
+            self.bones(crate::bones::Kind::List, [18.0, top, right - 18.0, bottom - top], list);
         }
         let total: f32 = lines.iter().map(Line::high).sum::<f32>() + 8.0;
         let most = (total - (bottom - top)).max(0.0);
         self.side_scroll = self.side_scroll.clamp(0.0, most);
         let from = self.hits.len();
         self.zones.push(Zone { hits: from..from, top, bottom, up: self.side_scroll > 0.5, down: self.side_scroll < most - 0.5, place: ring::Place::Side });
-        self.rail(Of::Side, [top, bottom, SIDEBAR_W - 1.0], bottom - top, total, self.side_scroll);
+        self.rail(Of::Side, [top, bottom, wide - 1.0], bottom - top, total, self.side_scroll);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let (mut below, mut nth, numbered) = (top - self.side_scroll, 0, self.numbered());
         for line in lines {
@@ -607,7 +609,7 @@ impl State {
             match line {
                 Line::Head(n) => self.draw_group(n, y, list, quads),
                 Line::More(n, shut) => {
-                    let r = [8.0, y + 1.0, SIDEBAR_W - 17.0, ROW_H - 2.0];
+                    let r = [8.0, y + 1.0, wide - 17.0, ROW_H - 2.0];
                     let over = self.over_in(r, list);
                     if over {
                         quads.push(self.tint(r, look::FILL1, 6.0, list));
@@ -633,7 +635,10 @@ impl State {
 
     /// 助手：头像、在干什么
     fn draw_aide_row(&mut self, y: f32, quads: &mut Vec<Quad>) {
-        let (r, on) = ([8.0, y, SIDEBAR_W - 17.0, 40.0], self.at_aide());
+        // 右边的小字、按钮到哪
+        let wide = self.side();
+        let right = wide - 19.0;
+        let (r, on) = ([8.0, y, wide - 17.0, 40.0], self.at_aide());
         if on || self.over(r) {
             quads.push(self.tint(r, if on { look::FILL2 } else { look::FILL1 }, 10.0, NO_CLIP));
         }
@@ -650,18 +655,21 @@ impl State {
         self.words("助手", 13.5, false, TEXT + 4.0, y + 3.0, 100.0, NO_CLIP, if on { look::INK } else { look::SOFT });
         self.words(&says, 11.0, false, TEXT + 4.0, y + 21.0, 160.0, NO_CLIP, look::FAINT);
         if self.aide.fresh {
-            quads.push(Quad::new(RIGHT - 9.0, y + 16.5, 7.0, 7.0, rgba(look::ACCENT, 1.0), 3.5, NO_CLIP));
+            quads.push(Quad::new(right - 9.0, y + 16.5, 7.0, 7.0, rgba(look::ACCENT, 1.0), 3.5, NO_CLIP));
         }
         self.hits.push((r, Hit::Aide));
     }
 
     /// 一组的标题：点哪都收起、展开；鼠标在上面才有「排序」「新建」
     fn draw_group(&mut self, n: usize, y: f32, list: [f32; 4], quads: &mut Vec<Quad>) {
+        // 右边的小字、按钮到哪
+        let wide = self.side();
+        let right = wide - 19.0;
         let Head { title, place, shut, asks, .. } = &self.side.heads[n];
         let (title, place, shut, asks) = (title.clone(), place.clone(), *shut, *asks);
-        let r = [8.0, y + 6.0, SIDEBAR_W - 17.0, HEAD_H - 6.0];
+        let r = [8.0, y + 6.0, wide - 17.0, HEAD_H - 6.0];
         let over = self.over_in(r, list);
-        let lw = self.words(&title, 12.0, false, 16.0, y + 10.0, SIDEBAR_W - 104.0, list, look::DIM);
+        let lw = self.words(&title, 12.0, false, 16.0, y + 10.0, wide - 104.0, list, look::DIM);
         self.text.push(Src::Icon(if shut { Icon::Right } else { Icon::Expand }, 12), 20.0 + lw, y + 13.0, list, look::DIM);
         self.name(&title, r, Some(!shut));
         self.hit_in(r, list, Hit::Group(n));
@@ -669,7 +677,7 @@ impl State {
             self.hint(&place.detail(), [16.0, y + 8.0, lw, 20.0], list);
         }
         // 键盘在走的时候鼠标跟着；读屏软件那边没画也能按
-        let mut x = RIGHT + 2.0;
+        let mut x = right + 2.0;
         let mut sign = |st: &mut State, icon, label: &str, hit| {
             x -= 20.0;
             let r = [x, y + 9.0, 20.0, 20.0];
@@ -693,14 +701,17 @@ impl State {
         sign(self, Icon::Sort, "排序方式", Hit::Sorts);
         if let Some(answer) = asks.filter(|_| !over) {
             let (icon, color, _) = asked(answer);
-            self.text.push(Src::Icon(icon, 15), RIGHT - 15.0, y + 11.5, list, color);
+            self.text.push(Src::Icon(icon, 15), right - 15.0, y + 11.5, list, color);
         }
     }
 
     fn draw_session(&mut self, k: &Kin, y: f32, digit: Option<usize>, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
+        // 右边的小字、按钮到哪
+        let wide = self.side();
+        let right = wide - 19.0;
         let Some(s) = self.brain.listed(k.at).cloned() else { return };
         let (inset, high) = (k.inset(), if k.text.is_some() { FOUND_H } else { ROW_H });
-        let (x, r) = (TEXT + inset, [8.0 + inset, y + 1.0, SIDEBAR_W - 17.0 - inset, high - 2.0]);
+        let (x, r) = (TEXT + inset, [8.0 + inset, y + 1.0, wide - 17.0 - inset, high - 2.0]);
         let sel = !self.at_aide() && self.opened() == Some(s.id.as_str());
         // 菜单开着的那段：鼠标在菜单上也算
         let over = self.over_in(r, list) || self.popped_row() == Some(s.id.as_str());
@@ -713,7 +724,7 @@ impl State {
         }
         self.hit_in(r, list, Hit::Row(k.at));
         if self.side.rename.as_ref().is_some_and(|x| x.0 == s.id) {
-            self.draw_field(RENAME, [x - 10.0, y + 1.0, RIGHT + 10.0 - x, ROW_H - 2.0], "", list, quads);
+            self.draw_field(RENAME, [x - 10.0, y + 1.0, right + 10.0 - x, ROW_H - 2.0], "", list, quads);
             return;
         }
         let (mark, cell) = (self.mark(k), [14.0 + inset, y + 5.0, 18.0, 18.0]);
@@ -733,12 +744,12 @@ impl State {
             self.hint("做完了，还没看", cell, list);
         }
         // 右边：等人的 > 鼠标在上面时的菜单 > 多久前
-        let menu = [RIGHT - 18.0, y + 4.0, 20.0, 20.0];
+        let menu = [right - 18.0, y + 4.0, 20.0, 20.0];
         let left = if let Some(answer) = mark.asks {
             let (icon, color, says) = asked(answer);
-            self.text.push(Src::Icon(icon, 15), RIGHT - 15.0, y + 6.5, list, color);
-            self.explain(says, [RIGHT - 17.0, y + 4.0, 20.0, 20.0], list);
-            RIGHT - 18.0
+            self.text.push(Src::Icon(icon, 15), right - 15.0, y + 6.5, list, color);
+            self.explain(says, [right - 17.0, y + 4.0, 20.0, 20.0], list);
+            right - 18.0
         } else if over && self.reaches(k.at) {
             if self.over(menu) {
                 quads.push(self.tint(menu, look::FILL3, 6.0, list));
@@ -748,8 +759,8 @@ impl State {
             menu[0]
         } else {
             let (key, lw, lh) = self.text.label(&when::since(if mark.shape.is_some() { now } else { s.updated }, now), 11.0, false, None);
-            self.text.push(Src::Label(key), RIGHT - lw, y + (ROW_H - lh) / 2.0, list, look::FAINT);
-            RIGHT - lw
+            self.text.push(Src::Label(key), right - lw, y + (ROW_H - lh) / 2.0, list, look::FAINT);
+            right - lw
         };
         // 下面有子会话的：名字后面一个箭头，收着时写有几段
         let fold = match k.kids {
@@ -772,7 +783,7 @@ impl State {
             self.hit_in(r, list, Hit::Kin(k.at));
         }
         if let Some(text) = &k.text {
-            self.words(text, 11.5, false, x, y + 25.0, RIGHT - x, list, look::FAINT);
+            self.words(text, 11.5, false, x, y + 25.0, right - x, list, look::FAINT);
         }
     }
 }

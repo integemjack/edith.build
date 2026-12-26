@@ -178,9 +178,9 @@ impl State {
             (can, if s.pinned { "取消置顶" } else { "置顶" }, Hit::Pin(i)),
             (!self.elsewhere.contains(&s.id), "在新窗口中打开", Hit::Context(Do::Alone(i))),
             (can, "重命名", Hit::Rename(i)),
-            (can && free && here, "带到别的机器…", Hit::Give(crate::give::Do::Open(i))),
+            (can && free && here, "带到别的机器", Hit::Give(crate::give::Do::Open(i))),
             (can, LINE.0, LINE.1),
-            (self.reaches(i), "删除…", Hit::Remove(i)),
+            (self.reaches(i), "删除", Hit::Remove(i)),
         ];
         self.pop(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect());
         if let Some(p) = &mut self.popup {
@@ -213,7 +213,7 @@ impl State {
                 all.push((true, "看改动", Hit::File(i)));
                 all.push((!gone, "打开", Hit::WholeFile(i)));
                 all.push((c.known, "复制改动", Hit::CopyDiff(i)));
-                all.push((c.known && !self.brain.generating(), "撤回…", Hit::Revert(i)));
+                all.push((c.known && !self.brain.generating(), "撤回", Hit::Revert(i)));
                 (c.path, gone, false)
             }
             Hit::Leaf(i) => match self.leaf_path(i) {

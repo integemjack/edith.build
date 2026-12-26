@@ -217,6 +217,7 @@ jobs:
           restore-keys: |
             look-macos-x64-
             cargo-macos-x64-
+      - run: sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)" # 同 build.yml
       - run: tools/package.sh v0.0.1 && tools/package.sh v0.0.2
       - run: |
           mkdir -p shots && open dist/EDITH-v0.0.1-*.dmg && sleep 6 && screencapture -x shots/dmg.png; ls -la /Volumes/EDITH*

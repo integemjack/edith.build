@@ -116,7 +116,7 @@ impl State {
             y = self.picks(&all, [x, y + 26.0, w], clip, quads) + 8.0;
         }
 
-        let left = self.buttons(x + w, y + 8.0, &[("清空…", look::FILL2, Hit::AideClear)], clip, quads);
+        let left = self.buttons(x + w, y + 8.0, &[("清空", look::FILL2, Hit::AideClear)], clip, quads);
         self.words("清空跟它说过的话", 13.0, true, x, y + 2.0, left - x - 12.0, clip, look::SOFT);
         self.words("说过的话、收到的回执都删掉，找不回来；记忆和各段会话不动", 12.0, false, x, y + 22.0, left - x - 12.0, clip, look::FAINT);
         y += 56.0;

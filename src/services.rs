@@ -455,7 +455,7 @@ impl State {
         // 鼠标放上去才有的：键盘在走就都摆出来，读屏软件那边没画也能按
         let mut buttons = vec![("设置", look::FILL3, Hit::Serve(Do::Open(i)))];
         if !fixed {
-            buttons.push(("删掉…", look::FILL3, Hit::Serve(Do::Drop(i))));
+            buttons.push(("删掉", look::FILL3, Hit::Serve(Do::Drop(i))));
         }
         if !over && self.ring.is_none() {
             if self.heard() {
@@ -514,7 +514,7 @@ impl State {
             if let Some(ready) = self.ready_models() {
                 let r = [x, y, w, 44.0];
                 quads.push(Quad::fill(r, look::FILL2, 10.0, NO_CLIP));
-                let right = self.buttons(x + w - 8.0, y + 8.0, &[("搬过来…", look::TINT, Hit::Bring)], NO_CLIP, quads);
+                let right = self.buttons(x + w - 8.0, y + 8.0, &[("搬过来", look::TINT, Hit::Bring)], NO_CLIP, quads);
                 self.words(&ready, 13.0, false, x + 14.0, y + 13.0, right - x - 24.0, NO_CLIP, look::INK);
                 y += 58.0;
             }

@@ -148,7 +148,7 @@ impl State {
         self.words("你的声纹", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         let any = print["enrolled"] == true;
         let buttons = if any {
-            let mut all = vec![("重新登记", look::FILL2, Hit::PrintStart), ("删掉…", look::FILL2, Hit::PrintDo("clear"))];
+            let mut all = vec![("重新登记", look::FILL2, Hit::PrintStart), ("删掉", look::FILL2, Hit::PrintDo("clear"))];
             if print["adapted"] == true {
                 all.insert(0, ("恢复成登记时的", look::FILL2, Hit::PrintDo("reset")));
             }

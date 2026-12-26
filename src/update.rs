@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
 use crate::text::Src;
-use crate::{Hit, SIDEBAR_W, State, look, net};
+use crate::{Hit, State, look, net};
 
 pub const TAG: Option<&str> = option_env!("EDITH_DESKTOP_TAG");
 
@@ -485,14 +485,14 @@ impl State {
     /// 会话列表下面占多高
     pub fn update_high(&mut self) -> f32 {
         let Some(text) = self.update.news() else { return 0.0 };
-        let lines = crate::wrap(&text, 12.5, SIDEBAR_W - 74.0).len().min(3) as f32;
+        let lines = crate::wrap(&text, 12.5, self.side() - 74.0).len().min(3) as f32;
         18.0 + lines * 18.0 + if matches!(self.update, Step::Loading(_, Some(_))) { 10.0 } else { 0.0 }
     }
 
     /// 会话列表下面那一块：到哪一步了，点了更新、重试；y 是上边
     pub fn draw_update(&mut self, y: f32, quads: &mut Vec<Quad>) {
         let Some(text) = self.update.news() else { return };
-        let r = [8.0, y, SIDEBAR_W - 17.0, self.update_high()];
+        let r = [8.0, y, self.side() - 17.0, self.update_high()];
         let (failed, loading) = (matches!(self.update, Step::Failed(_)), self.update.busy());
         let over = !loading && self.over(r);
         quads.push(Quad::fill(r, if failed { look::AMBER_BG } else { look::TINT2 }, 10.0, NO_CLIP));
@@ -505,7 +505,7 @@ impl State {
             _ if failed => self.text.push(Src::Icon(Icon::Warn, 18), sign[0], sign[1], NO_CLIP, look::AMBER),
             _ => self.text.push(Src::Icon(Icon::Download, 18), sign[0], sign[1], NO_CLIP, look::ACCENT),
         }
-        let mut lines = crate::wrap(&text, 12.5, SIDEBAR_W - 74.0);
+        let mut lines = crate::wrap(&text, 12.5, self.side() - 74.0);
         // 原因很长：只写得下三行，全的在提示里
         if lines.len() > 3 {
             lines.truncate(3);

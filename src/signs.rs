@@ -1,5 +1,5 @@
 //! 按钮上的字能换成图标的换成图标，原来的字鼠标停上去才写出来。
-//! 认的是字：各页照旧写「删掉…」「改」，画的时候在这里换。两步确认的、填表的（保存 / 取消）、允许 / 拒绝不换——按错了代价大。
+//! 认的是字：各页照旧写「删掉」「改」，画的时候在这里换。两步确认的、填表的（保存 / 取消）、允许 / 拒绝不换——按错了代价大。
 
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
@@ -11,15 +11,16 @@ use crate::{Duration, Hit, Instant, State, inside, look};
 const WAIT: Duration = Duration::from_millis(400);
 /// 最多写几行
 const TALL: usize = 10;
-/// 图标画多大
+/// 图标画多大；窗口顶上、卡片标题栏里的大一号
 const SIZE: u8 = 17;
+pub const TOP: u8 = 20;
 
 fn icon(word: &str, hit: Hit) -> Option<Icon> {
     // 填完一张表、空页中间的那一个：是这页的主要按钮，写字；它问你的选项叫什么就写什么
     if matches!(hit, Hit::AideChoose(_) | Hit::AideInstall | Hit::AideRetry) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
         return None;
     }
-    Some(match word.trim_end_matches('…') {
+    Some(match word {
         "打开" if matches!(hit, Hit::OpenFile) => Icon::Out,
         "打开" | "关掉" => Icon::Power,
         "关闭" | "×" => Icon::Close,
@@ -118,12 +119,12 @@ impl State {
         self.bare_sign(icon, 14, label, r, clip, color);
     }
 
-    /// 窗口右上角、卡片标题栏里的：鼠标在上面才有底，图标和按钮上的一样大
+    /// 窗口右上角、卡片标题栏里的：鼠标在上面才有底
     pub fn bar_sign(&mut self, icon: Icon, label: &str, r: [f32; 4], color: u32, quads: &mut Vec<Quad>) {
         if self.over(r) {
             quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
         }
-        self.bare_sign(icon, SIZE, label, r, NO_CLIP, color);
+        self.bare_sign(icon, TOP, label, r, NO_CLIP, color);
     }
 
     fn bare_sign(&mut self, icon: Icon, size: u8, label: &str, r: [f32; 4], clip: [f32; 4], color: u32) {
@@ -143,7 +144,7 @@ impl State {
             quads.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
         }
         let color = if over { look::INK } else { color };
-        self.text.push(Src::Icon(icon, SIZE), r[0] + 5.5, y + 5.5, NO_CLIP, color);
+        self.text.push(Src::Icon(icon, TOP), r[0] + 4.0, y + 4.0, NO_CLIP, color);
         self.explain(label, r, NO_CLIP);
         if let Some((k, _, lh)) = count {
             self.text.push(Src::Label(k), r[0] + 27.0, y + (28.0 - lh) / 2.0, NO_CLIP, color);
@@ -162,14 +163,14 @@ impl State {
     pub fn hint(&mut self, label: &str, r: [f32; 4], clip: [f32; 4]) {
         let (x, y) = self.mouse;
         if inside(r, x, y) && y >= clip[1] && y < clip[3] {
-            self.tip = Some((label.trim_end_matches('…').to_string(), r));
+            self.tip = Some((label.to_string(), r));
         }
     }
 
     /// 给读屏软件记下来：这里是什么、开着没有
     pub fn name(&mut self, word: &str, r: [f32; 4], on: Option<bool>) {
         if self.heard() {
-            self.names.push(Name { r, word: word.trim_end_matches('…').to_string(), on, picked: None, sheet: self.text.sheet });
+            self.names.push(Name { r, word: word.to_string(), on, picked: None, sheet: self.text.sheet });
         }
     }
 
@@ -219,7 +220,7 @@ mod tests {
     #[test]
     fn words_that_have_a_sign() {
         let s = |label, hit, bg| sign(label, hit, bg);
-        assert_eq!(s("删掉…", Hit::Keep, look::FILL3), Some((Icon::Trash, "")));
+        assert_eq!(s("删掉", Hit::Keep, look::FILL3), Some((Icon::Trash, "")));
         assert_eq!(s("智能体 2/3", Hit::Tree, look::FILL2), Some((Icon::Robot, "2/3")));
         assert_eq!(s("文件 · 改了 12", Hit::Changes, look::FILL2), Some((Icon::Folder, "12")));
         assert_eq!(s("停下 · 取了 10%", Hit::OpenFile, look::TINT), Some((Icon::Stop, "10%")));

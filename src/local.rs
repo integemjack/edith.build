@@ -279,7 +279,7 @@ impl State {
                 if used {
                     (tag, make) = (if tag.is_empty() { "默认" } else { "默认 · 能看图" }, "");
                 }
-                let mut all = vec![(make, look::FILL3, Hit::UseLocal(i)), ("删掉…", look::FILL3, Hit::DropLocal(i))];
+                let mut all = vec![(make, look::FILL3, Hit::UseLocal(i)), ("删掉", look::FILL3, Hit::DropLocal(i))];
                 all.retain(|b| !b.0.is_empty());
                 let name = m["name"].as_str().unwrap_or("").to_string();
                 self.draw_row(x, y, w, &name, (tag, look::DIM), (&line, if big { look::AMBER } else { look::FAINT }), false, false, &all, clip, quads);
@@ -365,7 +365,7 @@ impl State {
         let installed = !s("installedVersion").is_empty();
         let (off, status) = (p["enabled"] == false, s("status"));
         let getting = status == "downloading";
-        let drop = [("删掉…", look::FILL2, Hit::DropPower(i))];
+        let drop = [("删掉", look::FILL2, Hit::DropPower(i))];
         let (x, w, clip) = self.draw_top(area, s("title"), s("detail"), if installed && !getting { &drop } else { &[] }, quads);
         let (top, bottom) = (clip[1], clip[3]);
         let from = top - self.scrolled(top, bottom, self.page.as_ref().map_or(0.0, |p| p.high));

@@ -14,7 +14,7 @@ use crate::icon::Icon;
 use crate::pages::{Kind, Page};
 use crate::places::{self, Place};
 use crate::text::Src;
-use crate::{Choice, HEAD, Hit, SIDEBAR_W, State, UserEvent, install, look, login, wrap};
+use crate::{Choice, HEAD, Hit, State, UserEvent, install, look, login, wrap};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
@@ -107,6 +107,20 @@ pub fn keep(new: Machine) {
         Some(old) => *old = new,
         None => all.push(new),
     });
+}
+
+/// Friday 里加过、这里没记着的（它的 Remotes/remotes.json；data 是它的数据目录）。它只有 ssh 的能照搬
+pub fn theirs(data: &Path) -> Vec<Machine> {
+    let had = all();
+    let found: serde_json::Value = places::read(&data.join("Remotes/remotes.json")).unwrap_or_default();
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or("").trim().to_string();
+    let one = |v: &serde_json::Value| {
+        let host = text(v, "target").strip_prefix("ssh:")?.trim_start_matches('/').to_string();
+        let name = text(v, "name");
+        Some(Machine { name: if name == host { String::new() } else { name }, key: text(v, "identityFile"), host })
+    };
+    let all = found["remotes"].as_array().into_iter().flatten().filter_map(one);
+    all.filter(|m| !m.host.is_empty() && !had.iter().any(|h| h.host == m.host)).collect()
 }
 
 /// 连上了一台没记着的（命令行里写的）：也列上
@@ -203,11 +217,11 @@ impl State {
         }
         list.extend(known.iter().map(|m| (m.host.clone(), m.title().to_string(), about(&m.host))));
         let now = list.iter().position(|c| c.0 == here).unwrap_or(0);
-        list.extend([rule(), (ADD.into(), "添加远程机器…".into(), String::new())]);
+        list.extend([rule(), (ADD.into(), "添加远程机器".into(), String::new())]);
         if !here.is_empty() {
             list.push(rule());
             if self.brain.manage && self.brain.connected() {
-                list.push((CARRY.into(), "把这台电脑的配置带过去…".into(), String::new()));
+                list.push((CARRY.into(), "把这台电脑的配置带过去".into(), String::new()));
             }
             list.push((AWAY.into(), "断开".into(), String::new()));
         }
@@ -268,11 +282,12 @@ impl State {
 
     /// 侧边栏最下面：在哪台、连得怎么样；点了出菜单
     pub fn draw_machine(&mut self, h: f32, quads: &mut Vec<Quad>) {
-        let clip = [0.0, 0.0, SIDEBAR_W, h];
+        let wide = self.side();
+        let clip = [0.0, 0.0, wide, h];
         let wash = self.wash();
         let (line, fine) = self.state_line();
         let host = self.host().to_string();
-        let r = [8.0, h - 32.0, SIDEBAR_W - 52.0, 28.0];
+        let r = [8.0, h - 32.0, wide - 52.0, 28.0];
         if self.over(r) || self.menu.as_ref().is_some_and(|m| m.pref == Pref::Machine) {
             quads.push(Quad::fill(r, 0, 6.0, clip));
             quads.last_mut().unwrap().color = wash(look::FILL2);
@@ -524,6 +539,14 @@ mod tests {
         assert_eq!(hosts(), ["m177-c", "m177-d"]);
         load(&dir, &[at(Some("m177-a"))]);
         assert_eq!(hosts(), ["m177-c", "m177-d"], "单子有了就不再从目录里认");
+        // Friday 里加过的：只要 ssh 的、没有的
+        std::fs::create_dir_all(dir.join("Remotes")).unwrap();
+        let one = |target: &str, name: &str, key: &str| serde_json::json!({ "id": "x", "target": target, "name": name, "identityFile": key });
+        let all = [one("ssh:me@m177-e:2222", "家里", "~/k"), one("ssh:m177-c", "", ""), one("wss://m177-f", "旧的", ""), one("ssh://m177-g", "m177-g", "")];
+        std::fs::write(dir.join("Remotes/remotes.json"), serde_json::json!({ "current": "", "remotes": all }).to_string()).unwrap();
+        let found: Vec<_> = theirs(&dir).into_iter().map(|m| (m.host, m.name, m.key)).collect();
+        assert_eq!(found, [("me@m177-e:2222".into(), "家里".into(), "~/k".into()), ("m177-g".into(), String::new(), String::new())] as [(String, String, String); 2]);
+        assert!(theirs(Path::new("/没有")).is_empty());
         load(Path::new(""), &[]);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -180,9 +180,9 @@ impl State {
             let room = if here { 36.0 } else { 0.0 };
             self.draw_field(0, [x + 14.0, y + 12.0, w - 28.0 - room, 36.0], "文件夹的完整路径，没有的会建一个", clip, quads);
             if here {
-                self.buttons(x + w - 14.0, y + 16.0, &[("选一个…", look::FILL3, Hit::Store(Do::Browse))], clip, quads);
+                self.buttons(x + w - 14.0, y + 16.0, &[("选一个", look::FILL3, Hit::Store(Do::Browse))], clip, quads);
             }
-            let all = [("只搬本地模型", look::FILL3, Hit::Store(Do::Models)), ("都搬过去…", look::TINT, Hit::Store(Do::All))];
+            let all = [("只搬本地模型", look::FILL3, Hit::Store(Do::Models)), ("都搬过去", look::TINT, Hit::Store(Do::All))];
             let left = self.buttons(x + w - 14.0, y + 60.0, if busy { &[] } else { &all }, clip, quads);
             self.words("里面有别的东西时，在里面建一个 EDITH 文件夹", 11.5, false, x + 14.0, y + 68.0, left - x - 28.0, clip, look::FAINT);
         }

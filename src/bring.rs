@@ -1,5 +1,7 @@
 //! 设置 › 通用 › 从别的工具导入：Friday 里的对话、模型、记忆这些，Claude Code、Codex、Xcode、Hermes 里的记忆、MCP 服务、技能，按哪来的、哪一类、哪个项目分成几组，
 //! 默认全选，能展开一条条挑。找和拷都在大脑那台（`import.list` / `import.take`）。
+//! Friday 的还有两份接在后面：定时任务、助手、聊天工具、脚本工具、钩子、声纹归助手那头管（`bring.list` / `bring.take`，两个目录是大脑说的），
+//! 等大脑搬完再搬——定时任务要认得那段对话，助手的设置要认得那个模型；远程机器记在这个窗口的配置里，看着本机时自己读来加上。
 //! 看着远程时还能把这台电脑上的配置带过去：同一张单子，本机的 `edith --pack` 接到那台的 `edith --unpack` 上，密钥不经过这里。
 
 use std::collections::HashSet;
@@ -16,6 +18,7 @@ use serde_json::{Value, json};
 use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
+use crate::machines::{self, Machine};
 use crate::places::leaf;
 use crate::{Hit, Opts, State, UserEvent, install, look, net};
 
@@ -27,9 +30,31 @@ const ONE: f32 = 42.0;
 pub struct Bring {
     groups: Vec<Group>,
     off: HashSet<String>,
-    open: HashSet<usize>,
+    open: HashSet<String>,
     /// 从这台电脑带到那台
     carry: bool,
+    /// Friday 的数据、助手各在哪个目录（没有是空的）；归助手那头管的看到哪了，它列的是哪几条
+    friday: Value,
+    aide: Aide,
+    theirs: HashSet<String>,
+    /// 远程机器：编号就是地址
+    machines: Vec<Machine>,
+}
+
+#[derive(Default, PartialEq)]
+enum Aide {
+    /// 要问，还没问（没连上）
+    #[default]
+    Wait,
+    Asked,
+    /// 问完了、不用问；没问成为什么
+    Done(String),
+}
+
+/// 大脑搬完以后还要助手搬的（空的是交过去了，在等），已经搬好的
+pub struct Rest {
+    take: Value,
+    had: Value,
 }
 
 struct Group {
@@ -49,7 +74,16 @@ fn groups(found: &Value) -> Vec<Group> {
         // 从这台电脑带的没写从哪来
         let one = if kind == "memory" && from.is_empty() {
             (s("id"), flat, String::new())
-        } else if kind == "memory" { (s("id"), flat, leaf(&s("file")).into()) } else { (s("id"), s("name"), flat) };
+        } else if kind == "memory" {
+            (s("id"), flat, leaf(&s("file")).into())
+        } else if kind == "journal" {
+            (s("id"), format!("{} · {flat}", s("name")), String::new())
+        } else if ["assistant", "voiceprint"].contains(&&*kind) && !flat.is_empty() {
+            // 名字标题里有了：写里面是什么
+            (s("id"), flat, String::new())
+        } else {
+            (s("id"), s("name"), flat)
+        };
         let key = (from, kind, project);
         let at = all.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
             let what = match key.1.as_str() {
@@ -64,6 +98,15 @@ fn groups(found: &Value) -> Vec<Group> {
                 "command" => "命令",
                 "agent" => "子智能体",
                 "plugin" => "插件",
+                "loop" => "定时任务 · 搬过来先停着",
+                "script" => "脚本工具",
+                "hook" => "钩子",
+                "assistant" if v["careful"] == true => "助手 · 勾上就换掉这里改过的设置",
+                "assistant" => "助手的设置",
+                "journal" => "助手聊过的",
+                "channel" => "聊天工具 · 搬过来先关着",
+                "voiceprint" => "声纹",
+                "machine" => "远程机器",
                 _ => "技能",
             };
             let of = if key.2.is_empty() { String::new() } else { format!(" · 只在 {}", leaf(&key.2)) };
@@ -73,26 +116,68 @@ fn groups(found: &Value) -> Vec<Group> {
         });
         all[at].1.items.push(one);
     }
-    all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), match kind.as_str() { "memory" => "条", "session" => "段", _ => "个" }), ..g }).collect()
+    all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), match kind.as_str() { "memory" => "条", "session" => "段", "machine" => "台", "assistant" | "journal" => "份", _ => "个" }), ..g }).collect()
 }
 
-/// 会盖掉那台的（换密钥）：先不勾
+fn ids(found: &Value) -> HashSet<String> {
+    found["items"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str()).map(str::to_string).collect()
+}
+
+/// 会盖掉那台的（换密钥、换助手的设置）：先不勾
 fn changed(found: &Value) -> HashSet<String> {
-    let all = found["items"].as_array().into_iter().flatten().filter(|v| v["kind"] == "key");
+    let all = found["items"].as_array().into_iter().flatten().filter(|v| v["kind"] == "key" || v["careful"] == true);
     all.filter_map(|v| v["id"].as_str()).map(str::to_string).collect()
+}
+
+/// 两头各搬了几个加起来，没成的接在一起
+fn sum(mut a: Value, b: &Value) -> Value {
+    let Some(all) = a.as_object_mut() else { return b.clone() };
+    for (key, v) in b.as_object().into_iter().flatten() {
+        let had = all.entry(key).or_insert(json!(null));
+        *had = match (&*had, v) {
+            (Value::Array(x), Value::Array(y)) => json!([&x[..], &y[..]].concat()),
+            (Value::Null, v) => v.clone(),
+            (x, y) => json!(x.as_u64().unwrap_or(0) + y.as_u64().unwrap_or(0)),
+        };
+    }
+    a
 }
 
 /// 拷完说一句；没成的另外写
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
-    let all = [("session", "段对话"), ("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("secret", "个密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
+    let all = [("session", "段对话"), ("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("secret", "个密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体"),
+        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器")];
+    // 只有一份的不数
+    let whole = [("assistant", "助手的设置"), ("journal", "助手聊过的"), ("voiceprint", "声纹")];
     let did = if carry { "带过去了" } else { "导入了" };
-    let all: Vec<String> = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key))).collect();
+    let all = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key)));
+    let all: Vec<String> = all.chain(whole.iter().filter(|(key, _)| n(key) > 0).map(|(_, what)| what.to_string())).collect();
     let failed = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；");
-    (if all.is_empty() { format!("没有{}新的", did.trim_end_matches('了')) } else { format!("{did} {}", all.join("、")) }, failed)
+    if all.is_empty() {
+        return (format!("没有{}新的", did.trim_end_matches('了')), failed);
+    }
+    // 会自己动手的先停着：Friday 还开着的话一件事会做两遍
+    let held: Vec<&str> = [("loop", "定时任务"), ("channel", "聊天工具")].iter().filter(|(key, _)| n(key) > 0).map(|(_, what)| *what).collect();
+    let held = if held.is_empty() { String::new() } else { format!("；{}先停着，在设置里打开", held.join("、")) };
+    (format!("{did} {}{held}", all.join("、")), failed)
 }
 
 impl Bring {
+    /// 归助手管的、远程机器：接在大脑找到的 Friday 那几组后面
+    fn add(&mut self, found: &Value) {
+        let at = self.groups.iter().rposition(|g| g.title.starts_with("Friday 的")).map_or(0, |i| i + 1);
+        self.groups.splice(at..at, groups(found));
+        self.off.extend(changed(found));
+    }
+
+    /// 勾着的分三份：大脑搬的、助手搬的、这里自己记的
+    fn split(&self) -> (Vec<&str>, Vec<&str>, Vec<Machine>) {
+        let (theirs, rest): (Vec<_>, Vec<_>) = self.ids().into_iter().partition(|id| self.theirs.contains(*id));
+        let (machines, mine): (Vec<_>, Vec<_>) = rest.into_iter().partition(|id| self.machines.iter().any(|m| m.host == *id));
+        (mine, theirs, self.machines.iter().filter(|m| machines.contains(&&*m.host)).cloned().collect())
+    }
+
     fn ids(&self) -> Vec<&str> {
         self.groups.iter().flat_map(|g| &g.items).map(|i| i.0.as_str()).filter(|id| !self.off.contains(*id)).collect()
     }
@@ -225,6 +310,73 @@ type Command = (String, Vec<String>, Vec<(String, String)>);
 pub type Carrying = Receiver<(bool, Result<Value, String>)>;
 
 impl State {
+    /// Friday 归助手那头管的：连上了就问它，回来了接在单子后面
+    fn ask_rest(&mut self) {
+        let came = self.aide.bring.take();
+        let (connected, absent) = (self.aide.connected(), self.aide.absent());
+        let Some(Kind::Bring { found: Some(b), .. }) = self.page.as_mut().map(|p| &mut p.kind) else { return };
+        if b.aide == Aide::Wait && connected {
+            b.aide = Aide::Asked;
+            let friday = b.friday.clone();
+            self.aide.ask("bring.list", friday, Ask::Bring);
+        } else if b.aide == Aide::Wait && absent {
+            b.aide = Aide::Done("还有定时任务、助手的设置这几样：要先在助手那页装上助手，再来搬".into());
+        } else if let (Some(came), Aide::Asked) = (came, &b.aide) {
+            b.aide = Aide::Done(match came {
+                Ok(v) => {
+                    b.theirs = ids(&v);
+                    b.add(&v);
+                    String::new()
+                }
+                Err((-32601, _)) => "定时任务、助手这几样还搬不了：那台的助手程序旧了，等它自己更新".into(),
+                Err((_, e)) => format!("定时任务、助手这几样没列出来：{e}"),
+            });
+        }
+    }
+
+    /// 勾好的搬过来：大脑先搬，搬完了 `follow_rest` 再叫助手搬
+    fn take_bring(&mut self) {
+        let Some(Kind::Bring { found: Some(b), .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
+        let (mine, theirs, boxes) = b.split();
+        let mut take = Value::Null;
+        if !theirs.is_empty() {
+            take = b.friday.clone();
+            take["ids"] = json!(theirs);
+        }
+        let had = json!({ "machine": boxes.len() });
+        let mine = (!mine.is_empty()).then(|| json!(mine));
+        boxes.into_iter().for_each(machines::keep);
+        self.rest = Some(Rest { take, had });
+        match mine {
+            Some(ids) => self.brain.take_bring(ids),
+            None => self.brain.brought = Some(json!({})),
+        }
+    }
+
+    /// 大脑搬完了：还有要助手搬的就交给它，等它也完了再一起说
+    fn follow_rest(&mut self) {
+        let said = self.aide.brought.take();
+        let Some(rest) = self.rest.take() else { return };
+        if let Some(v) = said {
+            self.brain.waiting = false;
+            self.brain.brought = Some(sum(rest.had, &v.unwrap_or_else(|(_, e)| json!({ "failed": [e] }))));
+        } else if self.brain.waiting {
+            self.rest = Some(rest);
+        } else if let Some(v) = self.brain.brought.take() {
+            let had = sum(rest.had, &v);
+            if rest.take.is_null() {
+                self.brain.brought = Some(had);
+            } else if self.aide.connected() {
+                self.brain.waiting = true;
+                self.aide.ask("bring.take", rest.take, Ask::Brought);
+                self.rest = Some(Rest { take: Value::Null, had });
+            } else {
+                self.brain.brought = Some(sum(had, &json!({ "failed": ["定时任务、助手这几样：助手断开了，等它连上再试一次"] })));
+            }
+        }
+        // 大脑那头没成：剩下的也不搬，单子还在，能再点
+    }
+
     /// 本机的 --pack 接到那台的 --unpack 上；ids 是空的只看缺什么
     fn carry(&mut self, o: &Opts, ids: Option<Value>) {
         self.brain.page_error.clear();
@@ -313,7 +465,7 @@ impl State {
     /// 会话列表下面的一行
     pub fn draw_news(&mut self, y: f32, quads: &mut Vec<Quad>) {
         let Some((label, did)) = self.news.as_ref().filter(|_| self.has_news()).map(|news| (news.label.clone(), news.ids.is_empty())) else { return };
-        let r = [8.0, y, crate::SIDEBAR_W - 17.0, 34.0];
+        let r = [8.0, y, self.side() - 17.0, 34.0];
         let (wash, close) = (self.wash(), [r[0] + r[2] - 32.0, y + 3.0, 28.0, 28.0]);
         quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(if self.over(r) && !self.over(close) { look::FILL3 } else { look::FILL2 }), 10.0, NO_CLIP));
         self.words(&label, 12.5, false, r[0] + 12.0, y + 9.0, r[2] - 46.0, NO_CLIP, look::INK);
@@ -325,12 +477,25 @@ impl State {
     pub fn follow_bring(&mut self, o: &Opts) {
         self.look_news();
         self.carried();
+        self.follow_rest();
         let carry = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { carry: true, .. }));
         let news = (self.brain.bring.take(), self.brain.brought.take());
         let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { .. }));
-        if let (Some(v), true) = (news.0, looking) {
-            self.page.as_mut().unwrap().kind = Kind::Bring { carry, found: Some(Bring { groups: groups(&v), off: changed(&v), carry, ..Bring::default() }) };
+        if let (Some(mut v), true) = (news.0, looking) {
+            let friday = v["friday"].take();
+            let mut b = Bring { groups: groups(&v), off: changed(&v), carry, ..Bring::default() };
+            if friday.is_null() {
+                b.aide = Aide::Done(String::new());
+            } else if self.place.as_ref().is_some_and(|p| p.host.is_none()) {
+                b.machines = machines::theirs(friday["data"].as_str().unwrap_or("").as_ref());
+                let one = |m: &Machine| json!({ "id": m.host, "from": "Friday", "kind": "machine", "name": m.title(), "text": if m.name.is_empty() { "" } else { &m.host } });
+                b.add(&json!({ "items": b.machines.iter().map(one).collect::<Vec<_>>() }));
+            }
+            b.friday = friday;
+            self.page.as_mut().unwrap().kind = Kind::Bring { carry, found: Some(b) };
+            self.retry_aide();
         }
+        self.ask_rest();
         if let Some(v) = news.1 {
             let (said, failed) = done(&v, carry);
             self.skip_news();
@@ -391,8 +556,10 @@ impl State {
                 }
             }
             Hit::BringOpen(i) => {
-                if !b.open.remove(&i) {
-                    b.open.insert(i);
+                if let Some(g) = b.groups.get(i)
+                    && !b.open.remove(&g.title)
+                {
+                    b.open.insert(g.title.clone());
                 }
             }
             Hit::BringOne(i, k) => {
@@ -402,11 +569,11 @@ impl State {
                 }
             }
             Hit::BringTake if !self.brain.waiting => {
-                let ids = json!(b.ids());
                 if b.carry {
+                    let ids = json!(b.ids());
                     self.carry(o, Some(ids));
                 } else {
-                    self.brain.take_bring(ids);
+                    self.take_bring();
                 }
             }
             Hit::BringTake => {}
@@ -443,14 +610,21 @@ impl State {
             self.draw_page_error(x, y, w);
             return;
         };
-        if b.groups.is_empty() {
+        // 归助手管的还没列出来、列不出来
+        let more = match &b.aide {
+            _ if carry => "",
+            Aide::Done(why) => why,
+            _ => "还在看定时任务、助手这几样",
+        };
+        if b.groups.is_empty() && more.is_empty() {
             self.words(if carry { "没有要带的：这台有的那台都有了，密钥也一样" } else { "没有新的：Friday、Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
         let clip = [area[0], y, area[0] + area[2], bottom];
-        let total: f32 = b.groups.iter().enumerate().map(|(i, g)| GROUP + 6.0 + if b.open.contains(&i) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
+        let total: f32 = b.groups.iter().map(|g| GROUP + 6.0 + if b.open.contains(&g.title) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
+        let total = total + if more.is_empty() { 0.0 } else { 30.0 };
         let mut ly = y - self.scrolled(y, bottom, total);
         for (i, g) in b.groups.iter().enumerate() {
-            let (on, open) = (b.on(g), b.open.contains(&i));
+            let (on, open) = (b.on(g), b.open.contains(&g.title));
             if ly + GROUP > y && ly < bottom {
                 let r = [x, ly, w, GROUP];
                 quads.push(Quad::fill(r, if self.over(r) { look::FILL2 } else { look::FILL1 }, 10.0, clip));
@@ -483,6 +657,7 @@ impl State {
             }
             ly += 6.0;
         }
+        self.words(more, 12.5, false, x + 2.0, ly + 4.0, w, clip, look::FAINT);
         let n = b.ids().len();
         if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(b);
@@ -542,7 +717,29 @@ mod tests {
         let keys = json!({ "items": [{ "id": "1", "kind": "model" }, { "id": "2", "kind": "key", "name": "深" }] });
         assert_eq!((changed(&keys), groups(&keys).len()), (HashSet::from(["2".to_string()]), 2));
         assert_eq!(done(&json!({}), true).0, "没有带过去新的");
+        let all = json!({ "session": 1, "loop": 2, "journal": 1, "channel": 0, "machine": 1 });
+        assert_eq!(done(&all, false).0, "导入了 1 段对话、2 个定时任务、1 台远程机器、助手聊过的；定时任务先停着，在设置里打开");
         let carried = groups(&json!({ "items": [{ "id": "1", "kind": "model", "name": "深", "text": "m · a.com" }, { "id": "2", "kind": "memory", "name": "", "text": "用中文" }] }));
         assert_eq!(carried.iter().map(|g| (g.title.as_str(), g.items[0].1.as_str(), g.items[0].2.as_str())).collect::<Vec<_>>(), [("模型（带密钥）", "深", "m · a.com"), ("记忆", "用中文", "")]);
+    }
+
+    /// 归助手管的、远程机器接在 Friday 那几组后面；搬的时候各归各的
+    #[test]
+    fn the_rest_of_friday() {
+        let one = |id: &str, from: &str, kind: &str, careful: bool| json!({ "id": id, "from": from, "kind": kind, "name": id, "text": "", "careful": careful });
+        let first = json!({ "items": [one("1", "Friday", "session", false), one("2", "Codex", "mcp", false)] });
+        let rest = json!({ "items": [one("3", "Friday", "loop", false), one("4", "Friday", "assistant", true)] });
+        let mut b = Bring { groups: groups(&first), theirs: ids(&rest), machines: vec![Machine { host: "u@h".into(), ..Machine::default() }], ..Bring::default() };
+        b.add(&json!({ "items": [one("u@h", "Friday", "machine", false)] }));
+        b.add(&rest);
+        let titles: Vec<_> = b.groups.iter().map(|g| (g.title.as_str(), g.count.as_str())).collect();
+        assert_eq!(titles, [("Friday 的对话", "1 段"), ("Friday 的远程机器", "1 台"), ("Friday 的定时任务 · 搬过来先停着", "1 个"), ("Friday 的助手 · 勾上就换掉这里改过的设置", "1 份"), ("Codex 的 MCP 服务", "1 个")]);
+        assert_eq!((b.split().0, b.split().1, b.split().2.len()), (vec!["1", "2"], vec!["3"], 1));
+        b.turn(vec!["4".into(), "u@h".into()], true);
+        b.turn(vec!["u@h".into()], false);
+        assert_eq!((b.split().1, b.split().2.len()), (vec!["3", "4"], 0));
+        let both = sum(json!({ "session": 2, "failed": ["甲"] }), &json!({ "loop": 1, "session": 1, "failed": ["乙"] }));
+        assert_eq!(both, json!({ "session": 3, "loop": 1, "failed": ["甲", "乙"] }));
+        assert_eq!(sum(json!({ "machine": 1 }), &json!({ "failed": ["丙"] })), json!({ "machine": 1, "failed": ["丙"] }));
     }
 }

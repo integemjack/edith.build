@@ -184,7 +184,7 @@ impl State {
         let pinned = m.pinned && !away;
         let note = if pinned { format!("常驻 · {}", m.note) } else { m.note.clone() };
         self.words(&note, 11.5, false, x + 14.0, y + h - 24.0, w - 28.0 - SIDE, clip, if pinned { look::ACCENT } else { look::FAINT });
-        let mut all = vec![("删掉…", look::FILL3, Hit::RemoveMemo(i))];
+        let mut all = vec![("删掉", look::FILL3, Hit::RemoveMemo(i))];
         // 旧的 edith 不会归档
         if away || self.brain.memo_away.is_some() {
             all.insert(0, (if away { "恢复" } else { "归档" }, look::FILL3, Hit::PutMemo(i)));

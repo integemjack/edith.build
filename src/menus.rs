@@ -1,5 +1,5 @@
 //! 从按钮往上弹的菜单：加号、选模型、思考，还有上下文用了多少。
-//! 侧边栏上也有两个：左上角换目录，左下角换机器（machines.rs）。
+//! 侧边栏左下角也有一个：换机器（machines.rs）。
 //! 接了几家服务时，选模型的先列各家（还剩多少、正用着的打勾），停上去在旁边展开它的模型（同 Friday）；只有一家就直接列模型。
 
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// 是不是从这个按钮弹出来的（同一个菜单有两个地方能弹）
+    /// 是不是从这个按钮弹出来的
     pub fn is_from(&self, pref: Pref, r: [f32; 4]) -> bool {
         self.pref == pref && self.from[..2] == r[..2]
     }
@@ -228,7 +228,7 @@ impl State {
 
     /// 最近的目录：这台机器上的
     pub fn dir_choices(&self) -> (Vec<Choice>, usize) {
-        let mut list = vec![(machines::ADD.to_string(), "选择目录…".to_string(), String::new())];
+        let mut list = vec![(machines::ADD.to_string(), "选择目录".to_string(), String::new())];
         let here: Vec<Place> = self.places.recent.iter().filter(|p| p.host.as_deref().unwrap_or("") == self.host()).cloned().collect();
         if !here.is_empty() {
             list.push((HEAD.into(), "最近".into(), String::new()));
@@ -238,7 +238,7 @@ impl State {
         (list, now.map_or(usize::MAX, |n| n + 2))
     }
 
-    /// 弹出换目录的菜单：侧边栏收着时从左上角弹
+    /// 弹出换目录的菜单：从输入框下面的按钮上弹；正说着话没有这个按钮，从左上角弹
     pub fn open_dirs(&mut self) {
         let from = self.hits.iter().find(|h| h.1 == Hit::Menu(Pref::Dir)).map_or([12.0, 0.0, 0.0, HEADER_H], |h| h.0);
         self.open_menu(Pref::Dir, from);
@@ -293,7 +293,7 @@ impl State {
             let mut lines: Vec<Line> = has.iter().enumerate().map(|(n, i)| self.menu_line(pref, &list, now, *i, side.sel == Some(n))).collect();
             // 要登录控制台才查得到额度的
             if let Some(label) = self.aide.usage.sign_in(&model).filter(|_| !self.aide.usage.signing(&model)) {
-                lines.push(Line { label: format!("{label}…"), lit: side.sel == Some(lines.len()), hit: Some(Hit::ShopLogin(side.row)), ..Line::default() });
+                lines.push(Line { label: label.into(), lit: side.sel == Some(lines.len()), hit: Some(Hit::ShopLogin(side.row)), ..Line::default() });
             }
             let top = self.shop_usage_h(&model, SIDE_W - 28.0);
             let w = self.menu_w(&lines).max(if top > 0.0 { SIDE_W } else { 0.0 });

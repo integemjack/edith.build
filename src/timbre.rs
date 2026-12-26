@@ -385,7 +385,7 @@ impl State {
         let at = all.iter().position(|v| *v == now);
         let mut buttons = vec![("加一个", look::FILL2, Hit::AddVoice)];
         if let Some(i) = at.filter(|_| self.aide.mine(&now)) {
-            buttons.insert(0, ("删掉选着的…", look::FILL2, Hit::DropVoice(i)));
+            buttons.insert(0, ("删掉选着的", look::FILL2, Hit::DropVoice(i)));
         }
         let left = self.buttons(x + w, y, &buttons, clip, quads);
         self.words("用哪个声音念，点小三角先听听。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);

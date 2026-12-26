@@ -53,6 +53,13 @@ jobs:
           base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
           echo "tag=v${base}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
+      # 窗口的按钮、圆角画成哪代系统的样子，看编的时候用的 SDK：默认的 Xcode 旧，用这台上最新的
+      - name: Newest Xcode
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"
+          xcodebuild -version && xcrun --show-sdk-version
+
       # rust-toolchain.toml 定版本，rustup 第一次用时自动装；目标平台的标准库另加
       - name: Rust target
         shell: bash

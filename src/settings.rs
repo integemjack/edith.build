@@ -618,7 +618,7 @@ impl State {
             self.text_right(&bytes(*size), right, ry + 18.0, clip, look::SOFT);
             right -= 78.0;
             if *spare > 0 && !clears.is_empty() {
-                right = self.buttons(right, ry + 12.0, &[(&format!("{clears} {}…", bytes(*spare)), look::FILL3, Hit::Clear(*i))], clip, quads);
+                right = self.buttons(right, ry + 12.0, &[(&format!("{clears} {}", bytes(*spare)), look::FILL3, Hit::Clear(*i))], clip, quads);
             }
             self.words(name, 14.0, false, x + 14.0, ry + 7.0, right - x - 28.0, clip, look::INK);
             self.words(about, 11.5, false, x + 14.0, ry + 28.0, right - x - 28.0, clip, look::FAINT);
@@ -709,7 +709,7 @@ impl State {
         }
         self.card([x, ry, w, skills.len() as f32 * ROW], ROW, clip, quads);
         for (i, s) in skills.iter().enumerate().filter(|(i, _)| shown(ry + *i as f32 * ROW)) {
-            let all: &[(&str, u32, Hit)] = if s.source == "EDITH" { &[("改", look::FILL3, Hit::EditSkill(i)), ("删掉…", look::FILL3, Hit::RemoveSkill(i))] } else { &[] };
+            let all: &[(&str, u32, Hit)] = if s.source == "EDITH" { &[("改", look::FILL3, Hit::EditSkill(i)), ("删掉", look::FILL3, Hit::RemoveSkill(i))] } else { &[] };
             self.hit_in([x + 4.0, ry + i as f32 * ROW + 3.0, w - 8.0, ROW - 6.0], clip, Hit::Skill(i));
             self.draw_row(x, ry + i as f32 * ROW, w, &s.name, (&s.source, look::DIM), (&s.about, look::FAINT), false, false, all, clip, quads);
         }
@@ -728,7 +728,7 @@ impl State {
             self.card([x, ry, w, n as f32 * ROW], ROW, clip, quads);
             for i in (from..from + n).filter(|i| ry + (*i - from + 1) as f32 * ROW > top && ry + ((*i - from) as f32) * ROW < bottom) {
                 let d = &defs[i];
-                let all: &[(&str, u32, Hit)] = if d.fixed { &[] } else { &[("改", look::FILL3, Hit::EditDef(i)), ("删掉…", look::FILL3, Hit::RemoveDef(i))] };
+                let all: &[(&str, u32, Hit)] = if d.fixed { &[] } else { &[("改", look::FILL3, Hit::EditDef(i)), ("删掉", look::FILL3, Hit::RemoveDef(i))] };
                 self.hit_in([x + 4.0, ry + (i - from) as f32 * ROW + 3.0, w - 8.0, ROW - 6.0], clip, Hit::DefFile(i));
                 let name = if made == Made::Agent { d.name.clone() } else { format!("/{}", d.name) };
                 self.draw_row(x, ry + (i - from) as f32 * ROW, w, &name, (&d.source, look::DIM), (&d.about, look::FAINT), false, false, all, clip, quads);
@@ -773,7 +773,7 @@ impl State {
                 _ if users.is_empty() => "没看到模型、服务在用；命令、脚本里可能写着它".to_string(),
                     _ => format!("用在 {users}"),
                 };
-                let mut all = vec![("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉…", look::FILL3, Hit::RemoveSecret(i))];
+                let mut all = vec![("换掉", look::FILL3, Hit::SwapSecret(i)), ("删掉", look::FILL3, Hit::RemoveSecret(i))];
                 if from.is_some() {
                     all.insert(0, ("不是密钥", look::FILL3, Hit::ReleaseSecret(i)));
                 }

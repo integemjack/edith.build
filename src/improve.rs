@@ -295,8 +295,8 @@ impl State {
         let mut all = vec![(if open { "收起" } else { "看改动" }, look::FILL3, hit(Do::Show(i)))];
         match text(p, "status") {
             "pending" => all.extend([(if text(p, "kind") == "code" { "让它改" } else { "采用" }, look::TINT, hit(Do::Accept(i))), ("不用", look::FILL3, hit(Do::Dismiss(i)))]),
-            "branch" => all.extend([("推送…", look::TINT, hit(Do::Push(i))), ("丢掉…", look::FILL3, hit(Do::Discard(i)))]),
-            "blocked" => all.push(("丢掉…", look::FILL3, hit(Do::Discard(i)))),
+            "branch" => all.extend([("推送", look::TINT, hit(Do::Push(i))), ("丢掉", look::FILL3, hit(Do::Discard(i)))]),
+            "blocked" => all.push(("丢掉", look::FILL3, hit(Do::Discard(i)))),
             _ => {}
         }
         let warn = ["blocked", "failed", "reverted"].contains(&text(p, "status"));

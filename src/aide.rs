@@ -91,9 +91,12 @@ impl Entry {
         let files: Vec<&str> = self.data["attachments"].as_array().into_iter().flatten().filter_map(|f| f.as_str().or(f["path"].as_str())).collect();
         let mut blocks = match self.kind.as_str() {
             "user" => {
-                let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(self.text.clone())]);
+                // 定时任务到点交给它的：怎么收尾那几句是说给模型的
+                let timed = self.source.starts_with("loop:");
+                let text = if timed { crate::brain::shown(&self.text) } else { self.text.clone() };
+                let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(text)]);
                 m.files = files.iter().map(|f| f.to_string()).collect();
-                let from = if ["", "desktop"].contains(&&*self.source) { String::new() } else { format!("来自 {} · ", place(&self.source)) };
+                let from = if timed || ["", "desktop"].contains(&&*self.source) { String::new() } else { format!("来自 {} · ", place(&self.source)) };
                 m.from = Some(format!("{from}{}{}", if self.data["spoken"] == true { "语音 · " } else { "" }, self.time()));
                 return Some(m);
             }
@@ -258,6 +261,9 @@ pub enum Ask {
     Commands,
     /// 网页里选着的字（web.rs）；是不是剪切
     Picked(bool),
+    /// 从 Friday 搬归它管的那几样（bring.rs）：列、搬
+    Bring,
+    Brought,
     /// 只看成没成
     Do(&'static str),
     /// 顺便叫它去看看，不成也不说
@@ -287,7 +293,7 @@ pub struct Aide {
     older: bool,
     changed: Changed,
     /// 问过能装哪些了（本地语音装没装）
-    powered: bool,
+    pub powered: bool,
     /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
     returned: Option<(String, Vec<Attachment>)>,
     pub draft: String,
@@ -315,6 +321,9 @@ pub struct Aide {
     /// 找模型问到第几次了、回来的那次
     pub hunts: u64,
     pub hunted: Option<(u64, Answer)>,
+    /// 从 Friday 能搬的、搬完的（bring.rs）
+    pub bring: Option<Answer>,
+    pub brought: Option<Answer>,
     /// 输入框里能打的「/」命令（find.rs）
     pub commands: Vec<Command>,
     /// 各段会话在干什么（board.rs）
@@ -326,7 +335,7 @@ pub struct Aide {
     hailed: bool,
     /// 什么时候连稳的
     since: Option<Instant>,
-    installing: Option<Receiver<Result<(), String>>>,
+    pub installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     pub talk: Option<Talk>,
     pub wave: Arc<Mutex<Wave>>,
@@ -577,10 +586,16 @@ impl Aide {
                     self.conn = None;
                     let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
+                    let gone = || Some(Err((0, "和助手断开了，再试一次".into())));
                     for (_, what) in lost {
-                        if let Ask::Say(text, files) = what {
-                            self.give_back(text, files);
-                            self.note = Some("和助手断开了，刚才那句不一定送到了，放回输入框里".into());
+                        match what {
+                            Ask::Say(text, files) => {
+                                self.give_back(text, files);
+                                self.note = Some("和助手断开了，刚才那句不一定送到了，放回输入框里".into());
+                            }
+                            Ask::Bring => self.bring = gone(),
+                            Ask::Brought => self.brought = gone(),
+                            _ => {}
                         }
                     }
                     self.added = Some(Err("和助手断开了，再试一次".into()));
@@ -755,6 +770,8 @@ impl Aide {
                 self.news = Some(News::Saved(v["error"].as_str().unwrap_or("").into()));
             }
             (Ask::HooksSave, Err((_, e))) => self.news = Some(News::Saved(e)),
+            (Ask::Bring, r) => self.bring = Some(r),
+            (Ask::Brought, r) => self.brought = Some(r),
             (Ask::Do(what), Err((_, e))) => self.note = Some(format!("{what}没成：{e}")),
             (Ask::History, Err(_)) => self.older = false,
             (Ask::Powers | Ask::Stock | Ask::Code(_), Err((_, e))) => self.note = Some(e),
@@ -944,7 +961,7 @@ impl State {
         });
     }
 
-    fn install_aide(&mut self, o: &Opts) {
+    pub fn install_aide(&mut self, o: &Opts) {
         let Some(place) = &self.place else { return };
         let (program, args, envs) = crate::edith_command(o, place, &["tools", "install", "edith-friday"]);
         let (tx, rx) = channel();
@@ -1261,6 +1278,7 @@ impl State {
                 self.aide.later.extend(id);
             }
             Hit::AideTalk => self.call_aide(),
+            Hit::FitVoice => self.fit_voice(o),
             Hit::AideSpeech => {
                 self.aide.tell("装语音", "powers.install", json!({ "id": "voice" }));
             }
@@ -1572,7 +1590,7 @@ impl State {
         ry = self.draw_speed([x, ry, w], clip, quads);
         ry = self.draw_print([x, ry, w], clip, quads);
         ry = self.draw_channels([x, ry, w], clip, quads) + 14.0;
-        self.button_in(x, ry, "更多：名字、另用的模型、放宽权限…", look::FILL2, look::INK, Hit::AideMore, clip, quads);
+        self.button_in(x, ry, "更多：名字、另用的模型、放宽权限", look::FILL2, look::INK, Hit::AideMore, clip, quads);
         ry += 44.0;
         if let Some(p) = self.page.as_mut() {
             p.high = ry - from;
@@ -1643,6 +1661,17 @@ for line in sys.stdin:
             a.poll();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// 定时任务交给助手的那条：只写第几次、做什么；聊天工具里说的写从哪来
+    #[test]
+    fn a_loop_given_to_the_assistant_is_shown_short() {
+        let shown = |source: &str, text: &str| {
+            let m = Entry::new(&json!({ "id": "e", "at": "2026-12-22T14:00:00Z", "kind": "user", "source": source, "text": text })).msg().unwrap();
+            (m.blocks.iter().map(|b| if let Block::Text(t) = b { t.as_str() } else { "" }).collect::<String>(), m.from.unwrap().contains("来自"))
+        };
+        assert_eq!(shown("loop:telegram", "（定时任务 #1（每天 22:00）第 2 次到点，照下面的做。）\n\n提醒喝水"), ("定时任务 #1（每天 22:00）第 2 次到点\n提醒喝水".into(), false));
+        assert_eq!(shown("telegram", "（好的）\n提醒喝水"), ("（好的）\n提醒喝水".into(), true));
     }
 
     #[test]

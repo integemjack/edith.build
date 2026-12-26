@@ -209,8 +209,8 @@ impl State {
         let all: &[_] = match own {
             false => &[],
             // 旧的大脑改不了
-            true if s.config.is_empty() => &[("删掉…", look::FILL2, Hit::RemoveServer(i))],
-            true => &[("改", look::FILL2, Hit::EditServer(i)), ("删掉…", look::FILL2, Hit::RemoveServer(i))],
+            true if s.config.is_empty() => &[("删掉", look::FILL2, Hit::RemoveServer(i))],
+            true => &[("改", look::FILL2, Hit::EditServer(i)), ("删掉", look::FILL2, Hit::RemoveServer(i))],
         };
         let (x, w, clip) = self.draw_top(area, &name, &s.what, all, quads);
         let (top, bottom) = (clip[1], clip[3]);

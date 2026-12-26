@@ -841,6 +841,19 @@ impl Chat {
         Some(Pos { seg: i, piece, cur })
     }
 
+    /// 这一点上有字：鼠标在这里才是写字的光标（一行的字到哪为止，空着的不算）
+    pub fn on_words(&self, x: f32, y: f32) -> bool {
+        self.shown.iter().rev().find(|s| y >= s.2).is_some_and(|&(i, tx, ty)| {
+            self.segs[i].pieces.iter().filter(|p| y >= ty + p.y && y < ty + p.y + p.h).any(|p| {
+                let (px, py) = (x - tx - p.x, y - ty - p.y);
+                p.buffer.layout_runs().any(|r| {
+                    let (Some(a), Some(b)) = (r.glyphs.first(), r.glyphs.last()) else { return false };
+                    py >= r.line_top && py < r.line_top + r.line_height && px >= a.x - 2.0 && px < b.x + b.w + 2.0
+                })
+            })
+        })
+    }
+
     /// 鼠标点中了什么
     pub fn target(&self, x: f32, y: f32) -> Option<Target> {
         self.areas().into_iter().find(|(r, _)| inside(*r, x, y)).map(|a| a.1)
@@ -1324,6 +1337,10 @@ mod tests {
         for (r, t) in &areas {
             assert_eq!(chat.target(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0).as_ref(), Some(t));
         }
+        // 有字的地方才是写字的光标：这一行字后面空着的、最底下空着的都不算
+        let [x, y, w, h] = areas[1].0;
+        let mid = y + h / 2.0;
+        assert_eq!([(x + w / 2.0, mid), (x - 8.0, mid), (x + w + 40.0, mid), (x + w / 2.0, 590.0)].map(|(x, y)| chat.on_words(x, y)), [true, true, false, false]);
         // 展开以后还认得出是同一个
         let marks: Vec<_> = areas.iter().map(|a| chat.mark(&a.1)).collect();
         chat.update_message(0, MsgView { id: "h1".into(), user: false, lines: [vec![head(true), Line::Note("展开的".into())], body().into()].concat() }, false);

@@ -165,7 +165,7 @@ impl State {
         for (i, t) in loops.iter().enumerate() {
             if y + ROW > clip[1] && y < clip[3] {
                 let (paused, running) = (t["paused"] == true, t["runStartedAt"].is_string());
-                let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉…", look::FILL3, Hit::LoopRemove(i))];
+                let mut all = vec![(if paused { "恢复" } else { "暂停" }, look::FILL3, Hit::LoopPause(i)), ("删掉", look::FILL3, Hit::LoopRemove(i))];
                 // 没做成的一次：要么马上跑、要么删
                 if failed(t) {
                     all.remove(0);

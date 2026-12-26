@@ -502,12 +502,12 @@ impl State {
                 (true, "复制文件路径", Hit::Context(Pop::Link)),
                 (words, "复制全文", Hit::CopyFile),
                 (known, "复制改动", Hit::CopyDiff(at.unwrap_or(0))),
-                (known && free, "撤回这个文件的改动…", Hit::Revert(at.unwrap_or(0))),
+                (known && free, "撤回这个文件的改动", Hit::Revert(at.unwrap_or(0))),
                 (true, "刷新", Hit::Files(Do::Refresh)),
             ]);
         }
         all.extend([
-            (free && self.brain.changes.iter().any(|c| c.known), "撤回全部改动…", Hit::RevertAll),
+            (free && self.brain.changes.iter().any(|c| c.known), "撤回全部改动", Hit::RevertAll),
             (true, if self.files.hidden { "不显示隐藏文件" } else { "显示隐藏文件" }, Hit::Hidden),
             (!self.files.open.is_empty(), "目录全部收起", Hit::Files(Do::Collapse)),
             (true, "复制目录路径", Hit::Files(Do::CopyRoot)),
@@ -745,7 +745,7 @@ impl State {
                 let mut edge = right;
                 if over && c.known && free {
                     let b = [right - 20.0, row[1] + 2.0, 22.0, 22.0];
-                    self.small_sign(Icon::Undo, "撤回这个文件的改动…", b, clip, look::SOFT);
+                    self.small_sign(Icon::Undo, "撤回这个文件的改动", b, clip, look::SOFT);
                     self.hit_in(b, clip, Hit::Revert(i));
                     edge -= 26.0;
                 }
@@ -856,7 +856,7 @@ impl State {
             right = self.counts(c.added, c.removed, right, y + 9.0, clip) - 4.0;
             if c.known && !self.brain.generating() {
                 let b = [right - 24.0, y + 5.0, 24.0, 24.0];
-                self.small_sign(Icon::Undo, "撤回这个文件的改动…", b, clip, look::SOFT);
+                self.small_sign(Icon::Undo, "撤回这个文件的改动", b, clip, look::SOFT);
                 self.hits.push((b, Hit::Revert(i)));
                 right = b[0] - 6.0;
             }

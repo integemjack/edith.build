@@ -167,7 +167,7 @@ impl State {
         let mut y = top - self.scrolled(top, bottom, total);
 
         self.card([x, y, w, ROW * 3.0], ROW, clip, quads);
-        let bundled = [("恢复成自带的…", look::FILL3, Hit::Prompts(Do::Bundled))];
+        let bundled = [("恢复成自带的", look::FILL3, Hit::Prompts(Do::Bundled))];
         let bundled: Buttons = if busy || versions.len() < 2 && git { &[] } else { &bundled };
         self.draw_row(x, y, w, "放在哪", (if busy { "正在换" } else { "" }, look::DIM), (text(&state, "directory"), look::FAINT), false, !busy, bundled, clip, quads);
         y += ROW;
@@ -211,7 +211,7 @@ impl State {
                     act.push((if more > 0.0 { "收起" } else { "看改动" }, look::FILL3, Hit::Prompts(Do::Show(i))));
                 }
                 if i > 0 && !busy {
-                    act.push(("退回这版…", look::FILL3, Hit::Prompts(Do::Back(i))));
+                    act.push(("退回这版", look::FILL3, Hit::Prompts(Do::Back(i))));
                 }
                 let mut about = format!("{} · {}", text(v, "time"), text(v, "shortID"));
                 if let Some(score) = crate::marks::of(&self.aide.marks, text(v, "shortID")) {

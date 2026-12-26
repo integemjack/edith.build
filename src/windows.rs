@@ -11,7 +11,7 @@ use crate::fleet::{self, raw};
 use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
-use crate::{App, Hold, Opts, SIDEBAR_W, State, UserEvent, frame, look};
+use crate::{App, Hold, Opts, State, UserEvent, frame, look};
 
 /// 往某个窗口送事件（后台线程用）
 #[derive(Clone)]
@@ -48,10 +48,37 @@ pub enum Want {
     Another,
 }
 
+/// 侧边栏平时多宽、拖到最窄最宽
+const USUAL: f32 = 256.0;
+const LEAST: f32 = 200.0;
+const MOST: f32 = 480.0;
+
 impl State {
     /// 侧边栏多宽：收着的、单独一段会话的窗口没有
     pub fn side(&self) -> f32 {
-        if self.alone.is_some() || self.folded { 0.0 } else { SIDEBAR_W }
+        if self.alone.is_some() || self.folded {
+            return 0.0;
+        }
+        let most = (self.logical().0 - 400.0).clamp(LEAST, MOST);
+        self.kept.borrow().side().unwrap_or(USUAL).clamp(LEAST, most).round()
+    }
+
+    /// 鼠标在它右边那条线上：能拖宽窄
+    pub fn side_edge(&self, x: f32, y: f32) -> bool {
+        let at = self.side();
+        at > 0.0 && x >= at - 3.0 && x < at + 4.0 && y < self.logical().1 && !self.in_sheet() && self.menu.is_none() && self.popup.is_none() && self.viewing.is_none()
+    }
+
+    pub fn press_side_edge(&mut self, x: f32, y: f32) -> bool {
+        if !self.side_edge(x, y) {
+            return false;
+        }
+        if self.clicked(x, y) == 2 {
+            self.kept.borrow_mut().widen_side(None); // 双击：回到平时那么宽
+        } else {
+            self.hold = Hold::SideEdge;
+        }
+        true
     }
 
     /// 收起、展开会话列表
@@ -103,7 +130,7 @@ impl State {
     pub fn dragging_row(&self) -> Option<(&str, bool)> {
         let Hold::Row(id, from) = &self.hold else { return None };
         let (x, y) = self.mouse;
-        ((from.0 - x).abs() + (from.1 - y).abs() > 6.0).then_some((id, x > SIDEBAR_W || x < 0.0 || y < 0.0 || y > self.logical().1))
+        ((from.0 - x).abs() + (from.1 - y).abs() > 6.0).then_some((id, x > self.side() || x < 0.0 || y < 0.0 || y > self.logical().1))
     }
 
     pub fn release_row(&mut self) {

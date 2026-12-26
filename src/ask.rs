@@ -158,6 +158,12 @@ impl State {
                 let id = b.current().filter(|_| !b.generating() && n > 0)?;
                 question(id, format!("撤回这段会话改的 {n} 个文件？"), "都回到这段会话改之前的样子，别人后来改的留着。", "撤回")
             }
+            Hit::FitVoice => {
+                let (title, said) = self.fit_question();
+                let mut q = question(self.host(), title, said, "下载安装");
+                q.buttons[1].1 = look::TINT;
+                q
+            }
             Hit::Improve(improve::Do::Push(i)) => {
                 let p = self.aide.improve["proposals"].get(i)?;
                 let mut q = question(text(p, "id"), format!("推送「{}」？", short(&text(p, "summary"))), format!("把分支 {} 推到远程仓库；合并由你决定。", text(p, "branch")), "推送");

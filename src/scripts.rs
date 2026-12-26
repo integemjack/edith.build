@@ -96,7 +96,7 @@ impl State {
             let buttons = if t["plugin"].as_str().is_some_and(|p| !p.is_empty()) {
                 Vec::new()
             } else {
-                vec![("删掉…", look::FILL3, Hit::RemoveScript(i)), (turn, look::FILL3, Hit::SwitchScript(i))]
+                vec![("删掉", look::FILL3, Hit::RemoveScript(i)), (turn, look::FILL3, Hit::SwitchScript(i))]
             };
             let open = if buttons.is_empty() { Hit::ScriptFile(i) } else { Hit::EditScript(i) };
             self.hit_in([x + 4.0, ry + 3.0, w - 8.0, ROW - 6.0], clip, open);

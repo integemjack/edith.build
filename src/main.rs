@@ -37,6 +37,7 @@ mod doing;
 mod drops;
 mod files;
 mod find;
+mod fitting;
 mod fleet;
 mod folders;
 mod fonts;
@@ -142,7 +143,6 @@ use scene3d::Scene3d;
 use shaper::Shaper;
 use text::{Src, TextSys};
 
-const SIDEBAR_W: f32 = 256.0;
 /// 几种权限：怎么记、叫什么、什么意思
 const MODES: [(&str, &str, &str); 3] =
     [("auto", "自动", "都自动执行，删除类的先问"), ("plan", "计划", "先给计划，确认后再做；会改动系统的都问"), ("full", "完全", "包括删除都自动执行，不再问")];
@@ -684,6 +684,8 @@ enum Hit {
     AideLater,
     AideTalk,
     AideSpeech,
+    /// 装上听写、念话要用的（fitting.rs）
+    FitVoice,
     /// 念话的声音：加、选第几个（0 是默认）、删第几个
     AddVoice,
     PickVoice(usize),
@@ -734,8 +736,9 @@ enum Hold {
     Row(String, (f32, f32)),
     /// 拖右边那几张卡片的边（cards.rs）
     CardEdge(usize),
-    /// 拖文件卡片里单子的边
+    /// 拖文件卡片里单子的边、会话列表的边
     FileEdge,
+    SideEdge,
     /// 终端里选字、鼠标归里面的程序
     Terminal,
     TerminalMouse(u8),
@@ -801,6 +804,8 @@ struct State {
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
+    /// 导入分几头：大脑搬完了还要助手搬的（bring.rs）
+    rest: Option<bring::Rest>,
     /// 别的工具里有、这里没有的（bring.rs）
     news: Option<bring::News>,
     /// 会话正在带到别处的那一趟（give.rs）
@@ -808,6 +813,7 @@ struct State {
     /// 连上以后打开哪段（带过去的）
     wanted: Option<String>,
     dictation: Option<dictate::Dictation>,
+    fitting: Option<fitting::Fitting>,
     reading: Option<aloud::Reading>,
     /// 按着说话；正给第几个快捷键按新的（keys.rs）
     talking: Option<keys::Talking>,
@@ -1507,6 +1513,7 @@ impl State {
         }
         self.follow_aide(o);
         self.follow_dictation(o);
+        self.follow_fitting(o);
         self.follow_reading(o);
         self.follow_brain();
         if let Some(id) = self.brain.parted.take() {
@@ -1727,10 +1734,10 @@ impl State {
                 let mut all: Vec<Choice> = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), self.aide.usage.of(m))).collect();
                 // 只有一家时写在模型后面，几家的在各自那块里（menus.rs）
                 if let Some(label) = model.filter(|m| self.one_shop() && !self.aide.usage.signing(m)).and_then(|m| self.aide.usage.sign_in(m)) {
-                    all.push((CONSOLE.into(), format!("{label}…"), String::new()));
+                    all.push((CONSOLE.into(), label.into(), String::new()));
                 }
                 if self.brain.manage && self.alone.is_none() {
-                    all.push((MANAGE.into(), "加、改模型…".into(), String::new()));
+                    all.push((MANAGE.into(), "加、改模型".into(), String::new()));
                 }
                 (all, model.map(|m| m.id.clone()).unwrap_or_default())
             }
@@ -1740,7 +1747,7 @@ impl State {
                 (levels.iter().map(|l| (l.clone(), brain::level_name(l, levels.len()).to_string(), String::new())).collect(), prefs.thinking)
             }
             Pref::Plus => {
-                let mut all = vec![(String::new(), "添加附件…".to_string(), String::new())];
+                let mut all = vec![(String::new(), "添加附件".to_string(), String::new())];
                 for (head, pref) in [("权限", Pref::Mode), ("模式", Pref::Team)] {
                     all.push((HEAD.into(), head.into(), String::new()));
                     all.extend(self.choices(pref).0);
@@ -1802,17 +1809,18 @@ impl State {
 
     /// 输入框里面：左边加号（附件、权限、模式；助手的只有附件），右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
     pub fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, aide: bool, quads: &mut Vec<Quad>) {
+        let note = self.fitting_note().filter(|_| !aide && self.dictation.is_none());
         let (word, talk, on) = match aide {
             true => (if self.aide.on_call() { "挂断" } else { "说话" }, Hit::AideTalk, self.aide.on_call()),
-            false => (self.dictating(), Hit::Dictate, self.dictation.is_some()),
+            false => (note.as_deref().unwrap_or(self.dictating()), Hit::Dictate, self.dictation.is_some()),
         };
         let y = cr[1] + cr[3] - 24.0 - KEY / 2.0;
         let mic = cr[0] + cr[2] - 9.0 - KEY - (KEY + 6.0) * if stop { 2.0 } else { 1.0 };
         let w = wave_w(cr[2]);
         if let Some(wave) = self.wave(aide) {
             self.draw_wave(&wave, [mic - 8.0 - w, y + 3.0, w, KEY - 6.0], quads);
-        } else if on {
-            // 正在打开、正在认最后一句
+        } else if on || note.is_some() {
+            // 正在装、正在打开、正在认最后一句
             let (k, w, h) = self.text.label(word, 12.5, false, Some(w));
             self.text.push(Src::Label(k), mic - 8.0 - w, y + (KEY - h) / 2.0, NO_CLIP, look::DIM);
         }
@@ -1867,13 +1875,14 @@ impl State {
         let mut x = cr[0] + 6.0;
         // 还没说话：在哪个目录里干（同 Friday）；说了话就不能换了
         if let Some(place) = self.place.as_ref().filter(|_| self.brain.conv.is_none() && self.alone.is_none()) {
-            let (dir, hit) = (place.name(), Hit::Menu(Pref::Dir));
+            let (dir, whole, hit) = (place.name(), place.short(), Hit::Menu(Pref::Dir));
             let (k, lw, lh) = self.text.label(&format!("{dir} ▾"), 12.5, false, Some(150.0));
             let r = [x, y, lw + 36.0, 26.0];
             under(self, r, hit, quads);
             self.text.push(Src::Icon(icon::Icon::Folder, 14), x + 8.0, y + 6.0, NO_CLIP, look::DIM);
             self.text.push(Src::Label(k), x + 28.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
             self.name(&format!("工作目录：{dir}"), r, None);
+            self.hint(&whole, r, NO_CLIP);
             self.hits.push((r, hit));
             x += r[2] + 2.0;
         }
@@ -2491,26 +2500,21 @@ impl State {
     }
 
     fn draw_sidebar(&mut self, h: f32, quads: &mut Vec<Quad>) {
-        let clip = [0.0, 0.0, SIDEBAR_W, h];
+        let wide = self.side();
+        let clip = [0.0, 0.0, wide, h];
         let wash = self.wash();
-        quads.push(Quad::new(0.0, 0.0, SIDEBAR_W, h, if self.gpu.clear { gfx::sheer(look::SIDE, look::sheer()) } else { rgba(look::SIDE, 1.0) }, 0.0, NO_CLIP));
-        quads.push(Quad::new(SIDEBAR_W - 1.0, 0.0, 1.0, h, wash(look::FILL2), 0.0, NO_CLIP));
-        let name = self.place.as_ref().map_or("选目录".into(), Place::name);
-        let left = frame::left() / self.zoom;
-        let (k, lw, lh) = self.text.label(&format!("{name}  ▾"), 14.5, true, Some(SIDEBAR_W - left - 62.0));
-        let r = [left, HEAD_Y, lw + 18.0, 28.0];
-        if self.over(r) || self.menu.as_ref().is_some_and(|m| m.is_from(Pref::Dir, r)) {
-            quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
+        quads.push(Quad::new(0.0, 0.0, wide, h, if self.gpu.clear { gfx::sheer(look::SIDE, look::sheer()) } else { rgba(look::SIDE, 1.0) }, 0.0, NO_CLIP));
+        let hot = self.hold == Hold::SideEdge || self.hold == Hold::None && self.side_edge(self.mouse.0, self.mouse.1);
+        quads.push(Quad::new(wide - 1.0, 0.0, 1.0, h, wash(look::FILL2), 0.0, NO_CLIP));
+        if hot {
+            quads.push(Quad::new(wide - 3.0, h / 2.0 - 25.0, 5.0, 50.0, rgba(look::ACCENT, 1.0), 2.5, NO_CLIP));
         }
-        self.text.push(Src::Label(k), left + 9.0, (HEADER_H - lh) / 2.0, clip, look::INK);
-        self.hint(&self.place.as_ref().map_or(String::new(), Place::short), r, clip);
-        self.hits.push((r, Hit::Menu(Pref::Dir)));
         // 新对话
-        let r = [SIDEBAR_W - 41.0, HEAD_Y, 32.0, 28.0];
+        let r = [wide - 41.0, HEAD_Y, 32.0, 28.0];
         if self.over(r) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
-        self.text.push(Src::Icon(icon::Icon::Compose, 18), r[0] + 7.0, r[1] + 5.0, clip, look::SOFT);
+        self.text.push(Src::Icon(icon::Icon::Compose, signs::TOP), r[0] + 6.0, r[1] + 4.0, clip, look::SOFT);
         self.explain("新对话", r, clip);
         self.hits.push((r, Hit::New));
         // 断了：写在最下面那行上面，点了再连
@@ -2526,15 +2530,15 @@ impl State {
         // 底部：新版本、断了、在哪台机器
         self.draw_update(floor - 8.0 - high, quads);
         if cut {
-            let (k, lw, lh) = self.text.label("没连着，点这里再连", 12.5, false, Some(SIDEBAR_W - 44.0));
-            let r = [8.0, h - 78.0, SIDEBAR_W - 17.0, 34.0];
+            let (k, lw, lh) = self.text.label("没连着，点这里再连", 12.5, false, Some(wide - 44.0));
+            let r = [8.0, h - 78.0, wide - 17.0, 34.0];
             quads.push(Quad::fill(r, look::AMBER_BG, 10.0, clip));
             self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
             self.hint(&self.state_line().0, r, clip);
             self.hits.push((r, Hit::Connect));
         }
-        quads.push(Quad::new(0.0, h - 36.0, SIDEBAR_W - 1.0, 1.0, wash(look::FILL2), 0.0, clip));
-        let r = [SIDEBAR_W - 38.0, h - 32.0, 28.0, 28.0];
+        quads.push(Quad::new(0.0, h - 36.0, wide - 1.0, 1.0, wash(look::FILL2), 0.0, clip));
+        let r = [wide - 38.0, h - 32.0, 28.0, 28.0];
         if self.over(r) {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL2), 6.0, clip));
         }
@@ -2593,16 +2597,16 @@ impl State {
             std::mem::swap(&mut self.page, &mut self.back);
             self.behind = true;
         }
-        // 侧边栏上弹的菜单在最上面，也盖着底下的
+        // 侧边栏上弹的菜单、右键菜单在最上面，也盖着底下的
         let roams = !sheet && self.menu.as_ref().is_some_and(menus::Menu::roams);
-        if sheet || asked || roams {
+        if sheet || asked || roams || self.popup.is_some() {
             self.mouse = (-1.0, -1.0);
         }
 
         // ---- 左：会话列表 ----
         if self.side() > 0.0 {
             if self.gpu.clear {
-                under.push(Quad::new(SIDEBAR_W, 0.0, w, h, rgba(look::BG, 1.0), 0.0, NO_CLIP));
+                under.push(Quad::new(self.side(), 0.0, w, h, rgba(look::BG, 1.0), 0.0, NO_CLIP));
             }
             self.draw_sidebar(h, &mut under);
             self.draw_rails(0, &mut under);
@@ -2657,7 +2661,7 @@ impl State {
                 if self.over(r) {
                     under.push(Quad::fill(r, look::FILL2, 6.0, NO_CLIP));
                 }
-                self.text.push(Src::Icon(icon, 18), r[0] + 7.0, r[1] + 5.0, NO_CLIP, look::SOFT);
+                self.text.push(Src::Icon(icon, signs::TOP), r[0] + 6.0, r[1] + 4.0, NO_CLIP, look::SOFT);
                 if let Some(color) = self.nudge().filter(|_| self.folded && hit == Hit::Fold) {
                     under.push(Quad::new(r[0] + 24.0, r[1] + 3.0, 7.0, 7.0, rgba(color, 1.0), 3.5, NO_CLIP));
                 }
@@ -2981,7 +2985,7 @@ impl State {
         if sheet {
             std::mem::swap(&mut self.page, &mut self.back);
             self.behind = false;
-            if !asked {
+            if !asked && self.popup.is_none() {
                 self.mouse = mouse;
             }
             // 弹着菜单：底下的按钮不跟着鼠标亮
@@ -3018,6 +3022,7 @@ impl State {
             }
         }
 
+        self.mouse = mouse;
         if self.popup.is_none() {
             self.draw_ring(&mut top);
         }
@@ -3355,9 +3360,14 @@ impl State {
         let icon = if self.hold != Hold::None {
             self.cursor
         } else {
-            match self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
+            let hit = self.hits.iter().rev().find(|h| inside(h.0, x, y));
+            match hit.map(|h| h.1) {
                 _ if self.edge_cursor(x, y).is_some() => self.edge_cursor(x, y).unwrap(),
+                // 右键菜单盖着底下的
+                Some(_) if hit.is_some_and(|h| self.in_popup(h.0)) => CursorIcon::Pointer,
+                _ if self.popup.is_some() => CursorIcon::Default,
                 Some(Hit::Sheet | Hit::Web(web::Do::Page)) => CursorIcon::Default,
+                _ if self.side_edge(x, y) => CursorIcon::ColResize,
                 _ if self.card_cursor(x, y).is_some() => self.card_cursor(x, y).unwrap(),
                 _ if self.file_edge(x, y) => CursorIcon::ColResize,
                 _ if self.rail_at(x, y).is_some() => CursorIcon::Default,
@@ -3366,9 +3376,12 @@ impl State {
                 None if self.card_on(Card::Term) && inside(self.terms.rect, x, y) => CursorIcon::Text,
                 None if y < HEADER_H || (self.page.is_some() && !self.aide.shown) || !inside(self.list_rect, x, y) => CursorIcon::Default,
                 None if self.chat.target(x, y).is_some() => CursorIcon::Pointer,
-                None => CursorIcon::Text,
+                None if self.chat.on_words(x, y) => CursorIcon::Text,
+                None => CursorIcon::Default,
             }
         };
+        // 能拖的那条线亮起来、暗下去
+        let edge = icon != self.cursor && [icon, self.cursor].contains(&CursorIcon::ColResize);
         if icon != self.cursor {
             self.cursor = icon;
             self.window.set_cursor(icon);
@@ -3376,7 +3389,13 @@ impl State {
         let on_rail = self.rail_at(x, y).map(|r| r.of);
         let slid = on_rail != std::mem::replace(&mut self.on_rail, on_rail);
         match self.hold.clone() {
-            Hold::None => slid || y < HEADER_H || self.tipping.is_some() || self.card_full() || !self.on_chat(x, y) || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
+            // 菜单开着：指着哪项算哪项，不管它盖在什么上面
+            Hold::None if self.menu.is_some() => {
+                self.over_menu(x, y);
+                true
+            }
+            Hold::None if self.popup.is_some() => true,
+            Hold::None => slid || edge || y < HEADER_H || self.tipping.is_some() || self.card_full() || !self.on_chat(x, y) || self.page.is_some() || y > self.composer_rect()[1] || self.over_changed(x, y) || x < self.side() || self.panel.tl.drag.is_some() || self.panel.ov.drag.is_some(),
             Hold::Chat(_) => {
                 let (at, clicks) = (self.clicks.1, self.clicks.2);
                 if (at.0 - x).abs() + (at.1 - y).abs() > 4.0 && clicks == 1 {
@@ -3407,6 +3426,10 @@ impl State {
                 self.drag_file_edge(x);
                 true
             }
+            Hold::SideEdge => {
+                self.kept.borrow_mut().widen_side(Some(x));
+                true
+            }
             Hold::Terminal | Hold::TerminalMouse(_) => {
                 self.drag_terminal(x, y);
                 true
@@ -3423,12 +3446,8 @@ impl State {
         }
     }
 
-    /// 鼠标移到（移出）哪条话、菜单里的哪项上了；要重画回 true
+    /// 鼠标移到（移出）哪条话、补全的哪项上了；要重画回 true
     fn over_changed(&mut self, x: f32, y: f32) -> bool {
-        if self.menu.is_some() {
-            self.over_menu(x, y);
-            return true;
-        }
         if self.words.holds(x, y) {
             if let Some(Hit::Word(i)) = self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) {
                 self.words.point(i);
@@ -3608,10 +3627,12 @@ impl App {
             files: Default::default(),
             aide: Default::default(),
             carrying: None,
+            rest: None,
             news: None,
             over: None,
             wanted: None,
             dictation: None,
+            fitting: None,
             reading: None,
             talking: None,
             recording: None,
@@ -4172,6 +4193,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                         if hit == Some(Hit::CloseWindow) {
                             st.closing = true;
+                            return;
+                        }
+                        if button == MouseButton::Left && st.press_side_edge(mx, my) {
+                            st.window.request_redraw();
                             return;
                         }
                         if st.press_frame(hit, button, mx, my) {

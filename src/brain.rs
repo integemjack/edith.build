@@ -3590,7 +3590,7 @@ fn from_terminal(text: &str) -> Option<(String, String)> {
 }
 
 /// 用户的话给人看的样子：去掉大脑给模型附的（钩子补的、发出时间、标来源的第一行；同 edith-friday 的 shown_user_text）
-fn shown(text: &str) -> String {
+pub fn shown(text: &str) -> String {
     let text = text.split_once("\n\n[用户配的钩子补充的信息]\n").map_or(text, |(said, _)| said);
     let mut text = match text.rsplit_once("\n\n") {
         Some((said, note)) if note.starts_with("（发出时间：") && note.ends_with('）') && !note.contains('\n') => said,

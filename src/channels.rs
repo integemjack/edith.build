@@ -245,7 +245,7 @@ impl State {
         for (i, c) in channels.iter().enumerate() {
             let off = c["enabled"] == false;
             self.hit_in([x + 4.0, y + 3.0, w - 8.0, 44.0], clip, Hit::ChannelOpen(i));
-            let all = [("设置", look::FILL3, Hit::ChannelOpen(i)), ("删掉…", look::FILL3, Hit::ChannelRemove(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i))];
+            let all = [("设置", look::FILL3, Hit::ChannelOpen(i)), ("删掉", look::FILL3, Hit::ChannelRemove(i)), (if off { "打开" } else { "关掉" }, look::FILL3, Hit::ChannelSwitch(i))];
             let who: Vec<String> = bound(c).into_iter().map(|b| b.2).collect();
             let detail = if who.is_empty() { "还没绑人：点「设置」出绑定码".into() } else { format!("绑了 {}", who.join("、")) };
             let detail = [text(c, "statusText"), &detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -322,7 +322,7 @@ impl State {
         }
         self.card([x, y, w, all.len() as f32 * 44.0], 44.0, clip, quads);
         for (i, (group, _, name)) in all.iter().enumerate() {
-            let left = self.buttons(x + w - 14.0, y + 8.0, &[("解绑…", look::FILL3, Hit::Unbind(i))], clip, quads);
+            let left = self.buttons(x + w - 14.0, y + 8.0, &[("解绑", look::FILL3, Hit::Unbind(i))], clip, quads);
             let name = if *group { format!("{name} · 群") } else { name.clone() };
             self.words(&name, 14.0, false, x + 14.0, y + 11.0, left - x - 26.0, clip, look::INK);
             y += 44.0;

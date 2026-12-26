@@ -38,6 +38,12 @@ else
   grep -aqF "$TAG" "$PROGRAM" || { echo "编出来的不是 $TAG" >&2; exit 1; }
 fi
 
+# macOS 26 起，用旧 SDK 编的程序窗口按钮、圆角还是老样子
+if [[ "$KEY" == macos-* ]]; then
+  SDK="$(vtool -show-build "$PROGRAM" | awk '$1 == "sdk" { print $2 }')"
+  [ "${SDK%%.*}" -ge 26 ] || { echo "是用 macOS ${SDK} 的 SDK 编的，要 26 以上：换新一点的 Xcode" >&2; exit 1; }
+fi
+
 # 要带的大脑
 if [ -n "${EDITH_BRAIN:-}" ]; then
   BRAIN="$EDITH_BRAIN"; BRAIN_TAG="${EDITH_BRAIN_TAG:?给了 EDITH_BRAIN 也要给 EDITH_BRAIN_TAG}"

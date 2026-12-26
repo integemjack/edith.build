@@ -63,8 +63,9 @@ struct Data {
     /// 会话列表按日子分组（平时按目录）、收着的组
     by_time: bool,
     shut_groups: BTreeSet<String>,
-    /// 会话列表收着
+    /// 会话列表收着；拖过的宽度
     folded: bool,
+    side: Option<f32>,
     /// 下面的子会话收着的会话
     shut: BTreeSet<String>,
     /// 右边那列卡片占窗口的几成（拖过才有）
@@ -189,6 +190,14 @@ impl Kept {
     pub fn fold(&mut self, on: bool) {
         self.data.folded = on;
         self.save();
+    }
+
+    pub fn side(&self) -> Option<f32> {
+        self.data.side
+    }
+
+    pub fn widen_side(&mut self, wide: Option<f32>) {
+        self.data.side = wide;
     }
 
     pub fn shut(&self) -> &BTreeSet<String> {

@@ -207,7 +207,7 @@ impl State {
             }
             if y + tall(p) > clip[1] && y < clip[3] {
                 let off = p["enabled"] == false;
-                let mut all = vec![(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPlugin(i)), ("删掉…", look::FILL3, Hit::RemovePlugin(i))];
+                let mut all = vec![(if off { "打开" } else { "关掉" }, look::FILL3, Hit::SwitchPlugin(i)), ("删掉", look::FILL3, Hit::RemovePlugin(i))];
                 // 从文件夹装的：再读一遍那个文件夹
                 if p["source"]["type"] == "github" || p["sourceLabel"].as_str().and_then(bundle::local).is_some() {
                     all.insert(0, ("更新", look::FILL3, Hit::UpdatePlugin(i)));
@@ -238,7 +238,7 @@ impl State {
             self.draw_field(0, [x, y, w, 36.0], "GitHub 地址，或者这台电脑上的文件夹、.zip", NO_CLIP, quads);
             let label = if busy { "正在看…" } else { "看看有什么" };
             let mut at = x;
-            for (label, bg, fg, hit) in [(label, look::TINT, look::INK, Hit::SavePage),  ("选文件夹…", look::FILL2, look::INK, Hit::PickPlugin(false)), ("选打好的包…", look::FILL2, look::INK, Hit::PickPlugin(true)), ("取消", look::FILL2, look::SOFT, Hit::BackToList)] {
+            for (label, bg, fg, hit) in [(label, look::TINT, look::INK, Hit::SavePage),  ("选文件夹", look::FILL2, look::INK, Hit::PickPlugin(false)), ("选打好的包", look::FILL2, look::INK, Hit::PickPlugin(true)), ("取消", look::FILL2, look::SOFT, Hit::BackToList)] {
                 at += self.button(at, y + 50.0, label, bg, fg, hit, quads)[2] + 8.0;
             }
             self.draw_page_error(x, y + 88.0, w);
