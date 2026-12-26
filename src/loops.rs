@@ -96,10 +96,6 @@ fn detail(t: &Value) -> String {
 impl State {
     /// 打了「/loop …」：交给助手那头，等连上再送
     pub fn send_loop(&mut self, text: String) {
-        // 没连上就不收，同平常发一句
-        if !self.brain.connected() {
-            return;
-        }
         self.composer.take();
         self.retry_aide();
         self.brain.time(text);

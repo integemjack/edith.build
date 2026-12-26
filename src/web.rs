@@ -534,7 +534,7 @@ impl State {
         if self.pictures.live_size().is_some() {
             self.pictures.push(LIVE, false, body, NO_CLIP, round);
         } else {
-            let says = if self.aide.connected() { "正在等网页的画面…" } else { "和助手断开了，正在重新连…" };
+            let says = if self.aide.connected() { "正在等网页的画面…" } else { "后台程序断开了，正在重新连…" };
             self.words(says, 13.0, false, body[0] + 20.0, body[1] + 18.0, body[2] - 40.0, NO_CLIP, look::DIM);
         }
         self.name("网页的画面", body, None);

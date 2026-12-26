@@ -462,7 +462,8 @@ impl State {
         let (proxy, at) = (self.proxy.clone(), self.side_scroll);
         self.go_to(place, o, &proxy);
         // 键盘走到的那一行已经不是原来那行了
-        (self.side_scroll, self.wanted, self.ring) = (at, id, None);
+        (self.side_scroll, self.ring) = (at, None);
+        self.open_there(id);
     }
 
     pub fn press_side(&mut self, hit: Hit, o: &Opts) -> bool {

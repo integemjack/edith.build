@@ -78,6 +78,8 @@ struct Data {
     /// 别的工具里有新东西时怎么办（bring.rs）：空的是提一句，auto 直接导入，off 不管；提过的不再提
     news: String,
     offered: BTreeSet<String>,
+    /// 答应过把录音发给哪几家在线服务（fitting.rs）
+    ears: BTreeSet<String>,
 }
 
 /// 收着的展开、展开的收着
@@ -85,6 +87,14 @@ fn turn(shut: &mut BTreeSet<String>, key: &str) {
     if !shut.remove(key) {
         shut.insert(key.into());
     }
+}
+
+/// 按了发送、还发不了的一句：在哪段、什么样子
+pub struct Eager {
+    of: String,
+    text: String,
+    files: usize,
+    later: bool,
 }
 
 #[derive(Default)]
@@ -171,6 +181,15 @@ impl Kept {
 
     pub fn sort_by_time(&mut self, on: bool) {
         self.data.by_time = on;
+        self.save();
+    }
+
+    pub fn ears(&self) -> &BTreeSet<String> {
+        &self.data.ears
+    }
+
+    pub fn trust_ear(&mut self, by: String) {
+        self.data.ears.insert(by);
         self.save();
     }
 
@@ -337,9 +356,58 @@ impl State {
     /// 输入框里的字算谁的
     fn draft_key(&self) -> String {
         match (self.brain.current(), &self.place) {
+            // 等着打开的那段：这会儿打的字就是给它的
+            _ if self.to_open().is_some() => self.to_open().unwrap_or_default(),
             (Some(id), _) if !self.brain.blank() => id.to_string(),
             (_, Some(p)) => format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir),
             _ => String::new(),
+        }
+    }
+
+    /// 连上就打开的那段（单独的窗口、点了别的机器上的）
+    pub fn to_open(&self) -> Option<String> {
+        self.alone.clone().filter(|id| !id.is_empty()).or(self.wanted.clone()).filter(|_| !self.picked && self.place.is_some())
+    }
+
+    /// 刚换到别处：连上就打开这段。这会儿起打的字都是给它的
+    pub fn open_there(&mut self, id: Option<String>) {
+        self.park();
+        self.wanted = id;
+        self.unpark();
+    }
+
+    /// 这会儿还发不了的先收着（`eager`）：为什么、等什么
+    fn not_yet(&self) -> Option<&'static str> {
+        match () {
+            _ if !self.brain.connected() || self.to_open().is_some() => Some("还没连上，连上就发出去"),
+            _ if self.brain.files.iter().any(|f| f.path.is_none()) => Some("附件还没传完，传完就发出去"),
+            _ => None,
+        }
+    }
+
+    /// 按了发送。还发不了的：话留在输入框里，能发了自己发
+    pub fn hold_on(&mut self, text: &str, later: bool) -> bool {
+        let Some(why) = self.not_yet() else { return false };
+        if !text.trim().is_empty() || !self.brain.files.is_empty() {
+            // 命令行给的话还不在输入框里
+            if self.composer.text != text {
+                self.composer.set(text);
+            }
+            self.eager = Some(Eager { of: self.draft_key(), text: text.into(), files: self.brain.files.len(), later });
+            self.say(why.into());
+        }
+        true
+    }
+
+    /// 收着的能发了就发；又改了、换到别处了、有附件没传成的不替人发
+    pub fn follow_eager(&mut self) {
+        let Some(e) = &self.eager else { return };
+        if e.of != self.draft_key() || e.text != self.composer.text || e.files != self.brain.files.len() {
+            self.eager = None;
+            return self.say("和按发送的时候不一样了，要发再按一次".into());
+        }
+        if self.composer.preedit.is_none() && self.not_yet().is_none() && let Some(e) = self.eager.take() {
+            self.send_as(e.text, e.later);
         }
     }
 

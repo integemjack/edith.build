@@ -930,8 +930,9 @@ struct State {
     toast: Option<(String, Instant)>,
     /// 到这时候醒来重画一次
     wake_at: Option<Instant>,
-    /// 什么时候存一次草稿（kept.rs）
+    /// 什么时候存一次草稿、按了发送还发不了的那句（kept.rs）
     keep_at: Option<Instant>,
+    eager: Option<kept::Eager>,
     /// 立体图标（shapes.rs）；在干什么那一条（doing.rs）
     shapes: shapes::Shapes,
     strip: doing::Strip,
@@ -1289,6 +1290,7 @@ impl State {
     fn go_to(&mut self, place: impl Into<Option<Place>>, o: &Opts, proxy: &Post) {
         let place = place.into();
         self.park();
+        self.wanted = None;
         // 同一台机器上助手还是那个：跟它说了一半的留着
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
         let kept = (from.is_some() && from == to).then(|| self.unsaid());
@@ -1516,6 +1518,7 @@ impl State {
         self.follow_aide(o);
         self.follow_dictation(o);
         self.follow_fitting(o);
+        self.follow_eager();
         self.follow_reading(o);
         self.follow_brain();
         if let Some(id) = self.brain.parted.take() {
@@ -1537,10 +1540,15 @@ impl State {
             self.kept.borrow_mut().add(&id, &text);
         }
         if self.brain.listed && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
-            self.picked = true;
+            // 先打开再算数：等的时候打的字跟着过去
+            let opens = self.to_open();
+            if let Some(id) = &opens {
+                self.open(id);
+            }
+            (self.picked, self.wanted) = (true, None);
             let list = &self.brain.summaries;
-            if let Some(id) = self.alone.clone().filter(|id| !id.is_empty()).or(self.wanted.take()) {
-                return self.open(&id);
+            if opens.is_some() {
+                return;
             }
             let pick = match &o.open {
                 _ if !self.autos => None,
@@ -1644,7 +1652,7 @@ impl State {
         self.unpark();
     }
 
-    /// 发一句；没连上、附件没传完就不收，话留在输入框里
+    /// 发一句；没连上、附件没传完的先收着，能发了自己发
     fn send(&mut self, text: String) {
         self.send_as(text, false);
     }
@@ -1652,6 +1660,9 @@ impl State {
     /// later：正在干就排在这一轮后面
     fn send_as(&mut self, text: String, later: bool) {
         self.drop_dictation();
+        if self.hold_on(&text, later) {
+            return;
+        }
         // 正在问你：打的字是这一题的回答（带着附件的、改以前的话照常发）
         if self.brain.questioned().is_some_and(|q| q.secret.is_none()) && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
             if !text.trim().is_empty() {
@@ -2845,7 +2856,7 @@ impl State {
             self.composer.draw(Src::Composer, cr[0] + TEXT_X, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
             self.hits.push((cr, Hit::Composer));
             let c = &self.composer;
-            let can = self.brain.connected() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
+            let can = self.eager.is_none() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
             let stop = self.brain.moving().then(|| (Hit::Stop, self.brain.stopping()));
             self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
             if self.brain.connected() {
@@ -3713,6 +3724,7 @@ impl App {
             toast: None,
             wake_at: None,
             keep_at: None,
+            eager: None,
             shapes,
             strip: Default::default(),
             asks: Vec::new(),
@@ -4293,7 +4305,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Give(give::Do::Follow)) => {
                                 if let Some((place, id)) = st.given_place() {
                                     st.go_to(place, &o, &post);
-                                    st.wanted = Some(id);
+                                    st.open_there(Some(id));
                                 }
                             }
                             Some(Hit::Machine(machines::Do::Key)) => st.pick_key(&post),

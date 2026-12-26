@@ -115,7 +115,8 @@ impl State {
         if self.dictation.is_some() {
             return self.finish_dictation();
         }
-        if self.fitting.is_some() {
+        // 正装着的等它；答应过用在线的，装着也能说
+        if self.fitting.is_some() && self.kept.borrow().ears().is_empty() {
             return self.want(Need::Voice);
         }
         self.retry_aide();
@@ -184,8 +185,8 @@ impl State {
     }
 
     pub fn follow_dictation(&mut self, o: &Opts) {
-        let news = self.aide.dictated.take();
         let Some(d) = &mut self.dictation else { return };
+        let news = self.aide.dictated.take();
         if d.of.as_deref() != self.brain.current() {
             return self.drop_dictation();
         }
@@ -195,7 +196,7 @@ impl State {
         }
         if d.talk.is_none() && !d.finishing {
             if self.aide.connected() {
-                self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD }), Ask::Dictate);
+                self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD, "online": self.kept.borrow().ears() }), Ask::Dictate);
                 let (talk, told) = {
                     let wave = d.wave.clone();
                     *wave.lock().unwrap() = Wave::default();
@@ -204,14 +205,15 @@ impl State {
                 (d.talk, d.told) = (talk, Some(told));
             } else if self.aide.sender().is_none() && !self.aide.status.is_empty() {
                 self.dictation = None;
-                return if self.aide.missing { self.want(Need::Voice) } else { self.say(self.aide.status.clone()) };
+                return if self.aide.missing { self.want(Need::Listen(String::new())) } else { self.say(self.aide.status.clone()) };
             } else {
                 self.reach_aide(o);
             }
             return;
         }
-        let mut over = None;
+        let (mut over, mut by) = (None, String::new());
         if let Some(v) = news {
+            by = v["online"].as_str().unwrap_or("").into();
             if let Some(text) = v["text"].as_str() {
                 (d.fresh, d.heard) = (true, text.to_string());
             }
@@ -227,11 +229,11 @@ impl State {
             }
         }
         if let Some(why) = over {
-            self.dictation = None;
+            let finishing = self.dictation.take().is_some_and(|d| d.finishing);
             if fitting::no_voice(&why) {
-                self.want(Need::Voice);
+                self.want(Need::Listen(by));
             } else if !why.is_empty() {
-                self.say(format!("语音输入停了：{why}"));
+                self.say(if finishing { why } else { format!("语音输入停了：{why}") });
             }
         }
     }

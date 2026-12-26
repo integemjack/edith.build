@@ -1,5 +1,6 @@
 //! 要用的东西那台还没有：就地问一句，答应了就装上，装好接着做刚才那件事。不叫人自己去别的页找，也不会把助手打开。
 //! - 点麦克风、「念出来」、跟助手说话：后台程序、本地语音（关着的打开），进度写在麦克风旁边
+//! - 点麦克风时那台有能听录音的在线服务：也可以就用它，录音要发出去，每一家答应过一次才用
 //! - 打了「/loop …」：后台程序，装好就把这句交给它
 //! - 设置里归后台程序管的各页（定时任务、插件、钩子……）：那一行旁边就有「装上」（`draw_lack`）
 
@@ -15,8 +16,21 @@ use crate::{Hit, Opts, State, look};
 #[derive(Clone, PartialEq, Debug)]
 pub enum Need {
     Voice,
+    /// 点了麦克风；哪家在线服务也能听（空的是没有）
+    Listen(String),
     /// 哪段会话里打的「/loop …」
     Loop(String, String),
+}
+
+impl Need {
+    fn speech(&self) -> bool {
+        !matches!(self, Need::Loop(..))
+    }
+
+    /// 能用哪家在线的
+    fn online(&self) -> Option<&String> {
+        if let Need::Listen(by) = self { Some(by).filter(|by| !by.is_empty()) } else { None }
+    }
 }
 
 /// 那头说做不了，是因为本地语音没装、关着
@@ -33,7 +47,12 @@ pub struct Fitting {
     busy: bool,
     sent: bool,
     seen: bool,
+    /// 后台程序是刚装的：先问它有没有在线的能听，有就不用急着下那么大的；问过了
+    fresh: bool,
+    asked: bool,
 }
+
+pub const ONLINE: &str = "用在线的";
 
 /// 叫它取能装哪些，这么久还是空的就是没有（正在取的那一下可能没报到这里）
 const LONG: Duration = Duration::from_secs(5);
@@ -55,15 +74,15 @@ enum Then {
 }
 
 impl Fitting {
-    fn new(need: Need, host: &str) -> Fitting {
-        Fitting { need, host: host.into(), looked: None, busy: false, sent: false, seen: false }
+    fn new(need: Need, host: &str, fresh: bool) -> Fitting {
+        Fitting { need, host: host.into(), looked: None, busy: false, sent: false, seen: false, fresh, asked: false }
     }
 
     /// all：那台能装哪些、装得怎么样了。叫它取、叫它装之后，之前报来的不算（调用的人清掉）
     fn next(&mut self, all: &Value) -> Then {
         let said = |v: &Value| v.as_str().filter(|e| !e.is_empty()).map(str::to_string);
         // 只要后台程序：连上了就行
-        if self.need != Need::Voice {
+        if !self.need.speech() {
             return Then::Done;
         }
         let Some(list) = all["powers"].as_array() else { return Then::Wait };
@@ -124,39 +143,63 @@ impl State {
         let and = if program.is_empty() { "" } else { "和" };
         // 已经开着的不用说这句
         let still = if self.aide.enabled() { "" } else { "不会打开助手。" };
-        Some(match need {
-            Need::Voice if self.aide.voiceless => (
+        let kind = if self.host().is_empty() { "" } else { &there };
+        // 也能用在线的：多一个按钮（ask.rs）
+        let online = need.online().map_or(String::new(), |by| format!("\n也可以用在线的「{by}」：不用下载，说完一句出一句，录音会发给它。"));
+        Some(match (need, need.online()) {
+            (Need::Loop(..), _) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
+            (_, Some(by)) if self.aide.voiceless => {
+                ("用在线的听写？", format!("还没有给{kind}这种机器做的本地语音。「{by}」能把说的话变成字：说完一句出一句，录音会发给它。"), ONLINE)
+            }
+            _ if self.aide.voiceless => (
                 "没有能用的本地语音",
-                format!("还没有给{}这种机器做的本地语音，说话变成字、跟助手说话都用不了。念出回答可以用在线的：接一家能念话的服务就行。", if self.host().is_empty() { "" } else { &there }),
+                format!("还没有给{kind}这种机器做的本地语音。接一家在线的服务，说话变成字、念出回答都能用；跟助手说话还用不了。"),
                 "看能接哪家",
             ),
-            Need::Voice if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字、念出回答都要用它，{there}装着，关了。"), "打开"),
-            Need::Voice => ("装上语音？", format!("说话变成字、念出回答都要用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}"), "下载安装"),
-            Need::Loop(..) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
+            _ if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字、念出回答都要用它，{there}装着，关了。{online}"), "打开"),
+            _ => ("装上语音？", format!("说话变成字、念出回答都要用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}{online}"), "下载安装"),
         })
+    }
+
+    /// 弹窗里除了装，还能选「用在线的」
+    pub fn or_online(&self) -> bool {
+        !self.aide.voiceless && self.need.as_ref().is_some_and(|n| n.online().is_some())
+    }
+
+    /// 答应用在线的：记住这一家，接着就听
+    pub fn hear_online(&mut self) {
+        if let Some(by) = self.need.take().and_then(|n| n.online().cloned()) {
+            self.kept.borrow_mut().trust_ear(by);
+            self.dictate();
+        }
     }
 
     /// 答应了
     pub fn fit(&mut self, o: &Opts) {
+        if self.aide.voiceless && self.need.as_ref().is_some_and(|n| n.online().is_some()) {
+            return self.hear_online();
+        }
         let Some(need) = self.need.take() else { return };
-        if need == Need::Voice && self.aide.voiceless {
+        if need.speech() && self.aide.voiceless {
             self.open_tab(crate::settings::Tab::Powers);
             self.press_abilities(Hit::Abilities);
             return;
         }
-        if self.aide.absent() {
+        let absent = self.aide.absent();
+        if absent {
             self.install_aide(o);
         }
         if matches!(&need, Need::Loop(_, text) if *text == self.composer.text) {
             self.composer.take();
             self.say("正在装后台程序，装好就交给它".into());
         }
-        self.fitting = Some(Fitting::new(need, self.host()));
+        let fresh = absent && matches!(need, Need::Listen(_));
+        self.fitting = Some(Fitting::new(need, self.host(), fresh));
     }
 
     /// 语音装到哪了（写在麦克风旁边）
     pub fn fitting_note(&self) -> Option<String> {
-        self.fitting.as_ref().filter(|f| f.need == Need::Voice)?;
+        self.fitting.as_ref().filter(|f| f.need.speech())?;
         let done = self.aide.speech()["progress"].as_f64().filter(|_| self.aide.speech()["status"] == "downloading");
         Some(done.map_or("正在装语音…".into(), |done| format!("正在装语音 {:.0}%", done * 100.0)))
     }
@@ -182,6 +225,28 @@ impl State {
             self.aide.ask("powers.subscribe", json!({}), Ask::Powers);
         }
         let Some(f) = &mut self.fitting else { return };
+        if f.fresh {
+            if !std::mem::replace(&mut f.asked, true) {
+                self.aide.dictated = None;
+                return self.aide.ask("voice.dictate", json!({ "sampleRate": crate::voice::HEARD }), Ask::Dictate);
+            }
+            let Some(v) = self.aide.dictated.take() else { return };
+            f.fresh = false;
+            let by = v["online"].as_str().unwrap_or("").to_string();
+            // 本来就能用：只是问问，不真的听
+            let ready = v["active"] == true;
+            if ready {
+                self.aide.ask("voice.dictateStop", json!({ "cancel": true }), Ask::Dictate);
+            }
+            if ready || self.kept.borrow().ears().contains(&by) {
+                return self.fitted();
+            }
+            if !by.is_empty() {
+                self.fitting = None;
+                return self.want(Need::Listen(by));
+            }
+        }
+        let Some(f) = &mut self.fitting else { return };
         let (what, method, params) = match f.next(&self.aide.powers) {
             // 它不再报什么的话，到点了自己再看一眼
             Then::Wait => {
@@ -195,8 +260,8 @@ impl State {
             Then::Done => return self.fitted(),
             Then::Stop => return self.fitting = None,
             Then::Lacking => {
-                (self.fitting, self.aide.voiceless) = (None, true);
-                return self.want(Need::Voice);
+                self.aide.voiceless = true;
+                return if let Some(f) = self.fitting.take() { self.want(f.need) };
             }
             Then::Fail(why) => return self.unfit(format!("没装成：{why}")),
         };
@@ -207,7 +272,7 @@ impl State {
 
     fn fitted(&mut self) {
         match self.fitting.take().map(|f| f.need) {
-            Some(Need::Voice) => self.say("语音好了，点麦克风就能说".into()),
+            Some(Need::Voice | Need::Listen(_)) => self.say("语音好了，点麦克风就能说".into()),
             Some(Need::Loop(id, text)) => self.aide.looping = Some((id, text)),
             None => {}
         }
@@ -243,14 +308,14 @@ mod tests {
         for why in ["这台没装本地语音：设置 › 能力 里装好「本地语音」才能用语音", "本地语音被关掉了（设置 › 能力）", "本地能力「本地语音」被关掉了（设置 › 能力）", "本地能力「voice」还没安装（设置 › 能力）"] {
             assert!(no_voice(why), "{why}");
         }
-        assert!(!no_voice("这台的本地语音不能实时听写") && !no_voice("和助手断开了"));
+        assert!(!no_voice("这台的本地语音不能实时听写") && !no_voice("后台程序断开了"));
     }
 
     #[test]
     fn installs_once_and_says_how_it_went() {
         let voice = |status: &str, version: &str| json!({ "powers": [{ "id": "voice", "status": status, "installedVersion": version, "error": if status == "failed" { "盘满了" } else { "" } }] });
         let run = |all: &[Value]| {
-            let mut f = Fitting::new(Need::Voice, "");
+            let mut f = Fitting::new(Need::Voice, "", false);
             all.iter().map(|v| f.next(v)).collect::<Vec<_>>()
         };
         let empty = |busy: bool, why: &str| json!({ "powers": [], "refreshing": busy, "indexError": why });
@@ -262,7 +327,7 @@ mod tests {
         // 一个能装的都没有（Windows arm64）：取过了还是空的，不再一直等
         assert_eq!(run(&[empty(false, ""), empty(true, ""), empty(false, "")]), [Then::Look, Then::Wait, Then::Lacking]);
         // 「正在取」没报到这里的，到点了也算
-        let mut late = Fitting::new(Need::Voice, "");
+        let mut late = Fitting::new(Need::Voice, "", false);
         late.next(&empty(false, ""));
         late.looked = Instant::now().checked_sub(LONG * 2);
         assert!(late.looked.is_none() || late.next(&empty(false, "")) == Then::Lacking);
@@ -272,7 +337,10 @@ mod tests {
         let off = |on: bool| json!({ "powers": [{ "id": "voice", "status": "installed", "installedVersion": "0.5.0", "enabled": on }] });
         assert_eq!(run(&[off(false), off(true)]), [Then::Enable, Then::Done]);
         // 只要后台程序的：连上就好了
-        assert_eq!(Fitting::new(Need::Loop("a".into(), "/loop 10m 看 CI".into()), "").next(&Value::Null), Then::Done);
+        assert_eq!(Fitting::new(Need::Loop("a".into(), "/loop 10m 看 CI".into()), "", false).next(&Value::Null), Then::Done);
+        // 点麦克风的一样要装语音；知道哪家在线的能听才给选
+        assert_eq!(Fitting::new(Need::Listen("听写站".into()), "", false).next(&voice("notInstalled", "")), Then::Install);
+        assert_eq!([Need::Voice, Need::Listen(String::new())].iter().filter_map(Need::online).count(), 0);
         // 在设置里已经在装了，又按了取消
         assert_eq!(run(&[voice("downloading", ""), voice("notInstalled", "")]), [Then::Wait, Then::Stop]);
     }

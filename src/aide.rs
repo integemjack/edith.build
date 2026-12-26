@@ -591,7 +591,7 @@ impl Aide {
                     self.conn = None;
                     let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
-                    let gone = || Some(Err((0, "和助手断开了，再试一次".into())));
+                    let gone = || Some(Err((0, "后台程序断开了，再试一次".into())));
                     for (_, what) in lost {
                         match what {
                             Ask::Say(text, files) => {
@@ -603,13 +603,13 @@ impl Aide {
                             _ => {}
                         }
                     }
-                    self.added = Some(Err("和助手断开了，再试一次".into()));
+                    self.added = Some(Err("后台程序断开了，再试一次".into()));
                     self.trying = None;
-                    self.read = Some((self.tries, Err((0, "和助手断开了，再试一次".into()))));
-                    self.hunted = Some((self.hunts, Err((0, "和助手断开了，再试一次".into()))));
+                    self.read = Some((self.tries, Err((0, "后台程序断开了，再试一次".into()))));
+                    self.hunted = Some((self.hunts, Err((0, "后台程序断开了，再试一次".into()))));
                     self.stop_talk();
-                    self.dictated = Some(json!({ "active": false, "error": "和助手断开了" }));
-                    self.enrolled.push(json!({ "active": false, "error": "和助手断开了" }));
+                    self.dictated = Some(json!({ "active": false, "error": "后台程序断开了" }));
+                    self.enrolled.push(json!({ "active": false, "error": "后台程序断开了" }));
                     self.printed = false;
                     self.missing = why.contains("没装 edith-friday");
                     self.status = if self.moving {
@@ -619,7 +619,7 @@ impl Aide {
                     } else if why.contains("[install <工具>") {
                         "那台的 edith 太旧，没有助手：等它升级了再开".into()
                     } else {
-                        format!("和助手断开了：{}", if why.is_empty() { "那头没说原因" } else { &why })
+                        format!("后台程序断开了：{}", if why.is_empty() { "那头没说原因" } else { &why })
                     };
                     return;
                 }

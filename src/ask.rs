@@ -162,6 +162,9 @@ impl State {
                 let (title, said, does) = self.fit_question()?;
                 let mut q = question(self.host(), title.into(), said, does);
                 q.buttons[1].1 = look::TINT;
+                if self.or_online() {
+                    q.buttons.insert(1, (crate::fitting::ONLINE, look::TINT, Hit::Sure(true)));
+                }
                 q
             }
             Hit::Improve(improve::Do::Push(i)) => {
@@ -220,6 +223,7 @@ impl State {
             Some(Hit::Unsure) => self.asking = None,
             Some(Hit::Sure(kids)) if self.still_asked() => match self.asking.take()? {
                 (Hit::Remove(_), id) => self.remove_session(&id, kids),
+                (Hit::Fit, _) if kids => self.hear_online(),
                 (hit, _) => return Some(hit),
             },
             _ => {}
