@@ -8,7 +8,17 @@ async function listen(res) {
   const turn = res.headers.get('x-turn'), lang = res.headers.get('x-lang');
   const track = new MediaStreamTrackGenerator({ kind: 'audio' }), out = track.writable.getWriter();
   let kept = [], now = [], mind, ready, open, over = false, bad = 0, at = 0, fresh = false, busy = null;
-  const post = (more) => fetch('said?' + turn, { method: 'POST', body: JSON.stringify({ parts: [...kept, ...now], ...more }) });
+  // 偶尔一次没送到：再送，不然后面的字都没了
+  const post = async (more) => {
+    for (let i = 0; ; i++) {
+      try {
+        return await fetch('said?' + turn, { method: 'POST', body: JSON.stringify({ parts: [...kept, ...now], ...more }) });
+      } catch (e) {
+        if (i > 8) throw e;
+        await new Promise((go) => setTimeout(go, 100));
+      }
+    }
+  };
   // 一次只发一条；发着的时候又变了，发完再发最新的
   const tell = () => { fresh = true; busy ??= (async () => { while (fresh) { fresh = false; await post(); } busy = null; })(); };
   const wait = () => { ready = new Promise((go) => { open = go; }); };

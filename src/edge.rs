@@ -53,6 +53,8 @@ struct Edge {
 struct Turns {
     waiting: VecDeque<Arc<Turn>>,
     now: Option<Arc<Turn>>,
+    /// 网页来要过几次：只有最近的那次算数
+    asks: u64,
     /// 上回有动静
     used: Instant,
     gone: bool,
@@ -120,7 +122,7 @@ impl Edge {
     fn open(lang: &'static str, start: impl FnOnce(&str) -> Option<Life>) -> Option<Arc<Edge>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
         let port = listener.local_addr().ok()?.port();
-        let turns = Turns { waiting: VecDeque::new(), now: None, used: Instant::now(), gone: false };
+        let turns = Turns { waiting: VecDeque::new(), now: None, asks: 0, used: Instant::now(), gone: false };
         let edge = Arc::new(Edge { port, path: format!("/{}/", crate::proto::new_id()), lang, turns: Mutex::new(turns), more: Condvar::new() });
         mark(|| "Edge 开".into());
         let life = start(&format!("http://127.0.0.1:{port}{}", edge.path))?;
@@ -196,8 +198,17 @@ impl Edge {
     /// 等有人说话，把声音一路送过去
     fn play(&self, mut to: TcpStream) -> Option<()> {
         let mut t = self.turns.lock().unwrap();
+        t.asks += 1;
+        let mine = t.asks;
+        self.more.notify_all();
+        // 上一回没听完就又来要：那一回出了岔子
+        if let Some(turn) = t.now.take() {
+            drop(t);
+            turn.over(Some("Edge 的语音识别断了".into()));
+            t = self.turns.lock().unwrap();
+        }
         let turn = loop {
-            if t.gone {
+            if t.gone || t.asks != mine {
                 return None;
             }
             if t.now.is_none() && let Some(turn) = t.waiting.pop_front() {
@@ -255,9 +266,8 @@ impl Edge {
     }
 }
 
-/// 请求的地址、正文
+/// 请求的地址、正文。连上了半天不说话的也留着：它先备好的连接，关了的话它正好拿去用，那一次就没送到
 fn request(from: &TcpStream) -> Option<(String, String)> {
-    from.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut from = BufReader::new(from);
     let (mut first, mut long) = (String::new(), 0);
     from.read_line(&mut first).ok()?;
@@ -406,6 +416,10 @@ mod tests {
             let Some(n) = head.lines().find_map(|l| l.strip_prefix("X-Turn: ")) else { return };
             assert!(head.contains("X-Lang: zh-CN"));
             ask(&url, &format!("said?{n}"), r#"{"parts":["听到了",""]}"#);
+            // 三个的：没听完就断了
+            if sound.len() == 6 {
+                continue;
+            }
             let why = if sound.len() == 2 { "network" } else { "" };
             ask(&url, &format!("said?{n}"), &format!(r#"{{"parts":["听到了","{} 个。"],"over":true,"why":"{why}"}}"#, sound.len() / 2));
         }
@@ -455,6 +469,10 @@ mod tests {
         ear.hear(&[1]);
         ear.finish();
         assert_eq!(rest(rx), ["好了", "听到了", "听到了1 个。", "完：连不上微软认字的服务器"]);
+        let (ear, rx) = listen(&edge, &opened, true);
+        ear.hear(&[1, 2, 3]);
+        ear.finish();
+        assert_eq!(rest(rx), ["好了", "听到了", "完：Edge 的语音识别断了"]);
         // 不要了的不再说话，也不挡着后面的
         let (ear, dropped) = listen(&edge, &opened, true);
         drop(ear);
