@@ -1517,7 +1517,7 @@ impl State {
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));
         let on = self.focus_id() == Some(0) && !self.in_terminal();
         let stop = if self.aide.on_call() { matches!(self.aide.voice["state"].as_str(), Some("thinking" | "speaking")) } else { reacting };
-        let keys = keys_w(r[2], stop, self.aide.on_call());
+        let keys = keys_w(r[2], stop, self.aide.on_call() || self.fitting_note().is_some());
         let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
         if self.page.as_ref().is_some_and(|p| p.fields[0].text.is_empty()) {

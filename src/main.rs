@@ -1129,7 +1129,7 @@ struct Chip {
     r: [f32; 4],
 }
 
-/// 输入框（多宽）右边给按钮留多宽：语音、停下、发送，语音开着时还有音波
+/// 输入框（多宽）右边给按钮留多宽：语音、停下、发送，语音开着时还有音波（正在装语音时是装到哪了）
 fn keys_w(box_w: f32, stop: bool, on: bool) -> f32 {
     KEY * 2.0 + 25.0 + if stop { KEY + 6.0 } else { 0.0 } + if on { wave_w(box_w) + 14.0 } else { 0.0 }
 }
@@ -2304,7 +2304,7 @@ impl State {
 
     fn relayout_composer(&mut self) {
         let w = self.composer_rect()[2];
-        let w = w - TEXT_X - keys_w(w, self.brain.moving(), self.dictation.is_some());
+        let w = w - TEXT_X - keys_w(w, self.brain.moving(), self.dictation.is_some() || self.fitting_note().is_some());
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
         let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
@@ -2832,7 +2832,7 @@ impl State {
         }
         if !picking {
             under.push(Quad::fill(cr, look::FILL1, 16.0, NO_CLIP));
-            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.moving(), self.dictation.is_some()), cr[1] + cr[3] - 6.0];
+            let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.moving(), self.dictation.is_some() || self.fitting_note().is_some()), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal() && !self.in_web() && !self.on_file();
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
