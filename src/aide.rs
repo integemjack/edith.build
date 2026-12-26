@@ -945,6 +945,16 @@ impl Aide {
         self.parley = Some(Parley::new(pause, self.heard.clone(), Arc::new(move |method, params| sender.tell(method, params)), Arc::new(give)));
     }
 
+    /// 那台缺了什么（显卡驱动），本地语音、大模型、生图都装不了
+    pub fn lacks(&self) -> Option<&str> {
+        self.powers["lacks"].as_str().filter(|why| !why.is_empty())
+    }
+
+    /// 那台装不了本地语音（没有给那种机器做的，或者缺驱动）
+    pub fn without_voice(&self) -> bool {
+        self.voiceless || self.lacks().is_some()
+    }
+
     /// 本地语音这项能力现在怎么样
     pub fn speech(&self) -> &Value {
         self.powers["powers"].as_array().into_iter().flatten().find(|p| p["id"] == "voice").unwrap_or(&Value::Null)
@@ -1382,11 +1392,13 @@ impl State {
             let heard = format!("{}{heard}", a.voice["pending"].as_str().unwrap_or(""));
             text.push(match state {
                 // 系统还在问让不让用
+                _ if !a.talking() && a.speech()["slow"] == true => "正在接通…（那台没有显卡，头一次要一分多钟；先说也行，接通了再听）".into(),
                 _ if !a.talking() || a.parley.is_some() && a.heard.lock().unwrap().is_none() => "正在接通…".into(),
                 _ if !heard.is_empty() => format!("在听：{heard}"),
                 "thinking" => "在想…".into(),
                 "speaking" if a.talk.as_ref().is_some_and(Talk::clean) => "在说…（你也可以接着说）".into(),
                 "speaking" => "在说…（这会儿听不到你，要打断点停下）".into(),
+                _ if a.voice["mute"] == true => "在听，直接说就行（这台念得太慢，只写不念）".into(),
                 _ => "在听，直接说就行".into(),
             });
         }
@@ -1646,10 +1658,15 @@ impl State {
         let speech = self.aide.speech().clone();
         let (line, install) = match speech["status"].as_str().unwrap_or("") {
             "" if self.aide.powers["refreshing"] == true || self.aide.powers.is_null() => ("正在看这台能不能用…".to_string(), false),
+            "" if self.aide.lacks().is_some() => (self.aide.lacks().unwrap_or("").to_string(), false),
             "" => (format!("这台用不了：{}", Some(self.aide.powers["indexError"].as_str().unwrap_or("")).filter(|e| !e.is_empty()).unwrap_or("还没有给这种机器的本地语音")), false),
-            "notInstalled" => (format!("还没装。听写和念话都在那台机器上做（{}）", speech["downloadSizeText"].as_str().unwrap_or("")), true),
+            "notInstalled" => {
+                let how = if speech["slow"] == true { "听写在那台机器上做；它没有显卡，念不过来，只写不念" } else { "听写和念话都在那台机器上做" };
+                (format!("还没装。{how}（{}）", speech["downloadSizeText"].as_str().unwrap_or("")), true)
+            }
             "downloading" => (format!("正在装：{}", speech["statusText"].as_str().unwrap_or("")), false),
             "failed" => (format!("没起来：{}", speech["error"].as_str().unwrap_or("")), true),
+            _ if speech["slow"] == true => ("装好了：在助手页点「说话」。它没有显卡，念不过来，只写不念".into(), false),
             _ => ("装好了：在助手页点「说话」".into(), false),
         };
         // 这台系统自带的顶着用

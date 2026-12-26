@@ -89,6 +89,9 @@ impl Fitting {
         }
         let Some(list) = all["powers"].as_array() else { return Then::Wait };
         let Some(voice) = list.iter().find(|p| p["id"] == "voice") else {
+            if said(&all["lacks"]).is_some() {
+                return Then::Lacking;
+            }
             // 后台程序刚起来，过一会儿才自己去取；取到了没有它，就是这台机器用不了
             return match said(&all["indexError"]) {
                 _ if all["refreshing"] == true => {
@@ -134,6 +137,7 @@ impl State {
         if self.aide.connected() && self.aide.powers.is_null() {
             self.aide.ask("powers.subscribe", json!({}), Ask::Powers);
         }
+        self.aide.voiceless &= self.aide.speech().is_null();
         self.need = Some(need);
         self.ask(Hit::Fit);
     }
@@ -150,6 +154,15 @@ impl State {
         // 已经开着的不用说这句
         let still = if self.aide.enabled() { "" } else { "不会打开助手。" };
         let kind = if self.host().is_empty() { "" } else { &there };
+        let uses = if voice["slow"] == true {
+            format!("说话变成字要用它。{there}没有显卡，念不过来：念一句要等半分钟，跟助手说话时只写不念。")
+        } else {
+            "说话变成字要用它，念出回答也会用它。".into()
+        };
+        let without = match self.aide.lacks() {
+            Some(why) => why.replacen("这台", &there, 1),
+            None => format!("还没有给{kind}这种机器做的本地语音"),
+        };
         // 也能用在线的：多一个按钮（ask.rs）
         let online = need.online().map_or(String::new(), |by| format!("\n也可以用在线的「{by}」：不用下载，说完一句出一句，录音会发给它。"));
         if let Need::System(_) = need {
@@ -157,16 +170,16 @@ impl State {
         }
         Some(match (need, need.online()) {
             (Need::Loop(..), _) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
-            (_, Some(by)) if self.aide.voiceless => {
-                ("用在线的听写？", format!("还没有给{kind}这种机器做的本地语音。「{by}」能把说的话变成字：说完一句出一句，录音会发给它。"), ONLINE)
+            (_, Some(by)) if self.aide.without_voice() => {
+                ("用在线的听写？", format!("{without}。「{by}」能把说的话变成字：说完一句出一句，录音会发给它。"), ONLINE)
             }
-            _ if self.aide.voiceless => (
+            _ if self.aide.without_voice() => (
                 "没有能用的本地语音",
-                format!("还没有给{kind}这种机器做的本地语音。接一家在线的服务，说话变成字、念出回答都能用；跟助手说话还用不了。"),
+                format!("{without}。可以接一家在线的服务，说话变成字、念出回答都能用；跟助手说话还用不了。"),
                 "看能接哪家",
             ),
             _ if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字要用它，念出回答也会用它，{there}装着，关了。{online}"), "打开"),
-            _ => ("装上语音？", format!("说话变成字要用它，念出回答也会用它。会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}{online}"), "下载安装"),
+            _ => ("装上语音？", format!("{uses}会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}{online}"), "下载安装"),
         })
     }
 
@@ -174,7 +187,7 @@ impl State {
     pub fn other_way(&self) -> Option<&'static str> {
         match self.need.as_ref()? {
             Need::System(_) => Some("用别的"),
-            need => (!self.aide.voiceless && need.online().is_some()).then_some(ONLINE),
+            need => (!self.aide.without_voice() && need.online().is_some()).then_some(ONLINE),
         }
     }
 
@@ -192,14 +205,14 @@ impl State {
 
     /// 答应了
     pub fn fit(&mut self, o: &Opts) {
-        if self.aide.voiceless && self.need.as_ref().is_some_and(|n| n.online().is_some()) {
+        if self.aide.without_voice() && self.need.as_ref().is_some_and(|n| n.online().is_some()) {
             return self.go_other_way();
         }
         let Some(need) = self.need.take() else { return };
         if matches!(need, Need::System(_)) {
             return crate::open_with_system("x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition");
         }
-        if need.speech() && self.aide.voiceless {
+        if need.speech() && self.aide.without_voice() {
             self.open_tab(crate::settings::Tab::Powers);
             self.press_abilities(Hit::Abilities);
             return;
@@ -370,6 +383,8 @@ mod tests {
         assert_eq!(said, [Then::Wait, Then::Look, Then::Wait, Then::Wait, Then::Install, Then::Wait, Then::Done]);
         assert_eq!(run(&[empty(false, "上回的"), empty(false, "没有网")]), [Then::Look, Then::Fail("没有网".into())]);
         assert_eq!(run(&[json!({ "powers": [{ "id": "llm" }] })]), [Then::Lacking]);
+        // 缺显卡驱动：不用等取列表
+        assert_eq!(run(&[json!({ "powers": [], "lacks": "这台没有 Vulkan" })]), [Then::Lacking]);
         // 一个能装的都没有（Windows arm64）：取过了还是空的，不再一直等
         assert_eq!(run(&[empty(false, ""), empty(true, ""), empty(false, "")]), [Then::Look, Then::Wait, Then::Lacking]);
         // 「正在取」没报到这里的，到点了也算

@@ -1,6 +1,6 @@
 //! 念一条回答：鼠标移到回答上，点下面的「念」，再点一下（或按 Esc）停。
 //! 那台用助手的音色分段念（edith-friday 的 voice.read：代码、公式、网址不念），快放完了再要下一段。
-//! 那台没装本地语音、也没有在线的能念：用这台系统自带的声音（mouth.rs），系统也没有才问装不装。
+//! 那台没装本地语音（或者没有显卡、念不过来）、也没有在线的能念：用这台系统自带的声音（mouth.rs），系统也没有才问装不装。
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -174,7 +174,7 @@ impl State {
                     let _ = proxy.send_event(UserEvent::Wake);
                 });
             } else {
-                self.aide.ask("voice.read", json!({ "text": r.text, "part": r.asked }), Ask::Read(r.turn));
+                self.aide.ask("voice.read", json!({ "text": r.text, "part": r.asked, "own": mouth::OWN }), Ask::Read(r.turn));
             }
             (r.waiting, r.asked) = (true, r.asked + 1);
         }

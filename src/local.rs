@@ -305,7 +305,7 @@ impl State {
             let note = match () {
                 _ if !self.aide.connected() => self.aide_note(),
                 _ if self.aide.powers.is_null() || looking => "正在看那台能装哪些…".into(),
-                _ if error.is_empty() => "没有给那种机器的".into(),
+                _ if error.is_empty() => self.aide.lacks().unwrap_or("没有给那种机器的").into(),
                 _ => format!("列不出来：{error}"),
             };
             self.words(&note, 12.5, false, x, y, w, clip, look::FAINT);
@@ -332,6 +332,10 @@ impl State {
                 self.draw_row(x, y, w, &name, (&tag, look::DIM), (&line, if bad { look::RED } else { look::FAINT }), off, getting || !installed, &all, clip, quads);
             }
             y += ROW;
+        }
+        if let (Some(why), false) = (self.aide.lacks(), powers.is_empty()) {
+            let why = format!("本地语音、大模型、生图没列：{why}");
+            self.words(&why, 12.5, false, x, y + 8.0, w, clip, look::AMBER);
         }
     }
 
