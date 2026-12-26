@@ -2,10 +2,11 @@
 #   tree               读屏软件看得到的：种类、名字、值、在哪
 #   press:名字         按（名字开头对上就行；没有能按的就点它中间）
 #   set:名字=字        往输入框里填
-#   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  wheel:x,y,格数    屏幕上的点
+#   move:x,y  click:x,y  double:x,y  right:x,y  drag:x,y,x,y  pull:（同 drag，慢慢拖）  wheel:x,y,格数    屏幕上的点
 #   key:^k             SendKeys 的写法；vk:nihao 一个个真按下去（输入法收得到），空格也行
 #   lang:0804          换成这种语言的输入法
 #   taskbar            说「任务栏重建了」（资源管理器重开、改放大比例时系统会说）
+#   where:名字         它的正中间在屏幕上哪；rects 几个窗口一个一行
 #   rect               窗口在哪、每英寸多少点；place:x,y,w,h 挪过去
 #   screen:w,h         改屏幕多大；scale:n 放大到推荐的往上第几档（1 是 125%，2 是 150%）。单独用，pid 给 0 也行
 #   shot:文件          整个屏幕
@@ -56,6 +57,7 @@ $A = [System.Windows.Automation.AutomationElement]
 $S = [System.Windows.Automation.TreeScope]
 $mine = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $Id)
 if ($args.Count -eq 1 -and $args[0] -match '^screen:(\d+),(\d+)$') { "屏幕改成 $($Matches[1])x$($Matches[2])：$([U]::Screen($Matches[1], $Matches[2]))"; exit 0 }
+if ($args.Count -eq 1 -and $args[0] -eq 'full') { "拖动时显示窗口内容：$([U]::SystemParametersInfoW(0x25, 1, [IntPtr]::Zero, 2))"; exit 0 }
 if ($args.Count -eq 1 -and $args[0] -match '^scale:(\d)$') { "放大往上 $($Matches[1]) 档：$([U]::SystemParametersInfoW(0x9F, $Matches[1], [IntPtr]::Zero, 1))"; exit 0 }
 $tops = $A::RootElement.FindAll($S::Children, $mine)
 if ($tops.Count -eq 0) { Write-Output "没有窗口"; exit 1 }
@@ -112,6 +114,11 @@ foreach ($step in $args) {
       1..10 | ForEach-Object { [void][U]::SetCursorPos($x + ($tx - $x) * $_ / 10, $y + ($ty - $y) * $_ / 10); Start-Sleep -Milliseconds 30 }
       Mouse @(4) $tx $ty
     }
+    'pull' {
+      $x, $y, $tx, $ty = [int[]]($what -split ','); Mouse @(2) $x $y
+      1..60 | ForEach-Object { [void][U]::SetCursorPos($x + ($tx - $x) * $_ / 60, $y + ($ty - $y) * $_ / 60); Start-Sleep -Milliseconds 15 }
+      Mouse @(4) $tx $ty
+    }
     'wheel' { $x, $y, $n = [int[]]($what -split ','); [void][U]::SetCursorPos($x, $y); [U]::mouse_event(0x800, 0, 0, $n * 120, [IntPtr]::Zero) }
     'key' { [System.Windows.Forms.SendKeys]::SendWait($what) }
     'vk' {
@@ -125,6 +132,8 @@ foreach ($step in $args) {
     'up' { [U]::keybd_event([byte][char]$what, [U]::MapVirtualKeyW([byte][char]$what, 0), 2, [IntPtr]::Zero) }
     'taskbar' { [void][U]::PostMessageW($handle, [U]::RegisterWindowMessageW('TaskbarCreated'), [IntPtr]::Zero, [IntPtr]::Zero) }
     'lang' { $l = [U]::LoadKeyboardLayoutW("0000$what", 1); "输入法 $what：$l"; [void][U]::PostMessageW($handle, 0x50, [IntPtr]::Zero, $l) }
+    'where' { $e = Find $what; if ($e) { $r = $e.Current.BoundingRectangle; '{0:0},{1:0}' -f ($r.X + $r.Width / 2), ($r.Y + $r.Height / 2) } }
+    'rects' { foreach ($t in $A::RootElement.FindAll($S::Children, $mine)) { $r = $t.Current.BoundingRectangle; if ($r.Width -gt 200) { '{0:0},{1:0},{2:0},{3:0} {4}' -f $r.X, $r.Y, $r.Width, $r.Height, $t.Current.Name } } }
     'rect' { $r = $win.Current.BoundingRectangle; $dpi = [U]::GetDpiForWindow($handle); $as = [U]::GetAwarenessFromDpiAwarenessContext([U]::GetWindowDpiAwarenessContext($handle)); '{0:0},{1:0},{2:0},{3:0} {4} dpi={5}/{6}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name, $dpi, $as }
     'place' { $x, $y, $w, $h = [int[]]($what -split ','); [void][U]::MoveWindow($handle, $x, $y, $w, $h, $true) }
     'shot' {

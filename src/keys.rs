@@ -131,8 +131,6 @@ impl fmt::Display for Combo {
 pub struct Talking {
     since: Instant,
     combo: Combo,
-    /// 听着的是系统那条「语音键入」
-    system: bool,
 }
 
 impl State {
@@ -171,9 +169,9 @@ impl State {
             Act::Find | Act::Search if whole => self.search(),
             Act::Dictate if self.at_aide() && !self.in_sheet() => self.call_aide(),
             Act::Dictate if self.writing() => {
-                let system = self.dictate();
-                if system || self.dictation.is_some() {
-                    self.talking = event.and_then(|e| Combo::pressed(self.mods, &e.key_without_modifiers())).map(|combo| Talking { since: Instant::now(), combo, system });
+                self.dictate();
+                if self.dictation.is_some() {
+                    self.talking = event.and_then(|e| Combo::pressed(self.mods, &e.key_without_modifiers())).map(|combo| Talking { since: Instant::now(), combo });
                     let soon = Instant::now() + HOLD;
                     self.wake_by(soon);
                 }
@@ -197,18 +195,11 @@ impl State {
     pub fn let_go(&mut self, key: Option<&KeyEvent>) {
         let held = self.talking_held();
         let Some(t) = &self.talking else { return };
-        // 叫系统的时候替人松了一下修饰键又按回去，那不是松手
-        if t.system && key.is_none() && t.since.elapsed() < HOLD {
-            return;
-        }
-        let system = t.system && t.since.elapsed() >= HOLD && self.window.has_focus();
         if key.is_some_and(|e| Combo::pressed(self.mods, &e.key_without_modifiers()).is_none_or(|c| c.key != t.combo.key)) {
             return;
         }
         self.talking = None;
-        if system {
-            crate::ear::summon();
-        } else if held {
+        if held {
             if !self.dictation.as_ref().is_some_and(|d| d.listening()) {
                 self.say("麦克风还没打开就松手了，再按一次".into());
             }

@@ -33,12 +33,12 @@ const OPENS: usize = ms(60);
 /// 旁边一直有声音、等不到停顿：字这么久没变也算说完了；一个字都没有的当杂音
 const SAME: usize = ms(2000);
 const NOISE: usize = ms(8000);
-/// 说完了等最后几个字，最多这么久
-const LAST: Duration = Duration::from_secs(4);
+/// 说完了等最后几个字：这么久没有新的就算了
+const LAST: Duration = Duration::from_secs(5);
 
 /// 这台能不能这样说
 pub fn able() -> bool {
-    mouth::OWN && ear::able()
+    ear::able() && mouth::able()
 }
 
 /// 同上，每帧画的时候问：只看一回
@@ -265,6 +265,7 @@ impl Listener {
             }
             Said::Text(text) if text != t.text => {
                 (t.text, t.same) = (text.clone(), 0);
+                t.closed = t.closed.map(|_| Instant::now()); // 来得晚，可是还在来
                 if last {
                     self.send("partial", &text);
                 }

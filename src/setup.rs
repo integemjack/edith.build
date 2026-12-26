@@ -171,7 +171,10 @@ impl<J: Job> ApplicationHandler<(u32, UserEvent)> for Little<J> {
             window.set_outer_position(PhysicalPosition::new(mid(at.x, all.width, own.width), mid(at.y, all.height, own.height)));
         }
         #[cfg(windows)]
-        frame::badge(&window);
+        {
+            frame::badge(&window);
+            frame::seat(&window);
+        }
         let reader = Reader::new(el, &window, &self.post);
         look::put_on("neutral", crate::system_dark(&window));
         let wake = || {

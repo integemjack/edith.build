@@ -121,19 +121,13 @@ impl Dictation {
 }
 
 impl State {
-    /// 开始，或者说完了。叫的是系统那条「语音键入」的是 true：它自己听，字当成打的进来
-    pub fn dictate(&mut self) -> bool {
+    /// 开始，或者说完了
+    pub fn dictate(&mut self) {
         if self.aide.on_call() {
-            self.say("正在和助手说话，挂断了再用".into());
-            return false;
+            return self.say("正在和助手说话，挂断了再用".into());
         }
         if self.dictation.is_some() {
-            self.finish_dictation();
-            return false;
-        }
-        if crate::ear::summon() {
-            (self.terms.focused, self.web.keys) = (false, None);
-            return true;
+            return self.finish_dictation();
         }
         let (tx, rx) = channel();
         let post = self.proxy.clone();
@@ -141,8 +135,18 @@ impl State {
             let _ = tx.send(said);
             let _ = post.send_event(UserEvent::Wake);
         }));
+        if ear.is_some() {
+            self.tell_who_hears();
+        }
         self.dictate_with(ear.map(|ear| (Arc::new(ear), rx)));
-        false
+    }
+
+    /// macOS 头一回系统会问一声；Windows 上的不问，说一声录音去哪了
+    pub fn tell_who_hears(&mut self) {
+        if cfg!(windows) && !self.kept.borrow().offered("ear") {
+            self.kept.borrow_mut().offer(vec!["ear".into()]);
+            self.say("说的话由微软的服务器认成字（Windows 自带的 Edge）".into());
+        }
     }
 
     /// ear：系统自带的；没有的走大脑那台

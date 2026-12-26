@@ -48,10 +48,10 @@ impl Gpu {
 
     async fn open(window: &Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, wake: Arc<dyn Fn() + Send + Sync>, clear: Option<bool>) -> Result<Gpu, String> {
         let mut about = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone()));
-        // Windows 上备着 OpenGL 会在一个不收消息的线程上藏一个窗口：系统挨个通知窗口时（换输入法、改放大比例）
-        // 等不到它回话，我们就跟着卡死。DX12 总是有的，用不着它
+        // Windows 上只用 DX12（总是有的）。Vulkan 拉窗口大小时，新露出来的边先是白的；备着 OpenGL 会在一个不收消息的
+        // 线程上藏一个窗口：系统挨个通知窗口时（换输入法、改放大比例）等不到它回话，我们就跟着卡死
         if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
-            about.backends.remove(wgpu::Backends::GL);
+            about.backends = wgpu::Backends::DX12;
         }
         let instance = wgpu::Instance::new(about);
         let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;

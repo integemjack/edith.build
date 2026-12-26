@@ -28,11 +28,13 @@ BUTTONS = {"left": 0x110, "right": 0x111}
 
 
 def move(x, y):
-    # 只能说挪多少：先挪到右下角（左上角是「活动」），再往回
-    w, h = shell("[global.stage.width, global.stage.height]")
-    hand("NotifyPointerMotionRelative", "(dd)", 20000.0, 20000.0)
-    hand("NotifyPointerMotionRelative", "(dd)", float(x - (w - 1)), float(y - (h - 1)))
-    time.sleep(0.08)
+    # 只能说挪多少：问它现在在哪，差多少挪多少。中间撞上屏幕的边会差一截，再来一回
+    for _ in range(4):
+        at = shell("global.get_pointer().slice(0, 2)")
+        if abs(at[0] - x) < 2 and abs(at[1] - y) < 2:
+            break
+        hand("NotifyPointerMotionRelative", "(dd)", float(x - at[0]), float(y - at[1]))
+        time.sleep(0.08)
 
 
 def button(which, down):

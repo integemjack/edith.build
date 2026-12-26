@@ -1,6 +1,6 @@
 //! 系统自带的语音识别：不用下载，也不经过后台程序，边说边出字（dictate.rs 先用它，用不了再走原来的）。
 //! - macOS：Speech 框架。这台机器装着中文的就在本机认，没装的由 Apple 的服务器认（第一次用系统会问一声）
-//! - Windows 11：「语音键入」（Win+H）。它自己弹一条、自己听，认出来的字当成打的送进来（给程序调的那套接口听完不回字，见 docs/FINDINGS-198.md）
+//! - Windows：后台不露面的 Edge，微软的服务器认（edge.rs）
 //! - Linux：没有自带的
 //!
 //! macOS 一个请求最长听一分钟，所以分段：到点挑停顿的时候换下一段，前一段的字接着来。
@@ -15,8 +15,11 @@ pub enum Said {
     Over(Option<String>),
 }
 
-type Tell = Box<dyn Fn(Said) + Send + Sync>;
+pub type Tell = Box<dyn Fn(Said) + Send + Sync>;
 
+#[cfg(windows)]
+pub use crate::edge::{Ear, able, allow, refused};
+#[cfg(not(windows))]
 pub use os::{Ear, able, allow, refused};
 
 /// 一段一段认出来的字
@@ -33,7 +36,7 @@ struct Part {
 }
 
 /// 两段接起来：英文之间要空一格
-fn join(mut a: String, b: &str) -> String {
+pub fn join(mut a: String, b: &str) -> String {
     let word = |c: char| c.is_ascii_alphanumeric();
     if a.chars().last().is_some_and(|c| word(c) || ".,?!;:".contains(c)) && b.chars().next().is_some_and(word) {
         a.push(' ');
@@ -67,7 +70,7 @@ impl Parts {
 }
 
 /// 说哪种话：界面只有中文，照系统语言里的中文来（港台、粤语照它的），没有就普通话
-fn tongue(preferred: &[String]) -> &'static str {
+pub fn tongue(preferred: &[String]) -> &'static str {
     let Some(mine) = preferred.iter().find(|l| l.starts_with("zh") || l.starts_with("yue")) else { return "zh-CN" };
     match mine {
         l if l.starts_with("yue") => "yue-CN",
@@ -389,7 +392,7 @@ mod os {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod os {
     /// 没有能用的
     pub enum Ear {}
@@ -415,51 +418,6 @@ mod os {
     pub fn allow(_: impl Fn(bool) + 'static) -> bool {
         false
     }
-}
-
-/// 按一下 Win+H：弹出系统的「语音键入」，正听着的是停。没有的、听不了中文的是 false
-#[cfg(windows)]
-pub fn summon() -> bool {
-    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
-    use windows::core::{PCWSTR, w};
-
-    let about = |name: PCWSTR| {
-        let (mut text, mut size) = ([0u16; 32], 64u32);
-        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
-        let got = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ, None, Some((&raw mut text).cast()), Some(&mut size)) };
-        if got.is_ok() { String::from_utf16_lossy(&text).trim_end_matches('\0').to_string() } else { String::new() }
-    };
-    // Windows 11 才有，服务器版没有；测试放的假麦克风它听不到
-    let eleven = about(w!("CurrentBuildNumber")).parse().is_ok_and(|n: u32| n >= 22000) && about(w!("InstallationType")) == "Client";
-    if !eleven || std::env::var_os("EDITH_MIC").is_some() {
-        return false;
-    }
-    // 它照键盘的语言听：不是中文的换过去
-    let chinese = |k: &HKL| k.0 as usize & 0x3FF == 4;
-    if !chinese(&unsafe { GetKeyboardLayout(0) }) {
-        let mut all = [HKL::default(); 32];
-        let count = unsafe { GetKeyboardLayoutList(Some(&mut all)) }.clamp(0, 32) as usize;
-        let Some(k) = all[..count].iter().find(|k| chinese(k)) else { return false };
-        if unsafe { ActivateKeyboardLayout(*k, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) }.is_err() {
-            return false;
-        }
-    }
-    // 正按着的 Ctrl、Shift、Alt 先松开，按完了再按回去：不然成了 Ctrl+Win+H
-    let held: Vec<u16> = (0xA0..=0xA5).filter(|k| unsafe { GetAsyncKeyState((*k).into()) } < 0).collect();
-    let up = |k: u16| (k, KEYEVENTF_KEYUP);
-    let down = |k: u16| (k, KEYBD_EVENT_FLAGS(0));
-    let win = VK_LWIN.0;
-    let keys: Vec<INPUT> = held.iter().map(|k| up(*k)).chain([down(win), down(VK_H.0), up(VK_H.0), up(win)]).chain(held.iter().map(|k| down(*k))).map(|(k, flags)| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(k), dwFlags: flags, ..Default::default() } },
-    }).collect();
-    unsafe { SendInput(&keys, size_of::<INPUT>() as i32) as usize == keys.len() }
-}
-
-#[cfg(not(windows))]
-pub fn summon() -> bool {
-    false
 }
 
 #[cfg(test)]

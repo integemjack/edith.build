@@ -15,4 +15,4 @@ echo 'me ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/me
 chmod 666 /dev/dri/* 2> /dev/null || true # 外面 modprobe vgem 给的：没有显卡接口 KWin 只会最简单的画法，一截图就崩
 mkdir -p /run/dbus && dbus-daemon --system --fork
 install -d -m 700 -o me /run/user/me
-exec runuser -u me -- env HOME=/home/me USER=me XDG_RUNTIME_DIR=/run/user/me LANG="${LANG:-C.UTF-8}" PYTHONUTF8=1 STEPS="${STEPS:-}" GH_TOKEN="${GH_TOKEN:-}" ${EDITH_DESKTOP_RELEASES:+"EDITH_DESKTOP_RELEASES=$EDITH_DESKTOP_RELEASES"} dbus-run-session -- tools/kde.sh "$@"
+exec runuser -u me -- env HOME=/home/me USER=me XDG_RUNTIME_DIR=/run/user/me LANG="${LANG:-C.UTF-8}" PYTHONUTF8=1 STEPS="${STEPS:-}" SCREENS="${SCREENS:-1}" WIDE="${WIDE:-1920}" HIGH="${HIGH:-1080}" GH_TOKEN="${GH_TOKEN:-}" ${EDITH_DESKTOP_RELEASES:+"EDITH_DESKTOP_RELEASES=$EDITH_DESKTOP_RELEASES"} dbus-run-session -- tools/kde.sh "$@"

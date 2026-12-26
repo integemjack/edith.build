@@ -1,14 +1,7 @@
 # macOS 自带的语音识别：点麦克风，字边说边写进输入框（麦克风是假的，放一段系统念出来的话）。STEPS=ear_steps.py。
 # 准不准用是直接改系统的权限库，只能在 GitHub 的机器上这么干
 ID = "com.integem.edith.desktop"
-mic = os.path.join(ROOT, "mic.py")
-write(mic, """import struct, sys, time, wave
-sound = wave.open(sys.argv[1]); data = bytes(16000) + sound.readframes(sound.getnframes()) + bytes(32000 * 120)
-start = time.time()
-for at in range(0, len(data), 640):
-    sys.stdout.buffer.write(data[at:at + 640]); sys.stdout.buffer.flush()
-    time.sleep(max(0, start + at / 32000 - time.time()))
-""")
+mic = os.path.join(HERE, "mic.py")
 
 
 def allow(how):

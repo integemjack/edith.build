@@ -16,7 +16,7 @@ export WAYLAND_DISPLAY=edith-look
 dbus-update-activation-environment --all > /dev/null 2>&1
 # 走 X11 的程序该连哪：KWin 起好 Xwayland 以后告诉它带起来的程序
 printf '#!/bin/sh\nprintf "%%s\\n" "export DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY" > /tmp/kwin.env\n' > /tmp/say-env && chmod +x /tmp/say-env
-env -u WAYLAND_DISPLAY KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1 kwin_wayland --virtual --xwayland --width "${WIDE:-1920}" --height "${HIGH:-1080}" --socket edith-look /tmp/say-env > "$LOG" 2>&1 &
+env -u WAYLAND_DISPLAY KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1 kwin_wayland --virtual --output-count "${SCREENS:-1}" --xwayland --width "${WIDE:-1920}" --height "${HIGH:-1080}" --socket edith-look /tmp/say-env > "$LOG" 2>&1 &
 shell=$!
 for _ in $(seq 60); do gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation > /tmp/kwin.txt 2> /dev/null && break; sleep 0.5; done
 for _ in $(seq 20); do [ -s /tmp/kwin.env ] && break; sleep 0.5; done

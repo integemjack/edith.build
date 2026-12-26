@@ -1323,6 +1323,9 @@ impl State {
         if !self.aide.enabled() {
             return self.say("助手关着：先打开它".into());
         }
+        if !self.aide.has_speech() && parley::usual() {
+            self.tell_who_hears();
+        }
         let proxy = self.proxy.clone();
         let both = self.kept.borrow().listens();
         self.aide.call(both, move || {

@@ -528,7 +528,8 @@ impl State {
 
         let mut root = Node::new(Role::Window);
         root.set_label("EDITH");
-        root.set_transform(Affine::scale(self.scale() as f64));
+        // Wayland 上说的是点，别处是像素
+        root.set_transform(Affine::scale(if cfg!(target_os = "linux") && !self.x11 { self.zoom } else { self.scale() } as f64));
         let (w, h) = self.logical();
         root.set_bounds(rect([0.0, 0.0, w, h]));
         let mut top = Vec::new();

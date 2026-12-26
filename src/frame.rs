@@ -66,8 +66,53 @@ pub fn seat(window: &Window) {
     }
 }
 
+/// 换到放大比例更大的屏幕上、把比例改大了：窗口照旧那么多点，像素多了，可能比屏幕还大，输入框掉到外面去。
+/// 先说好最多多大（扣掉任务栏）；没在拖的，画下一帧前再挪进来（bring_in）
+#[cfg(windows)]
+pub fn crossed(st: &mut State, scale: f64, size: &mut winit::event::InnerSizeWriter) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    let (Some((_, _, room)), now) = (whereabouts(&st.window), st.window.inner_size()) else { return };
+    let want = now.to_logical::<f64>(std::mem::replace(&mut st.dpi, scale)).to_physical::<u32>(scale);
+    let most = winit::dpi::PhysicalSize::new((room[2] - room[0]) as u32, (room[3] - room[1]) as u32);
+    if st.window.is_maximized() || st.window.fullscreen().is_some() {
+        return;
+    }
+    if want.width > most.width || want.height > most.height {
+        let _ = size.request_inner_size(winit::dpi::PhysicalSize::new(want.width.min(most.width), want.height.min(most.height)));
+    }
+    st.crossed = st.frame_no > 0 && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0;
+}
+
+/// 整个窗口都在屏幕上，不伸到任务栏底下
+#[cfg(windows)]
+pub fn bring_in(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+    let Some((h, at, room)) = whereabouts(window) else { return };
+    let to = crate::kept::inside(at, room);
+    if to != at && !window.is_maximized() && window.is_minimized() != Some(true) {
+        let _ = unsafe { SetWindowPos(h, None, to[0], to[1], to[2] - to[0], to[3] - to[1], SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+}
+
+/// 窗口、它在的那块屏幕除掉任务栏：左、上、右、下
+#[cfg(windows)]
+fn whereabouts(window: &Window) -> Option<(windows::Win32::Foundation::HWND, [i32; 4], [i32; 4])> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return None };
+    let (h, all) = (HWND(h.hwnd.get() as *mut _), |r: RECT| [r.left, r.top, r.right, r.bottom]);
+    let (mut at, mut on) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+    unsafe {
+        GetWindowRect(h, &mut at).ok()?;
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut on).ok().ok()?;
+    }
+    Some((h, all(at), all(on.rcWork)))
+}
+
 /// 「任务栏重建了」（改放大比例、资源管理器重开时）不给 winit：它拿着窗口的锁去问任务栏，途中又来一条消息
-/// 就自己等自己，程序卡死。它那段只管从任务栏上藏起来的窗口，我们用不着
+/// 就自己等自己，程序卡死。它那段只管从任务栏上藏起来的窗口，我们用不着。底色也在这里铺（bottom）
 #[cfg(windows)]
 pub fn seat(window: &Window) {
     use std::ffi::c_void;
@@ -84,6 +129,10 @@ pub fn seat(window: &Window) {
         fn DefSubclassProc(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
     }
     unsafe extern "system" fn handle(window: *mut c_void, message: u32, w: usize, l: isize, _id: usize, rebuilt: usize) -> isize {
+        if message == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
+            bottom(window, w as *mut c_void);
+            return 1;
+        }
         if message as usize == rebuilt { unsafe { DefWindowProcW(window, message, w, l) } } else { unsafe { DefSubclassProc(window, message, w, l) } }
     }
     let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return };
@@ -91,6 +140,62 @@ pub fn seat(window: &Window) {
     let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
     // 再叫一次也只有一份
     unsafe { SetWindowSubclass(h, handle, 1, RegisterWindowMessageW(name.as_ptr()) as usize) };
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// 各个窗口：侧边栏多宽，底色铺到多大了（像素）
+    static BOTTOMS: std::cell::RefCell<std::collections::HashMap<isize, (i32, Option<(i32, i32)>)>> = Default::default();
+}
+
+/// 侧边栏这会儿多宽（像素）：铺底色时那一条用侧边栏的颜色
+#[cfg(windows)]
+pub fn side_is(window: &Window, wide: f32) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
+        BOTTOMS.with_borrow_mut(|all| all.entry(h.hwnd.get()).or_default().0 = wide as i32);
+    }
+}
+
+/// 画面还没画上的地方先铺上底色：刚打开时整个窗口，往大拉时新露出来的那条边。不铺，Windows 给的是白的。
+/// 只铺新露出来的：有的显卡把画面直接画在窗口上，全铺一遍会闪
+#[cfg(windows)]
+fn bottom(window: *mut std::ffi::c_void, dc: *mut std::ffi::c_void) {
+    use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC};
+    let mut all = RECT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(HWND(window), &mut all) }.is_err() {
+        return;
+    }
+    let (w, h) = (all.right, all.bottom);
+    let Ok((side, had)) = BOTTOMS.try_with(|b| {
+        let mut b = b.borrow_mut();
+        let one = b.entry(window as isize).or_default();
+        (one.0, one.1.replace((w, h)))
+    }) else {
+        return;
+    };
+    let fill = |l: i32, t: i32, r: i32, b: i32, color: u32| {
+        if l < r && t < b {
+            let c = look::hex(color);
+            unsafe {
+                let brush = CreateSolidBrush(COLORREF((c & 255) << 16 | c & 0xFF00 | c >> 16 & 255));
+                FillRect(HDC(dc), &RECT { left: l, top: t, right: r, bottom: b }, brush);
+                let _ = DeleteObject(brush.into());
+            }
+        }
+    };
+    let strip = |l: i32, t: i32| {
+        fill(l, t, side.min(w), h, look::SIDE);
+        fill(l.max(side), t, w, h, look::BG);
+    };
+    match had {
+        None => strip(0, 0),
+        Some((x, y)) => {
+            strip(x, 0);
+            strip(0, y);
+        }
+    }
 }
 
 /// 图标挂在窗口类上（程序里带着的那份），要在窗口露出来之前。一露出来任务栏就来要：问窗口的话，

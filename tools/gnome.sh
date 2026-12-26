@@ -10,7 +10,9 @@ gsettings set org.gnome.desktop.interface enable-hot-corners false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 # 深浅色归谁答：正式的桌面装着这一份
 mkdir -p ~/.config/xdg-desktop-portal && printf '[preferred]\ndefault=gnome;gtk;\n' > ~/.config/xdg-desktop-portal/gnome-portals.conf
-gnome-shell --headless --unsafe-mode --virtual-monitor "${SCREEN:-1920x1080}" --wayland-display=edith-look > "$LOG" 2>&1 &
+# SCREEN2：再接一块；一块一个放大倍数，一倍多也行
+[ -z "${SCREEN2:-}" ] || gsettings set org.gnome.mutter experimental-features "['scale-monitor-framebuffer', 'xwayland-native-scaling']"
+gnome-shell --headless --unsafe-mode --virtual-monitor "${SCREEN:-1920x1080}" ${SCREEN2:+--virtual-monitor "$SCREEN2"} --wayland-display=edith-look > "$LOG" 2>&1 &
 shell=$!
 for _ in $(seq 60); do gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval '1' 2> /dev/null | grep -q true && break; sleep 0.5; done
 export WAYLAND_DISPLAY=edith-look XMODIFIERS=@im=ibus # 后面这个是走 X11 的程序找输入法用的，正式的桌面登录时会设

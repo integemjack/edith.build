@@ -34,6 +34,24 @@ fn fit(last: Option<(f64, f64)>, first: (f64, f64), screen: Option<(f64, f64)>) 
     (w.min(mw.max(LEAST.0)), h.min(mh.max(LEAST.1)))
 }
 
+/// 窗口（在哪、多大；大小按点算，一点 s 个坐标）的标题行有多宽露在这块屏幕上：够宽才抓得住、拖得动
+fn grip([x, y, w, _]: [f64; 4], s: f64, [mx, my, mw, mh]: [f64; 4]) -> f64 {
+    let row = (my..my + mh - 60.0).contains(&(y + 20.0));
+    if row { (x + w * s).min(mx + mw) - x.max(mx) } else { 0.0 }
+}
+
+/// 窗口（左、上、右、下）放进 room 里：放不下的缩到放得下，伸出去的挪回来
+#[cfg(any(windows, test))]
+pub fn inside(at: [i32; 4], room: [i32; 4]) -> [i32; 4] {
+    let fit = |from: i32, to: i32, low: i32, high: i32| {
+        let size = (to - from).min(high - low);
+        let from = from.clamp(low, high - size);
+        (from, from + size)
+    };
+    let ((l, r), (t, b)) = (fit(at[0], at[2], room[0], room[2]), fit(at[1], at[3], room[1], room[3]));
+    [l, t, r, b]
+}
+
 /// 从哪个窗口开的就错开一点放，不伸出那块屏幕
 pub fn beside(w: &Window, (width, height): (f64, f64)) -> Option<PhysicalPosition<i32>> {
     let p = w.outer_position().ok()?;
@@ -317,16 +335,17 @@ impl Kept {
         self.data.window.map(|w| (w[2], w[3])).filter(|s| s.0 >= LEAST.0 && s.1 >= LEAST.1)
     }
 
-    /// 上次在哪块屏幕上；那块不在了就没有
+    /// 上次在哪块屏幕上（跨着两块的算露出来多的那块）；那块不在了就没有
     fn screen(&self, el: &ActiveEventLoop) -> Option<MonitorHandle> {
-        let [x, y, ..] = self.data.window?;
-        el.available_monitors().find(|m| {
+        let window = self.data.window?;
+        let most = |m: &MonitorHandle| {
             // macOS 的坐标按点算，别的按像素
-            let s = if cfg!(target_os = "macos") { m.scale_factor() } else { 1.0 };
-            let (mx, my) = (m.position().x as f64 / s, m.position().y as f64 / s);
-            let (mw, mh) = (m.size().width as f64 / s, m.size().height as f64 / s);
-            (mx..mx + mw - 100.0).contains(&(x + 60.0)) && (my..my + mh - 60.0).contains(&(y + 20.0))
-        })
+            let s = m.scale_factor();
+            let (to, wide) = if cfg!(target_os = "macos") { (s, 1.0) } else { (1.0, s) };
+            let (at, size) = (m.position(), m.size());
+            grip(window, wide, [at.x as f64, at.y as f64, size.width as f64, size.height as f64].map(|v| v / to))
+        };
+        el.available_monitors().filter(|m| most(m) >= 160.0).max_by(|a, b| most(a).total_cmp(&most(b)))
     }
 
     /// 放回上次的地方；那块屏幕不在了就由系统放。Windows 每次往右下错开一点，大窗口会伸出屏幕：自己放中间
@@ -343,6 +362,11 @@ impl Kept {
             }
             _ => attrs,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn maximized(&self) -> bool {
+        self.data.maximized
     }
 
     fn see(&mut self, w: &Window) {
@@ -542,6 +566,15 @@ mod tests {
             k.put(&i.to_string(), "x");
         }
         assert_eq!((k.draft("a"), k.data.drafts.len()), ("", MOST), "旧的先丢");
+        // 跨着两块的：头一块上露一点，第二块（放大一倍半）上多
+        let (one, two) = ([0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 2560.0, 1440.0]);
+        assert_eq!((grip([1796.0, 72.0, 1440.0, 900.0], 1.0, one), grip([1796.0, 72.0, 1440.0, 900.0], 1.5, two)), (124.0, 2036.0));
+        assert_eq!(grip([240.0, 1050.0, 1440.0, 900.0], 1.0, one), 0.0, "标题行在屏幕底下，抓不住");
+        assert!(grip([-1400.0, 40.0, 1440.0, 900.0], 1.0, one) < 160.0);
+        // 比例改大了：1180×760 的窗口在 1080p 放大一倍半的屏幕上放不下；放得下的只挪
+        assert_eq!(inside([700, 250, 2470, 1390], [0, 0, 1920, 1032]), [150, 0, 1920, 1032]);
+        assert_eq!(inside([-300, 100, 500, 700], [0, 0, 1920, 1032]), [0, 100, 800, 700]);
+        assert_eq!(inside([2000, 100, 2800, 700], [1920, 0, 4480, 1392]), [2000, 100, 2800, 700], "在里面的不动");
         // 坏了、过分的不认
         k.data.zoom = Some(9.0);
         assert_eq!(k.zoom(), 1.0);

@@ -1,5 +1,6 @@
 // 像读屏软件那样读一个进程的界面。
 // 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字（同名的几个：press:名字@补的字）/ set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / watch:毫秒（听它主动念什么）/ act:名字@那样东西（按它带的动作，通知上的「允许」「关闭」这种）
+// 屏幕上的（真的动鼠标，只在 GitHub 的机器上用）：where:名字（正中间在哪）/ rect（最大的窗口在哪、多大）/ rects（一个个）/ place:x,y,宽,高 / click:x,y / double:x,y / drag:x,y,x,y
 import AppKit
 import ApplicationServices
 
@@ -37,6 +38,21 @@ func find(_ what: String) -> AXUIElement? {
 /// 头一次问才开始报：等它报上来
 func ready() { for _ in 0..<40 where all(app).count < 12 { usleep(50_000) } }
 
+func frame(_ e: AXUIElement) -> CGRect {
+    var (p, s) = (CGPoint.zero, CGSize.zero)
+    if let v = get(e, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
+    if let v = get(e, kAXSizeAttribute) { AXValueGetValue(v as! AXValue, .cgSize, &s) }
+    return CGRect(origin: p, size: s)
+}
+func windows() -> [AXUIElement] { kids(app).filter { text($0, kAXRoleAttribute) == "AXWindow" }.sorted { frame($0).width * frame($0).height > frame($1).width * frame($1).height } }
+func say(_ w: AXUIElement) -> String { let r = frame(w); return "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height)) \(text(w, kAXTitleAttribute))" }
+func mouse(_ type: CGEventType, _ x: Double, _ y: Double, _ times: Int64 = 1) {
+    let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left)!
+    e.setIntegerValueField(.mouseEventClickState, value: times)
+    e.post(tap: .cghidEventTap)
+    usleep(50_000)
+}
+
 ready()
 for step in args.count > 2 ? Array(args[2...]) : ["tree"] {
     let (what, rest) = step.split(separator: ":", maxSplits: 1).map(String.init).reduce(into: ("", "")) { if $0.0.isEmpty { $0.0 = $1 } else { $0.1 = $1 } }
@@ -71,6 +87,33 @@ for step in args.count > 2 ? Array(args[2...]) : ["tree"] {
         for e in [app] + kids(app) { AXObserverAddNotification(o!, e, kAXAnnouncementRequestedNotification as CFString, nil) }
         CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(o!), .defaultMode)
         CFRunLoopRunInMode(.defaultMode, Double(rest)! / 1000, false)
+    case "where":
+        guard let e = find(rest) else { print("没有「\(rest)」"); continue }
+        print("\(Int(frame(e).midX)),\(Int(frame(e).midY))")
+    case "quit": print(NSRunningApplication(processIdentifier: pid)?.terminate() == true ? "请它退了" : "没这个程序")
+    case "rect": print(windows().first.map(say) ?? "没有窗口")
+    case "rects": windows().forEach { print(say($0)) }
+    case "place":
+        let n = rest.split(separator: ",").compactMap { Double($0) }
+        guard let w = windows().first else { print("没有窗口"); continue }
+        // 先挪再改大小：在小的那块上放不下的话先改会被压小
+        var (p, s) = (CGPoint(x: n[0], y: n[1]), CGSize(width: n[2], height: n[3]))
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &s)!)
+    case "click", "double":
+        let n = rest.split(separator: ",").compactMap { Double($0) }
+        NSRunningApplication(processIdentifier: pid)?.activate()
+        usleep(200_000)
+        mouse(.mouseMoved, n[0], n[1])
+        for i in 1...(what == "double" ? 2 : 1) { mouse(.leftMouseDown, n[0], n[1], Int64(i)); mouse(.leftMouseUp, n[0], n[1], Int64(i)) }
+    case "drag":
+        let n = rest.split(separator: ",").compactMap { Double($0) }
+        NSRunningApplication(processIdentifier: pid)?.activate()
+        usleep(200_000)
+        mouse(.mouseMoved, n[0], n[1])
+        mouse(.leftMouseDown, n[0], n[1])
+        for i in 1...20 { mouse(.leftMouseDragged, n[0] + (n[2] - n[0]) * Double(i) / 20, n[1] + (n[3] - n[1]) * Double(i) / 20) }
+        mouse(.leftMouseUp, n[2], n[3])
     default: print("不认识 \(step)")
     }
 }

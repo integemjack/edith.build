@@ -9,6 +9,14 @@ use crate::doc::{Builder, Ctx, Kind, Line};
 /// 系统有没有自带的
 pub const OWN: bool = cfg!(any(target_os = "macos", windows));
 
+/// 有会说中文的：英文版 Windows 上要另外加（加了重开才认）
+pub fn able() -> bool {
+    #[cfg(windows)]
+    return os::voice("zh").is_ok_and(|v| v.is_some());
+    #[cfg(not(windows))]
+    OWN
+}
+
 /// 念哪些字：代码、公式、网址、表情不念，表格一行念成一句
 pub fn words(markdown: &str) -> String {
     let lines: Vec<Line> = markdown.lines().map(|l| Line::Body(l.into())).collect();
@@ -279,7 +287,7 @@ mod os {
 
 #[cfg(windows)]
 mod os {
-    use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+    use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceInformation};
     use windows::Storage::Streams::DataReader;
     use windows::core::HSTRING;
 
@@ -287,13 +295,16 @@ mod os {
         super::unwrapped(&make(words, tongue, pace).map_err(|e| format!("系统的声音用不了：{}", e.message()))?.ok_or(super::NONE)?)
     }
 
+    /// 先用系统里选的那个
+    pub fn voice(tongue: &str) -> windows::core::Result<Option<VoiceInformation>> {
+        let speaks = |v: &VoiceInformation| v.Language().is_ok_and(|l| super::speaks(&l.to_string(), tongue));
+        Ok(SpeechSynthesizer::DefaultVoice().ok().filter(speaks).or(SpeechSynthesizer::AllVoices()?.into_iter().find(speaks)))
+    }
+
     fn make(words: &str, tongue: &str, pace: f64) -> windows::core::Result<Option<Vec<u8>>> {
+        let Some(voice) = voice(tongue)? else { return Ok(None) };
         let synth = SpeechSynthesizer::new()?;
-        let speaks = |v: &windows::Media::SpeechSynthesis::VoiceInformation| v.Language().is_ok_and(|l| super::speaks(&l.to_string(), tongue));
-        if !SpeechSynthesizer::DefaultVoice().is_ok_and(|v| speaks(&v)) {
-            let Some(voice) = SpeechSynthesizer::AllVoices()?.into_iter().find(speaks) else { return Ok(None) };
-            synth.SetVoice(&voice)?;
-        }
+        synth.SetVoice(&voice)?;
         synth.Options()?.SetSpeakingRate(pace)?;
         let stream = synth.SynthesizeTextToStreamAsync(&HSTRING::from(words))?.join()?;
         let size = stream.Size()? as u32;

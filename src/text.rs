@@ -59,6 +59,8 @@ pub struct TextSys {
     pub items: Vec<Item>,
     /// 另一个线程备好的字体库，好了换上
     warmed: Option<Receiver<FontSystem>>,
+    /// 图集按高分屏撑过了
+    fine: bool,
 }
 
 /// 每种「字体 + 粗细 + 斜体」头一回用，要把系统的字体全比一遍、装上要用的，7–25 ms，在界面线程上就卡一下。
@@ -95,7 +97,7 @@ impl TextSys {
         let mut fs = crate::fonts::load();
         let (viewport, atlas, renderers) = Self::gear(device, queue, format);
         let blank = Buffer::new(&mut fs, Metrics::new(16.0, 16.0));
-        let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None };
+        let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None, fine };
         text.warmed = Some(warm(&text.fs));
         text.widen(device, queue, fine);
         text
@@ -111,8 +113,16 @@ impl TextSys {
 
     /// 换了显卡设备：字体、排好的都留着
     pub fn renew(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, fine: bool) {
+        self.fine = fine;
         (self.viewport, self.atlas, self.renderers) = Self::gear(device, queue, format);
         self.widen(device, queue, fine);
+    }
+
+    /// 窗口到了更清楚的屏幕上：字全要重描一遍，先撑够
+    pub fn finer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !std::mem::replace(&mut self.fine, true) {
+            self.widen(device, queue, true);
+        }
     }
 
     /// 字形图集从 256 见方起，不够就翻倍、把有的字全描一遍，滚着滚着卡一下（表情更贵，一个一两毫秒）。趁还空着放个大的占住，

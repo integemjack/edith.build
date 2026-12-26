@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在 Windows、Linux（GNOME、KDE）上把真窗口开起来走一遍，一步一张截图。用法：look.py <客户端> <edith> <放截图的目录>
 模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，按按钮、填字用 win.ps1 / linux.py。
-Mac 上只走 notice_steps.py、ear_steps.py：客户端是「应用程序」里那个 .app 的，AXREAD 放编好的 tools/axread.swift。
+Mac 上只走 notice_steps.py、ear_steps.py、screens_steps.py：客户端是「应用程序」里那个 .app 的，AXREAD 放编好的 tools/axread.swift。
 步骤：两边一样的在 look_steps.py，各自的在 win_steps.py、gnome_steps.py、kde_steps.py；只走别的几份：STEPS="几份的名字"。"""
 import json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,7 +96,7 @@ def do(*steps, quiet=False):
         said = (out.stdout + out.stderr).decode("utf-8", "replace").strip()
     elif MAC:
         for s in [s[5:] for s in steps if s.startswith("shot:")]:
-            subprocess.run(["screencapture", "-x", s])
+            subprocess.run(["screencapture", "-x", s, s[:-4] + "，第二块.png"])  # 只有一块时就只有一张
         steps = [s for s in steps if not s.startswith("shot:")]
         said = subprocess.run([os.environ["AXREAD"], str(app.pid if app else 0), *steps], capture_output=True, text=True).stdout.strip() if steps else ""
     else:
@@ -185,6 +185,8 @@ def say(text, wait):
 
 
 try:
+    if WIN:
+        do("full")  # 测试机上缺省关着，人用的都开着
     for part in (os.environ.get("STEPS") or "look_steps.py " + ("win_steps.py" if WIN else "shade_steps.py drop_steps.py " + ("kde_steps.py" if linux.KDE else "gnome_steps.py"))).split():
         exec(open(os.path.join(HERE, part), encoding="utf-8").read())
 finally:

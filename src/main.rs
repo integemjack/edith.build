@@ -36,6 +36,8 @@ mod doing;
 #[cfg(target_os = "linux")]
 mod drops;
 mod ear;
+#[cfg(any(windows, test))]
+mod edge;
 mod echo;
 mod files;
 mod find;
@@ -904,6 +906,11 @@ struct State {
     /// 上回报给输入法的光标位置；在 X11 上；上回在哪个框里打字
     ime_area: Cell<Option<[f32; 4]>>,
     x11: bool,
+    /// 屏幕放大几倍；刚换了比例：画下一帧前把窗口挪进屏幕
+    #[cfg(windows)]
+    dpi: f64,
+    #[cfg(windows)]
+    crossed: bool,
     typing_at: (bool, Option<usize>),
     /// 设置上次停在哪页
     tab: settings::Tab,
@@ -2610,6 +2617,10 @@ impl State {
         }
         self.last = t_frame;
         let tp = Instant::now();
+        #[cfg(windows)]
+        if std::mem::take(&mut self.crossed) {
+            frame::bring_in(&self.window);
+        }
         self.poll(o, proxy);
         self.keep_soon();
         if !self.regain() {
@@ -2634,6 +2645,8 @@ impl State {
             self.bench_frames += 1;
         }
         let cx = self.side();
+        #[cfg(windows)]
+        frame::side_is(&self.window, cx * scale);
         self.chat_rect = [cx, low, cw, h - low];
         self.move_preedit();
         self.text.begin();
@@ -3629,12 +3642,34 @@ impl App {
         let window = Arc::new(el.create_window(attrs.with_visible(false)).expect("window"));
         #[cfg(windows)]
         frame::badge(&window);
+        #[cfg(windows)]
+        let dpi = window.scale_factor();
         let reader = reader::Reader::new(el, &window, &post);
+        let zoom = from.map_or_else(|| kept.borrow().zoom(), |i| self.windows[i].zoom);
+        let folded = from.map_or_else(|| kept.borrow().folded(), |i| self.windows[i].folded);
+        let (scheme, dark) = match o.look.as_deref().and_then(|l| l.split_once(',')) {
+            _ if from.is_some() => from.map(|i| (self.windows[i].scheme.clone(), self.windows[i].dark)).unwrap(),
+            Some((name, mode)) => (name.to_string(), mode == "dark"),
+            None => (places.scheme(), system_dark(&window)),
+        };
+        // 找显卡、备字体要零点几秒，窗口先露出来：底色得是对的，不然深色的先白一下
+        look::put_on(&scheme, dark);
+        #[cfg(windows)]
+        {
+            frame::side_is(&window, if main && !folded { kept.borrow().side().unwrap_or(windows::USUAL) * zoom * dpi as f32 } else { 0.0 });
+            frame::seat(&window);
+        }
         window.set_visible(true);
+        // X11 上还没露出来时说「铺满」没人理：露出来再说一遍
+        #[cfg(target_os = "linux")]
+        if from.is_none() && !o.sized && kept.borrow().maximized() && on_x11(el) {
+            window.set_maximized(true);
+        }
         #[cfg(target_os = "linux")]
         if self.drops.is_none() {
             self.drops = drops::Drops::new(&window, self.proxy.clone());
         }
+        #[cfg(not(windows))]
         frame::seat(&window);
         window.set_ime_allowed(true);
         let p = post.clone();
@@ -3687,13 +3722,6 @@ impl App {
                 Some((host, dir)) if host.len() > 1 && !host.contains(['/', '\\']) => Place { host: Some(host.into()), dir: if dir.is_empty() { "~".into() } else { dir.into() } },
                 _ => local(dir),
             }),
-        };
-        let zoom = from.map_or_else(|| kept.borrow().zoom(), |i| self.windows[i].zoom);
-        let folded = from.map_or_else(|| kept.borrow().folded(), |i| self.windows[i].folded);
-        let (scheme, dark) = match o.look.as_deref().and_then(|l| l.split_once(',')) {
-            _ if from.is_some() => from.map(|i| (self.windows[i].scheme.clone(), self.windows[i].dark)).unwrap(),
-            Some((name, mode)) => (name.to_string(), mode == "dark"),
-            None => (places.scheme(), system_dark(&window)),
         };
         look::put_on(&scheme, dark);
         let mut st = State {
@@ -3769,6 +3797,10 @@ impl App {
             asking: None,
             ime_area: Cell::new(None),
             x11: on_x11(el),
+            #[cfg(windows)]
+            dpi,
+            #[cfg(windows)]
+            crossed: false,
             typing_at: (false, None),
             tab: settings::Tab::General,
             tabs: Default::default(),
@@ -3983,8 +4015,20 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::Resized(s) => {
                 st.gpu.resize(s.width, s.height);
                 frame::seat(&st.window);
+                // 拉着边改大小时鼠标不停就一直轮不到画：当场画，新露出来的边不空着
+                if cfg!(windows) && st.frame_no > 0 && !st.hidden && s.width > 0 {
+                    st.render(&o, &post);
+                }
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => eprintln!("屏幕放大到 {scale_factor}"),
+            #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
+            WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
+                eprintln!("屏幕放大到 {scale_factor}");
+                #[cfg(windows)]
+                frame::crossed(st, scale_factor, &mut inner_size_writer);
+                if scale_factor > 1.25 {
+                    st.text.finer(&st.gpu.device, &st.gpu.queue);
+                }
+            }
             // 被挡住、藏着时画不了：露出来补一帧
             WindowEvent::Occluded(covered) => {
                 st.covered = covered;
@@ -4125,7 +4169,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 if !on {
                     st.let_go(None);
-                    st.keep(false);
+                    st.keep(!self.o.sized && st.alone.is_none()); // 断电、被强行结束也记得窗口在哪
                     st.leave_lists();
                 }
                 // Linux 上影子是我们画的：在后面时轻一些
@@ -4361,7 +4405,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 }
                                 st.toggle_card(Card::Term);
                             }
-                            Some(Hit::Dictate) => _ = st.dictate(),
+                            Some(Hit::Dictate) => st.dictate(),
                             Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
                             Some(Hit::ShutTab(i)) => st.shut_tab(i),
                             Some(Hit::StopJob) => st.stop_job(),

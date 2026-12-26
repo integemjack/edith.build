@@ -109,7 +109,7 @@ def middle(pid, node):
 def run(pid, steps):
     """照着做，回说的话"""
     said = []
-    if pid and any(s.split(":")[0] not in ("tree", "rect", "sleep", "shot") for s in steps):
+    if pid and any(s.split(":")[0] not in ("tree", "rect", "rects", "where", "sleep", "shot") for s in steps):
         desk.front(pid)
         time.sleep(0.2)
     for step in steps:
@@ -160,6 +160,14 @@ def run(pid, steps):
                 time.sleep(0.08)
         elif do == "lang":
             said.append(f"输入法：{desk.lang(tap)}")
+        elif do == "place":
+            desk.place(pid, *map(int, what.split(",")))
+        elif do == "where":
+            node = find(pid, what)
+            if node:
+                said.append("%d,%d" % middle(pid, node))
+        elif do == "rects":
+            said += [f"{w['x']},{w['y']},{w['w']},{w['h']} {w['title']}" for w in desk.windows(pid)]
         elif do == "rect":
             all_of = desk.windows(pid)
             if all_of:

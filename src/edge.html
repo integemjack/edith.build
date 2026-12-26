@@ -1,0 +1,93 @@
+<!doctype html><meta charset="utf-8"><title>EDITH</title>
+<script>
+// 不露面的 Edge 里开着的那一页（edge.rs）：等一回、听一回。声音从 next 一直流过来（16 位、16000），听到的字交给 said
+const RATE = 16000, STEP = RATE / 50, Mind = window.SpeechRecognition || window.webkitSpeechRecognition;
+const NO_USE = ['not-allowed', 'service-not-allowed', 'language-not-supported'];
+
+async function listen(res) {
+  const turn = res.headers.get('x-turn'), lang = res.headers.get('x-lang');
+  const track = new MediaStreamTrackGenerator({ kind: 'audio' }), out = track.writable.getWriter();
+  let kept = [], now = [], mind, ready, open, over = false, bad = 0, at = 0, fresh = false, busy = null;
+  const post = (more) => fetch('said?' + turn, { method: 'POST', body: JSON.stringify({ parts: [...kept, ...now], ...more }) });
+  // 一次只发一条；发着的时候又变了，发完再发最新的
+  const tell = () => { fresh = true; busy ??= (async () => { while (fresh) { fresh = false; await post(); } busy = null; })(); };
+  const wait = () => { ready = new Promise((go) => { open = go; }); };
+  // 一次 20 毫秒
+  const write = (pcm) => {
+    for (let i = 0; i < pcm.length; i += STEP) {
+      const data = Float32Array.from(pcm.subarray(i, i + STEP), (v) => v / 32768);
+      out.write(new AudioData({ format: 'f32-planar', sampleRate: RATE, numberOfFrames: data.length, numberOfChannels: 1, timestamp: at * 1e6 / RATE, data }));
+      at += data.length;
+    }
+  };
+  const why = new Promise((finish) => {
+    const begin = () => {
+      let error = '';
+      const from = performance.now();
+      mind = Object.assign(new Mind(), { lang, continuous: true, interimResults: true });
+      // 有声音来它才算开始：先喂静音
+      const still = setInterval(() => write(new Int16Array(STEP)), 20);
+      mind.onstart = () => { clearInterval(still); open(); };
+      mind.onresult = (e) => { now = [...e.results].map((r) => r[0].transcript); tell(); };
+      mind.onerror = (e) => { error = e.error; };
+      // 静久了、到时候了它自己会停：还在说的接着听。这会儿收到的先不喂，等它起来
+      mind.onend = () => {
+        clearInterval(still);
+        kept.push(...now);
+        now = [];
+        if (over) return finish('');
+        wait();
+        bad = performance.now() - from < 3000 || !['', 'no-speech', 'aborted'].includes(error) ? bad + 1 : 0;
+        if (NO_USE.includes(error) || bad > 2) {
+          open();
+          return finish(error || 'ended');
+        }
+        begin();
+      };
+      mind.start(track);
+    };
+    wait();
+    begin();
+  });
+  let failed = false;
+  why.then((w) => { failed = !!w; });
+  const reader = res.body.getReader();
+  let half = new Uint8Array(0);
+  while (!failed) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const all = new Uint8Array(half.length + value.length);
+    all.set(half);
+    all.set(value, half.length);
+    const whole = all.length & ~1;
+    half = all.slice(whole);
+    await ready;
+    if (whole && !failed) write(new Int16Array(all.buffer.slice(0, whole)));
+  }
+  if (failed) reader.cancel();
+  await ready;
+  over = true;
+  if (!failed) {
+    write(new Int16Array(RATE / 2));
+    mind.stop();
+  }
+  const error = await why;
+  await busy;
+  await post({ over: true, why: error });
+  track.stop();
+}
+
+(async () => {
+  for (let lost = 0; lost < 5;) {
+    try {
+      await listen(await fetch('next'));
+      lost = 0;
+    } catch (e) {
+      lost += 1;
+      fetch('said?', { method: 'POST', body: String(e) }).catch(() => {});
+      await new Promise((go) => setTimeout(go, 200));
+    }
+  }
+  window.close();
+})();
+</script>

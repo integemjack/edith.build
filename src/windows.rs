@@ -49,7 +49,7 @@ pub enum Want {
 }
 
 /// 侧边栏平时多宽、拖到最窄最宽
-const USUAL: f32 = 256.0;
+pub const USUAL: f32 = 256.0;
 const LEAST: f32 = 200.0;
 const MOST: f32 = 480.0;
 
