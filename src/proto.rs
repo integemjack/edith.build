@@ -112,15 +112,22 @@ pub struct Conn {
     pub label: String,
 }
 
+/// 起一个说协议的进程，等着接（`Conn::over`）
+pub fn start(program: &str, args: &[String], envs: &[(String, String)]) -> std::io::Result<Child> {
+    let mut cmd = crate::net::command(program);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.envs(envs.iter().map(|(k, v)| (k, v)));
+    cmd.spawn()
+}
+
 impl Conn {
     /// 起子进程连上。`wake` 在读到每条消息后调（让事件循环醒来处理）
     pub fn spawn(program: &str, args: &[String], envs: &[(String, String)], label: String, wake: impl Fn() + Send + 'static) -> std::io::Result<Conn> {
-        let mut cmd = crate::net::command(program);
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn()?;
+        Conn::over(start(program, args, envs)?, label, wake)
+    }
+
+    /// 接上已经起好的（`start`）
+    pub fn over(mut child: Child, label: String, wake: impl Fn() + Send + 'static) -> std::io::Result<Conn> {
         let mut pipe = child.stdin.take().unwrap();
         let (stdin, lines) = channel::<String>();
         std::thread::Builder::new().name("proto-write".into()).spawn(move || {
@@ -243,6 +250,20 @@ impl Conn {
         self
     }
 
+    /// 先说这一句（spare.rs 备着的那条要跑什么）；这么久没回声就断开
+    pub fn begin(self, line: String, deaf: Duration) -> Conn {
+        let _ = self.stdin.0.send(line);
+        let (bytes, child, said) = (self.bytes_in.clone(), self.child.clone(), self.said.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(deaf);
+            if bytes.load(Ordering::Relaxed) == 0 {
+                *said.lock().unwrap() = SILENT.into();
+                let _ = child.lock().unwrap().kill();
+            }
+        });
+        self
+    }
+
     /// 掐断（读的那头会报断了）
     pub fn cut(&self) {
         let _ = self.child.lock().unwrap().kill();
@@ -281,8 +302,14 @@ impl Conn {
         let (until, mut asked, mut done) = (Instant::now() + Duration::from_secs(60), None, Vec::new());
         loop {
             match self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Incoming::Request { id, method, .. }) => self.reply(id, if method == "initialize" { Ok(hello.clone()) } else { Err((-32601, "没有这个方法")) }),
-                Ok(Incoming::Event { method, .. }) if method == "initialized" => asked = Some(self.request(what[0].0, what[0].1.clone())),
+                Ok(Incoming::Request { id, method, params }) if method == "initialize" => {
+                    self.reply(id, Ok(hello.clone()));
+                    if params["early"] == true {
+                        asked = Some(self.request(what[0].0, what[0].1.clone()));
+                    }
+                }
+                Ok(Incoming::Request { id, .. }) => self.reply(id, Err((-32601, "没有这个方法"))),
+                Ok(Incoming::Event { method, .. }) if method == "initialized" && asked.is_none() && done.is_empty() => asked = Some(self.request(what[0].0, what[0].1.clone())),
                 Ok(Incoming::Reply { id, result }) if Some(id) == asked => {
                     done.push(result);
                     match what.get(done.len()) {

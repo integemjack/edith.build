@@ -102,6 +102,7 @@ mod term;
 mod shaper;
 mod shapes;
 mod shell;
+mod spare;
 mod text;
 mod timbre;
 mod timeline;
@@ -874,6 +875,10 @@ struct State {
     on_rail: Option<rail::Of>,
     brain: Brain,
     retries: u32,
+    /// 备着的下一条 ssh；这回连上后备过了；现在这条是不是用的备着的（spare.rs）
+    spare: Option<spare::Spare>,
+    spared: bool,
+    from_spare: bool,
     picked: bool,
     opened: OpenTiming,
     sent_at: Option<Instant>,
@@ -1199,13 +1204,15 @@ impl State {
         if place.host.is_none() && o.edith.is_none() {
             install::seed();
         }
-        let (program, args, envs) = command_of(o, place);
+        let (command, far) = (command_of(o, place), place.host.is_some());
         let label = place.host.clone().unwrap_or_else(|| "本机".into());
         if matches!(o.bench.as_deref(), Some("scroll" | "scrollslow" | "jump" | "resize")) {
             self.brain.page = usize::MAX; // 量的是整段会话
         }
-        let conn = Conn::spawn(&program, &args, &envs, label, wake);
-        self.brain.attach(if place.host.is_some() { conn.map(Conn::watched) } else { conn });
+        let conn;
+        (conn, self.from_spare) = self.dial(command, label, wake);
+        self.spared = false;
+        self.brain.attach(if far { conn.map(Conn::watched) } else { conn });
         self.aide.watched_by(self.brain.watch());
         self.install_if_missing(o, proxy);
     }
@@ -1494,7 +1501,12 @@ impl State {
         if std::mem::take(&mut self.brain.silent) {
             self.aide.cut(); // 同一台机器：它那条也没了
         }
-        if closed && (was || (1..8).contains(&self.retries)) {
+        if closed {
+            self.spare = None;
+        }
+        if closed && !was && std::mem::take(&mut self.from_spare) {
+            self.connect(o, proxy); // 备着的那条不行：正经连一次
+        } else if closed && (was || (1..8).contains(&self.retries)) {
             self.retry_later(proxy);
         } else if self.brain.missing {
             self.install_if_missing(o, proxy);
@@ -1510,6 +1522,7 @@ impl State {
                 }
             }
             self.keep_new(o, proxy);
+            self.keep_spare(o);
         }
         self.follow_aide(o);
         self.follow_dictation(o);
@@ -1535,7 +1548,8 @@ impl State {
         for (id, text) in std::mem::take(&mut self.brain.unsaid) {
             self.kept.borrow_mut().add(&id, &text);
         }
-        if self.brain.listed && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
+        // 点的是哪段早知道了，不用等列表
+        if (self.brain.listed || self.brain.connected() && self.to_open().is_some()) && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
             // 先打开再算数：等的时候打的字跟着过去
             let opens = self.to_open();
             if let Some(id) = &opens {
@@ -3563,6 +3577,7 @@ impl App {
         let places = Places::load(self.o.config.as_deref());
         if from.is_none() {
             machines::load(&places.dir(), &places.recent);
+            self.fleet.borrow_mut().recall(&places.dir());
         }
         let kept = from.map_or_else(|| Rc::new(RefCell::new(kept::Kept::load(&places.dir()))), |i| self.windows[i].kept.clone());
         let mut o = if from.is_some() { self.o.quiet(self.opened) } else { self.o.clone() };
@@ -3712,6 +3727,9 @@ impl App {
             on_rail: None,
             brain: Brain::new(),
             retries: 0,
+            spare: None,
+            spared: false,
+            from_spare: false,
             picked: false,
             opened: OpenTiming::default(),
             sent_at: None,
@@ -3806,6 +3824,11 @@ impl App {
         }
         if from.is_none() {
             shell::ready(&st.places.dir());
+        }
+        // 远程的连上要一会儿：上次有哪些会话先列着
+        if let Some(place) = st.place.clone().filter(|p| p.host.is_some() && st.alone.is_none()) {
+            let (lists, _) = st.fleet.borrow_mut().take(place.host.as_deref());
+            st.brain.take_lists(lists, &place.dir);
         }
         st.connect(&o, &post);
         if from.is_none() {
@@ -4081,6 +4104,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if !on {
                     st.let_go(None);
                     st.keep(false);
+                    st.leave_lists();
                 }
                 // Linux 上影子是我们画的：在后面时轻一些
                 redraw = cfg!(target_os = "linux");
@@ -4743,6 +4767,7 @@ impl App {
     fn leaving(&mut self) {
         for st in &mut self.windows {
             st.keep(!self.o.sized && st.alone.is_none());
+            st.leave_lists();
         }
         if let Some(dir) = &self.one {
             tray::hush(dir);

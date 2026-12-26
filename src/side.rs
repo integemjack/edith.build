@@ -187,6 +187,18 @@ impl Brain {
 }
 
 impl State {
+    /// 离开窗口、要关了：这台有哪些会话交给 fleet 记着
+    pub fn leave_lists(&self) {
+        if self.brain.listed && self.alone.is_none() && self.cards.only.is_none()
+            && let Some(host) = self.place.as_ref().and_then(|p| p.host.clone())
+        {
+            let own = (self.here(), self.brain.summaries.clone());
+            let lists = std::iter::once(own).filter(|o| !o.1.is_empty()).chain(self.brain.others.clone().into_iter().flatten()).collect();
+            self.fleet.borrow_mut().know(Some(&host), lists);
+        }
+        self.fleet.borrow().remember(&self.places.dir());
+    }
+
     /// 列表里的第几段在哪
     pub fn place_of(&self, i: usize) -> Place {
         let here = || self.place.as_ref().and_then(|p| p.host.clone());
@@ -562,8 +574,8 @@ impl State {
         let mut y = HEADER_H;
         self.draw_field(SEARCH, [10.0, y, wide - 21.0, 30.0], "搜索对话", NO_CLIP, quads);
         y += 36.0;
-        // 会话要大脑管得了设置（全权的连接）才谈得上助手
-        if self.brain.manage {
+        // 会话要大脑管得了设置（全权的连接）才谈得上助手；还不知道的先占着，不然一连上整个列表往下跳
+        if self.brain.manage || !self.brain.modern() {
             self.draw_aide_row(y, quads);
             y += 44.0;
         }
@@ -650,6 +662,7 @@ impl State {
             _ if busy > 0 => (Shape::Text, format!("{busy} 段在跑")),
             _ if self.aide.connected() => (Shape::Text, "没有在跑的".into()),
             _ if self.aide.absent() => (Shape::Text, "还没装".into()),
+            _ if self.brain.has_conn() && !self.brain.connected() => (Shape::Text, "正在连…".into()),
             _ => (Shape::Text, "没连着".into()),
         };
         self.shapes.keep("side:aide", shape, [14.0, y + 10.0, 20.0, 20.0], NO_CLIP);

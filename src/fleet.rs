@@ -3,6 +3,7 @@
 //! 没连上的越隔越久再试，不追着连。窗口自己在的那台归它自己的连接管，都在那台时这里就不连。
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -23,6 +24,11 @@ pub type Lists = Vec<(String, Vec<Summary>)>;
 const GAP: Duration = Duration::from_secs(3);
 /// 人回到窗口来：上次问过这么久了就再问一次
 const STALE: Duration = Duration::from_secs(60);
+
+/// 记到硬盘上的：每台最多几个目录、每个目录最多几段（最近的）
+const LISTS: &str = "lists.json";
+const DIRS: usize = 20;
+const EACH: usize = 50;
 
 pub const BARE: &str = "还没装 EDITH";
 
@@ -317,11 +323,34 @@ impl Fleet {
         self.away.insert(host.into());
     }
 
+    /// 远程各台上次有哪些会话：连上要一两秒，一打开先照它列着
+    pub fn recall(&mut self, dir: &Path) {
+        let all: Vec<(String, Lists)> = std::fs::read(dir.join(LISTS)).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
+        for (host, lists) in all {
+            self.know(Some(&host), lists);
+        }
+    }
+
+    pub fn remember(&self, dir: &Path) {
+        let some = |all: &Lists| -> Lists { all.iter().take(DIRS).map(|(dir, all)| (dir.clone(), all.iter().take(EACH).cloned().collect())).collect() };
+        let far = self.lines.iter().filter(|l| !l.there.dirs.is_empty());
+        let all: Vec<(&str, Lists)> = far.filter_map(|l| Some((l.there.host.as_deref()?, name_all(some(&l.there.dirs), |id| raw(id).to_string())))).collect();
+        let had = std::fs::read(dir.join(LISTS)).ok();
+        if had.as_ref().map_or(!all.is_empty(), |had| serde_json::to_vec_pretty(&all).is_ok_and(|now| now != *had)) {
+            crate::places::write(&dir.join(LISTS), &all);
+        }
+    }
+
     /// 窗口离开了这台：它手上的列表先接着用
     pub fn keep(&mut self, host: Option<&str>, lists: Lists, board: Board) {
-        let line = self.line(host);
-        (line.there.dirs, line.there.board) = (Rc::new(name_all(lists, |id| tagged(id, host))), Rc::new(board));
+        self.know(host, lists);
+        self.line(host).there.board = Rc::new(board);
         self.rev += 1;
+    }
+
+    /// 那台有哪些会话
+    pub fn know(&mut self, host: Option<&str>, lists: Lists) {
+        self.line(host).there.dirs = Rc::new(name_all(lists, |id| tagged(id, host)));
     }
 
     /// 窗口过去这台：知道的先给它用
@@ -414,6 +443,33 @@ mod tests {
         assert!(f.away.contains("x"));
         let (lists, _) = f.take(Some("x"));
         assert!(lists == list("a", None) && f.away.is_empty());
+    }
+
+    #[test]
+    fn remembers_for_next_time() {
+        let dir = std::env::temp_dir().join(format!("edith-lists-{}", crate::proto::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Fleet::default().remember(&dir);
+        assert!(!dir.join(LISTS).exists(), "没有远程的不写");
+        let mut f = Fleet::default();
+        let mut busy = list("a", Some("b"));
+        busy[0].1[0].working = true;
+        busy[0].1.extend((0..90).map(|n| Summary { id: format!("n{n}"), ..Summary::default() }));
+        f.keep(Some("x"), busy, Board::default());
+        f.keep(None, list("本机的", None), Board::default());
+        f.remember(&dir);
+        let mut g = Fleet::default();
+        g.recall(&dir);
+        let (lists, _) = g.take(Some("x"));
+        assert!(lists[0].1[0] == list("a", Some("b"))[0].1[0], "编号照那台自己的，在忙不记");
+        assert_eq!((g.lines.len(), lists[0].1.len()), (1, EACH));
+        // 那台不要了：下次就没有了
+        g.lines.clear();
+        g.remember(&dir);
+        let mut h = Fleet::default();
+        h.recall(&dir);
+        assert!(h.lines.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 窗口在那台时装好了助手程序：走开以后重新问一遍，不当它还没装

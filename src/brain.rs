@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::chat::MsgView;
@@ -35,7 +36,9 @@ pub enum Changed {
     Reset,
 }
 
-#[derive(Clone, PartialEq)]
+/// 记在硬盘上的（fleet.rs `remember`）不带「在忙」这些
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Summary {
     pub id: String,
     pub title: String,
@@ -45,11 +48,14 @@ pub struct Summary {
     pub born: i64,
     /// 工作目录
     pub cwd: String,
+    #[serde(skip)]
     pub working: bool,
     /// 派出去的还没交回
+    #[serde(skip)]
     pub team: bool,
     pub pinned: bool,
     /// 收下了还没轮到的，先轮到的在前
+    #[serde(skip)]
     pub waiting: Vec<Waiting>,
 }
 
@@ -1267,14 +1273,18 @@ impl Brain {
         self.changed = self.changed.max(c);
     }
 
+    /// 还没握完手的不发：连上了 begin 会照打开着的重新要
     fn request(&mut self, method: &str, params: Value, req: Req) {
-        if let Some(c) = self.conn.as_mut() {
+        if let Some(c) = self.conn.as_mut().filter(|_| self.ready) {
             let id = c.request(method, params);
             self.pending.insert(id, req);
         }
     }
 
     fn list(&mut self) {
+        if !self.ready {
+            return;
+        }
         if self.listing {
             self.relist = true;
             return;
@@ -2262,6 +2272,23 @@ impl Brain {
 
     // ---------------- 大脑说的 ----------------
 
+    /// 握完手了：要列表、模型这些。新的大脑收到回话就算（early），老的等它说 initialized
+    fn begin(&mut self) {
+        if std::mem::replace(&mut self.ready, true) {
+            return;
+        }
+        self.status.clear();
+        self.list();
+        self.look_models();
+        self.look_commands();
+        // 断了重连的：打开着的那段重新取
+        if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
+            self.look_changes(&id);
+            self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
+            self.fetch(&id);
+        }
+    }
+
     /// 把收到的都处理掉。断了回 true
     pub fn poll(&mut self) -> bool {
         let mut got = Vec::new();
@@ -2286,19 +2313,7 @@ impl Brain {
                 }
                 Incoming::Request { id, method, params } => self.on_request(id, &method, &params),
                 Incoming::Event { method, params } => match method.as_str() {
-                    "initialized" => {
-                        self.ready = true;
-                        self.status.clear();
-                        self.list();
-                        self.look_models();
-                        self.look_commands();
-                        // 断了重连的：打开着的那段重新取
-                        if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
-                            self.look_changes(&id);
-                            self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
-                            self.fetch(&id);
-                        }
-                    }
+                    "initialized" => self.begin(),
                     "event" => {
                         self.events += 1;
                         self.on_event(&params);
@@ -2359,6 +2374,7 @@ impl Brain {
     }
 
     fn on_request(&mut self, id: Value, method: &str, p: &Value) {
+        let early = method == "initialize" && p["early"] == true;
         let text = |key: &str| p[key].as_str().unwrap_or("").to_string();
         let answer = match method {
             "initialize" => {
@@ -2395,6 +2411,9 @@ impl Brain {
         };
         if let Some(c) = self.conn.as_mut() {
             c.reply(id, answer);
+        }
+        if early {
+            self.begin();
         }
     }
 

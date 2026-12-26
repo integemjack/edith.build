@@ -1061,16 +1061,12 @@ impl State {
     pub fn drop_aide(&mut self, same: bool) {
         (self.page, self.back) = (None, None);
         self.swap_chat();
-        let was = std::mem::take(&mut self.aide);
-        if !same && let Some((id, text)) = was.looping {
-            self.hand_back(&id, &text);
-        } else if same {
-            self.aide.looping = was.looping;
-            if was.installing.is_some() {
-                (self.aide.installing, self.aide.status) = (was.installing, was.status);
-            }
-        }
         (self.carrying, self.rest) = (None, None);
+        // 它管着一整台，换个目录还是它：连接、问来的都接着用
+        if !same && let Some((id, text)) = std::mem::take(&mut self.aide).looping {
+            self.hand_back(&id, &text);
+        }
+        self.aide.missing = false; // 没装的：再看一眼
     }
 
     /// 打开、关了这页：画着的对话换成它的 / 换回会话的

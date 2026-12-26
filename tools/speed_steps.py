@@ -4,6 +4,10 @@ import glob, hashlib, re, uuid
 from datetime import datetime, timedelta, timezone
 
 said = os.path.join(OUT, "log.txt")
+# FAR=80（只在 Linux 上）：大脑在「远程」，隔着 80 毫秒来回的真 ssh（tools/far.sh）
+FAR = os.environ.get("FAR")
+if FAR:
+    subprocess.run([os.path.join(HERE, "far.sh"), FAR, str(server.server_port)], check=True, stdin=subprocess.DEVNULL)
 LINE = re.compile(r"^(\d+\.\d) (?:(\d+)([→←]) (.*)|(起|按)|画 ([\d.]+))$")
 size = lambda: os.path.getsize(said)
 
@@ -71,15 +75,18 @@ def idle(name):
 
 
 # 一段两百来问的、三百段短的
-readable = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "-", WORK)[-60:].strip("-")
-place = os.path.join(ROOT, "home", "projects", f"{readable}-{hashlib.sha256(WORK.encode()).hexdigest()[:8]}", "sessions")
-os.makedirs(place, exist_ok=True)
+def room(work):
+    readable = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "-", work)[-60:].strip("-")
+    place = os.path.join(ROOT, "home", "projects", f"{readable}-{hashlib.sha256(work.encode()).hexdigest()[:8]}", "sessions")
+    os.makedirs(place, exist_ok=True)
+    return place
 
 
-def session(title, messages, ago):
+def session(title, messages, ago, work=WORK):
     when = datetime.now(timezone.utc) - timedelta(hours=ago)
     sid = str(uuid.uuid5(uuid.NAMESPACE_URL, title))
-    rows = [{"created": when.isoformat(timespec="seconds"), "cwd": WORK, "id": sid, "type": "meta"}, {"title": title, "type": "title"}, *({"message": m, "type": "message"} for m in messages)]
+    place = room(work)
+    rows = [{"created": when.isoformat(timespec="seconds"), "cwd": work, "id": sid, "type": "meta"}, {"title": title, "type": "title"}, *({"message": m, "type": "message"} for m in messages)]
     with open(os.path.join(place, sid + ".jsonl"), "w", encoding="utf-8") as f:
         f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     os.utime(f.name, (when.timestamp(),) * 2)
@@ -93,12 +100,16 @@ for i, body in enumerate(docs):
 session("很长的一段", long, 1)
 for i in range(300):
     session(f"短的第 {i} 段", [{"role": "user", "content": f"第 {i} 件事"}, {"role": "assistant", "content": docs[i % len(docs)][:1500]}], 3 + i)
+other = os.path.join(ROOT, "书房")
+os.makedirs(other, exist_ok=True)
+for i in range(3):
+    session(f"书房第 {i} 段", [{"role": "user", "content": f"第 {i} 本"}, {"role": "assistant", "content": docs[i][:1500]}], 0.2 + i / 10, other)
 for i in range(200):
     write(f"小店/src/第{i}个.rs", f"fn main() {{\n    println!(\"{i}\");\n}}\n")
 
 for name in ["头一次开（大脑也没起）", "再开一次（大脑在）"]:
     since = size()
-    start(env={"EDITH_TRACE": "1"})
+    start(*(["--ssh", "far"] if FAR else []), env={"EDITH_TRACE": "1"})
     settle(since, 3)
     tell(name, since, "起")
     if name.startswith("头"):
@@ -110,6 +121,10 @@ step("打开一段短的", "press:短的第 0 段")
 step("打开一段很长的", "press:很长的一段")
 step("再打开短的", "press:短的第 0 段")
 do("press:给 EDITH 的话")
+step("点开别的目录里的", "press:书房第 0 段")
+step("再点回来", "press:短的第 1 段")
+step("又点过去", "press:书房第 1 段")
+step("又点回来", "press:短的第 0 段")
 step("输入框里打一个字", "key:a")
 idle("输入框里")
 step("打「/」出菜单", "key:{BACKSPACE}", "sleep:300", "key:/")
