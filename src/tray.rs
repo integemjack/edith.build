@@ -5,13 +5,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::places::Place;
+use crate::windows::Post;
 use crate::fleet::raw;
 use crate::{App, State, UserEvent, machines, notify};
 
@@ -41,8 +42,9 @@ struct Shown {
 pub struct Tray {
     icon: Mark,
     shown: Option<Shown>,
-    /// 做不出来：不再试
-    failed: bool,
+    /// 没放上去几回了、什么时候再放
+    failed: u32,
+    again: Option<Instant>,
 }
 
 /// 图标自己
@@ -56,8 +58,8 @@ impl Mark {
         put(&mut self.0, now)
     }
 
-    fn up(&self) -> bool {
-        self.0.is_some()
+    fn up(&self, now: &Shown) -> bool {
+        self.0.as_ref().is_some_and(|t| there(t, now).is_ok())
     }
 }
 
@@ -91,9 +93,23 @@ impl Mark {
         Ok(())
     }
 
-    fn up(&self) -> bool {
+    fn up(&self, _: &Shown) -> bool {
         self.up.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// 图标在不在。Windows 的资源管理器没起来、正忙着时放不上去，也不说：改一下提示，改不了就是没在，
+/// 请它照「任务栏重建了」那样自己再放一遍（还是同一个，人把它拖出来常显示的不会丢）
+#[cfg(not(target_os = "linux"))]
+fn there(t: &TrayIcon, now: &Shown) -> tray_icon::Result<()> {
+    let ask = || t.set_tooltip(Some(now.tip()));
+    #[cfg(windows)]
+    if ask().is_err() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SendMessageW};
+        unsafe { SendMessageW(HWND(t.window_handle()), RegisterWindowMessageW(windows::core::w!("TaskbarCreated")), Some(WPARAM(0)), Some(LPARAM(0))) };
+    }
+    ask()
 }
 
 /// 没有就放一个，有就换成现在的样子
@@ -103,7 +119,10 @@ fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
     let title = if cfg!(target_os = "linux") { "EDITH".into() } else { now.title() };
     if let Some(t) = icon {
         t.set_menu(Some(Box::new(now.menu())));
+        #[cfg(target_os = "linux")]
         t.set_tooltip(Some(now.tip()))?;
+        #[cfg(not(target_os = "linux"))]
+        there(t, now)?;
         t.set_title(Some(title));
         if !cfg!(target_os = "macos") {
             t.set_icon(face)?;
@@ -120,7 +139,9 @@ fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
     }
     let t = b.build()?;
     t.set_title(Some(title));
-    *icon = Some(t);
+    let _t = icon.insert(t);
+    #[cfg(windows)]
+    there(_t, now)?;
     Ok(())
 }
 
@@ -267,7 +288,7 @@ impl App {
             self.tray = Tray::default();
             return;
         }
-        if self.tray.failed {
+        if self.tray.again.is_some_and(|at| Instant::now() < at) {
             return;
         }
         let now = self.look_tray();
@@ -275,15 +296,18 @@ impl App {
             return;
         }
         if let Err(e) = self.tray.icon.show(&now) {
-            eprintln!("放不了图标：{e}");
-            self.tray.failed = true;
+            // 过会儿再放：3 秒、6 秒……最多隔一分钟
+            let wait = Duration::from_secs((3 << self.tray.failed.min(5)).min(60));
+            eprintln!("放不了图标，{} 秒后再放：{e}", wait.as_secs());
+            (self.tray.failed, self.tray.again, self.tray.shown) = (self.tray.failed + 1, Some(Instant::now() + wait), None);
+            return crate::later(wait, UserEvent::Wake, &Post { proxy: self.proxy.clone(), win: 0 });
         }
-        self.tray.shown = Some(now);
+        (self.tray.failed, self.tray.again, self.tray.shown) = (0, None, Some(now));
     }
 
-    /// 关了窗口还在不在
+    /// 关了窗口还在不在。图标没放上的不能藏起来，不然找不回来
     pub fn stays(&self) -> bool {
-        self.tray.icon.up() && seen()
+        self.tray.icon.up(&self.look_tray()) && seen()
     }
 
     fn look_tray(&self) -> Shown {

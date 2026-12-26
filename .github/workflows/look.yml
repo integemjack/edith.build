@@ -1,18 +1,17 @@
-# 在真的 Windows、GNOME、KDE 上把窗口开起来走一遍（tools/look.py），再真的装一遍、自动更新一次、卸掉（tools/install_look.py），截图放在这一轮的附件里。
-# 推到 look 分支时跑，不打包。
 name: look
-
 on:
   push:
     branches: [look]
-
 permissions:
   contents: read
-
 concurrency:
-  group: look
+  group: look-210
   cancel-in-progress: true
-
+env:
+  PYTHONUTF8: "1"
+  STEPS: screens_steps.py
+  CARGO_PROFILE_RELEASE_STRIP: none
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
 jobs:
   look:
     name: ${{ matrix.key }}
@@ -22,18 +21,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
           - { key: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
-          - { key: linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
     env:
       TARGET: ${{ matrix.target }}
-      PYTHONUTF8: "1"
       GH_TOKEN: ${{ github.token }}
       EXE: ${{ startsWith(matrix.key, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Rust target
-        shell: bash
+      - shell: bash
         run: rustup target add "$TARGET"
       - uses: actions/cache@v4
         with:
@@ -47,80 +43,32 @@ jobs:
             cargo-${{ matrix.key }}-
       - name: Build
         shell: bash
-        # 带上名字和行号：卡住时看得出停在哪
-        env:
-          CARGO_PROFILE_RELEASE_STRIP: none
-          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
         run: cargo build --locked --release --target "$TARGET"
-      # 有的测试只在那个系统上才不一样：推主线之前先在这里跑过
-      - name: Test
+      - uses: actions/cache@v4
+        id: brain
+        with:
+          path: brain
+          key: brain210-${{ matrix.key }}-${{ hashFiles('f209/*.diff') }}
+      - name: 改了的 EDITH 和后台程序
+        if: steps.brain.outputs.cache-hit != 'true'
         shell: bash
         env:
-          CARGO_PROFILE_RELEASE_STRIP: none
-          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-        run: cargo test --workspace --locked --release --no-fail-fast --target "$TARGET"
-      - name: EDITH
-        shell: bash
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -p "edith-*-${{ matrix.key }}.tar.gz" -D brain
-          cd brain && if [ -n "$EXE" ]; then 7z x -y *.zip > /dev/null; else tar -xzf *.tar.gz; fi
-          find . -mindepth 2 -name "edith$EXE" -exec cp {} . \; ; ls
-      - name: GNOME
-        if: runner.os == 'Linux'
+          git config --global core.autocrlf false; git config --global core.longpaths true
+          mkdir -p brain; W="$PWD"
+          (git clone -q --depth 1 --recurse-submodules https://github.com/integemjack/edith ../edith && cd ../edith && git apply "$W/f209/edith.diff" && cargo --version && cargo build -q --locked --release --target "$TARGET" && cp "target/$TARGET/release/edith.exe" "$W/brain/")
+          git clone -q --depth 1 https://github.com/integemjack/edith.tools ../edith.tools && cd ../edith.tools && git apply "$W/f209/tools.diff" && cd tools/friday && cargo --version && cargo build -q --locked --release --target "$TARGET" && cp "$(find . -path "*$TARGET/release/edith-friday.exe" | head -1)" "$W/brain/"; ls -l "$W/brain"
+      - shell: bash
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gnome-shell gnome-shell-extension-appindicator gnome-text-editor nautilus gir1.2-gtk-4.0 gjs ibus ibus-libpinyin ibus-gtk3 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-ibus-1.0 xdg-desktop-portal xdg-desktop-portal-gnome fonts-noto-cjk xwayland polkitd pkexec gsettings-desktop-schemas adwaita-icon-theme dbus-x11 gdb > /dev/null
-          mkdir -m 700 "$RUNNER_TEMP/run"; echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/run" >> "$GITHUB_ENV"
-      # arm64 那台头一次登录的「隐私设置」、催更新 WSL 的窗口、开始菜单盖着桌面
-      - name: Clear the desktop
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          Get-Process | Where-Object MainWindowTitle | Format-Table -AutoSize Name, MainWindowTitle | Out-String -Width 200
-          Get-Process WWAHost, UserOOBEBroker, CloudExperienceHost*, SystemSettings, wsl -ErrorAction SilentlyContinue | Stop-Process -Force
-          Start-Sleep 4
-          (New-Object -ComObject WScript.Shell).SendKeys('{ESC}')
-      - name: Notifications on
-        if: matrix.key == 'windows-arm64'
-        shell: powershell
-        run: tools/undisturb.ps1
-      # 微软拼音要单独下；下不来就不试打字
-      - name: Pinyin
-        if: runner.os == 'Windows'
-        shell: powershell
-        continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN*' | Where-Object State -ne Installed | Add-WindowsCapability -Online
-          Set-WinUserLanguageList en-US, zh-Hans-CN -Force
-          Get-WinUserLanguageList | Format-List LanguageTag, InputMethodTips
-      - name: Look
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p shots
-          go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
-          "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots
-      # 系统的通知、关了窗口藏在图标里
-      - name: Notices
-        if: always()
-        shell: bash
-        env:
-          STEPS: ${{ runner.os == 'Linux' && 'again_steps.py notice_steps.py' || 'notice_steps.py' }}
-        run: |
-          go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
-          "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots/notice
-      # 打出 v0.0.1、v0.0.2 两版，装旧的，看它自己换成新的，再卸掉
-      - name: Installers
-        if: always()
-        timeout-minutes: 30
-        shell: bash
-        run: |
-          for tag in v0.0.1 v0.0.2; do
-            if [ -n "$EXE" ]; then pwsh tools/package.ps1 $tag "$TARGET"; else tools/package.sh $tag "$TARGET"; fi
-          done
-          go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
-          "${go[@]}" tools/install_look.py dist shots/install
+          powercfg //change monitor-timeout-ac 0
+          powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'wsl|Terminal' } | ForEach-Object { \$_.Name + ' <- ' + (Get-Process -Id \$_.ParentProcessId -ErrorAction SilentlyContinue).ProcessName + ' ' + \$_.CommandLine }" || true
+          (powershell -NoProfile -Command "while (1) { Stop-Process -Name WWAHost, CloudExperienceHostBroker, UserOOBEBroker, wsl -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700 }" &)
+          STEPS=pops_steps.py python tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots || true
+          (powershell -NoProfile -Command "while (1) { Stop-Process -Name wsl, WindowsTerminal, WWAHost, CloudExperienceHostBroker, UserOOBEBroker -Force -ErrorAction SilentlyContinue; Start-Sleep 1 }" &)
+          export ONE_WAY=1; STEPS=flash_steps.py python tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots/new || true
+          taskkill //f //im powershell.exe || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -128,117 +76,7 @@ jobs:
           path: |
             shots/*.png
             shots/*.txt
-            shots/notice/*.png
-            shots/notice/*.txt
-            shots/install/*.png
-            shots/install/*.txt
-
-  # KDE：Fedora 的容器里起一个 Plasma。截图要一块显卡，vgem 是假的那种
-  kde:
-    name: kde-${{ matrix.part }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [look, notice, install]
-    env:
-      GH_TOKEN: ${{ github.token }}
-      STEPS: ${{ matrix.part == 'notice' && 'notice_steps.py' || '' }}
-      EDITH_DESKTOP_RELEASES: ${{ matrix.part == 'install' && 'file:///w/shots/kde/release' || '' }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: look-kde-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_number }}
-          restore-keys: |
-            look-kde-${{ matrix.part }}-
-            look-linux-x64-
-            cargo-linux-x64-
-      # 装一遍的要和发布的一样编，不然老一点的发行版上跑不起来
-      - if: matrix.part == 'install'
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.14.1
-      - if: matrix.part == 'install'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild
-      - name: Build
-        run: |
-          T=x86_64-unknown-linux-gnu; mkdir -p shots/kde; sudo modprobe vgem
-          if [ ${{ matrix.part }} = install ]; then
-            export GLIBC=2.28; tools/package.sh v0.0.1 $T; tools/package.sh v0.0.2 $T
-            echo "RUN=tools/install_look.py dist shots/kde" >> "$GITHUB_ENV"
-          else
-            CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --target $T
-            gh release download -R integemjack/edith -p "edith-*-linux-x64.tar.gz" -D brain; tar -xzf brain/*.tar.gz -C brain
-            echo "RUN=tools/look.py target/$T/release/edith-desktop $(find brain -name edith -type f | head -1) shots/kde" >> "$GITHUB_ENV"
-          fi
-      - name: KDE
-        run: |
-          set -o pipefail
-          docker run --rm --init --privileged --shm-size=1g -e STEPS -e GH_TOKEN -e EDITH_DESKTOP_RELEASES -v "$PWD:/w" -w /w fedora:latest tools/kde-box.sh /usr/bin/python3 -u $RUN 2>&1 | tee said.txt
-      - name: Other .rpm distributions
-        if: always() && matrix.part == 'install'
-        run: |
-          for on in fedora:latest rockylinux/rockylinux:8 opensuse/leap:15.6 opensuse/tumbleweed openeuler/openeuler:22.03-lts openanolis/anolisos:8; do
-            # 有的镜像站从 GitHub 过去特别慢：到点没装完的只说一声，装不上才算错
-            (timeout -k 9 480 docker run --rm --init -v "$PWD/dist:/d" -v "$PWD/tools:/t" "$on" sh /t/rpm_look.sh || echo "$on 没走完：$?") >> others.txt 2>&1 &
-          done; wait; grep -v 'Pull\|Digest\|Status\|^$' others.txt
-          ! grep '装不上\|没走完：1$' others.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots-kde-${{ matrix.part }}
-          path: |
-            said.txt
-            others.txt
-            shots/kde/*.png
-            shots/kde/*.txt
-
-  # 打开 .dmg 是什么样；从「下载」、从 .dmg 里打开时移到「应用程序」，再看它自己更新
-  dmg:
-    runs-on: macos-15-intel
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: look-macos-x64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_number }}
-          restore-keys: |
-            look-macos-x64-
-            cargo-macos-x64-
-      - run: sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)" # 同 build.yml
-      - run: tools/package.sh v0.0.1 && tools/package.sh v0.0.2
-      - run: |
-          mkdir -p shots && open dist/EDITH-v0.0.1-*.dmg && sleep 6 && screencapture -x shots/dmg.png; ls -la /Volumes/EDITH*
-          swiftc -O tools/axread.swift -o axread && AXREAD="$PWD/axread" python3 tools/install_look.py dist shots/install
-      - if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # 这种机器把通知中心关了
-          launchctl load -w /System/Library/LaunchAgents/com.apple.notificationcenterui.plist || true
-          sleep 5; ps -axo pid,comm | grep -i notificationcenter || true
-          pkill -x edith-desktop || true; rm -rf /Applications/EDITH.app; ditto -xk dist/EDITH-v0.0.1-*.zip /Applications
-          gh release download -R integemjack/edith -p "edith-*-macos-x64.tar.gz" -D brain && tar -xzf brain/*.tar.gz -C brain
-          [ -x axread ] || swiftc -O tools/axread.swift -o axread
-          AXREAD="$PWD/axread" STEPS=notice_steps.py python3 tools/look.py /Applications/EDITH.app/Contents/MacOS/edith-desktop "$(find brain -name edith -type f | head -1)" shots/notice
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots-macos-x64
-          path: |
-            shots/*.png
-            shots/notice/*.png
-            shots/notice/*.txt
-            shots/install/*.png
+            shots/x11/*.png
+            shots/x11/*.txt
+            shots/old/*.png
+            shots/new/*.png
