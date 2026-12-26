@@ -122,7 +122,7 @@ impl State {
         let state = self.aide.storage.clone();
         if !state.is_object() || self.aide.moving {
             let note = if self.aide.moving { "正在搬，搬完自己连回来；大的要几分钟，别关机".into() } else { self.aide_note() };
-            self.words(&note, 13.0, false, x, top + 6.0, w, clip, look::DIM);
+            self.draw_lack(&note, [x, top + 6.0, w], clip, quads);
             return;
         }
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());

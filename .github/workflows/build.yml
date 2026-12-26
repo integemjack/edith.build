@@ -60,10 +60,10 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"
           xcodebuild -version && xcrun --show-sdk-version
 
-      # rust-toolchain.toml 定版本，rustup 第一次用时自动装；目标平台的标准库另加
+      # rust-toolchain.toml 定版本，rustup 第一次用时自动装；目标平台的标准库另加。机器刚起来有时一会儿连不上网：多试几次
       - name: Rust target
         shell: bash
-        run: rustup target add "$TARGET"
+        run: for i in 1 2 3 4 5; do rustup target add "$TARGET" && exit 0; sleep 20; done; exit 1
 
       - name: Zig
         if: matrix.glibc

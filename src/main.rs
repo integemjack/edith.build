@@ -684,8 +684,8 @@ enum Hit {
     AideLater,
     AideTalk,
     AideSpeech,
-    /// 装上听写、念话要用的（fitting.rs）
-    FitVoice,
+    /// 装上刚才那件事要用的（fitting.rs）
+    Fit,
     /// 念话的声音：加、选第几个（0 是默认）、删第几个
     AddVoice,
     PickVoice(usize),
@@ -813,6 +813,8 @@ struct State {
     /// 连上以后打开哪段（带过去的）
     wanted: Option<String>,
     dictation: Option<dictate::Dictation>,
+    /// 缺什么：正问着装不装、正在装
+    need: Option<fitting::Need>,
     fitting: Option<fitting::Fitting>,
     reading: Option<aloud::Reading>,
     /// 按着说话；正给第几个快捷键按新的（keys.rs）
@@ -1809,11 +1811,12 @@ impl State {
 
     /// 输入框里面：左边加号（附件、权限、模式；助手的只有附件），右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
     pub fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, aide: bool, quads: &mut Vec<Quad>) {
-        let note = self.fitting_note().filter(|_| !aide && self.dictation.is_none());
         let (word, talk, on) = match aide {
             true => (if self.aide.on_call() { "挂断" } else { "说话" }, Hit::AideTalk, self.aide.on_call()),
-            false => (note.as_deref().unwrap_or(self.dictating()), Hit::Dictate, self.dictation.is_some()),
+            false => (self.dictating(), Hit::Dictate, self.dictation.is_some()),
         };
+        let note = self.fitting_note().filter(|_| !on);
+        let word = note.as_deref().unwrap_or(word);
         let y = cr[1] + cr[3] - 24.0 - KEY / 2.0;
         let mic = cr[0] + cr[2] - 9.0 - KEY - (KEY + 6.0) * if stop { 2.0 } else { 1.0 };
         let w = wave_w(cr[2]);
@@ -3632,6 +3635,7 @@ impl App {
             over: None,
             wanted: None,
             dictation: None,
+            need: None,
             fitting: None,
             reading: None,
             talking: None,

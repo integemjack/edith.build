@@ -8,6 +8,7 @@ use serde_json::json;
 use crate::aide::Ask;
 use crate::brain::{Block, Msg};
 use crate::voice::{self, Talk, Told};
+use crate::fitting::Need;
 use crate::{Opts, State, UserEvent};
 
 pub struct Reading {
@@ -77,7 +78,7 @@ impl State {
         if r.asked == 0 && !self.aide.connected() {
             if self.aide.sender().is_none() && !self.aide.status.is_empty() {
                 self.reading = None;
-                return if self.aide.missing { self.want_voice() } else { self.say(self.aide.status.clone()) };
+                return if self.aide.missing { self.want(Need::Voice) } else { self.say(self.aide.status.clone()) };
             }
             return self.reach_aide(o);
         }
@@ -109,7 +110,7 @@ impl State {
                     self.reading = None;
                     // 在线的也没挑：装本地的
                     if e.contains("没有可用的提供方") {
-                        return self.want_voice();
+                        return self.want(Need::Voice);
                     }
                     return self.say(match e {
                         _ if code == -32601 => "那台的助手程序太旧，还不能念".into(),

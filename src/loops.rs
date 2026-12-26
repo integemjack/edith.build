@@ -141,7 +141,8 @@ impl State {
     /// 助手那头的东西还没拿到：在问，还是问不到
     pub fn aide_note(&self) -> String {
         match () {
-            _ if self.aide.absent() => "装上助手才有：到「助手」那页装".into(),
+            _ if self.aide.installing.is_some() || self.aide.status.starts_with("没装成") => self.aide.status.clone(),
+            _ if self.aide.absent() => "这些归后台程序管，那台还没装（四十多 MB）".into(),
             _ if self.aide.status.is_empty() || self.aide.status.starts_with("正在") => "正在问…".into(),
             _ => self.aide.status.clone(),
         }
@@ -157,7 +158,7 @@ impl State {
         let loops = self.aide.loops.clone().unwrap_or_default();
         if loops.is_empty() {
             let note = self.loop_note();
-            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
+            self.draw_lack(&note, [x, clip[1], w], clip, quads);
         }
         let tall = loops.len() as f32 * ROW;
         let mut y = clip[1] - self.scrolled(clip[1], clip[3], tall + 20.0);

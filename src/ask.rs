@@ -158,9 +158,9 @@ impl State {
                 let id = b.current().filter(|_| !b.generating() && n > 0)?;
                 question(id, format!("撤回这段会话改的 {n} 个文件？"), "都回到这段会话改之前的样子，别人后来改的留着。", "撤回")
             }
-            Hit::FitVoice => {
-                let (title, said) = self.fit_question();
-                let mut q = question(self.host(), title, said, "下载安装");
+            Hit::Fit => {
+                let (title, said, does) = self.fit_question()?;
+                let mut q = question(self.host(), title.into(), said, does);
                 q.buttons[1].1 = look::TINT;
                 q
             }

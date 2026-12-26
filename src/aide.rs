@@ -25,6 +25,7 @@ use crate::text::Src;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
 use crate::when;
+use crate::fitting::Need;
 use crate::{keys_w, look, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 
 /// 一次要多少条
@@ -340,6 +341,8 @@ pub struct Aide {
     pub talk: Option<Talk>,
     pub wave: Arc<Mutex<Wave>>,
     voice: Value,
+    /// 说着话断了、没说成：为什么（fitting.rs 来取）
+    pub refused: Option<String>,
     told: Option<Receiver<String>>,
     /// 语音输入那头最近报的（dictate.rs 来取）
     pub dictated: Option<Value>,
@@ -732,7 +735,7 @@ impl Aide {
             }
             (Ask::Voice, Err((_, e))) => {
                 self.stop_talk();
-                self.voice["error"] = json!(e);
+                self.refused = Some(e);
             }
             (Ask::Dictate, Err((code, e))) => self.dictated = Some(json!({ "active": false, "error": if code == -32601 { "那台的助手程序太旧，等它自己升级" } else { &e } })),
             (Ask::Dictate | Ask::Enroll, Ok(_)) => {}
@@ -819,6 +822,9 @@ impl Aide {
             "storage" => self.keep_storage(params),
             "voice.state" => {
                 if params["active"] != true {
+                    if self.talk.is_some() {
+                        self.refused = params["error"].as_str().filter(|e| !e.is_empty()).map(str::to_string);
+                    }
                     self.stop_talk();
                 }
                 self.voice = params;
@@ -1016,7 +1022,7 @@ impl State {
         self.hail_aide(o);
         let installing = self.aide.installing.is_some();
         self.aide.poll();
-        if installing && self.aide.installing.is_none() && self.at_aide() {
+        if installing && self.aide.installing.is_none() {
             self.reach_aide(o);
         }
         // 从设置直接点进来的：没连过就连；连上了问一次能装哪些
@@ -1160,13 +1166,13 @@ impl State {
             if let Some((id, text)) = self.aide.looping.take() {
                 self.aide.ask("runner.submit", json!({ "conversationID": id, "text": text }), Ask::Loop(id));
             }
-        } else if self.aide.conn.is_none() && !self.aide.status.is_empty() && let Some((_, text)) = self.aide.looping.take() {
-            // 连不上：话还回去
-            let why = if self.aide.missing { "定时任务要先装助手：设置 › 助手".into() } else { self.aide.status.clone() };
-            self.say(why);
+        } else if self.aide.conn.is_none() && !self.aide.status.is_empty() && self.aide.installing.is_none() && let Some((id, text)) = self.aide.looping.take() {
+            // 连不上：话还回去；没装的问装不装
             if self.composer.text.is_empty() {
                 self.composer.set(&text);
+                self.relayout_composer();
             }
+            if self.aide.missing { self.want(Need::Loop(id, text)) } else { self.say(self.aide.status.clone()) }
         }
         // 正在干的等它干完（新建的「多久一次」马上就跑第一次）
         if let Some(id) = self.aide.noted.take_if(|id| !self.brain.busy(id)) {
@@ -1278,7 +1284,7 @@ impl State {
                 self.aide.later.extend(id);
             }
             Hit::AideTalk => self.call_aide(),
-            Hit::FitVoice => self.fit_voice(o),
+            Hit::Fit => self.fit(o),
             Hit::AideSpeech => {
                 self.aide.tell("装语音", "powers.install", json!({ "id": "voice" }));
             }

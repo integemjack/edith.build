@@ -14,6 +14,7 @@ use crate::gfx::{Quad, rgba};
 use crate::look;
 use crate::voice::{HEARD, Talk, Told};
 use crate::windows::Post;
+use crate::fitting::{self, Need};
 use crate::{Opts, State, UserEvent};
 
 #[derive(Default)]
@@ -115,7 +116,7 @@ impl State {
             return self.finish_dictation();
         }
         if self.fitting.is_some() {
-            return self.want_voice();
+            return self.want(Need::Voice);
         }
         self.retry_aide();
         let spot = Spot { from: self.composer.cursor, to: self.composer.cursor, text: self.composer.text.clone(), ..Default::default() };
@@ -203,7 +204,7 @@ impl State {
                 (d.talk, d.told) = (talk, Some(told));
             } else if self.aide.sender().is_none() && !self.aide.status.is_empty() {
                 self.dictation = None;
-                return if self.aide.missing { self.want_voice() } else { self.say(self.aide.status.clone()) };
+                return if self.aide.missing { self.want(Need::Voice) } else { self.say(self.aide.status.clone()) };
             } else {
                 self.reach_aide(o);
             }
@@ -227,8 +228,8 @@ impl State {
         }
         if let Some(why) = over {
             self.dictation = None;
-            if why.contains("没装本地语音") {
-                self.want_voice();
+            if fitting::no_voice(&why) {
+                self.want(Need::Voice);
             } else if !why.is_empty() {
                 self.say(format!("语音输入停了：{why}"));
             }

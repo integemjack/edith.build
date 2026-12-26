@@ -154,7 +154,7 @@ impl State {
         let (x, w, clip) = self.draw_top(area, "", "到了某个时候自己跑一条命令，如改完文件跑一遍检查；写法和 Claude Code 一样", &[], quads);
         if !state.is_object() {
             let note = self.aide_note();
-            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
+            self.draw_lack(&note, [x, clip[1], w], clip, quads);
             return;
         }
         let from = clip[1] - 14.0 - self.scrolled(clip[1], clip[3], self.page.as_ref().map_or(0.0, |p| p.high));

@@ -207,9 +207,10 @@ impl State {
             Hit::UseLocal(i) => {
                 let Some(m) = self.local_list("local").get(i).cloned() else { return true };
                 let chat = !matches!(m["kind"].as_str(), Some("image" | "video"));
+                // 跑它的「本地大模型」还没装的话，那头自己接着装
                 self.say(match (chat, self.aide.stock["chatAvailable"] == true) {
                     (true, true) => "新对话默认用它了".into(),
-                    (true, false) => "先装「本地大模型」，装好就能用".into(),
+                    (true, false) => "新对话默认用它了；跑它的「本地大模型」还没装，正在装".into(),
                     _ => "以后在那台生成时用它".into(),
                 });
                 ("models.use", json!({ "id": m["id"], "kind": m["kind"] }), "换模型")
@@ -250,13 +251,11 @@ impl State {
         self.words("本地模型", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
         if asked {
             self.buttons(x + w, y + 8.0, &[("下载模型", look::TINT, Hit::Fetch)], clip, quads);
-        } else if self.aide.absent() {
-            self.buttons(x + w, y + 8.0, &[("装上助手", look::TINT, Hit::AideInstall)], clip, quads);
         }
         y += PART;
         if downloads.is_empty() && local.is_empty() {
-            let note = if asked { "还没有。下在那台机器上，不联网也能用；已经在魔搭、Hugging Face 缓存里的会自己列出来".into() } else if self.aide.absent() { "模型由助手来下、来跑：先装上它".into() } else { self.aide_note() };
-            self.words(&note, 12.5, false, x, y, w, clip, look::FAINT);
+            let note = if asked { "还没有。下在那台机器上，不联网也能用；已经在魔搭、Hugging Face 缓存里的会自己列出来".into() } else { self.aide_note() };
+            self.draw_lack(&note, [x, y, w], clip, quads);
             y += 34.0;
         }
         self.card([x, y, w, (downloads.len() + local.len()) as f32 * ROW], ROW, clip, quads);

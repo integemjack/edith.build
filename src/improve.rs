@@ -191,7 +191,7 @@ impl State {
         let state = self.aide.improve.clone();
         if !state.is_object() {
             let note = self.improve_note();
-            self.words(&note, 12.5, false, x, top, w, clip, look::FAINT);
+            self.draw_lack(&note, [x, top, w], clip, quads);
             return;
         }
         let all = proposals(&state);

@@ -194,7 +194,7 @@ impl State {
         let plugins = self.aide.plugins.clone().unwrap_or_default();
         if plugins.is_empty() {
             let note = if asked { "还没有。给一个 GitHub 地址，或者挑这台电脑上的文件夹".into() } else { self.aide_note() };
-            self.words(&note, 12.5, false, x, clip[1], w, clip, look::FAINT);
+            self.draw_lack(&note, [x, clip[1], w], clip, quads);
         }
         // 写了是干什么的多一行
         let tall = |p: &Value| if about(p).0.is_empty() { ROW } else { ROW + 18.0 };

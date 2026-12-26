@@ -12,6 +12,7 @@ use crate::proto::text;
 use crate::composer::Composer;
 use crate::gfx::{Quad, rgba};
 use crate::pages::{Kind, Page};
+use crate::settings::Tab;
 use crate::{Choice, Hit, State, look};
 
 const ROW: f32 = crate::settings::ROW;
@@ -35,9 +36,15 @@ pub struct Able {
     services: Vec<Value>,
     /// 什么时候再问一遍（有的服务还在拉模型列表）
     due: Option<Instant>,
+    /// 从什么时候起在等
+    since: Option<Instant>,
     asked: bool,
     pub error: Option<String>,
 }
+
+/// 等模型列表等这么久还没有：多半连不上，照实说（还接着问，问得慢些）
+const LONG: Duration = Duration::from_secs(12);
+const SILENT: &str = "没回话";
 
 fn waiting(kind: &Value) -> bool {
     kind["current"].is_null() && text(kind, "note").starts_with("还在拉")
@@ -55,7 +62,13 @@ impl Able {
         self.kinds = kinds.clone();
         let online = |e: &&Value| !["power", "script"].contains(&text(e, "type"));
         self.services = v["entries"].as_array().into_iter().flatten().filter(online).cloned().collect();
-        self.due = self.kinds.iter().any(waiting).then(|| Instant::now() + Duration::from_secs(2));
+        let more = self.kinds.iter().any(waiting);
+        self.since = if more { self.since.or(Some(Instant::now())) } else { None };
+        let long = self.since.is_some_and(|t| t.elapsed() > LONG);
+        if long {
+            self.kinds.iter_mut().filter(|k| waiting(k)).for_each(|k| k["note"] = json!(SILENT));
+        }
+        self.due = more.then(|| Instant::now() + if long { LONG } else { Duration::from_secs(2) });
     }
 
     pub fn failed(&mut self, why: String) {
@@ -90,9 +103,10 @@ fn about(kind: &Value) -> (String, bool) {
     let (now, note) = (&kind["current"], text(kind, "note"));
     match () {
         _ if now.is_null() && waiting(kind) => ("正在看那几家有哪些模型…".into(), false),
+        _ if now.is_null() && note == SILENT => ("接上的那几家一直没回话，看看网络和密钥".into(), true),
         // 那头写的是 Friday 里的页名，这里说自己的
         _ if now.is_null() && kind["connections"].as_array().is_some_and(|c| !c.is_empty()) => ("接上的那几家没有能做这个的".into(), false),
-        _ if now.is_null() => ("还没有能用的：在「模型」里加一家，或者装本地能力".into(), false),
+        _ if now.is_null() => ("还没有能用的：接一家服务，或者装本地能力".into(), false),
         _ if !note.is_empty() => (note.into(), true),
         _ if text(kind, "choice").is_empty() => (format!("用着 {}", text(now, "label")), false),
         _ => (String::new(), false),
@@ -211,7 +225,8 @@ impl State {
     /// 念话那项展开后，模型下面的一段：选音色。回画到哪了
     fn draw_sounds(&mut self, kind: &Value, fill: bool, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         if kind["voice"].is_null() {
-            self.words("本地语音的声音在 设置 › 助手 里选", 12.5, false, x, y + 6.0, w, clip, look::DIM);
+            let left = self.buttons(x + w, y, &[("去选", look::FILL2, Hit::Settings(Tab::Aide))], clip, quads);
+            self.words("本地语音的声音和助手说话用的是同一个", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
             return y + 34.0;
         }
         let (all, at) = timbres(kind);
@@ -245,7 +260,7 @@ impl State {
         let (kinds, services) = (self.aide.able.kinds.clone(), self.aide.able.services.clone());
         if kinds.is_empty() {
             let note = if self.aide.connected() { "正在问那台…".into() } else { self.aide_note() };
-            self.words(&note, 13.0, false, x, top, w, clip, look::FAINT);
+            self.draw_lack(&note, [x, top, w], clip, quads);
             return;
         }
         let speech = self.aide.able.speech();
@@ -268,6 +283,9 @@ impl State {
                 let mut left = x + w - 14.0;
                 if offers(k).len() > 1 {
                     left = self.draw_offer([left, y + 11.0], Pref::For(Job::Tool(i)), clip, quads) - 6.0;
+                }
+                if k["current"].is_null() && !waiting(k) {
+                    left = self.buttons(left, y + 11.0, &[("接一家服务", look::FILL3, Hit::NewModel)], clip, quads);
                 }
                 if speaks(k) {
                     left = self.buttons(left, y + 11.0, &[(if on { "收起" } else { "换声音" }, look::FILL3, Hit::AbilityOpen(i))], clip, quads);
@@ -321,7 +339,7 @@ mod tests {
         assert_eq!(about(&kind("", &now, "", 1)), ("用着 甲 · m".into(), false));
         assert_eq!(about(&kind("a|m", &now, "", 1)), (String::new(), false));
         assert_eq!(about(&kind("b|x", &now, "选的不在了", 1)), ("选的不在了".into(), true));
-        assert_eq!(about(&kind("", &Value::Null, "到 设置 › 服务与密钥 添加", 0)).0, "还没有能用的：在「模型」里加一家，或者装本地能力");
+        assert_eq!(about(&kind("", &Value::Null, "到 设置 › 服务与密钥 添加", 0)).0, "还没有能用的：接一家服务，或者装本地能力");
         assert_eq!(about(&kind("", &Value::Null, "没认出", 2)).0, "接上的那几家没有能做这个的");
         let ids = |choice| offers(&kind(choice, &now, "", 1)).into_iter().map(|c| c.0).collect::<Vec<_>>();
         assert_eq!((ids("a|m"), ids("b|x")), (vec!["".to_string(), "a|m".into()], vec!["".to_string(), "b|x".into(), "a|m".into()]));
@@ -343,5 +361,13 @@ mod tests {
         // 存密钥回的是空的：再要一份，原来的留着
         a.told(&json!({}));
         assert!(a.due.is_some() && a.kinds.len() == 1);
+        // 等久了：不再写「正在看」，还接着问
+        let slow = json!({ "toolModels": [{ "current": null, "note": "还在拉已添加服务的模型列表", "connections": [{}] }], "entries": [] });
+        a.since = None;
+        a.told(&slow);
+        assert!(about(&a.kinds[0]).0.starts_with("正在看"));
+        a.since = Instant::now().checked_sub(LONG * 2);
+        a.told(&slow);
+        assert!(about(&a.kinds[0]).0.contains("没回话") && a.due.is_some());
     }
 }

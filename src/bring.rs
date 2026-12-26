@@ -313,14 +313,12 @@ impl State {
     /// Friday 归助手那头管的：连上了就问它，回来了接在单子后面
     fn ask_rest(&mut self) {
         let came = self.aide.bring.take();
-        let (connected, absent) = (self.aide.connected(), self.aide.absent());
+        let connected = self.aide.connected();
         let Some(Kind::Bring { found: Some(b), .. }) = self.page.as_mut().map(|p| &mut p.kind) else { return };
         if b.aide == Aide::Wait && connected {
             b.aide = Aide::Asked;
             let friday = b.friday.clone();
             self.aide.ask("bring.list", friday, Ask::Bring);
-        } else if b.aide == Aide::Wait && absent {
-            b.aide = Aide::Done("还有定时任务、助手的设置这几样：要先在助手那页装上助手，再来搬".into());
         } else if let (Some(came), Aide::Asked) = (came, &b.aide) {
             b.aide = Aide::Done(match came {
                 Ok(v) => {
@@ -614,14 +612,16 @@ impl State {
         let more = match &b.aide {
             _ if carry => "",
             Aide::Done(why) => why,
+            _ if self.aide.absent() => "还有定时任务、助手的设置这几样归后台程序管，还没装（四十多 MB）",
+            _ if self.aide.installing.is_some() => "正在装后台程序，装好接着列定时任务、助手的设置这几样",
             _ => "还在看定时任务、助手这几样",
-        };
+        }
+        .to_string();
         if b.groups.is_empty() && more.is_empty() {
             self.words(if carry { "没有要带的：这台有的那台都有了，密钥也一样" } else { "没有新的：Friday、Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
         let clip = [area[0], y, area[0] + area[2], bottom];
         let total: f32 = b.groups.iter().map(|g| GROUP + 6.0 + if b.open.contains(&g.title) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
-        let total = total + if more.is_empty() { 0.0 } else { 30.0 };
         let mut ly = y - self.scrolled(y, bottom, total);
         for (i, g) in b.groups.iter().enumerate() {
             let (on, open) = (b.on(g), b.open.contains(&g.title));
@@ -657,7 +657,6 @@ impl State {
             }
             ly += 6.0;
         }
-        self.words(more, 12.5, false, x + 2.0, ly + 4.0, w, clip, look::FAINT);
         let n = b.ids().len();
         if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(b);
@@ -669,6 +668,9 @@ impl State {
             (true, false) => format!("带过去 {n} 项"),
         };
         self.draw_foot([x, bottom, w], (n > 0).then_some((&label, Hit::BringTake)), quads);
+        if self.brain.page_error.is_empty() {
+            self.draw_lack(&more, [x, bottom + 52.0, w], NO_CLIP, quads);
+        }
     }
 
     /// 勾好几样以后最下面那行：做、取消；一样没勾的只有「好」
