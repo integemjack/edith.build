@@ -70,6 +70,8 @@ function Find([string]$name) {
   $like = $null
   foreach ($e in (& $all)) { $its = $e.Current.Name; if ($its -eq $name) { return $e }; if (-not $like -and $its -and $its.StartsWith($name)) { $like = $e } }
   if ($like) { return $like }
+  # 另开着的窗口里的
+  foreach ($t in $tops) { if ($t -ne $win) { foreach ($e in $t.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { if ($e.Current.Name -and $e.Current.Name.StartsWith($name)) { return $e } } } }
   Write-Output "没有「$name」" | Out-Host; return $null
 }
 function Mouse([uint32[]]$flags, [int]$x, [int]$y) {
