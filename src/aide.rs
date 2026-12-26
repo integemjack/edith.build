@@ -463,8 +463,9 @@ impl Aide {
         self.talk.is_some()
     }
 
+    /// 接通了。接通前就挂断的，那头随后才回「接通了」：不算
     fn talking(&self) -> bool {
-        self.voice["active"] == true
+        self.on_call() && self.voice["active"] == true
     }
 
     /// 等着你点头的：最近的先；已经摆出来的一张先答完，别在手按下去时换掉
@@ -1320,6 +1321,7 @@ impl State {
         if self.aide.on_call() {
             return self.aide.hang_up();
         }
+        self.finish_dictation(); // 不然两边一起听
         if !self.aide.enabled() {
             return self.say("助手关着：先打开它".into());
         }
@@ -1883,6 +1885,9 @@ for line in sys.stdin:
         a.hang_up();
         assert!(!a.on_call() && !a.talking());
         until(&mut a, "挂断", |_| lines().iter().any(|l| l.starts_with("voice.stop")));
+        // 挂断以后才回的「接通了」不算
+        a.voice = json!({ "active": true });
+        assert!(!a.talking());
         let all = lines();
         let at = |what: &str| all.iter().position(|l| l.contains(what)).unwrap();
         let during = &all[at(r#""playing": true"#)..at(r#""playing": false"#)];

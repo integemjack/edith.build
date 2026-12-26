@@ -133,6 +133,9 @@ pub fn seat(window: &Window) {
             bottom(window, w as *mut c_void);
             return 1;
         }
+        if message == windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY {
+            let _ = BOTTOMS.try_with(|b| b.borrow_mut().remove(&(window as isize)));
+        }
         if message as usize == rebuilt { unsafe { DefWindowProcW(window, message, w, l) } } else { unsafe { DefSubclassProc(window, message, w, l) } }
     }
     let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return };

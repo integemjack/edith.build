@@ -45,7 +45,7 @@ async function listen(res) {
         clearInterval(still);
         kept.push(...now);
         now = [];
-        if (over) return finish('');
+        if (over) return finish(['no-speech', 'aborted'].includes(error) ? '' : error);
         wait();
         bad = performance.now() - from < 3000 || !['', 'no-speech', 'aborted'].includes(error) ? bad + 1 : 0;
         if (NO_USE.includes(error) || bad > 2) {

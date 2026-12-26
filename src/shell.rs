@@ -6,10 +6,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
-static KNOWN: Mutex<Option<String>> = Mutex::new(None);
+/// 问来的，和问的时候启动脚本的样子
+static KNOWN: Mutex<Option<(String, String)>> = Mutex::new(None);
+static FILE: OnceLock<PathBuf> = OnceLock::new();
 
 /// 问来放在 $p。写进文件，不接它的输出：启动脚本里放了后台程序的，会一直占着输出。最多等 5 秒，问不来就是空的
 const ASK: &str = r#"p=; f="$(mktemp)" && {
@@ -28,16 +30,20 @@ pub fn ready(dir: &Path) {
     if has() {
         return;
     }
-    let file = dir.join("login-path");
-    let known = std::fs::read_to_string(&file).ok().and_then(|t| recall(&t, &marks()));
+    let (file, now) = (FILE.get_or_init(|| dir.join("login-path")).clone(), marks());
+    let known = std::fs::read_to_string(&file).ok().and_then(|t| recall(&t, &now));
     let wait = Duration::from_secs(if known.is_some() { 5 } else { 0 });
-    *KNOWN.lock().unwrap() = known;
+    *KNOWN.lock().unwrap() = known.map(|path| (now, path));
+    learn(file, wait);
+}
+
+fn learn(file: PathBuf, wait: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(wait);
         let marks = marks(); // 问之前的：问的时候改了，下回就重新问
         if let Some(path) = ask(&mut Command::new("/bin/sh")) {
             let _ = std::fs::write(&file, format!("{marks}\n{path}\n"));
-            *KNOWN.lock().unwrap() = Some(path);
+            *KNOWN.lock().unwrap() = Some((marks, path));
         }
     });
 }
@@ -47,9 +53,17 @@ pub fn wrap(program: String, args: Vec<String>) -> (String, Vec<String>, Vec<(St
     if has() {
         return (program, args, Vec::new());
     }
-    if let Some(path) = KNOWN.lock().unwrap().clone() {
-        return (program, args, vec![("PATH".into(), path)]);
+    let mut known = KNOWN.lock().unwrap();
+    // 开着的时候改过启动脚本：重新问
+    if known.take_if(|(then, _)| *then != marks()).is_some()
+        && let Some(file) = FILE.get()
+    {
+        learn(file.clone(), Duration::ZERO);
     }
+    if let Some((_, path)) = &*known {
+        return (program, args, vec![("PATH".into(), path.clone())]);
+    }
+    drop(known);
     // 还不知道：在子进程里问完再起，不挡界面
     let script = format!("{ASK}[ -n \"$p\" ] && PATH=\"$p\" && export PATH\nexec \"$0\" \"$@\"");
     ("/bin/sh".into(), ["-c".into(), script, program].into_iter().chain(args).collect(), Vec::new())

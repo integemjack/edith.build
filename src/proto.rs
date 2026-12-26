@@ -88,8 +88,9 @@ impl<R: Read> Read for Counted<R> {
 
 /// 发了请求多久没动静就问一声、再多久没动静就当线路死了
 const QUIET: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(20));
-/// 换目录时多久没应就算线路早断了
+/// 换目录时多久没应就算线路早断了；正传着文件的，要等路上那块先过去
 const DEAF: Duration = Duration::from_secs(2);
+const LADEN: Duration = Duration::from_secs(10);
 /// 这样断开的说的话
 pub const SILENT: &str = "线路没反应了";
 
@@ -113,6 +114,8 @@ pub struct Conn {
     /// 那头能换目录（`go`）；换了几回，那头还没应
     moves: bool,
     stale: u32,
+    /// 上回传文件是什么时候
+    laden: Option<Instant>,
     pub bytes_in: Arc<AtomicU64>,
     pub label: String,
 }
@@ -206,7 +209,7 @@ impl Conn {
                 }
             }
         })?;
-        Ok(Conn { stdin, child: Arc::new(Mutex::new(child)), said: told, watch: None, next: 1, rx, moves: false, stale: 0, bytes_in, label })
+        Ok(Conn { stdin, child: Arc::new(Mutex::new(child)), said: told, watch: None, next: 1, rx, moves: false, stale: 0, laden: None, bytes_in, label })
     }
 
     /// 看着线路：合上盖子再打开、换了网，连接其实已经没了，ssh 自己要近一分钟才发现，这段时间说的话石沉大海。
@@ -266,7 +269,8 @@ impl Conn {
     /// 换到同一台的另一个目录，不用再登录一次。那头马上会应一声；这么久一个字都没来的，线路早断了（合过盖子、换了网）：
     /// 掐掉，上面正经连一次
     pub fn go(self, dir: &str) -> Conn {
-        self.go_within(dir, DEAF)
+        let laden = self.laden.is_some_and(|t| t.elapsed() < LADEN);
+        self.go_within(dir, if laden { LADEN } else { DEAF })
     }
 
     fn go_within(mut self, dir: &str, deaf: Duration) -> Conn {
@@ -307,6 +311,9 @@ impl Conn {
         if let Some(w) = &self.watch {
             w.mark.store(w.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
             let _ = w.wake.try_send(());
+        }
+        if method == "files.put" {
+            self.laden = Some(Instant::now());
         }
         self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         id

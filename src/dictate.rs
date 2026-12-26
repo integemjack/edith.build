@@ -36,8 +36,9 @@ pub struct Dictation {
     spot: Spot,
 }
 
-/// 说完以后，系统的识别最多再等这么久
+/// 说完以后，系统的识别最多再等这么久：来过字的，从最后一次来字算起；还一个字没有的（它可能刚在起来）
 const TAIL: Duration = Duration::from_secs(4);
+const FIRST: Duration = Duration::from_secs(14);
 
 /// 一根音波代表多久、占多宽（粗 3，隔 2）
 const STEP: Duration = Duration::from_millis(60);
@@ -244,7 +245,10 @@ impl State {
                         let (talk, told) = listen(self.proxy.clone(), d.waving(), move |pcm| ear.hear(pcm));
                         (d.talk, d.told) = (Some(talk), Some(told));
                     }
-                    Said::Text(text) => (d.fresh, d.heard) = (true, text),
+                    Said::Text(text) => {
+                        (d.fresh, d.heard) = (true, text);
+                        d.finishing = d.finishing.map(|_| Instant::now());
+                    }
                     Said::Over(why) => over = Some(why.unwrap_or_default()),
                 }
             }
@@ -254,8 +258,8 @@ impl State {
                 return self.dictate_with(None);
             }
             // 最后几个字迟迟不来的不等了
-            match d.finishing.map(|at| at + TAIL) {
-                Some(at) if over.is_none() && at <= Instant::now() => over = Some(String::new()),
+            match d.finishing.map(|at| at + if d.heard.is_empty() { FIRST } else { TAIL }) {
+                Some(at) if over.is_none() && at <= Instant::now() => over = Some(if d.heard.is_empty() { "没听出来".into() } else { String::new() }),
                 Some(at) => due = Some(at),
                 None => {}
             }

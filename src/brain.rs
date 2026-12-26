@@ -21,6 +21,9 @@ use crate::proto::{self, Conn, Incoming};
 use crate::shapes::{self, Shape};
 use crate::timeline::{self, Rec, Track};
 
+/// 大脑说没有这段会话
+const NO_SESSION: i64 = -32002;
+
 /// 对话要怎么重画
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum Changed {
@@ -1444,8 +1447,9 @@ impl Brain {
         all
     }
 
+    /// 没连上时改的先留着：连上了问来以前的，就会把它们送去
     fn save_prefs(&mut self, id: &str) {
-        let Some(conv) = self.conv.as_mut().filter(|c| c.id == id) else { return };
+        let Some(conv) = self.conv.as_mut().filter(|c| c.id == id && self.ready) else { return };
         let mut params = json!({ "id": id });
         for (key, value) in conv.unsaved.drain(..) {
             params[key] = json!(value);
@@ -1480,16 +1484,16 @@ impl Brain {
     }
 
     fn upload(&mut self, name: String, source: Source, size: u64) -> Result<(), String> {
-        if !self.modern() {
-            return Err("那边的 edith 太旧，还不能传文件".into());
-        }
         let id = proto::new_id();
         self.files.push(Attachment { id: id.clone(), name, path: None, source: Some(source), size, sent: 0 });
         self.put(&id)
     }
 
-    /// 传下一块；回话到了再传再下一块
+    /// 传下一块；回话到了再传再下一块。还没连上的先放着，连上了 begin 会接着传
     fn put(&mut self, id: &str) -> Result<(), String> {
+        if !self.ready {
+            return Ok(());
+        }
         // 传着的时候可能翻去助手那页了，也可能翻回来了
         let list = if self.files.iter().any(|f| f.id == id) { &mut self.files } else { &mut self.aside };
         let Some(i) = list.iter().position(|f| f.id == id) else { return Ok(()) };
@@ -2294,6 +2298,9 @@ impl Brain {
         self.list();
         self.look_models();
         self.look_commands();
+        // 没传完的附件接着传
+        let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
+        self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
         // 断了重连的：打开着的那段重新取
         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
             self.look_changes(&id);
@@ -2349,8 +2356,6 @@ impl Brain {
                         let text = unsent.iter().map(|s| s.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
                         self.give_back(Say { text, files: unsent.iter().flat_map(|s| s.files.clone()).collect(), ..*first });
                     }
-                    self.files.retain(|f| f.path.is_some());
-                    self.aside.retain(|f| f.path.is_some());
                     self.waiting = false;
                     self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
                     self.fetch_got(Err("断开了，没取完".into()));
@@ -2512,10 +2517,11 @@ impl Brain {
                 }
                 return;
             }
-            Err((_, msg)) => {
+            Err((code, msg)) => {
                 self.status = format!("出错：{msg}");
                 if matches!(req, Req::Create { .. } | Req::Made { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
-                    self.refused = Some(msg);
+                    let old = code == -32601 && matches!(req, Req::Put { .. });
+                    self.refused = Some(if old { "那边的 edith 太旧，还不能传文件".into() } else { msg.clone() });
                 }
                 match req {
                     Req::List => self.listing = false,
@@ -2524,6 +2530,12 @@ impl Brain {
                     Req::Put { file, .. } => {
                         self.files.retain(|f| f.id != file);
                         self.aside.retain(|f| f.id != file);
+                    }
+                    // 左边记着的、连上以前点开的：那边可能早删了，别一直等着
+                    Req::Get { id, .. } if self.current() == Some(&id) && self.unread() => {
+                        self.gone(&id);
+                        self.status.clear();
+                        self.refused = Some(if code == NO_SESSION { "这段对话在那边已经删掉了".into() } else { format!("打不开：{msg}") });
                     }
                     // 取不来的不再自己一直取；重新打开、重连时再说
                     Req::Older { .. } => {}
@@ -5535,11 +5547,28 @@ mod tests {
         }
         until(&mut [&mut a], "断开", |c| !c[0].has_conn());
         assert!(!a.send("没连上".into(), false), "断了不该收话");
+        // 断着的时候改的模式、加的附件，连上了接着算数
+        let far = w.root.join("大的.bin");
+        std::fs::write(&far, vec![7; 1_500_000]).unwrap();
+        a.attach_file(far, false).unwrap();
+        a.choose(Pref::Mode, "full");
         a.attach(w.conn());
         until(&mut [&mut a], "重连", |c| c[0].connected() && idle(c[0]));
         assert_eq!(before, shows(&a));
+        until(&mut [&mut a], "传完", |c| c[0].files.iter().all(|f| f.path.is_some()) && idle(c[0]));
+        assert_eq!(a.files.len(), 1);
+        let id = a.current().unwrap().to_string();
+        let mut b = w.client();
+        b.open(&id);
+        until(&mut [&mut b], "看到改的", |c| c[0].conv.as_ref().is_some_and(|c| c.prefs.mode == "full"));
+        assert_eq!(a.conv.as_ref().unwrap().prefs.mode, "full");
         say(&mut a, "只聊天");
         assert_eq!(shows(&a).len(), 4);
+        // 左边记着、那边已经没有的：点开说一声，不一直等着
+        a.refused = None;
+        a.open("没有这一段");
+        until(&mut [&mut a], "说没有了", |c| c[0].refused.is_some());
+        assert_eq!((a.refused.as_deref(), a.current()), (Some("这段对话在那边已经删掉了"), None));
     }
 
     #[test]

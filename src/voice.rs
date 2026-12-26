@@ -274,7 +274,8 @@ pub fn pipes(shared: &Arc<Shared>, mic: Option<&[String]>, speaker: Option<&[Str
     std::thread::spawn(move || {
         let Some(mut from) = from else { return };
         let mut bytes = [0u8; HEARD as usize / 25]; // 20 毫秒
-        while from.read_exact(&mut bytes).is_ok() {
+        // 关了就不再读：结束的可能只是外面那层 sh，里面的还在往这边写
+        while !over.load(Relaxed) && from.read_exact(&mut bytes).is_ok() {
             s.hear(&bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect::<Vec<_>>());
         }
         if !over.load(Relaxed) {

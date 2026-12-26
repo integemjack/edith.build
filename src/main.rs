@@ -4154,7 +4154,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 st.focused = on;
                 st.popup = None;
                 // 断久了不再自己连的：人回来了就再试
-                if on && st.retries > 0 && !st.brain.has_conn() {
+                let waits = install::turned_away(&st.brain.why) && st.retries < 8; // 被挡着的：来回切窗口别把它越连越久
+                if on && st.retries > 0 && !st.brain.has_conn() && !waits {
                     st.retries = st.retries.min(7);
                     st.connect(&o, &post);
                 }

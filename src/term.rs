@@ -227,7 +227,8 @@ impl Terminal {
             match event {
                 Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(80).collect(),
                 Event::ResetTitle => self.title.clear(),
-                Event::ChildExit(how) => (self.ended, self.code) = (true, how.code()),
+                // 它最后说的可能还没读完，读完了才说 Exit
+                Event::ChildExit(how) => self.code = how.code(),
                 _ => self.ended = true,
             }
         }
