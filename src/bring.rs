@@ -51,10 +51,11 @@ enum Aide {
     Done(String),
 }
 
-/// 大脑搬完以后还要助手搬的（空的是交过去了，在等），已经搬好的
+/// 大脑搬完以后还要助手搬的（空的是没有），已经搬好的；交给助手了，在等
 pub struct Rest {
     take: Value,
     had: Value,
+    sent: bool,
 }
 
 struct Group {
@@ -344,7 +345,7 @@ impl State {
         let had = json!({ "machine": boxes.len() });
         let mine = (!mine.is_empty()).then(|| json!(mine));
         boxes.into_iter().for_each(machines::keep);
-        self.rest = Some(Rest { take, had });
+        self.rest = Some(Rest { take, had, sent: false });
         match mine {
             Some(ids) => self.brain.take_bring(ids),
             None => self.brain.brought = Some(json!({})),
@@ -358,7 +359,7 @@ impl State {
         if let Some(v) = said {
             self.brain.waiting = false;
             self.brain.brought = Some(sum(rest.had, &v.unwrap_or_else(|(_, e)| json!({ "failed": [e] }))));
-        } else if self.brain.waiting {
+        } else if rest.sent || self.brain.taking() {
             self.rest = Some(rest);
         } else if let Some(v) = self.brain.brought.take() {
             let had = sum(rest.had, &v);
@@ -367,7 +368,7 @@ impl State {
             } else if self.aide.connected() {
                 self.brain.waiting = true;
                 self.aide.ask("bring.take", rest.take, Ask::Brought);
-                self.rest = Some(Rest { take: Value::Null, had });
+                self.rest = Some(Rest { take: Value::Null, had, sent: true });
             } else {
                 self.brain.brought = Some(sum(had, &json!({ "failed": ["定时任务、助手这几样：助手断开了，等它连上再试一次"] })));
             }
@@ -566,7 +567,7 @@ impl State {
                     b.turn(vec![id], on);
                 }
             }
-            Hit::BringTake if !self.brain.waiting => {
+            Hit::BringTake if !self.brain.waiting && self.rest.is_none() => {
                 if b.carry {
                     let ids = json!(b.ids());
                     self.carry(o, Some(ids));
@@ -661,7 +662,7 @@ impl State {
         if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(b);
         }
-        let label = match (carry, self.brain.waiting) {
+        let label = match (carry, self.brain.waiting || self.rest.is_some()) {
             (false, true) => "正在导入…".into(),
             (true, true) => "正在带过去…".into(),
             (false, false) => format!("导入 {n} 项"),

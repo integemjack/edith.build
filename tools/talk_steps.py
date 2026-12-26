@@ -29,15 +29,36 @@ def allow(how):
     subprocess.run(["sudo", "pkill", "tccd"])
 
 
-def tell(text):
-    """对着麦克风说一句，说完了才回来"""
-    at = os.path.join(ROOT, "一句.wav")
-    subprocess.run(["say", "-v", "Tingting", "-o", at, "--data-format=LEI16@16000", text], check=True)
-    with wave.open(at) as sound:
-        long = sound.getnframes() / 16000
+def tell(*texts, gap=0.0):
+    """对着麦克风说，说完了才回来；几句的话中间正好静 gap 秒"""
+    at, all = os.path.join(ROOT, "一句.wav"), b""
+    for text in texts:
+        subprocess.run(["say", "-v", "Tingting", "-o", at, "--data-format=LEI16@16000", text], check=True)
+        with wave.open(at) as sound:
+            pcm = array.array("h", sound.readframes(sound.getnframes()))
+        there = [i for i, v in enumerate(pcm) if abs(v) > 200]
+        tell.last = len(all) / 32000 + (gap if all else 0)
+        all += (bytes(int(gap * 16000) * 2) if all else b"") + pcm[there[0] : there[-1]].tobytes()
+    with wave.open(at, "wb") as sound:
+        sound.setparams((1, 2, 16000, 0, "NONE", ""))
+        sound.writeframes(all)
     os.rename(at, cue)
-    time.sleep(long)
+    time.sleep(len(all) / 32000)
     return time.time()
+
+
+def spans(since):
+    """喇叭响的几段：从 since 起第几秒到第几秒"""
+    data = open(raw, "rb").read()[since // 2 * 2 :]
+    pcm, out = array.array("h", data[: len(data) // 2 * 2]), []
+    for i in range(0, len(pcm), 480):
+        if max(map(abs, pcm[i : i + 480])) > 120:
+            at = i / 24000
+            if out and at - out[-1][1] < 0.5:
+                out[-1][1] = at
+            else:
+                out.append([at, at])
+    return "、".join(f"{a:.1f}–{b:.1f}" for a, b in out) or "没响"
 
 
 def loud(since):
@@ -106,6 +127,16 @@ end = tell("算了，现在就说。")
 answered(end, since)
 quiet(since)
 shot("插了一句")
+shown()
+# 它答完了你还在说：先不放出来，说完了只答后一句（停的比算一句的 0.45 秒长一点，它来不及先开口）
+since = size()
+end = tell("先跑测试", "不对，先别跑，你先把登录页的日志从头到尾看一遍，再把报错的地方一条一条列出来给我", gap=0.55)
+spoke = (size() - since) / 48000
+print(f"后一句 {tell.last:.1f}–{spoke:.1f} 秒，它响的是 {spans(since)}", flush=True)
+answered(end, since)
+quiet(since)
+print(f"都说完了，它响的是 {spans(since)}", flush=True)
+shot("它答完了还在说")
 shown()
 do("press:挂断", "sleep:1000")
 shot("挂了")

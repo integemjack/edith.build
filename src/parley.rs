@@ -281,12 +281,17 @@ impl Listener {
 
     /// 完了的按先后交出去
     fn settle(&mut self) {
+        let had = self.turns.len();
         while self.turns.front().is_some_and(|t| t.over || t.closed.is_some_and(|at| at.elapsed() > LAST)) {
             let t = self.turns.pop_front().unwrap();
             if t.text.is_empty() && t.long > NOISE {
                 self.floor = t.loud / t.long as f32;
             }
             self.send(if t.text.is_empty() { "speech_end" } else { "final" }, &t.text);
+        }
+        // 又开口了：上一句的字来得晚，那头会当成你说完了
+        if self.turns.len() < had && !self.turns.is_empty() {
+            self.send("speech_start", "");
         }
     }
 
@@ -297,16 +302,36 @@ impl Listener {
 
 // ---------------- 念 ----------------
 
-/// 写好的整句到哪为止
+/// 写好的整句到哪为止。代码块、公式、表格要整个写完：拆开了就认不出来，会照着念
 fn whole(text: &str) -> usize {
-    let mut end = 0;
-    let mut last = ' ';
+    let (mut end, mut line, mut last) = (0, 0, ' ');
+    let (mut fence, mut table) = (None, false);
     for (i, c) in text.char_indices() {
-        // 英文的句号后面要有空格，「1. 」不算
-        if "。！？；!?\n".contains(c) || c == ' ' && last == '.' && text[..i - 1].ends_with(|c: char| c.is_alphabetic()) {
-            end = i + c.len_utf8();
-        } else if end == i && "」』”）)\"".contains(c) {
-            end = i + c.len_utf8();
+        if i == line && std::mem::take(&mut table) && c != '|' {
+            end = i;
+        }
+        if c == '\n' {
+            let row = text[line..i].trim_start();
+            fence = match fence {
+                Some(mark) => Some(mark).filter(|m| !row.contains(m)),
+                None if row.starts_with("```") => Some("```"),
+                None => (row.matches("$$").count() == 1).then_some("$$"),
+            };
+            (line, table) = (i + 1, row.starts_with('|'));
+        }
+        // 英文的后面要有空格，「1. 」、网址里的问号不算
+        let gap = c.is_whitespace() && ("?!;".contains(last) || last == '.' && text[..i - 1].ends_with(|c: char| c.is_alphabetic()));
+        if fence.is_none() && !table && !text[line.min(i)..].starts_with('|') {
+            if "。！？；\n".contains(c) || gap {
+                end = i + c.len_utf8();
+            } else {
+                if "?!;".contains(last) && !c.is_ascii() {
+                    end = i;
+                }
+                if end == i && "」』”）)\"".contains(c) {
+                    end = i + c.len_utf8();
+                }
+            }
         }
         last = c;
     }
@@ -434,6 +459,19 @@ mod tests {
     }
 
     #[test]
+    fn a_late_sentence_does_not_end_the_next() {
+        let (mut l, _, told) = listener();
+        sound(&mut l, 100, 3000);
+        says(&mut l, 1, Said::Ready);
+        says(&mut l, 1, Said::Text("先跑测试".into()));
+        sound(&mut l, 700, 0);
+        sound(&mut l, 100, 3000);
+        assert_eq!(took(&told), ["speech_start", "partial 先跑测试", "speech_start"]);
+        says(&mut l, 1, Said::Over(None));
+        assert_eq!(took(&told), ["final 先跑测试", "speech_start"]);
+    }
+
+    #[test]
     fn noise_does_not_go_on_forever() {
         let (mut l, ears, told) = listener();
         // 一直响、没有字
@@ -465,7 +503,7 @@ mod tests {
 
     #[test]
     fn finds_whole_sentences() {
-        for (text, ready) in [("好。再", "好。"), ("他说「好。」然后", "他说「好。」"), ("还没说完，", ""), ("Done. Next", "Done. "), ("1. 先装", ""), ("v1.2", ""), ("一\n二", "一\n")] {
+        for (text, ready) in [("好。再", "好。"), ("他说「好。」然后", "他说「好。」"), ("还没说完，", ""), ("Done. Next", "Done. "), ("1. 先装", ""), ("v1.2", ""), ("一\n二", "一\n"), ("好吗?我看看", "好吗?"), ("看 https://a.cn/b?c=d 这页", ""), ("Ok? Yes", "Ok? "), ("这样：\n```sh\nls; pwd\n好。\n", "这样：\n"), ("```\nls\n```\n好", "```\nls\n```\n"), ("$$\nx。\n", ""), ("```\nkill $$\n```\n。", "```\nkill $$\n```\n。"), ("|a|b|\n|-|-|\n|好。|2|\n", ""), ("|a|\n|-|\n|好。|\n完了", "|a|\n|-|\n|好。|\n")] {
             assert_eq!(&text[..whole(text)], ready, "{text}");
         }
     }

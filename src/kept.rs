@@ -135,6 +135,14 @@ impl Kept {
         self.save();
     }
 
+    /// 前面那句又交出去了
+    pub fn sub(&mut self, key: &str, text: &str) {
+        if let Some(rest) = self.draft(key).strip_prefix(text).map(|r| r.trim_start().to_string()) {
+            self.put(key, &rest);
+            self.save();
+        }
+    }
+
     fn draft(&self, key: &str) -> &str {
         self.data.drafts.iter().find(|d| d.0 == key).map_or("", |d| &d.1)
     }

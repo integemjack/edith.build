@@ -1837,6 +1837,11 @@ impl Brain {
         self.ask_models("models.offered", json!({ "baseURL": url, "apiKey": key, "secret": secret }), Req::Offered);
     }
 
+    /// 正在搬（bring.rs）
+    pub fn taking(&self) -> bool {
+        self.pending.values().any(|req| matches!(req, Req::Take))
+    }
+
     fn ask_models(&mut self, method: &str, params: Value, req: Req) {
         self.page_error.clear();
         self.waiting = self.connected();

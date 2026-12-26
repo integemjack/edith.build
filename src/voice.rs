@@ -22,11 +22,10 @@ struct Shared {
     heard: Mutex<Vec<i16>>,
     /// 还没放的
     queue: Mutex<VecDeque<i16>>,
-    /// 先停一下（没放的留着）、压低、不说了
+    /// 先停一下（没放的留着）、不说了
     paused: AtomicBool,
     /// 又给了、还没说过快放完了
     fed: AtomicBool,
-    low: AtomicBool,
     over: AtomicBool,
     failed: Mutex<String>,
 }
@@ -35,10 +34,8 @@ impl Shared {
     fn take(&self, out: &mut [i16]) {
         let mut queue = self.queue.lock().unwrap();
         let paused = self.paused.load(Relaxed);
-        let low = self.low.load(Relaxed);
         for s in out {
-            let v = if paused { 0 } else { queue.pop_front().unwrap_or(0) };
-            *s = if low { v / 4 } else { v };
+            *s = if paused { 0 } else { queue.pop_front().unwrap_or(0) };
         }
     }
 }
@@ -112,10 +109,6 @@ impl Talk {
 
     pub fn pause(&self, on: bool) {
         self.shared.paused.store(on, Relaxed);
-    }
-
-    pub fn lower(&self, on: bool) {
-        self.shared.low.store(on, Relaxed);
     }
 }
 

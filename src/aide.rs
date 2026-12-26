@@ -269,6 +269,8 @@ pub enum Ask {
     Brought,
     /// 只看成没成
     Do(&'static str),
+    /// 装上要用的（fitting.rs）
+    Fit,
     /// 顺便叫它去看看，不成也不说
     Nudge,
 }
@@ -396,6 +398,8 @@ pub struct Aide {
     pub moving: bool,
     pub prompt_changes: Option<(String, Value)>,
     pub looping: Option<(String, String)>,
+    /// 装不下去了（fitting.rs 拿走）
+    pub unfit: Option<String>,
     /// 各家服务还剩多少
     pub usage: crate::usage::Usage,
     /// 哪段会话的存档变了，要重读
@@ -716,7 +720,7 @@ impl Aide {
             (Ask::Picked(cut), Ok(v)) => self.picked = Some((v["text"].as_str().unwrap_or("").into(), cut)),
             (Ask::Picked(_), Err(_)) => self.note = Some("这台的助手还太旧，网页里的字复制不出来".into()),
             (Ask::Nudge, _) => {}
-            (Ask::Do(_), Ok(v)) => {
+            (Ask::Do(_) | Ask::Fit, Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
                     self.take_channels(&json!({ "channels": list }));
                 }
@@ -801,7 +805,9 @@ impl Aide {
             (Ask::Brought, r) => self.brought = Some(r),
             (Ask::Do(what), Err((_, e))) => self.note = Some(format!("{what}没成：{e}")),
             (Ask::History, Err(_)) => self.older = false,
-            (Ask::Powers | Ask::Stock | Ask::Code(_), Err((_, e))) => self.note = Some(e),
+            (Ask::Fit, Err((_, e))) => self.unfit = Some(e),
+            (Ask::Powers, Err((_, e))) => (self.note, self.unfit) = (Some(e.clone()), Some(e)),
+            (Ask::Stock | Ask::Code(_), Err((_, e))) => self.note = Some(e),
         }
     }
 
@@ -865,10 +871,8 @@ impl Aide {
             "voice.speak" if params["type"] == "start" => self.pace = params["speed"].as_f64().unwrap_or(1.0),
             "voice.speak" => self.parley.iter().for_each(|p| p.speak(&params, self.pace)),
             "voice.clearAudio" => self.talk.iter().for_each(Talk::clear),
-            // 自己听的：喇叭响着就听不见你，你开了口它就先等着
-            "voice.duck" if self.parley.is_some() => self.talk.iter().for_each(|t| t.pause(params["on"] == true)),
-            "voice.duck" => self.talk.iter().for_each(|t| t.lower(params["on"] == true)),
-            "voice.pause" => self.talk.iter().for_each(|t| t.pause(params["paused"] == true)),
+            // 喇叭响着就听不见你：你开了口它就先等着
+            "voice.duck" => self.talk.iter().for_each(|t| t.pause(params["on"] == true)),
             _ => {}
         }
     }
@@ -903,6 +907,8 @@ impl Aide {
         self.ask("voice.start", json!({ "inputSampleRate": voice::HEARD, "outputSampleRate": voice::SAID, "own": parley::able() }), Ask::Voice);
         self.trying = None;
         *self.wave.lock().unwrap() = Wave::default();
+        // 上一通还在等系统准不准的，这会儿准了也不算这一通的
+        self.heard = Default::default();
         let (wave, heard) = (self.wave.clone(), self.heard.clone());
         // 先要设备：没有麦克风、不给用的话马上就知道
         self.talk = Some(Talk::start(true, true, move |told| match told {
@@ -1038,12 +1044,20 @@ impl State {
         (std::mem::take(&mut self.aide.draft), files)
     }
 
-    /// 换了地方：那台的助手不看了
-    pub fn drop_aide(&mut self) {
+    /// 换了地方：那台的助手不看了；还是那台的（same），正装着的、等着交的接着
+    pub fn drop_aide(&mut self, same: bool) {
         (self.page, self.back) = (None, None);
         self.swap_chat();
-        self.aide = Aide::default();
-        self.carrying = None;
+        let was = std::mem::take(&mut self.aide);
+        if !same && let Some((id, text)) = was.looping {
+            self.hand_back(&id, &text);
+        } else if same {
+            self.aide.looping = was.looping;
+            if was.installing.is_some() {
+                (self.aide.installing, self.aide.status) = (was.installing, was.status);
+            }
+        }
+        (self.carrying, self.rest) = (None, None);
     }
 
     /// 打开、关了这页：画着的对话换成它的 / 换回会话的
@@ -1214,10 +1228,7 @@ impl State {
             }
         } else if self.aide.conn.is_none() && !self.aide.status.is_empty() && self.aide.installing.is_none() && let Some((id, text)) = self.aide.looping.take() {
             // 连不上：话还回去；没装的问装不装
-            if self.composer.text.is_empty() {
-                self.composer.set(&text);
-                self.relayout_composer();
-            }
+            self.hand_back(&id, &text);
             if self.aide.missing { self.want(Need::Loop(id, text)) } else { self.say(self.aide.status.clone()) }
         }
         // 正在干的等它干完（新建的「多久一次」马上就跑第一次）

@@ -569,8 +569,8 @@ impl State {
             true => self.buttons(x + w - 14.0, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads),
             false => x + w - 14.0,
         };
-        self.words("从 Claude Code、Codex、Xcode、Hermes 导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
-        self.words("记忆、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
+        self.words("从 Friday、Claude Code、Codex 这些导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
+        self.words("对话、模型、记忆、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
         y += row;
         let mode = self.kept.borrow().news().to_string();
         let on = |it: &str| if it == mode { look::TINT } else { look::FILL3 };

@@ -208,10 +208,14 @@ impl State {
         if absent {
             self.install_aide(o);
         }
-        if matches!(&need, Need::Loop(_, text) if *text == self.composer.text) {
-            self.composer.take();
+        if let Need::Loop(id, text) = &need {
+            self.take_back(id, text);
             self.say("正在装后台程序，装好就交给它".into());
         }
+        if self.aide.powers.is_null() {
+            self.aide.powered = false; // 上回没问成的再问一次
+        }
+        self.aide.unfit = None;
         let fresh = absent && matches!(need, Need::Listen(_));
         self.fitting = Some(Fitting::new(need, self.host(), fresh));
     }
@@ -233,11 +237,18 @@ impl State {
                 false => self.say(why),
             }
         }
-        if self.fitting.as_ref().is_some_and(|f| f.host != self.host()) {
-            self.fitting = None;
+        let failed = self.aide.unfit.take();
+        if let Some(f) = self.fitting.take_if(|f| f.host != self.place.as_ref().and_then(|p| p.host.as_deref()).unwrap_or(""))
+            && let Need::Loop(id, text) = f.need
+        {
+            self.hand_back(&id, &text);
+            self.say("换了机器，那句定时还没交：留在原来那段的输入框里".into());
         }
         if self.fitting.is_none() || self.aide.installing.is_some() {
             return;
+        }
+        if let Some(why) = failed {
+            return self.unfit(format!("没装成：{why}"));
         }
         if self.aide.missing || !self.aide.connected() && self.aide.sender().is_none() && !self.aide.status.is_empty() {
             return self.unfit(self.aide.status.clone());
@@ -271,16 +282,16 @@ impl State {
             }
         }
         let Some(f) = &mut self.fitting else { return };
-        let (what, method, params) = match f.next(&self.aide.powers) {
+        let (method, params) = match f.next(&self.aide.powers) {
             // 它不再报什么的话，到点了自己再看一眼
             Then::Wait => {
                 let due = f.looked.map(|at| at + LONG + Duration::from_millis(50)).filter(|at| *at > Instant::now());
                 due.into_iter().for_each(|at| self.wake_by(at));
                 return;
             }
-            Then::Look => ("看有什么能装", "powers.refresh", json!({})),
-            Then::Install => ("装能力", "powers.install", json!({ "id": "voice" })),
-            Then::Enable => ("打开能力", "powers.setEnabled", json!({ "id": "voice", "enabled": true })),
+            Then::Look => ("powers.refresh", json!({})),
+            Then::Install => ("powers.install", json!({ "id": "voice" })),
+            Then::Enable => ("powers.setEnabled", json!({ "id": "voice", "enabled": true })),
             Then::Done => return self.fitted(),
             Then::Stop => return self.fitting = None,
             Then::Lacking => {
@@ -291,7 +302,7 @@ impl State {
         };
         // 之前报来的不算了，等它报新的
         self.aide.powers = Value::Null;
-        self.aide.tell(what, method, params);
+        self.aide.ask(method, params, Ask::Fit);
     }
 
     fn fitted(&mut self) {
@@ -304,13 +315,24 @@ impl State {
 
     /// 没装成：打的那句还回去
     fn unfit(&mut self, why: String) {
-        if let Some(Need::Loop(_, text)) = self.fitting.take().map(|f| f.need)
-            && self.composer.text.is_empty()
-        {
-            self.composer.set(&text);
-            self.relayout_composer();
+        if let Some(Need::Loop(id, text)) = self.fitting.take().map(|f| f.need) {
+            self.hand_back(&id, &text);
         }
         self.say(why);
+    }
+
+    /// 没交出去的话还给那段：看着它就放回输入框，已经写了别的接在前面
+    pub fn hand_back(&mut self, id: &str, text: &str) {
+        if self.draft_key() == id { self.brain.returned = Some(text.into()) } else { self.kept.borrow_mut().add(id, text) }
+    }
+
+    /// 还回去过的又交了：拿走，后面写的留着
+    fn take_back(&mut self, id: &str, text: &str) {
+        self.brain.returned = None;
+        if self.draft_key() == id && let Some(rest) = self.composer.text.strip_prefix(text).map(|r| r.trim_start().to_string()) {
+            self.composer.set(&rest);
+        }
+        self.kept.borrow_mut().sub(id, text);
     }
 
     /// 归后台程序管的还没拿到：在这写一行为什么；那台没装的，旁边就能装，装好自己接着列

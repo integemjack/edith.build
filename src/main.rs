@@ -1296,11 +1296,12 @@ impl State {
         self.wanted = None;
         // 同一台机器上助手还是那个：跟它说了一半的留着
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
-        let kept = (from.is_some() && from == to).then(|| self.unsaid());
+        let same = from.is_some() && from == to;
+        let kept = same.then(|| self.unsaid());
         // 列表先接着用，那边的到了再换上，不闪一下
         let here = self.here();
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
-        self.drop_aide();
+        self.drop_aide(same);
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
