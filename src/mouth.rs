@@ -1,5 +1,6 @@
 //! 系统自带的声音：没装本地语音、也没有在线的能念时，用它念回答（aloud.rs）。不用下载，也不经过后台程序。
-//! - macOS：`say` 合成到临时文件。系统设置里选的声音会说这种话就用它，不会的换成这种话默认的那个
+//! - macOS：AVSpeechSynthesizer（一句几十毫秒），它没有的声音（Siri 的）用 `say` 合成到临时文件（一秒多）。
+//!   系统设置里选的声音会说这种话就用它，不会的换成这种话默认的那个
 //! - Windows：Windows.Media.SpeechSynthesis，同样先用系统里选的
 //! - Linux：没有像样的中文声音，不用
 
@@ -98,15 +99,22 @@ fn speaks(voice: &str, tongue: &str) -> bool {
     if tongue == "en" { !["zh", "ja", "ko"].iter().any(|t| voice.starts_with(t)) } else { voice.starts_with(tongue) }
 }
 
-/// 念一段：16 位单声道、voice::SAID 的采样率。要一两秒，在后台线程里调
-pub fn say(words: &str, tongue: &str) -> Result<Vec<u8>, String> {
-    let sound = os::sound(words, tongue)?;
-    let (pcm, rate) = unwrapped(&sound).ok_or("系统给的声音不会放")?;
-    Ok(crate::voice::retimed(pcm, rate))
+/// 念一段：16 位单声道、voice::SAID 的采样率。pace：1 是平常的快慢。头一回要一两秒，在后台线程里调
+pub fn say(words: &str, tongue: &str, pace: f64) -> Result<Vec<u8>, String> {
+    let (pcm, rate) = os::sound(words, tongue, pace)?;
+    Ok(crate::voice::retimed(&pcm, rate))
 }
 
+/// 16 位单声道，和它的采样率
+type Sound = (Vec<u8>, u32);
+
 /// WAV 里的声音和采样率
-fn unwrapped(wav: &[u8]) -> Option<(&[u8], u32)> {
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn unwrapped(wav: &[u8]) -> Result<Sound, String> {
+    chunks(wav).map(|(pcm, rate)| (pcm.to_vec(), rate)).ok_or("系统给的声音不会放".into())
+}
+
+fn chunks(wav: &[u8]) -> Option<(&[u8], u32)> {
     let mut rest = wav.strip_prefix(b"RIFF")?.get(4..)?.strip_prefix(b"WAVE")?;
     let mut rate = None;
     while let Some((head, body)) = rest.split_at_checked(8) {
@@ -130,21 +138,27 @@ const NONE: &str = "系统里没有会说这种话的声音";
 mod os {
     use std::io::Write;
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::mpsc::channel;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
 
+    use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
     use objc2_foundation::NSString;
 
-    /// 要点名用哪个；系统里选的就行的是 None
-    fn voice(tongue: &str) -> Result<Option<String>, String> {
+    use super::Sound;
+
+    /// 用哪个声音；是不是系统里选的那个
+    fn voice(tongue: &str) -> Result<(String, bool), String> {
         unsafe {
             let chosen: Retained<NSString> = msg_send![class!(NSSpeechSynthesizer), defaultVoice];
             let about: Retained<AnyObject> = msg_send![class!(NSSpeechSynthesizer), attributesForVoice: &*chosen];
             let speaks: Option<Retained<NSString>> = msg_send![&*about, objectForKey: &*NSString::from_str("VoiceLocaleIdentifier")];
             if speaks.is_some_and(|l| super::speaks(&l.to_string(), tongue)) {
-                return Ok(None);
+                return Ok((chosen.to_string(), true));
             }
             let place = match tongue {
                 "zh" => "zh-CN",
@@ -154,25 +168,102 @@ mod os {
             };
             let voice: Option<Retained<AnyObject>> = msg_send![class!(AVSpeechSynthesisVoice), voiceWithLanguage: &*NSString::from_str(place)];
             let id: Retained<NSString> = msg_send![&*voice.ok_or(super::NONE)?, identifier];
-            Ok(Some(id.to_string()))
+            Ok((id.to_string(), false))
         }
     }
 
-    pub fn sound(words: &str, tongue: &str) -> Result<Vec<u8>, String> {
+    pub fn sound(words: &str, tongue: &str, pace: f64) -> Result<Sound, String> {
+        let (voice, chosen) = voice(tongue)?;
+        quick(words, &voice, pace).map_or_else(|| slow(words, Some(&voice).filter(|_| !chosen), pace), Ok)
+    }
+
+    struct Synth(Retained<AnyObject>);
+    // 锁着用，一次一句
+    unsafe impl Send for Synth {}
+
+    /// 在程序里合成。声音从主线程一块一块给：主线程不转的（测试）等不到，之后就不试了
+    fn quick(words: &str, voice: &str, pace: f64) -> Option<Sound> {
+        static SYNTH: LazyLock<Mutex<Synth>> = LazyLock::new(|| Mutex::new(Synth(unsafe { msg_send![class!(AVSpeechSynthesizer), new] })));
+        static DEAF: AtomicBool = AtomicBool::new(false);
+        if DEAF.load(Relaxed) {
+            return None;
+        }
+        let synth = SYNTH.lock().unwrap();
+        let (tx, rx) = channel();
+        // 空的一块是完了
+        let given = RcBlock::new(move |block: *mut AnyObject| drop(tx.send(unsafe { samples(block) })));
+        unsafe {
+            let voice: Option<Retained<AnyObject>> = msg_send![class!(AVSpeechSynthesisVoice), voiceWithIdentifier: &*NSString::from_str(voice)];
+            let line: Retained<AnyObject> = msg_send![class!(AVSpeechUtterance), speechUtteranceWithString: &*NSString::from_str(words)];
+            let _: () = msg_send![&line, setVoice: &*voice?];
+            let _: () = msg_send![&line, setRate: rate(pace)];
+            let _: () = msg_send![&synth.0, writeUtterance: &*line, toBufferCallback: &*given];
+        }
+        let (mut pcm, mut hertz) = (Vec::new(), 0);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Some((block, rate))) if !block.is_empty() => {
+                    pcm.extend(block);
+                    hertz = rate;
+                }
+                Ok(Some(_)) if hertz > 0 => return Some((pcm, hertz)),
+                got => {
+                    DEAF.store(got.is_err(), Relaxed);
+                    let _: bool = unsafe { msg_send![&synth.0, stopSpeakingAtBoundary: 0isize] };
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// 它的 0.5 是平常的，往上走得比倍数快（量出来的：0.55 快 1.29 倍、0.6 快 1.59、0.7 快 2.11）；慢的到 0.9 倍为止
+    pub(super) fn rate(pace: f64) -> f32 {
+        let known = [(0.9, 0.45), (1.0, 0.5), (1.29, 0.55), (1.59, 0.6), (1.83, 0.65), (2.11, 0.7)];
+        let pace = pace.clamp(0.9, 2.11);
+        let i = known.iter().rposition(|k| k.0 <= pace).unwrap_or(0).min(known.len() - 2);
+        let ((a, from), (b, to)) = (known[i], known[i + 1]);
+        (from + (to - from) * (pace - a) / (b - a)) as f32
+    }
+
+    /// 一块声音：浮点数的、16 位的都有
+    unsafe fn samples(block: *mut AnyObject) -> Option<Sound> {
+        unsafe {
+            let block = block.as_ref()?;
+            let long: u32 = msg_send![block, frameLength];
+            let format: Retained<AnyObject> = msg_send![block, format];
+            let rate: f64 = msg_send![&format, sampleRate];
+            let floats: *const *const f32 = msg_send![block, floatChannelData];
+            let whole: *const *const i16 = msg_send![block, int16ChannelData];
+            let pcm = match () {
+                _ if long == 0 => Vec::new(),
+                _ if !floats.is_null() => {
+                    std::slice::from_raw_parts(*floats, long as usize).iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect()
+                }
+                _ if !whole.is_null() => std::slice::from_raw_parts(*whole, long as usize).iter().flat_map(|v| v.to_le_bytes()).collect(),
+                _ => return None,
+            };
+            Some((pcm, rate as u32))
+        }
+    }
+
+    fn slow(words: &str, voice: Option<&String>, pace: f64) -> Result<Sound, String> {
         static NTH: AtomicU32 = AtomicU32::new(0);
         let file = std::env::temp_dir().join(format!("edith-say-{}-{}.wav", std::process::id(), NTH.fetch_add(1, Relaxed)));
         let bad = |e: std::io::Error| format!("系统的声音用不了：{e}");
         let mut say = crate::net::command("/usr/bin/say");
         say.arg("-o").arg(&file).args(["--data-format=LEI16@24000", "-f", "-"]);
-        if let Some(voice) = voice(tongue)? {
-            say.args(["-v", &voice]);
+        if let Some(voice) = voice {
+            say.args(["-v", voice]);
+        }
+        if pace != 1.0 {
+            say.args(["-r", &format!("{:.0}", 175.0 * pace)]);
         }
         let mut say = say.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(bad)?;
         let _ = say.stdin.take().unwrap().write_all(words.as_bytes());
         let _ = say.wait();
         let sound = std::fs::read(&file).map_err(bad);
         let _ = std::fs::remove_file(&file);
-        sound
+        super::unwrapped(&sound?)
     }
 }
 
@@ -182,17 +273,18 @@ mod os {
     use windows::Storage::Streams::DataReader;
     use windows::core::HSTRING;
 
-    pub fn sound(words: &str, tongue: &str) -> Result<Vec<u8>, String> {
-        make(words, tongue).map_err(|e| format!("系统的声音用不了：{}", e.message()))?.ok_or(super::NONE.into())
+    pub fn sound(words: &str, tongue: &str, pace: f64) -> Result<super::Sound, String> {
+        super::unwrapped(&make(words, tongue, pace).map_err(|e| format!("系统的声音用不了：{}", e.message()))?.ok_or(super::NONE)?)
     }
 
-    fn make(words: &str, tongue: &str) -> windows::core::Result<Option<Vec<u8>>> {
+    fn make(words: &str, tongue: &str, pace: f64) -> windows::core::Result<Option<Vec<u8>>> {
         let synth = SpeechSynthesizer::new()?;
         let speaks = |v: &windows::Media::SpeechSynthesis::VoiceInformation| v.Language().is_ok_and(|l| super::speaks(&l.to_string(), tongue));
         if !SpeechSynthesizer::DefaultVoice().is_ok_and(|v| speaks(&v)) {
             let Some(voice) = SpeechSynthesizer::AllVoices()?.into_iter().find(speaks) else { return Ok(None) };
             synth.SetVoice(&voice)?;
         }
+        synth.Options()?.SetSpeakingRate(pace)?;
         let stream = synth.SynthesizeTextToStreamAsync(&HSTRING::from(words))?.join()?;
         let size = stream.Size()? as u32;
         let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
@@ -205,7 +297,7 @@ mod os {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod os {
-    pub fn sound(_: &str, _: &str) -> Result<Vec<u8>, String> {
+    pub fn sound(_: &str, _: &str, _: f64) -> Result<super::Sound, String> {
         Err("系统没有自带的声音".into())
     }
 }
@@ -248,10 +340,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn the_system_can_say_it() {
         for text in ["先看一下日志，再跑一遍测试。", "All tests passed."] {
-            let pcm = say(text, tongue(text)).unwrap();
+            let pcm = say(text, tongue(text), 1.0).unwrap();
             let loud = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b).unsigned_abs()).max().unwrap();
             assert!(pcm.len() > crate::voice::SAID as usize && loud > 1000, "{} {loud}", pcm.len());
+            let fast = say(text, tongue(text), 1.5).unwrap();
+            assert!(fast.len() * 5 < pcm.len() * 4, "{} {}", fast.len(), pcm.len());
         }
-        assert!(unwrapped(b"RIFF").is_none() && unwrapped(b"RIFF\0\0\0\0WAVEdata\xff\0\0\0").is_none());
+        assert!(unwrapped(b"RIFF").is_err() && unwrapped(b"RIFF\0\0\0\0WAVEdata\xff\0\0\0").is_err());
+        let rates = [0.5, 0.9, 1.0, 1.29, 1.6, 2.11, 3.0].map(os::rate);
+        assert!(rates.is_sorted() && rates[0] == 0.45 && rates[2] == 0.5 && rates[6] == 0.7, "{rates:?}");
     }
 }

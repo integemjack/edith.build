@@ -153,7 +153,7 @@ impl State {
         // 也能用在线的：多一个按钮（ask.rs）
         let online = need.online().map_or(String::new(), |by| format!("\n也可以用在线的「{by}」：不用下载，说完一句出一句，录音会发给它。"));
         if let Need::System(_) = need {
-            return Some(("打开系统的语音识别？", "系统自带的就能把说的话变成字，不用下载。到系统设置的「隐私与安全性 › 语音识别」里打开 EDITH，再回来点麦克风。".into(), "去打开"));
+            return Some(("打开系统的语音识别？", "系统自带的就能把说的话变成字，不用下载。到系统设置的「隐私与安全性 › 语音识别」里打开 EDITH，再回来说。".into(), "去打开"));
         }
         Some(match (need, need.online()) {
             (Need::Loop(..), _) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
@@ -226,7 +226,12 @@ impl State {
     pub fn follow_fitting(&mut self, o: &Opts) {
         // 说着话断了：缺语音就问装不装，别的照实说
         if let Some(why) = self.aide.refused.take() {
-            if no_voice(&why) { self.want(Need::Voice) } else { self.say(why) }
+            match no_voice(&why) {
+                // 系统自带的就行，只是没让用
+                true if crate::ear::refused() => self.want(Need::System(String::new())),
+                true => self.want(Need::Voice),
+                false => self.say(why),
+            }
         }
         if self.fitting.as_ref().is_some_and(|f| f.host != self.host()) {
             self.fitting = None;

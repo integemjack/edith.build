@@ -96,7 +96,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSDownloadsFolderUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
   <key>NSRemovableVolumesUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
   <key>NSMicrophoneUsageDescription</key><string>说话变成字、和助手说话时用麦克风。</string>
-  <key>NSSpeechRecognitionUsageDescription</key><string>点麦克风说的话变成字，写进输入框。</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>说的话变成字：写进输入框，或者跟助手说话。</string>
   <key>NSAppleEventsUsageDescription</key><string>会话里跑的命令要操作别的程序。</string>
   <key>NSNetworkVolumesUsageDescription</key><string>EDITH 要读写你打开的目录。</string>
 </dict></plist>

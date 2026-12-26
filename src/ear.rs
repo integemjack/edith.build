@@ -17,7 +17,7 @@ pub enum Said {
 
 type Tell = Box<dyn Fn(Said) + Send + Sync>;
 
-pub use os::{Ear, refused};
+pub use os::{Ear, able, allow, refused};
 
 /// 一段一段认出来的字
 #[derive(Default)]
@@ -134,19 +134,8 @@ mod os {
     impl Ear {
         /// 这台机器能用就开始；tell 在主线程里调
         pub fn new(tell: Tell) -> Option<Ear> {
-            if !bundled() || refused() {
-                return None;
-            }
+            let mind = mind()?;
             unsafe {
-                let place: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(tongue(&preferred()))];
-                let raw: *mut AnyObject = msg_send![class!(SFSpeechRecognizer), alloc];
-                let mind: Option<Retained<AnyObject>> = Retained::from_raw(msg_send![raw, initWithLocale: &*place]);
-                let mind = mind?;
-                // 没联网、本机又没有的
-                let able: Bool = msg_send![&mind, isAvailable];
-                if !able.as_bool() {
-                    return None;
-                }
                 let raw: *mut AnyObject = msg_send![class!(AVAudioFormat), alloc];
                 let format: Option<Retained<AnyObject>> = Retained::from_raw(msg_send![raw, initStandardFormatWithSampleRate: HEARD as f64, channels: 1u32]);
                 let here: Bool = msg_send![&mind, supportsOnDeviceRecognition];
@@ -168,9 +157,9 @@ mod os {
                     }),
                 });
                 let s = Arc::downgrade(&shared);
-                let answered = RcBlock::new(move |allowed: isize| {
+                ask(move |yes| {
                     let Some(s) = s.upgrade() else { return };
-                    if allowed == 3 {
+                    if yes {
                         s.begin(&mut s.live.lock().unwrap());
                         (s.tell)(Said::Ready);
                     } else {
@@ -178,7 +167,6 @@ mod os {
                         (s.tell)(Said::Over(Some("没让用系统的语音识别".into())));
                     }
                 });
-                let _: () = msg_send![class!(SFSpeechRecognizer), requestAuthorization: &*answered];
                 Some(Ear(shared))
             }
         }
@@ -215,6 +203,38 @@ mod os {
                 let _: () = unsafe { msg_send![&task, cancel] };
             }
         }
+    }
+
+    /// 认字的那个；用不了的（没让用，没联网、本机又没有）是没有
+    fn mind() -> Option<Retained<AnyObject>> {
+        if !bundled() || refused() {
+            return None;
+        }
+        unsafe {
+            let place: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(tongue(&preferred()))];
+            let raw: *mut AnyObject = msg_send![class!(SFSpeechRecognizer), alloc];
+            let mind: Option<Retained<AnyObject>> = Retained::from_raw(msg_send![raw, initWithLocale: &*place]);
+            let able: Bool = msg_send![&mind.clone()?, isAvailable];
+            mind.filter(|_| able.as_bool())
+        }
+    }
+
+    pub fn able() -> bool {
+        mind().is_some()
+    }
+
+    fn ask(then: impl Fn(bool) + 'static) {
+        let answered = RcBlock::new(move |allowed: isize| then(allowed == 3));
+        let _: () = unsafe { msg_send![class!(SFSpeechRecognizer), requestAuthorization: &*answered] };
+    }
+
+    /// 先问让不让用（问过的马上就回）；用不了的是 false，不问
+    pub fn allow(then: impl Fn(bool) + 'static) -> bool {
+        let able = able();
+        if able {
+            ask(then);
+        }
+        able
     }
 
     /// 从 .app 起的才行：不然（测试、开发时）一问系统程序就没了
@@ -385,6 +405,14 @@ mod os {
     }
 
     pub fn refused() -> bool {
+        false
+    }
+
+    pub fn able() -> bool {
+        false
+    }
+
+    pub fn allow(_: impl Fn(bool) + 'static) -> bool {
         false
     }
 }

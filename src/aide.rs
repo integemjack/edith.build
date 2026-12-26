@@ -4,7 +4,7 @@
 //! 画对话用的还是 chat.rs：打开这页时把它的那份换到 State.chat 上，关了换回去，选字、滚动、展开都是现成的。
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -18,6 +18,7 @@ use crate::dictate::Wave;
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
+use crate::parley::{self, In, Parley};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
 use crate::shapes::{self, Shape, Sign};
@@ -97,7 +98,8 @@ impl Entry {
                 let text = if timed { crate::brain::shown(&self.text) } else { self.text.clone() };
                 let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(text)]);
                 m.files = files.iter().map(|f| f.to_string()).collect();
-                let from = if timed || ["", "desktop"].contains(&&*self.source) { String::new() } else { format!("来自 {} · ", place(&self.source)) };
+                // 在这台说的后面写着「语音」
+                let from = if timed || ["", "desktop", "voice"].contains(&&*self.source) { String::new() } else { format!("来自 {} · ", place(&self.source)) };
                 m.from = Some(format!("{from}{}{}", if self.data["spoken"] == true { "语音 · " } else { "" }, self.time()));
                 return Some(m);
             }
@@ -345,7 +347,12 @@ pub struct Aide {
     voice: Value,
     /// 说着话断了、没说成：为什么（fitting.rs 来取）
     pub refused: Option<String>,
-    told: Option<Receiver<String>>,
+    /// 那台没装本地语音：听、念用这台系统自带的；念多快
+    parley: Option<Parley>,
+    heard: parley::Heard,
+    pace: f64,
+    told: Option<(Sender<parley::Given>, Receiver<parley::Given>)>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 语音输入那头最近报的（dictate.rs 来取）
     pub dictated: Option<Value>,
     /// 声纹：问来的；问过了；正在登记的、它报来的还没看的
@@ -565,9 +572,18 @@ impl Aide {
                 Err(e) => (true, format!("没装成：{e}")),
             };
         }
-        if let Some(why) = self.told.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.hang_up();
-            self.note = Some(why);
+        while let Some(told) = self.told.as_ref().and_then(|t| t.1.try_recv().ok()) {
+            match told {
+                Ok((n, pcm)) => {
+                    if self.parley.as_ref().is_some_and(|p| p.wants(n)) {
+                        self.talk.iter().for_each(|t| t.play(&pcm));
+                    }
+                }
+                Err(why) => {
+                    self.hang_up();
+                    self.refused = Some(why);
+                }
+            }
         }
         // 终端输出、网页画面收到哪了：告诉那头，它好接着发（线路慢时不积在路上）
         let mut got = None;
@@ -664,7 +680,12 @@ impl Aide {
                 self.entries = all;
                 self.changed = self.changed.max(Changed::Older);
             }
-            (Ask::Voice, Ok(v)) => self.voice = v,
+            (Ask::Voice, Ok(v)) => {
+                self.voice = v;
+                if self.voice["own"] == true && self.talk.is_some() && self.parley.is_none() {
+                    self.parley();
+                }
+            }
             (Ask::Powers, Ok(v)) => self.powers = v,
             (Ask::Stock, Ok(v)) => self.stock = v,
             (Ask::Able, Ok(v)) => self.able.told(&v),
@@ -841,7 +862,11 @@ impl Aide {
                     talk.play(&pcm);
                 }
             }
+            "voice.speak" if params["type"] == "start" => self.pace = params["speed"].as_f64().unwrap_or(1.0),
+            "voice.speak" => self.parley.iter().for_each(|p| p.speak(&params, self.pace)),
             "voice.clearAudio" => self.talk.iter().for_each(Talk::clear),
+            // 自己听的：喇叭响着就听不见你，你开了口它就先等着
+            "voice.duck" if self.parley.is_some() => self.talk.iter().for_each(|t| t.pause(params["on"] == true)),
             "voice.duck" => self.talk.iter().for_each(|t| t.lower(params["on"] == true)),
             "voice.pause" => self.talk.iter().for_each(|t| t.pause(params["paused"] == true)),
             _ => {}
@@ -858,7 +883,8 @@ impl Aide {
     // ---------------- 说话 ----------------
 
     fn stop_talk(&mut self) {
-        (self.talk, self.told) = (None, None);
+        (self.talk, self.told, self.parley) = (None, None, None);
+        *self.heard.lock().unwrap() = None;
         self.voice["active"] = json!(false);
     }
 
@@ -869,28 +895,45 @@ impl Aide {
         self.stop_talk();
     }
 
-    fn call(&mut self, wake: impl Fn() + Send + 'static) {
+    fn call(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         let Some(sender) = self.conn.as_ref().map(Conn::sender) else { return };
         let (tx, rx) = channel();
-        self.told = Some(rx);
-        self.ask("voice.start", json!({ "inputSampleRate": voice::HEARD, "outputSampleRate": voice::SAID }), Ask::Voice);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        (self.told, self.wake) = (Some((tx.clone(), rx)), Some(wake.clone()));
+        self.ask("voice.start", json!({ "inputSampleRate": voice::HEARD, "outputSampleRate": voice::SAID, "own": parley::able() }), Ask::Voice);
         self.trying = None;
         *self.wave.lock().unwrap() = Wave::default();
-        let wave = self.wave.clone();
+        let (wave, heard) = (self.wave.clone(), self.heard.clone());
         // 先要设备：没有麦克风、不给用的话马上就知道
         self.talk = Some(Talk::start(true, true, move |told| match told {
             Told::Heard(pcm) => {
                 wave.lock().unwrap().hear(crate::print::loud(pcm), Instant::now());
+                if let Some(own) = &*heard.lock().unwrap() {
+                    let _ = own.send(In::Heard(pcm.into()));
+                    return;
+                }
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 sender.tell("voice.feed", json!({ "pcm": BASE64_STANDARD.encode(bytes) }));
             }
             Told::Playing(on) => sender.tell("voice.playing", json!({ "playing": on })),
             Told::Low => {}
             Told::Failed(why) => {
-                let _ = tx.send(why);
+                let _ = tx.send(Err(why));
                 wake();
             }
         }));
+    }
+
+    /// 那台没装本地语音，叫这边自己听、自己念
+    fn parley(&mut self) {
+        let (Some(sender), Some((tx, _)), Some(wake)) = (self.sender(), &self.told, &self.wake) else { return };
+        let (tx, wake) = (tx.clone(), wake.clone());
+        let give = move |told| {
+            let _ = tx.send(told);
+            wake();
+        };
+        let pause = self.voice["pauseMs"].as_u64().unwrap_or(450);
+        self.parley = Some(Parley::new(pause, self.heard.clone(), Arc::new(move |method, params| sender.tell(method, params)), Arc::new(give)));
     }
 
     /// 本地语音这项能力现在怎么样
@@ -1260,6 +1303,7 @@ impl State {
             }
             Hit::AideStop => {
                 self.aide.talk.iter().for_each(Talk::clear);
+                self.aide.parley.iter().for_each(Parley::hush);
                 let method = if self.aide.talking() { "voice.interrupt" } else { "assistant.stop" };
                 self.aide.tell("停下", method, json!({}));
             }
@@ -1322,7 +1366,8 @@ impl State {
             let (state, heard) = (a.voice["state"].as_str().unwrap_or(""), a.voice["caption"].as_str().unwrap_or(""));
             let heard = format!("{}{heard}", a.voice["pending"].as_str().unwrap_or(""));
             text.push(match state {
-                _ if !a.talking() => "正在接通…".into(),
+                // 系统还在问让不让用
+                _ if !a.talking() || a.parley.is_some() && a.heard.lock().unwrap().is_none() => "正在接通…".into(),
                 _ if !heard.is_empty() => format!("在听：{heard}"),
                 "thinking" => "在想…".into(),
                 "speaking" => "在说…（它说的时候听不到你，要打断点停下）".into(),
@@ -1590,6 +1635,12 @@ impl State {
             "downloading" => (format!("正在装：{}", speech["statusText"].as_str().unwrap_or("")), false),
             "failed" => (format!("没起来：{}", speech["error"].as_str().unwrap_or("")), true),
             _ => ("装好了：在助手页点「说话」".into(), false),
+        };
+        // 这台系统自带的顶着用
+        let line = match speech["status"].as_str() {
+            None if parley::usual() => "说话用这台自带的听和念，在助手页点「说话」".into(),
+            Some("notInstalled") if parley::usual() => format!("没装也能说：听和念用这台自带的。装上能只认你的声音、换声音（{}）", speech["downloadSizeText"].as_str().unwrap_or("")),
+            _ => line,
         };
         let left = if install { self.buttons(x + w, ry - 2.0, &[("装上", look::TINT, Hit::AideSpeech)], clip, quads) } else { x + w };
         self.words(&line, 12.5, false, x, ry + 4.0, left - x - 12.0, clip, look::DIM);

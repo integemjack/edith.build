@@ -170,7 +170,7 @@ impl State {
             if let Some(s) = &r.system {
                 let (words, tongue, done, proxy) = (s.parts[r.asked].clone(), s.tongue, s.done.0.clone(), self.proxy.clone());
                 std::thread::spawn(move || {
-                    let _ = done.send(mouth::say(&words, tongue));
+                    let _ = done.send(mouth::say(&words, tongue, 1.0));
                     let _ = proxy.send_event(UserEvent::Wake);
                 });
             } else {
