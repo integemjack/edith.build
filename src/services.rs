@@ -511,6 +511,13 @@ impl State {
         let note = if form.fixed { "在大脑那台机器上跑，装、删在「本地能力」那页" } else { "OpenAI、Claude 这两种接口的都行；密钥只存在大脑那台机器上" };
         let (x, w, mut y) = self.draw_head(area, 640.0, title, note, quads);
         if form.from.is_none() && form.rows.is_empty() {
+            if let Some(ready) = self.ready_models() {
+                let r = [x, y, w, 44.0];
+                quads.push(Quad::fill(r, look::FILL2, 10.0, NO_CLIP));
+                let right = self.buttons(x + w - 8.0, y + 8.0, &[("搬过来…", look::TINT, Hit::Bring)], NO_CLIP, quads);
+                self.words(&ready, 13.0, false, x + 14.0, y + 13.0, right - x - 24.0, NO_CLIP, look::INK);
+                y += 58.0;
+            }
             let mut hx = x;
             for (i, s) in SERVICES.iter().enumerate() {
                 let bw = self.text.label(s.0, 13.0, false, None).1 + 22.0;

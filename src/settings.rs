@@ -220,6 +220,7 @@ impl State {
             Some(Kind::Fetch(_) | Kind::Tune(_) | Kind::Abilities { .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Service(_)) => self.list_models(),
             Some(Kind::Fine { .. }) => self.leave_fine(),
             Some(Kind::Timbre(_)) => self.leave_timbre(),
+            Some(Kind::Bring { .. }) if self.brain.unset => self.list_models(),
             Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),
             _ => {}
         }

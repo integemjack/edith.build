@@ -1281,6 +1281,12 @@ impl Brain {
         }
     }
 
+    /// 这里的、别的目录的会话都重新列一遍
+    pub fn look_talks(&mut self) {
+        self.list();
+        self.list_others();
+    }
+
     pub fn list_others(&mut self) {
         if self.manage {
             self.request("sessions.elsewhere", json!({}), Req::Others);
@@ -3439,13 +3445,20 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                 if !thought.is_empty() {
                     m.blocks.push(Block::Think(thought.to_string()));
                 }
+                let (text, mut from) = (content(item), 0);
+                let say = |m: &mut Msg, part: &str| {
+                    if !part.trim().is_empty() {
+                        m.blocks.push(Block::Text(part.trim_matches('\n').to_string()));
+                    }
+                };
+                // 别的工具自己跑的：记着是说到第几个字时跑的，插在那里
                 for t in item["x_edith_tools"].as_array().into_iter().flatten() {
+                    let at = text.char_indices().nth(t["offset"].as_u64().unwrap_or(0) as usize).map_or(text.len(), |c| c.0).max(from);
+                    say(m, &text[from..at]);
+                    from = at;
                     apply(m, "external", t);
                 }
-                let text = content(item);
-                if !text.trim().is_empty() {
-                    m.blocks.push(Block::Text(text));
-                }
+                say(m, &text[from..]);
                 for c in item["tool_calls"].as_array().into_iter().flatten() {
                     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
                     // 没有结果的是做到一半被停下的
@@ -4246,6 +4259,19 @@ mod tests {
         let Block::Tool(t) = &mut m.blocks[4] else { unreachable!() };
         t.result = "已在后台派出子 Agent「甲」（id：1）".into();
         assert_eq!(says(draw(&m, &[(4, sent())], false, false, &none, &[]))[1..], ["子智能体「甲」 · 完成", "跑命令  ls · 失败"]);
+    }
+
+    #[test]
+    fn steps_of_another_tool_stay_where_they_ran() {
+        let ran = |id: &str, offset: u64| json!({ "id": id, "name": "Bash", "input": {}, "status": "success", "output": "", "offset": offset });
+        let one = json!({ "role": "assistant", "content": "先数一下。\n\n一共 12 个。", "x_edith_tools": [ran("a", 0), ran("b", 5), ran("c", 5), ran("d", 99)] });
+        let kinds = |one: Value| -> Vec<String> {
+            let name = |b: &Block| match b { Block::Text(t) => t.clone(), Block::Tool(t) => t.id.clone(), _ => "?".into() };
+            history(&[one], 0)[0].blocks.iter().map(name).collect()
+        };
+        assert_eq!(kinds(one), ["a", "先数一下。", "b", "c", "一共 12 个。", "d"]);
+        // 以前没记说到哪的：都在前面
+        assert_eq!(kinds(json!({ "role": "assistant", "content": "好", "x_edith_tools": [{ "id": "a", "name": "Bash" }] })), ["a", "好"]);
     }
 
     #[test]

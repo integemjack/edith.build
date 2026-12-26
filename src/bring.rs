@@ -1,4 +1,4 @@
-//! 设置 › 通用 › 从别的工具导入：Claude Code、Codex、Xcode、Hermes 里的记忆、MCP 服务、技能，按哪来的、哪一类、哪个项目分成几组，
+//! 设置 › 通用 › 从别的工具导入：Friday 里的对话、模型、记忆这些，Claude Code、Codex、Xcode、Hermes 里的记忆、MCP 服务、技能，按哪来的、哪一类、哪个项目分成几组，
 //! 默认全选，能展开一条条挑。找和拷都在大脑那台（`import.list` / `import.take`）。
 //! 看着远程时还能把这台电脑上的配置带过去：同一张单子，本机的 `edith --pack` 接到那台的 `edith --unpack` 上，密钥不经过这里。
 
@@ -53,11 +53,14 @@ fn groups(found: &Value) -> Vec<Group> {
         let key = (from, kind, project);
         let at = all.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
             let what = match key.1.as_str() {
+                "session" => "对话",
+                "secret" => "别的密钥（MCP 服务、脚本用的）",
                 "memory" => "记忆",
                 "mcp" => " MCP 服务",
                 "model" => "模型（带密钥）",
                 "service" => "在线服务（语音、生图这些，带密钥）",
-                "key" => "密钥和那台不一样的 · 勾上就换成这台的",
+                "key" if key.0.is_empty() => "密钥和那台不一样的 · 勾上就换成这台的",
+                "key" => "密钥和这里不一样的 · 勾上就换成它的",
                 "command" => "命令",
                 "agent" => "子智能体",
                 "plugin" => "插件",
@@ -70,7 +73,7 @@ fn groups(found: &Value) -> Vec<Group> {
         });
         all[at].1.items.push(one);
     }
-    all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), if kind == "memory" { "条" } else { "个" }), ..g }).collect()
+    all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), match kind.as_str() { "memory" => "条", "session" => "段", _ => "个" }), ..g }).collect()
 }
 
 /// 会盖掉那台的（换密钥）：先不勾
@@ -82,7 +85,7 @@ fn changed(found: &Value) -> HashSet<String> {
 /// 拷完说一句；没成的另外写
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
-    let all = [("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
+    let all = [("session", "段对话"), ("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("secret", "个密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体")];
     let did = if carry { "带过去了" } else { "导入了" };
     let all: Vec<String> = all.iter().filter(|(key, _)| n(key) > 0).map(|(key, what)| format!("{} {what}", n(key))).collect();
     let failed = v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；");
@@ -111,6 +114,8 @@ pub struct News {
     host: Option<String>,
     ids: Vec<String>,
     label: String,
+    /// 能从哪搬几个模型过来（没有是空的）：一个模型都没接时第一眼就给
+    models: String,
 }
 
 /// 提过的不算
@@ -118,7 +123,9 @@ fn fresh(found: &Value, offered: impl Fn(&str) -> bool) -> Option<News> {
     let new: Vec<&Value> = found["items"].as_array()?.iter().filter(|v| v["id"].as_str().is_some_and(|id| !offered(id))).collect();
     let from = new.first()?["from"].as_str()?;
     let more = if new.iter().any(|v| v["from"] != from) { "等" } else { "" };
-    Some(News { host: None, label: format!("{from} {more}有 {} 样能导入", new.len()), ids: new.iter().filter_map(|v| v["id"].as_str()).map(str::to_string).collect() })
+    let models: Vec<_> = new.iter().filter(|v| v["kind"] == "model").collect();
+    let models = models.first().map_or(String::new(), |v| format!("这台上的 {} 里接好了 {} 个模型，连同对话、记忆都能搬过来", v["from"].as_str().unwrap_or(""), models.len()));
+    Some(News { host: None, models, label: format!("{from} {more}有 {} 样能导入", new.len()), ids: new.iter().filter_map(|v| v["id"].as_str()).map(str::to_string).collect() })
 }
 
 /// 说错的那行；太旧的不认识这两个选项
@@ -249,14 +256,6 @@ impl State {
         match result {
             Ok(v) if take => {
                 self.brain.brought = Some(v);
-                self.brain.look_models();
-                self.brain.reask();
-                // 在线服务是助手那边管的：问一声它就重读
-                if self.aide.connected() {
-                    self.aide.ask("capabilities.state", json!({}), Ask::Do("看在线服务"));
-                    // 插件也是：列一遍就把它的 MCP 服务、子智能体、钩子接上
-                    self.aide.ask("plugins.list", json!({}), Ask::Plugins);
-                }
                 self.brain.look_tools();
                 self.brain.forget_memos();
             }
@@ -277,7 +276,7 @@ impl State {
                 self.kept.borrow_mut().offer(news.ids);
             }
         }
-        let ready = mode != "off" && self.alone.is_none() && self.brain.manage && self.brain.listed && !self.brain.unset;
+        let ready = mode != "off" && self.alone.is_none() && self.brain.manage && self.brain.listed;
         if let Some(place) = self.place.as_ref().filter(|_| ready) {
             let host = place.host.clone().unwrap_or_default();
             if self.kept.borrow_mut().looked.insert(host) {
@@ -306,6 +305,11 @@ impl State {
         self.news = None;
     }
 
+    /// 一个模型都没接：别的工具里接好的能搬过来
+    pub fn ready_models(&self) -> Option<String> {
+        self.news.as_ref().filter(|news| self.brain.unset && self.has_news() && !news.models.is_empty()).map(|news| news.models.clone())
+    }
+
     /// 会话列表下面的一行
     pub fn draw_news(&mut self, y: f32, quads: &mut Vec<Quad>) {
         let Some((label, did)) = self.news.as_ref().filter(|_| self.has_news()).map(|news| (news.label.clone(), news.ids.is_empty())) else { return };
@@ -329,15 +333,27 @@ impl State {
         }
         if let Some(v) = news.1 {
             let (said, failed) = done(&v, carry);
+            self.skip_news();
+            self.brain.look_models();
+            self.brain.reask();
+            self.brain.look_talks();
+            // 在线服务是助手那边管的：问一声它就重读
+            if self.aide.connected() {
+                self.aide.ask("capabilities.state", json!({}), Ask::Do("看在线服务"));
+                // 插件也是：列一遍就把它的 MCP 服务、子智能体、钩子接上
+                self.aide.ask("plugins.list", json!({}), Ask::Plugins);
+            }
             if !looking && self.kept.borrow().news() == "auto" {
                 // 自己导入的：刚打开时闪一下多半看不到，留着，点掉才收
                 let host = self.place.as_ref().and_then(|p| p.host.clone());
                 let label = if failed.is_empty() { said } else { format!("{said}，有的没成") };
-                self.news = Some(News { host, ids: Vec::new(), label });
+                self.news = Some(News { host, ids: Vec::new(), label, models: String::new() });
                 return;
             }
             self.say(said);
-            if looking && failed.is_empty() {
+            if looking && failed.is_empty() && self.brain.unset {
+                self.close_page();
+            } else if looking && failed.is_empty() {
                 self.back_to_list();
             } else if looking {
                 // 没成的还在单子里
@@ -359,8 +375,8 @@ impl State {
 
     pub fn press_bring(&mut self, hit: Hit, o: &Opts) -> bool {
         if matches!(hit, Hit::Bring | Hit::Carry) {
-            // 列出来看过就算提过
-            if hit == Hit::Bring && self.has_news() {
+            // 列出来看过就算提过；还一个模型都没有的，退回去要看得到
+            if hit == Hit::Bring && self.has_news() && self.ready_models().is_none() {
                 self.skip_news();
             }
             self.look_bring(o, hit == Hit::Carry);
@@ -413,7 +429,7 @@ impl State {
         let (title, note) = if carry {
             (format!("从这台电脑带到 {}", crate::machines::title(&host)), "拷一份过去，那台已经有的不盖。密钥也存到那台，能登录那个账号的人都读得到；MCP 服务、插件要的程序那台也得有")
         } else {
-            ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Claude Code 的技能和命令本来就能用，不用导入")
+            ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Friday、Claude Code 的技能和命令本来就能用，不用导入")
         };
         let (x, w, y) = self.draw_head(area, 640.0, &title, note, quads);
         let bottom = area[1] + area[3] - 84.0;
@@ -428,7 +444,7 @@ impl State {
             return;
         };
         if b.groups.is_empty() {
-            self.words(if carry { "没有要带的：这台有的那台都有了，密钥也一样" } else { "没有新的：Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
+            self.words(if carry { "没有要带的：这台有的那台都有了，密钥也一样" } else { "没有新的：Friday、Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
         let clip = [area[0], y, area[0] + area[2], bottom];
         let total: f32 = b.groups.iter().enumerate().map(|(i, g)| GROUP + 6.0 + if b.open.contains(&i) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
@@ -505,6 +521,9 @@ mod tests {
         let news = |known: &[&str]| fresh(&found, |id| known.contains(&id)).map(|n| (n.label, n.ids.len()));
         assert_eq!(news(&[]), Some(("Claude Code 等有 4 样能导入".into(), 4)));
         assert_eq!(news(&["1", "2", "3"]), Some(("Codex 有 1 样能导入".into(), 1)));
+        assert_eq!(fresh(&found, |_| false).unwrap().models, "");
+        let friday = json!({ "items": [{ "id": "1", "from": "Friday", "kind": "session" }, { "id": "2", "from": "Friday", "kind": "model" }] });
+        assert_eq!(fresh(&friday, |_| false).unwrap().models, "这台上的 Friday 里接好了 1 个模型，连同对话、记忆都能搬过来");
         assert_eq!((news(&["1", "2", "3", "4"]), fresh(&json!({}), |_| false).is_none()), (None, true));
         let mut b = Bring { groups: groups(&found), ..Bring::default() };
         let titles: Vec<_> = b.groups.iter().map(|g| (g.title.as_str(), g.count.as_str())).collect();
@@ -515,6 +534,9 @@ mod tests {
         b.turn(vec!["3".into()], true);
         assert_eq!(b.ids().len(), 3);
         assert_eq!(done(&json!({ "memory": 12, "mcp": 0, "skill": 1, "failed": ["x：太大"] }), false), ("导入了 12 条记忆、1 个技能".into(), "x：太大".into()));
+        let friday = json!({ "items": [{ "id": "1", "from": "Friday", "kind": "session", "name": "改配置", "text": "2026-10-01 · /w" }, { "id": "2", "from": "Friday", "kind": "key", "name": "深" }] });
+        assert_eq!(groups(&friday).iter().map(|g| (g.title.as_str(), g.count.as_str())).collect::<Vec<_>>(), [("Friday 的对话", "1 段"), ("Friday 的密钥和这里不一样的 · 勾上就换成它的", "1 个")]);
+        assert_eq!(done(&json!({ "session": 3, "secret": 1 }), false).0, "导入了 3 段对话、1 个密钥");
         assert_eq!(done(&json!({ "model": 1, "command": 2 }), true).0, "带过去了 1 个模型、2 个命令");
         assert_eq!(done(&json!({ "key": 1 }), true).0, "带过去了 1 个新密钥");
         let keys = json!({ "items": [{ "id": "1", "kind": "model" }, { "id": "2", "kind": "key", "name": "深" }] });
