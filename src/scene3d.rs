@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::gfx::{instances, pipeline};
+use crate::gfx::{Later, instances, pipeline};
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Debug, Default)]
@@ -97,7 +97,7 @@ fn fogf(p: vec3<f32>) -> f32 {
 "#;
 
 pub struct Scene3d {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Later,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     statics: wgpu::Buffer,
@@ -113,6 +113,11 @@ impl Scene3d {
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let (pipeline, uniform, bind) = pipeline::<Uniform, Inst>(device, format, "scene3d", WGSL, &attrs, wgpu::BlendState { color: add, alpha: add }, None);
         Scene3d { pipeline, uniform, bind, statics: instances::<Inst>(device, 1), static_n: 0, dynamic: instances::<Inst>(device, 1024), dyn_cap: 1024, dyn_n: 0 }
+    }
+
+    /// 能画了
+    pub fn ready(&self) -> bool {
+        self.pipeline.ready()
     }
 
     pub fn set_statics(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, v: &[Inst]) {
@@ -134,7 +139,7 @@ impl Scene3d {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline.get());
         pass.set_bind_group(0, &self.bind, &[]);
         if self.static_n > 0 {
             pass.set_vertex_buffer(0, self.statics.slice(..));

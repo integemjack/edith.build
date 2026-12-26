@@ -441,6 +441,10 @@ const FILE: &str = "running";
 
 fn reach(dir: &Path) -> Option<TcpStream> {
     let port = std::fs::read_to_string(dir.join(FILE)).ok()?.trim().parse().ok()?;
+    // 上一个是崩了、断电没的：端口空着。Windows 上去连空端口要等满半秒，占一下就知道
+    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        return None;
+    }
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(500)).ok()
 }
 

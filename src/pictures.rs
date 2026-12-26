@@ -89,7 +89,7 @@ struct O {
 "#;
 
 pub struct Pictures {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: crate::gfx::Later,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
@@ -316,7 +316,7 @@ impl Pictures {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, top: bool) {
         for (i, ((key, piece), ..)) in self.draws.iter().enumerate().filter(|(_, d)| d.1 == top) {
             let Some(Entry::Ready { bind, .. }) = self.cache.get(key) else { continue };
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(self.pipeline.get());
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_bind_group(1, &bind[*piece].0, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));

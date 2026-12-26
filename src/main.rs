@@ -101,6 +101,7 @@ mod signs;
 mod term;
 mod shaper;
 mod shapes;
+mod shell;
 mod text;
 mod timbre;
 mod timeline;
@@ -1029,23 +1030,11 @@ fn edith_command(o: &Opts, place: &Place, args: &[&str]) -> (String, Vec<String>
         }
         None => {
             let edith = o.edith.clone().unwrap_or_else(|| install::local().map_or("edith".into(), |p| p.to_string_lossy().into_owned()));
-            let (edith, args) = with_login_path(edith, args.iter().map(|a| a.to_string()).collect());
-            (edith, args, o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())).collect())
+            let (edith, args, mut envs) = shell::wrap(edith, args.iter().map(|a| a.to_string()).collect());
+            envs.extend(o.home.iter().map(|h| ("EDITH_HOME".to_string(), h.clone())));
+            (edith, args, envs)
         }
     }
-}
-
-/// 从访达、桌面图标打开的没有终端里的 PATH，大脑跑命令会找不到 brew、cargo 之类装的：先问登录 shell 要来。
-/// 在子进程里问，不挡界面；shell 的启动脚本打的别的东西不会混进协议
-fn with_login_path(program: String, args: Vec<String>) -> (String, Vec<String>) {
-    if !cfg!(unix) || std::env::var_os("TERM").is_some() {
-        return (program, args);
-    }
-    const SCRIPT: &str = r#"p="$(DISABLE_AUTO_UPDATE=true "${SHELL:-/bin/sh}" -ilc 'printf "\nEDITH-PATH %s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^EDITH-PATH //p' | tail -n 1)"
-[ -n "$p" ] && PATH="$p" && export PATH
-exec "$0" "$@""#;
-    let all = ["-c".to_string(), SCRIPT.to_string(), program].into_iter().chain(args);
-    ("/bin/sh".into(), all.collect())
 }
 
 /// 本机的目录：~ 展开、相对的补全
@@ -2271,7 +2260,11 @@ impl State {
         }
         let field = self.focus_id();
         let (r, c, pad) = match field.and_then(|i| self.field_at(i).map(|c| (i, c))) {
-            Some((i, c)) => (self.hits.iter().rev().find(|h| h.1 == Hit::Field(i)).map_or([0.0; 4], |h| h.0), c, (10.0, 6.0)),
+            Some((i, c)) => {
+                // 这一帧还没画到它，不知道在哪：画完再报
+                let Some(h) = self.hits.iter().rev().find(|h| h.1 == Hit::Field(i)) else { return };
+                (h.0, c, (10.0, 6.0))
+            }
             None => (self.composer_rect(), &self.composer, (TEXT_X, 12.0)),
         };
         // 单行的长了往左挪过（draw_field）
@@ -2797,10 +2790,10 @@ impl State {
             self.draw_pictures(list, &mut under);
         }
         self.draw_rails(rails, &mut under);
-        // 快翻到头了、Agent 树要从头画：把前面的取来
+        // 快翻到头了、Agent 树要从头画：把前面的取来。助手页开着时 chat 里是助手的话，翻到哪和这段对话没关系
         if self.brain.has_older() {
             let all = self.panel.shown && (self.panel.look != Look::List || !self.brain.agents.is_empty()) || self.find.wants_all();
-            if all || self.chat.near_top(list[3] * 2.0) {
+            if all || !picking && self.chat.near_top(list[3] * 2.0) {
                 self.brain.load_older(all);
             }
             if !picking && self.chat.near_top(0.0) {
@@ -3019,13 +3012,13 @@ impl State {
                 self.mouse = (-1.0, -1.0);
             }
             self.draw_sheet(w, h, &mut above);
-            self.update_ime_area();
         }
         self.text.top = true;
         if roams || sheet && self.menu.is_some() {
             self.mouse = mouse;
             self.draw_menu(&mut top);
         }
+        self.update_ime_area();
         if asked {
             self.mouse = mouse;
             self.draw_ask(w, h, &mut top);
@@ -3142,6 +3135,10 @@ impl State {
         let acquire = t_acq.elapsed().as_secs_f64() * 1000.0;
         let view = scene_u.map(|(_, _, view)| view);
         self.laid = Some((at, view));
+        // 刚开起来，有的着色器还没编好（gfx::Later）：先不画它，过一会儿补上
+        if !self.shapes.ready() || view.is_some() && !self.panel.scene.ready() {
+            self.wake_by(Instant::now() + Duration::from_millis(30));
+        }
         self.paint(&frame.texture, at, view);
         let total = t_frame.elapsed().as_secs_f64() * 1000.0 - acquire;
         if total - waited > 12.0 && std::env::var("EDITH_DEBUGCHAT").is_ok() {
@@ -3195,6 +3192,7 @@ impl State {
         self.cast();
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
+        proto::mark(|| format!("画 {:.1}", total - waited));
         self.text.trim();
         self.settle_cursor();
         self.keep_spinning();
@@ -3240,13 +3238,17 @@ impl State {
                 let vh = (view[3] * scale).min(fh as f32 - vy).max(1.0);
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
-                self.panel.scene.draw(&mut pass);
+                if self.panel.scene.ready() {
+                    self.panel.scene.draw(&mut pass);
+                }
                 pass.set_viewport(0.0, 0.0, fw as f32, fh as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, fw, fh);
             }
             self.pictures.draw(&mut pass, false);
             self.text.render(&mut pass, 0);
-            self.shapes.draw(&mut pass);
+            if self.shapes.ready() {
+                self.shapes.draw(&mut pass);
+            }
             self.quads.draw(&mut pass, at[0]..at[1]);
             self.pictures.draw(&mut pass, true);
             self.text.render(&mut pass, 1);
@@ -3586,6 +3588,7 @@ impl App {
                 None => attrs,
             },
         };
+        let step = proto::slow("做窗口");
         let window = Arc::new(el.create_window(attrs.with_visible(false)).expect("window"));
         #[cfg(windows)]
         frame::badge(&window);
@@ -3601,12 +3604,18 @@ impl App {
         let wake = Arc::new(move || {
             let _ = p.send_event(UserEvent::Wake);
         });
+        drop(step);
+        let step = proto::slow("找显卡");
         let gpu = Gpu::new(&window, el.owned_display_handle(), wake).unwrap_or_else(|e| crash::no_picture(&e));
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
+        drop(step);
+        let step = proto::slow("备好画的");
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
         let corners = gpu.cuts.then(|| gfx::Corners::new(&gpu.device, gpu.config.format));
         let mut shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
         shapes.soft = gpu.soft;
+        drop(step);
+        let step = proto::slow("备好字");
         let mut text = TextSys::new(&gpu.device, &gpu.queue, gpu.config.format, window.scale_factor() > 1.25);
         let p = post.clone();
         let shaper = Shaper::new(&text.fs, move || {
@@ -3630,6 +3639,7 @@ impl App {
         tl.reset(o.width as f32 * 0.34, tree.s.end);
         let look = o.panel.unwrap_or(kept.borrow().agents());
         let panel = Panel { tree, tl, ov, scene, look, pick: None, view_rect: [0.0; 4], shown: o.tree, conv: None, version: u64::MAX };
+        drop(step);
         // 命令行给了就开那个；没给就接着开上次的
         let place = match (&o.ssh, o.dir.as_str()) {
             _ if from.is_some() => from.and_then(|i| self.windows[i].place.clone()).map(|p| to.unwrap_or(p)),
@@ -3794,6 +3804,9 @@ impl App {
         if st.place.is_none() {
             st.pick_place();
         }
+        if from.is_none() {
+            shell::ready(&st.places.dir());
+        }
         st.connect(&o, &post);
         if from.is_none() {
             if let Some(log) = crash::last(&st.places.dir()) {
@@ -3834,6 +3847,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, (win, ev): (u32, UserEvent)) {
+        let _s = proto::slow("收事件");
         if let UserEvent::Tray(id) = &ev {
             return self.picked_tray(el, id);
         }
@@ -3898,12 +3912,23 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
         let Some(st) = self.windows.iter_mut().find(|s| s.window.id() == id) else { return };
+        let _s = proto::slow(match &ev {
+            WindowEvent::RedrawRequested => "画",
+            WindowEvent::Resized(_) => "改大小",
+            WindowEvent::Focused(_) => "换焦点",
+            WindowEvent::Occluded(_) => "挡住",
+            WindowEvent::Moved(_) => "挪",
+            _ => "窗口事件",
+        });
         let (post, first) = (st.proxy.clone(), st.proxy.win == 1);
         let o = if first { self.o.clone() } else { self.o.quiet(post.win) };
         if let Some(r) = &mut st.reader {
             r.adapter.process_event(&st.window, &ev);
         }
         let mut redraw = true;
+        if matches!(&ev, WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::Ime(Ime::Commit(_))) || matches!(&ev, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed) {
+            proto::mark(|| "按".into());
+        }
         match ev {
             WindowEvent::CloseRequested => st.closing = true,
             WindowEvent::ThemeChanged(theme) if o.look.is_none() => {
@@ -4452,6 +4477,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         t.preedit.clear();
                         t.write(s);
                     }
+                    // 没在组字，又来一句空的（Wayland 上每报一次位置它就回一句）
+                    Ime::Preedit(s, _) if s.is_empty() && st.field().preedit.is_none() => return,
                     Ime::Preedit(s, r) => st.field().set_preedit(s, r),
                     Ime::Commit(s) => {
                         st.field().set_preedit(String::new(), None);
@@ -4668,7 +4695,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             // 没定什么时候醒，winit 就只为它自己的事叫醒我们，拖进来的听不到
             later = Some(Instant::now() + Duration::from_secs(3600));
         }
-        self.settle(el);
+        {
+            let _s = proto::slow("收拾");
+            self.settle(el);
+        }
         el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).chain([self.fleet.borrow().due(), later]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -4746,6 +4776,7 @@ fn main() {
     if let Some(code) = setup::windows::called() {
         std::process::exit(code);
     }
+    proto::mark(|| "起".into());
     let o = opts();
     // 又点开了一次（没说要开哪）：叫前面那个出来
     let dir = Places::load(o.config.as_deref()).dir();

@@ -132,7 +132,7 @@ fn turned(p: &Pose, now: f32) -> (f32, f32) {
 }
 
 pub struct Shapes {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: crate::gfx::Later,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     buffer: wgpu::Buffer,
@@ -337,11 +337,16 @@ impl Shapes {
         self.next && self.now >= self.busy_until
     }
 
+    /// 能画了（没有要画的也算）
+    pub fn ready(&self) -> bool {
+        self.all.is_empty() || self.pipeline.ready()
+    }
+
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.all.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline.get());
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..4, 0..self.all.len() as u32);

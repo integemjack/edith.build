@@ -31,6 +31,7 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool alt);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int how);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
   [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint t);
   public static string Front() { uint p; var t = GetWindowThreadProcessId(GetForegroundWindow(), out p); return p + " 键盘 " + GetKeyboardLayout(t).ToString("x"); }
@@ -76,6 +77,8 @@ function Mouse([uint32[]]$flags, [int]$x, [int]$y) {
 [void][U]::SetForegroundWindow($handle)
 # 别人在前面时系统不让抢：换一个办法
 if ([U]::GetForegroundWindow() -ne $handle) { [U]::SwitchToThisWindow($handle, $true); Start-Sleep -Milliseconds 300 }
+# 还抢不到（GitHub 的机器前面挡着它自己的黑窗口）：把那个收起来
+if ([U]::GetForegroundWindow() -ne $handle) { [void][U]::ShowWindowAsync([U]::GetForegroundWindow(), 6); Start-Sleep -Milliseconds 400; [void][U]::SetForegroundWindow($handle); Start-Sleep -Milliseconds 200 }
 foreach ($step in $args) {
   $do, $what = $step -split ':', 2
   switch ($do) {

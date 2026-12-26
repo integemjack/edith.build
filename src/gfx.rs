@@ -1,6 +1,7 @@
 //! GPU 初始化、圆角矩形（实例化，SDF 抗锯齿）、截图。
 //! 坐标一律用逻辑像素，乘缩放比交给着色器。
 
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -289,17 +290,37 @@ pub fn instances<I>(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
     })
 }
 
+/// 编着色器慢（Windows 上几个加起来半秒多）：各在自己的线程里编，窗口不等
+pub struct Later {
+    made: OnceCell<wgpu::RenderPipeline>,
+    making: RefCell<Option<std::thread::JoinHandle<wgpu::RenderPipeline>>>,
+}
+
+impl Later {
+    fn new(make: impl FnOnce() -> wgpu::RenderPipeline + Send + 'static) -> Later {
+        Later { made: OnceCell::new(), making: RefCell::new(Some(std::thread::spawn(make))) }
+    }
+
+    /// 没编好就等
+    pub fn get(&self) -> &wgpu::RenderPipeline {
+        self.made.get_or_init(|| self.making.take().expect("编过了").join().unwrap_or_else(|why| std::panic::resume_unwind(why)))
+    }
+
+    pub fn ready(&self) -> bool {
+        self.made.get().is_some() || self.making.borrow().as_ref().is_some_and(|t| t.is_finished())
+    }
+}
+
 /// 方块、图、立体图标、3D 总览都这样画：一个实例（I）一块四个角的带子，第 0 组是每帧改的那点数（U）；more 是另外要的一组
 pub fn pipeline<U, I>(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
-    name: &str,
-    wgsl: &str,
+    name: &'static str,
+    wgsl: impl Into<std::borrow::Cow<'static, str>>,
     attributes: &[wgpu::VertexAttribute],
     blend: wgpu::BlendState,
     more: Option<&wgpu::BindGroupLayout>,
-) -> (wgpu::RenderPipeline, wgpu::Buffer, wgpu::BindGroup) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+) -> (Later, wgpu::Buffer, wgpu::BindGroup) {
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(name),
         size: std::mem::size_of::<U>() as u64,
@@ -322,26 +343,31 @@ pub fn pipeline<U, I>(
     });
     let groups: Vec<_> = std::iter::once(&base).chain(more).map(Some).collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &groups, ..Default::default() });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(name),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<I>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes })],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        cache: None,
-        multiview_mask: None,
+    let (device, wgsl, attributes) = (device.clone(), wgsl.into(), attributes.to_vec());
+    let array_stride = std::mem::size_of::<I>() as u64;
+    let pipeline = Later::new(move || {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(wgsl) });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(name),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride, step_mode: wgpu::VertexStepMode::Instance, attributes: &attributes })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        })
     });
     (pipeline, uniform, bind)
 }
@@ -349,7 +375,7 @@ pub fn pipeline<U, I>(
 const QUAD_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32, 4 => Float32];
 
 pub struct QuadRenderer {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Later,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
@@ -384,7 +410,7 @@ impl QuadRenderer {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline.get());
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, range.start as u32..range.end as u32);
@@ -393,7 +419,7 @@ impl QuadRenderer {
 
 /// 全画完以后切掉窗口的四个角：圆弧外面乘成透的
 pub struct Corners {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Later,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     arcs: wgpu::Buffer,
@@ -404,7 +430,7 @@ impl Corners {
         // 同方块，只是拿它去乘画布上已经有的。桌面按编码后的颜色合成，画布上是线性的：颜色乘的那份先折回去
         let wgsl = QUAD_WGSL.replace("vec4<f32>(o.color.rgb * a, a)", "vec4<f32>(vec3<f32>(select(pow((a + 0.055) / 1.055, 2.4), a / 12.92, a < 0.04045)), a)");
         let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
-        let (pipeline, uniform, bind) = pipeline::<QuadUniform, Quad>(device, format, "corners", &wgsl, &QUAD_ATTRS, wgpu::BlendState { color: keep, alpha: keep }, None);
+        let (pipeline, uniform, bind) = pipeline::<QuadUniform, Quad>(device, format, "corners", wgsl, &QUAD_ATTRS, wgpu::BlendState { color: keep, alpha: keep }, None);
         Corners { pipeline, uniform, bind, arcs: instances::<Quad>(device, 4) }
     }
 
@@ -414,7 +440,7 @@ impl Corners {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline.get());
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.arcs.slice(..));
         pass.draw(0..4, 0..4);

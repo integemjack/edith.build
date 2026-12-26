@@ -11,7 +11,7 @@ use crate::fleet::{self, raw};
 use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
-use crate::{App, Hold, Opts, State, UserEvent, frame, look};
+use crate::{App, Hold, Opts, State, UserEvent, frame, look, proto};
 
 /// 往某个窗口送事件（后台线程用）
 #[derive(Clone)]
@@ -316,9 +316,15 @@ impl App {
                 None => {}
             }
         }
-        self.follow_fleet();
-        self.follow_news();
-        self.follow_tray();
+        {
+            let _s = proto::slow("别的机器");
+            self.follow_fleet();
+            self.follow_news();
+        }
+        {
+            let _s = proto::slow("托盘");
+            self.follow_tray();
+        }
         #[cfg(target_os = "macos")]
         self.follow_bar();
         // 哪些会话单独开着：列表里点它是叫到前面；做完了也不算没看过

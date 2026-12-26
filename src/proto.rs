@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
@@ -34,9 +34,33 @@ pub enum Incoming {
     Closed(String),
 }
 
-/// 能带到别的线程去的一头：只发不用回的（麦克风的声音）
+/// 记下什么时候怎么了（EDITH_TRACE=1）：收的、发的、按的、画完的，看一下操作慢在哪（tools/speed_steps.py）。最前面是开起来多少毫秒
+pub fn mark(what: impl FnOnce() -> String) {
+    static START: LazyLock<Option<Instant>> = LazyLock::new(|| std::env::var_os("EDITH_TRACE").map(|_| Instant::now()));
+    if let Some(start) = *START {
+        eprintln!("{:.1} {}", start.elapsed().as_secs_f64() * 1000.0, what());
+    }
+}
+
+/// 占住主线程的一步：过了 15 毫秒就记一笔（同 mark）
+pub struct Slow(&'static str, Instant);
+
+pub fn slow(what: &'static str) -> Slow {
+    Slow(what, Instant::now())
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        let took = self.1.elapsed().as_secs_f64() * 1000.0;
+        if took > 15.0 {
+            mark(|| format!("占 {took:.0} {}", self.0));
+        }
+    }
+}
+
+/// 能带到别的线程去的一头：只发不用回的（麦克风的声音）。后面是第几条连接
 #[derive(Clone)]
-pub struct Sender(std::sync::mpsc::Sender<String>);
+pub struct Sender(std::sync::mpsc::Sender<String>, u64);
 
 impl Sender {
     pub fn tell(&self, method: &str, params: Value) {
@@ -45,9 +69,7 @@ impl Sender {
 
     fn write(&self, message: Value) {
         let line = message.to_string();
-        if std::env::var("EDITH_TRACE").is_ok() {
-            eprintln!("→ {}", line.chars().take(300).collect::<String>());
-        }
+        mark(|| format!("{}→ {}", self.1, line.chars().take(300).collect::<String>()));
         // 写不进去就是断了：读的那头会报
         let _ = self.0.send(line + "\n");
     }
@@ -108,7 +130,9 @@ impl Conn {
                 }
             }
         })?;
-        let stdin = Sender(stdin);
+        static COUNT: AtomicU64 = AtomicU64::new(1);
+        let nth = COUNT.fetch_add(1, Ordering::Relaxed);
+        let stdin = Sender(stdin, nth);
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = channel();
@@ -116,7 +140,7 @@ impl Conn {
         let stdout = Counted(stdout, bytes_in.clone());
         let told = Arc::new(Mutex::new(String::new()));
         let (said, last_said) = (told.clone(), told.clone());
-        let trace = std::env::var("EDITH_TRACE").is_ok();
+        let most = if std::env::var("EDITH_TRACE").as_deref() == Ok("full") { usize::MAX } else { 300 };
         std::thread::Builder::new()
             .name("proto-read".into())
             .spawn(move || {
@@ -139,9 +163,7 @@ impl Conn {
                                     continue;
                                 }
                             };
-                            if trace {
-                                if std::env::var("EDITH_TRACE").as_deref() == Ok("full") { eprintln!("← {}", line.trim_end()) } else { eprintln!("← {}", line.chars().take(300).collect::<String>().trim_end()) }
-                            }
+                            mark(|| format!("{nth}← {}", line.chars().take(most).collect::<String>().trim_end()));
                             let params = || v.get("params").cloned().unwrap_or(Value::Null);
                             let msg = if let (Some(method), Some(id)) = (v["method"].as_str(), v.get("id")) {
                                 Incoming::Request { id: id.clone(), method: method.to_string(), params: params() }
