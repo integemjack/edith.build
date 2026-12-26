@@ -250,9 +250,12 @@ fn rest(text: &str) -> &str {
 }
 
 impl State {
-    /// 别的目录的会话哪段在跑、在等你，助手那边的状态板知道（助手关着也记）；没连就悄悄连上
+    /// 别的目录的会话哪段在跑、在等你，助手那边的状态板知道（助手关着也记）；没连就悄悄连上。
+    /// 头一回去的机器先看大脑连不连得上：多半还没装 EDITH，跟着去也是白登录一次
     pub fn follow_board(&mut self, o: &Opts) {
-        if self.aide.sender().is_none() && self.aide.status.is_empty() {
+        let host = self.place.as_ref().and_then(|p| p.host.as_deref());
+        let been = self.brain.connected() || host.is_none_or(crate::machines::known);
+        if been && self.aide.sender().is_none() && self.aide.status.is_empty() {
             self.reach_aide(o);
         }
         if std::mem::take(&mut self.aide.board.moved) {

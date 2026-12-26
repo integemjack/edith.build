@@ -35,6 +35,8 @@ const BATCH: usize = 60;
 const TALK: f32 = 30.0;
 /// 连着多久算稳：这之后断了自己再接
 const STEADY: std::time::Duration = std::time::Duration::from_secs(60);
+/// 那台没装助手：换目录时隔这么久才再看一眼
+const LACKED: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// 日志里的一条：你说的、它说的、会话的回执、用的工具、说明
 struct Entry {
@@ -278,6 +280,11 @@ pub enum Ask {
 #[derive(Default)]
 pub struct Aide {
     conn: Option<Conn>,
+    /// 一连几次进不去了，什么时候再试
+    turned: u32,
+    again: Option<Instant>,
+    /// 什么时候看出来那台没装的
+    lacked: Option<Instant>,
     asked: HashMap<u64, Ask>,
     /// 那台机器上开着的终端；它们说的、接上了的，等着交给 term.rs
     /// 断线时留着，接上了换成新的
@@ -609,6 +616,10 @@ impl Aide {
                 }
                 Incoming::Closed(why) => {
                     self.conn = None;
+                    if crate::install::passing(&why) && self.since.is_none() {
+                        self.again = Some(Instant::now() + crate::fleet::later(self.turned + 2));
+                        self.turned += 1;
+                    }
                     let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
                     let gone = || Some(Err((0, "后台程序断开了，再试一次".into())));
@@ -632,12 +643,15 @@ impl Aide {
                     self.enrolled.push(json!({ "active": false, "error": "后台程序断开了" }));
                     self.printed = false;
                     self.missing = why.contains("没装 edith-friday");
+                    self.lacked = self.missing.then(Instant::now);
                     self.status = if self.moving {
                         String::new()
                     } else if self.missing {
                         "这台机器还没有助手".into()
                     } else if why.contains("[install <工具>") {
                         "那台的 edith 太旧，没有助手：等它升级了再开".into()
+                    } else if crate::install::turned_away(&why) {
+                        "那台嫌连得太快、太多，没让它进去：过一会儿自己再连".into()
                     } else {
                         format!("后台程序断开了：{}", if why.is_empty() { "那头没说原因" } else { &why })
                     };
@@ -990,8 +1004,17 @@ impl State {
     fn hail_aide(&mut self, o: &Opts) {
         if self.aide.connected() {
             self.aide.since.get_or_insert_with(Instant::now);
+            self.aide.turned = 0;
         } else if self.aide.conn.is_none() && self.aide.since.take().is_some_and(|t| t.elapsed() > STEADY) {
             self.aide.hailed = false; // 好好的忽然断了：再接一次。一连上就断的不追着连
+        }
+        // 大脑连着，它却进不去：那台限制了连得多快、同时几条。越隔越久再试
+        if let Some(at) = self.aide.again {
+            if at > Instant::now() {
+                self.wake_by(at);
+            } else {
+                (self.aide.again, self.aide.hailed) = (None, false);
+            }
         }
         if !self.brain.connected() {
             self.aide.hailed = false;
@@ -1021,7 +1044,7 @@ impl State {
 
     /// 连着助手时每台一天悄悄看一次有没有新版（没有就什么也不做；装上的下回生效）
     fn update_aide(&mut self, o: &Opts) {
-        let Some(place) = &self.place else { return };
+        let Some(place) = self.place.as_ref().filter(|_| self.settled()) else { return };
         if self.refreshed.get(&place.host).is_some_and(|t| t.elapsed() < crate::UPGRADE_EVERY) {
             return;
         }
@@ -1035,15 +1058,15 @@ impl State {
     pub fn install_aide(&mut self, o: &Opts) {
         let Some(place) = &self.place else { return };
         let (program, args, envs) = crate::edith_command(o, place, &["tools", "install", "edith-friday"]);
+        let host = place.host.clone().unwrap_or_default();
         let (tx, rx) = channel();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let done = crate::net::command(program).args(args).envs(envs).stdin(std::process::Stdio::null()).output();
-            let _ = tx.send(match done {
+            let _ = tx.send(crate::install::patiently(&host, || match crate::net::command(&program).args(&args).envs(envs.clone()).stdin(std::process::Stdio::null()).output() {
                 Ok(out) if out.status.success() => Ok(()),
                 Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("那头没说原因").to_string()),
                 Err(e) => Err(e.to_string()),
-            });
+            }));
             let _ = proxy.send_event(UserEvent::Wake);
         });
         self.aide.status = "正在下载、装上（四十多 MB）…".into();
@@ -1066,7 +1089,8 @@ impl State {
         if !same && let Some((id, text)) = std::mem::take(&mut self.aide).looping {
             self.hand_back(&id, &text);
         }
-        self.aide.missing = false; // 没装的：再看一眼
+        // 没装的：隔久了才再看一眼。看一眼要登录一次，来回换几个目录就被有的服务器挡了
+        self.aide.missing &= self.aide.lacked.is_some_and(|t| t.elapsed() < LACKED);
     }
 
     /// 打开、关了这页：画着的对话换成它的 / 换回会话的

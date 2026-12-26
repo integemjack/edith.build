@@ -88,6 +88,8 @@ impl<R: Read> Read for Counted<R> {
 
 /// 发了请求多久没动静就问一声、再多久没动静就当线路死了
 const QUIET: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(20));
+/// 换目录时多久没应就算线路早断了
+const DEAF: Duration = Duration::from_secs(2);
 /// 这样断开的说的话
 pub const SILENT: &str = "线路没反应了";
 
@@ -108,26 +110,20 @@ pub struct Conn {
     pub watch: Option<Watch>,
     next: u64,
     pub rx: Receiver<Incoming>,
+    /// 那头能换目录（`go`）；换了几回，那头还没应
+    moves: bool,
+    stale: u32,
     pub bytes_in: Arc<AtomicU64>,
     pub label: String,
-}
-
-/// 起一个说协议的进程，等着接（`Conn::over`）
-pub fn start(program: &str, args: &[String], envs: &[(String, String)]) -> std::io::Result<Child> {
-    let mut cmd = crate::net::command(program);
-    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.envs(envs.iter().map(|(k, v)| (k, v)));
-    cmd.spawn()
 }
 
 impl Conn {
     /// 起子进程连上。`wake` 在读到每条消息后调（让事件循环醒来处理）
     pub fn spawn(program: &str, args: &[String], envs: &[(String, String)], label: String, wake: impl Fn() + Send + 'static) -> std::io::Result<Conn> {
-        Conn::over(start(program, args, envs)?, label, wake)
-    }
-
-    /// 接上已经起好的（`start`）
-    pub fn over(mut child: Child, label: String, wake: impl Fn() + Send + 'static) -> std::io::Result<Conn> {
+        let mut cmd = crate::net::command(program);
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.envs(envs.iter().map(|(k, v)| (k, v)));
+        let mut child = cmd.spawn()?;
         let mut pipe = child.stdin.take().unwrap();
         let (stdin, lines) = channel::<String>();
         std::thread::Builder::new().name("proto-write".into()).spawn(move || {
@@ -162,6 +158,7 @@ impl Conn {
                             wake();
                             return;
                         }
+                        Ok(_) if line.trim_end().is_empty() => {}
                         Ok(_) => {
                             let v: Value = match serde_json::from_str(line.trim_end()) {
                                 Ok(v) => v,
@@ -209,7 +206,7 @@ impl Conn {
                 }
             }
         })?;
-        Ok(Conn { stdin, child: Arc::new(Mutex::new(child)), said: told, watch: None, next: 1, rx, bytes_in, label })
+        Ok(Conn { stdin, child: Arc::new(Mutex::new(child)), said: told, watch: None, next: 1, rx, moves: false, stale: 0, bytes_in, label })
     }
 
     /// 看着线路：合上盖子再打开、换了网，连接其实已经没了，ssh 自己要近一分钟才发现，这段时间说的话石沉大海。
@@ -250,13 +247,36 @@ impl Conn {
         self
     }
 
-    /// 先说这一句（spare.rs 备着的那条要跑什么）；这么久没回声就断开
-    pub fn begin(self, line: String, deaf: Duration) -> Conn {
-        let _ = self.stdin.0.send(line);
+    /// 收到的下一条。换了目录以后，前一个大脑没说完的不要
+    pub fn next(&mut self) -> Option<Incoming> {
+        loop {
+            match self.rx.try_recv().ok()? {
+                Incoming::Event { method, .. } if method == "here" => (self.moves, self.stale) = (true, self.stale.saturating_sub(1)),
+                message if self.stale == 0 || matches!(message, Incoming::Closed(_)) => return Some(message),
+                _ => {}
+            }
+        }
+    }
+
+    /// 能不能换到同一台的另一个目录去
+    pub fn moves(&self) -> bool {
+        self.moves
+    }
+
+    /// 换到同一台的另一个目录，不用再登录一次。那头马上会应一声；这么久一个字都没来的，线路早断了（合过盖子、换了网）：
+    /// 掐掉，上面正经连一次
+    pub fn go(self, dir: &str) -> Conn {
+        self.go_within(dir, DEAF)
+    }
+
+    fn go_within(mut self, dir: &str, deaf: Duration) -> Conn {
+        self.stale += 1;
         let (bytes, child, said) = (self.bytes_in.clone(), self.child.clone(), self.said.clone());
+        let had = bytes.load(Ordering::Relaxed);
+        self.write(json!({"jsonrpc": "2.0", "method": "attach", "params": {"dir": dir}}));
         std::thread::spawn(move || {
             std::thread::sleep(deaf);
-            if bytes.load(Ordering::Relaxed) == 0 {
+            if bytes.load(Ordering::Relaxed) == had {
                 *said.lock().unwrap() = SILENT.into();
                 let _ = child.lock().unwrap().kill();
             }
@@ -389,5 +409,35 @@ mod tests {
         busy.request("mcp.check", Value::Null);
         let ids: Vec<u64> = (0..2).filter_map(|_| match busy.rx.recv_timeout(Duration::from_secs(6)) { Ok(Incoming::Reply { id, .. }) => Some(id), _ => None }).collect();
         assert_eq!(ids, [0, 1]);
+    }
+
+    /// 换目录：前一个大脑剩下没说完的不要；早断了的线路马上发现
+    #[test]
+    fn moves_to_another_directory() {
+        let start = |script: &str| Conn::spawn("sh", &["-c".into(), script.into()], &[], "测试".into(), || {}).unwrap();
+        let next = |c: &mut Conn| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match c.next() {
+                    Some(Incoming::Event { method, .. }) => return method,
+                    Some(Incoming::Closed(why)) => return format!("断了：{why}"),
+                    Some(_) => return "别的".into(),
+                    None if Instant::now() > until => return "没有".into(),
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        let here = r#"echo '{"method":"here","params":{"moves":true}}'"#;
+        let mut c = start(&format!(r#"{here}; echo '{{"method":"甲"}}'; read a; read b; echo '{{"method":"甲没说完的"}}'; echo; {here}; echo '{{"method":"乙的"}}'; echo; {here}; echo '{{"method":"丙"}}'; exec sleep 30"#));
+        assert!(!c.moves());
+        assert_eq!(next(&mut c), "甲");
+        assert!(c.moves());
+        // 连着换两回：中间那个的也不要
+        c = c.go("乙").go("丙");
+        assert_eq!(next(&mut c), "丙");
+        let mut deaf = start(&format!("{here}; exec sleep 30"));
+        assert_eq!(next(&mut deaf), "没有");
+        deaf = deaf.go_within("乙", Duration::from_millis(200));
+        assert_eq!(next(&mut deaf), format!("断了：{SILENT}"));
     }
 }

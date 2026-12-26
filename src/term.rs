@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-#[cfg(test)]
-use alacritty_terminal::index::Line;
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
@@ -133,6 +131,8 @@ pub struct Terminal {
     title: String,
     /// 里面的 shell 退了
     pub ended: bool,
+    /// 退出码
+    code: Option<i32>,
     /// 输入法正在组的字
     pub preedit: String,
     wheel: f32,
@@ -185,7 +185,7 @@ impl Terminal {
         let tx = run.channel();
         let _ = ears.back.set(Out::Own(tx.clone()));
         run.spawn();
-        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, asked: None, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 })
+        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0 })
     }
 
     /// 接着看别处开的一个：字从 feed 来
@@ -194,7 +194,7 @@ impl Terminal {
         let ears = Ears { said: Default::default(), wake: Arc::new(|| {}), back: Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         let out = Out::Far(id.to_string(), Default::default());
-        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, asked: None, title: String::new(), ended: false, preedit: String::new(), wheel: 0.0 }
+        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0 }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -227,6 +227,7 @@ impl Terminal {
             match event {
                 Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(80).collect(),
                 Event::ResetTitle => self.title.clear(),
+                Event::ChildExit(how) => (self.ended, self.code) = (true, how.code()),
                 _ => self.ended = true,
             }
         }
@@ -282,8 +283,20 @@ impl Terminal {
         self.term.lock().selection_to_string().filter(|t| !t.is_empty())
     }
 
-    /// 从上到下看得见的字（测试用）
-    #[cfg(test)]
+    /// ssh 自己出的错（那头的程序退了，ssh 照它的退）：没连上，还是用着用着断了；换成看得懂的写在上面。回：过一会儿再连也许就行
+    fn cut_off(&mut self, host: &str) -> bool {
+        let said = self.screen();
+        let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let why = lines.last().copied().unwrap_or("");
+        let away = lines.len() <= 3 && crate::install::passing(why);
+        self.feed(match crate::install::explain(host, why).filter(|_| lines.len() <= 3) {
+            Some(what) => format!("\x1b[2J\x1b[H{what}。{}\r\n", if away { "过一会儿自己再连，按回车现在就连" } else { "按回车再连" }),
+            None => format!("\r\n和 {host} 断了，按回车再连\r\n"),
+        }.as_bytes());
+        away
+    }
+
+    /// 从上到下看得见的字
     fn screen(&self) -> String {
         let term = self.term.lock();
         term.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(self.size.rows as i32 - 1), Column(self.size.cols - 1)))
@@ -522,8 +535,11 @@ pub struct Mine {
     /// 越大越是刚看过的：回到这个目录就接着看它
     seen: u64,
     born: Instant,
-    /// 刚起来就退了：留着，让人看见为什么
+    /// 刚起来就退了、线路断了：留着，让人看见为什么
     brief: bool,
+    /// 远程的没连上：试过几次了，什么时候再试
+    tries: u32,
+    again: Option<Instant>,
     t: Terminal,
 }
 
@@ -807,9 +823,9 @@ impl State {
             let _ = proxy.send_event((to.load(Ordering::Relaxed), crate::UserEvent::Wake));
         }) {
             Ok(t) => {
-                let mine = Mine { place, win, seen, born: Instant::now(), brief: false, t };
+                let mine = Mine { place, win, seen, born: Instant::now(), brief: false, tries: 0, again: None, t };
                 match gone {
-                    Some(at) => self.terms.all[at] = mine,
+                    Some(at) => self.terms.all[at] = Mine { tries: self.terms.all[at].tries, ..mine },
                     None => self.terms.all.push(mine),
                 }
                 (self.terms.tab, self.terms.focused) = (None, true);
@@ -843,14 +859,26 @@ impl State {
         self.terms.all.retain_mut(|m| {
             let was = m.t.ended;
             m.t.poll();
-            m.brief |= m.t.ended && !was && m.born.elapsed().as_secs() < 3;
+            if m.t.ended && !was {
+                let host = m.place.host.as_deref().filter(|_| m.t.code == Some(255));
+                m.brief = host.is_some() || m.born.elapsed().as_secs() < 3;
+                if host.is_some_and(|h| m.t.cut_off(h)) {
+                    m.again = Some(Instant::now() + crate::fleet::later(m.tries + 2));
+                    m.tries += 1;
+                }
+            }
             !m.t.ended || m.brief
         });
         if had && self.shell_at().is_none() && self.terms.tab.is_none() {
             (self.terms.shown, self.terms.focused) = (false, false);
         }
         self.follow_jobs();
-        if self.terms.shown && self.terms.tab.is_none() && self.place.is_some() && self.shell().is_none() {
+        let again = self.shell_at().and_then(|at| self.terms.all[at].again).filter(|_| self.terms.shown);
+        if let Some(at) = again.filter(|at| *at > Instant::now()) {
+            self.wake_by(at);
+        }
+        let due = again.is_some_and(|at| at <= Instant::now());
+        if self.terms.shown && self.terms.tab.is_none() && self.place.is_some() && (due || self.shell().is_none()) {
             let focused = self.terms.focused;
             self.open_terminal();
             self.terms.focused &= focused;
@@ -1131,6 +1159,10 @@ impl State {
                 _ => true,
             };
         }
+        if event.logical_key == Key::Named(NamedKey::Enter) && self.terms.tab.is_none() && self.shell().is_some_and(|t| t.ended) {
+            self.open_terminal();
+            return true;
+        }
         let page = match event.logical_key {
             Key::Named(NamedKey::PageUp) => Some(Scroll::PageUp),
             Key::Named(NamedKey::PageDown) => Some(Scroll::PageDown),
@@ -1270,6 +1302,37 @@ mod tests {
             assert!(t.ended, "退了没认出来");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 远程的没连上、用着用着断了：说清楚，也分得出过一会儿再连有没有用
+    #[cfg(unix)]
+    #[test]
+    fn says_why_a_far_shell_is_gone() {
+        let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
+        let ssh = std::env::temp_dir().join(format!("edith-gone-{}", std::process::id()));
+        let place = Place { host: Some("那台".into()), dir: "/tmp".into() };
+        for (said, away, shows) in [
+            ("kex_exchange_identification: read: Connection reset by peer\nConnection reset by 10.0.0.1 port 22", true, "太多被它挡了"),
+            ("me@那台: Permission denied (publickey).", false, "按回车再连"),
+            ("一\n二\n三\nclient_loop: send disconnect: Broken pipe", false, "和 那台 断了，按回车再连"),
+        ] {
+            std::fs::write(&ssh, format!("#!/bin/sh\nprintf '%s\\n' '{}'\nexit 255\n", said.replace('\n', "' '"))).unwrap();
+            std::process::Command::new("chmod").arg("+x").arg(&ssh).status().unwrap();
+            unsafe { std::env::set_var("EDITH_SSH", &ssh) };
+            let mut t = Terminal::open(&place, || {}).unwrap();
+            t.resize(100, 10);
+            let deadline = Instant::now() + crate::Duration::from_secs(10);
+            while !t.ended && Instant::now() < deadline {
+                t.poll();
+                std::thread::sleep(crate::Duration::from_millis(20));
+            }
+            assert_eq!(t.code, Some(255));
+            assert_eq!(t.cut_off("那台"), away, "{said}");
+            let screen = t.screen();
+            // 汉字占两格，第二格读出来是空的
+            assert!(screen.replace(' ', "").contains(&shows.replace(' ', "")), "{screen}");
+        }
+        let _ = std::fs::remove_file(&ssh);
     }
 
     /// 说完就退的：最后说的那几行不能丢。别的子进程也在退（系统说「有一个退了」不分是谁，正好那时去问，它的话可能还没读）

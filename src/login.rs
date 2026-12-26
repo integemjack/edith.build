@@ -79,7 +79,8 @@ fn key_file(to: &Machine, home: &Path) -> Result<PathBuf, String> {
 /// 把公钥放过去，再不带密码登录一次看看
 pub fn put_key(to: &Machine, password: &str, home: &Path) -> Result<(), String> {
     let public = key_file(to, home)?;
-    let said = install::there(to, PUT_KEY, Some(&public), Some(password))?;
+    let key = std::fs::File::open(&public).map_err(|e| e.to_string())?;
+    let said = install::there(to, PUT_KEY, Some(&key), Some(password))?;
     if said.installed != "key" {
         return Err(format!("公钥没放成：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
     }

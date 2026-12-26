@@ -800,6 +800,8 @@ pub struct Brain {
     pub missing: bool,
     /// 连不上是因为那台不认密钥，但能用密码登录
     pub locked: bool,
+    /// 上回断了、没连上时 ssh 说的
+    pub why: String,
     /// 连接的状况、出的错（空的 = 没事）
     pub status: String,
     pub summaries: Vec<Summary>,
@@ -970,6 +972,7 @@ impl Brain {
             workspace: String::new(),
             missing: false,
             locked: false,
+            why: String::new(),
             status: String::new(),
             summaries: Vec::new(),
             listed: false,
@@ -1070,6 +1073,11 @@ impl Brain {
         }
     }
 
+    /// 要走了：这条连接还能用来去同一台的别的目录的话，交出来
+    pub fn leave(&mut self) -> Option<Conn> {
+        self.conn.take().filter(Conn::moves)
+    }
+
     pub fn attach(&mut self, conn: std::io::Result<Conn>) {
         self.pending.clear();
         self.listing = false;
@@ -1125,6 +1133,11 @@ impl Brain {
     /// 还没说过话：一段都没开着，或者开了新的还空着
     pub fn fresh(&self) -> bool {
         self.blank() && self.messages().0.is_empty()
+    }
+
+    /// 开着的这段还没读来
+    pub fn unread(&self) -> bool {
+        self.conv.as_ref().is_some_and(|c| !c.loaded)
     }
 
     pub fn title(&self) -> String {
@@ -2292,10 +2305,8 @@ impl Brain {
     /// 把收到的都处理掉。断了回 true
     pub fn poll(&mut self) -> bool {
         let mut got = Vec::new();
-        if let Some(c) = &self.conn {
-            while let Ok(m) = c.rx.try_recv() {
-                got.push(m);
-            }
+        while let Some(m) = self.conn.as_mut().and_then(Conn::next) {
+            got.push(m);
         }
         if let Some(back) = self.signing.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             let (name, _) = self.signing.take().unwrap();
@@ -2355,6 +2366,7 @@ impl Brain {
                     self.space = None;
                     self.stale = true;
                     let why = why.trim_start_matches("edith：");
+                    self.why = why.into();
                     self.locked = !was && host.is_some() && crate::install::wants_password(why);
                     self.status = match (was, why.is_empty()) {
                         (true, _) => "断开了，正在重连…".into(),

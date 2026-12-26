@@ -123,9 +123,14 @@ pub fn theirs(data: &Path) -> Vec<Machine> {
     all.filter(|m| !m.host.is_empty() && !had.iter().any(|h| h.host == m.host)).collect()
 }
 
+/// 记着的都是连上过的
+pub fn known(host: &str) -> bool {
+    all().iter().any(|m| m.host == host)
+}
+
 /// 连上了一台没记着的（命令行里写的）：也列上
 pub fn met(host: &str) {
-    if !all().iter().any(|m| m.host == host) {
+    if !known(host) {
         keep(Machine { host: host.into(), ..Machine::default() });
     }
 }

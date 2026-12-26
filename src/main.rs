@@ -102,7 +102,6 @@ mod term;
 mod shaper;
 mod shapes;
 mod shell;
-mod spare;
 mod text;
 mod timbre;
 mod timeline;
@@ -172,6 +171,8 @@ const WAIT_MS: u64 = 8;
 const MANAGE: &str = "+";
 /// 「登录百炼控制台…」
 const CONSOLE: &str = "+登录";
+/// 刚连上远程，多久以后才算闲下来
+const SETTLE: Duration = Duration::from_secs(40);
 /// 多久看一次大脑有没有新版
 const UPGRADE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -875,10 +876,11 @@ struct State {
     on_rail: Option<rail::Of>,
     brain: Brain,
     retries: u32,
-    /// 备着的下一条 ssh；这回连上后备过了；现在这条是不是用的备着的（spare.rs）
-    spare: Option<spare::Spare>,
-    spared: bool,
-    from_spare: bool,
+    /// 换到同一台的另一个目录：接着用的那条连接；现在这条是不是这样换过来的、还没连上
+    line: Option<Conn>,
+    moved: bool,
+    /// 什么时候连上的
+    met: Option<Instant>,
     picked: bool,
     opened: OpenTiming,
     sent_at: Option<Instant>,
@@ -1022,6 +1024,15 @@ fn quoted(word: &str) -> String {
 /// 起连接的命令。--stdio 写在 attach 前面：老的 edith 不认识会直接报错，写在后面会被它当成一句话发出去
 fn command_of(o: &Opts, place: &Place) -> (String, Vec<String>, Vec<(String, String)>) {
     edith_command(o, place, &["--stdio", "attach", &place.dir])
+}
+
+/// 过一会儿说一声
+fn later(wait: Duration, event: UserEvent, proxy: &Post) {
+    let p = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        let _ = p.send_event(event);
+    });
 }
 
 /// 在那台上跑 edith
@@ -1204,15 +1215,16 @@ impl State {
         if place.host.is_none() && o.edith.is_none() {
             install::seed();
         }
-        let (command, far) = (command_of(o, place), place.host.is_some());
+        let ((program, args, envs), far) = (command_of(o, place), place.host.is_some());
         let label = place.host.clone().unwrap_or_else(|| "本机".into());
         if matches!(o.bench.as_deref(), Some("scroll" | "scrollslow" | "jump" | "resize")) {
             self.brain.page = usize::MAX; // 量的是整段会话
         }
-        let conn;
-        (conn, self.from_spare) = self.dial(command, label, wake);
-        self.spared = false;
-        self.brain.attach(if far { conn.map(Conn::watched) } else { conn });
+        self.moved = self.line.is_some();
+        self.brain.attach(match self.line.take() {
+            Some(line) => Ok(line.go(&place.dir)),
+            None => Conn::spawn(&program, &args, &envs, label, wake).map(|c| if far { c.watched() } else { c }),
+        });
         self.aide.watched_by(self.brain.watch());
         self.install_if_missing(o, proxy);
     }
@@ -1226,10 +1238,16 @@ impl State {
         }
     }
 
+    /// 每天看一次有没有新版：刚连上远程时先不忙，过一会儿再登录过去看（有的服务器半分钟里登录多了就挡）
+    pub fn settled(&self) -> bool {
+        let near = self.place.as_ref().is_none_or(|p| p.host.is_none());
+        near || self.met.is_some_and(|t| t.elapsed() >= SETTLE)
+    }
+
     /// 每台一天看一次：有更新的 edith 就装上（窗口能一直开着，不能只在头一次连上时看）。开发时编的客户端不替人升级，除非给了包
     fn keep_new(&mut self, o: &Opts, proxy: &Post) {
         let ours = update::TAG.is_some() || std::env::var_os("EDITH_PACKAGES").is_some();
-        let Some(place) = self.place.as_ref().filter(|_| ours && o.edith.is_none()) else { return };
+        let Some(place) = self.place.as_ref().filter(|_| ours && o.edith.is_none() && self.settled()) else { return };
         if self.upgraded.get(&place.host).is_none_or(|t| t.elapsed() > UPGRADE_EVERY) {
             let host = place.host.clone();
             self.upgraded.insert(host.clone(), Instant::now());
@@ -1301,6 +1319,7 @@ impl State {
         let here = self.here();
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
         self.drop_aide(same);
+        self.line = self.brain.leave().filter(|_| same);
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
@@ -1501,18 +1520,23 @@ impl State {
         if std::mem::take(&mut self.brain.silent) {
             self.aide.cut(); // 同一台机器：它那条也没了
         }
-        if closed {
-            self.spare = None;
-        }
-        if closed && !was && std::mem::take(&mut self.from_spare) {
-            self.connect(o, proxy); // 备着的那条不行：正经连一次
-        } else if closed && (was || (1..8).contains(&self.retries)) {
+        let known = || install::passing(&self.brain.why) && self.place.as_ref().and_then(|p| p.host.as_ref()).is_some_and(|h| machines::known(h));
+        if closed && !was && std::mem::take(&mut self.moved) {
+            self.connect(o, proxy); // 接着用的那条早断了：正经连一次
+        } else if closed && self.retries < 8 && (was || self.retries > 0 || known()) {
+            if !was {
+                self.brain.status += "。过一会儿自己再连";
+            }
             self.retry_later(proxy);
         } else if self.brain.missing {
             self.install_if_missing(o, proxy);
         } else if self.brain.connected() {
             self.retries = 0;
             if !was {
+                (self.met, self.moved) = (Some(Instant::now()), false);
+                if self.place.as_ref().is_some_and(|p| p.host.is_some()) {
+                    later(SETTLE, UserEvent::Wake, proxy);
+                }
                 self.pictures.retry();
             }
             if !was && let Some(place) = &self.place {
@@ -1522,7 +1546,6 @@ impl State {
                 }
             }
             self.keep_new(o, proxy);
-            self.keep_spare(o);
         }
         self.follow_aide(o);
         self.follow_dictation(o);
@@ -1589,11 +1612,10 @@ impl State {
 
     fn retry_later(&mut self, proxy: &Post) {
         self.retries += 1;
-        let (wait, p) = (Duration::from_secs(1 << (self.retries - 1).min(5)), proxy.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(wait);
-            let _ = p.send_event(UserEvent::Reconnect);
-        });
+        let wait = Duration::from_secs(1 << (self.retries - 1).min(5));
+        // 一连就被挡：别追着连
+        let wait = if self.retries > 1 && install::turned_away(&self.brain.why) { wait.max(install::LATER) } else { wait };
+        later(wait, UserEvent::Reconnect, proxy);
     }
 
     /// 让画着的对话和会话一致：共同的开头只换内容变了的，后面的去掉重建
@@ -2834,7 +2856,7 @@ impl State {
             }
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
-        if !picking && self.brain.fresh() && !self.brain.has_conn() {
+        if !picking && (self.brain.fresh() || self.brain.unread()) && !self.brain.has_conn() {
             let text = self.setup.clone().unwrap_or_else(|| self.brain.status.clone());
             let lines = wrap(&text, 14.0, (cw - 80.0).min(620.0));
             if self.setup.is_none() {
@@ -3727,9 +3749,9 @@ impl App {
             on_rail: None,
             brain: Brain::new(),
             retries: 0,
-            spare: None,
-            spared: false,
-            from_spare: false,
+            line: None,
+            moved: false,
+            met: None,
             picked: false,
             opened: OpenTiming::default(),
             sent_at: None,
@@ -3991,7 +4013,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 let (t, scale) = (st.started.elapsed().as_secs_f32(), st.scale() as f64);
                 // 先移过去，移上去才出来的按钮画好了再按
-                if let Some(&(x, y, ..)) = self.o.click.iter().find(|c| t >= c.2 - 0.15 && (st.mouse.0 - c.0 as f32).abs() + (st.mouse.1 - c.1 as f32).abs() > 0.5) {
+                if let Some(&(x, y, ..)) = self.o.click.iter().min_by(|a, b| a.2.total_cmp(&b.2)).filter(|c| t >= c.2 - 0.15 && (st.mouse.0 - c.0 as f32).abs() + (st.mouse.1 - c.1 as f32).abs() > 0.5) {
                     st.window.request_redraw();
                     let device_id = winit::event::DeviceId::dummy();
                     self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: (x * scale, y * scale).into() });

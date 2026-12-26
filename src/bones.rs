@@ -101,7 +101,7 @@ impl State {
 
     /// 打开着的会话还没到
     pub fn opening(&mut self) -> bool {
-        let since = self.opened.req.filter(|_| self.brain.connected() && self.brain.conv.as_ref().is_some_and(|c| !c.loaded));
+        let since = self.opened.req.filter(|_| self.brain.has_conn() && self.brain.unread());
         since.is_some_and(|since| self.late(since))
     }
 

@@ -22,6 +22,8 @@ pub type Lists = Vec<(String, Vec<Summary>)>;
 
 /// 有一段忙完了、又开始忙：最多这么久去问一次列表
 const GAP: Duration = Duration::from_secs(3);
+/// 远程的每问一次要登录一次，隔得久些：有的服务器半分钟里登录多了就挡，连人自己开的 ssh 也进不去
+const FAR_GAP: Duration = Duration::from_secs(12);
 /// 人回到窗口来：上次问过这么久了就再问一次
 const STALE: Duration = Duration::from_secs(60);
 
@@ -33,7 +35,7 @@ const EACH: usize = 50;
 pub const BARE: &str = "还没装 EDITH";
 
 /// 第几次没连上：隔多久再试
-fn later(tries: u32) -> Duration {
+pub fn later(tries: u32) -> Duration {
     Duration::from_secs((5 << tries.min(7)).min(600))
 }
 
@@ -145,13 +147,14 @@ impl Line {
     /// 助手程序说了什么；有要重画的回 true
     fn hear(&mut self) -> bool {
         let mut changed = false;
+        let gap = if self.there.host.is_some() { FAR_GAP } else { GAP };
         while let Some(message) = self.conn.as_ref().and_then(|c| c.rx.try_recv().ok()) {
             let mut board = |v: &Value, first: bool| {
                 let b = Rc::make_mut(&mut self.there.board);
                 b.set(v);
                 // 刚连上时的列表才问过
                 if std::mem::take(&mut b.moved) && !first {
-                    self.due = Some(self.looked.map_or(Instant::now(), |t| t + GAP));
+                    self.due = Some(self.looked.map_or(Instant::now(), |t| t + gap));
                 }
                 changed = true;
             };

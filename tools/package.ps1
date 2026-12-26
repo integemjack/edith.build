@@ -30,7 +30,7 @@ Copy-Item $program "$work/$name/"
 Set-Content -Encoding ascii "$work/$name/edith.version" $brain
 Compress-Archive -Force "$work/$name" "dist/$name.zip"
 # 起窗口程序不会等它：这样起才等得到
-$go = { param($file, $say) $p = Start-Process $file $say -PassThru; if (-not $p.WaitForExit(180000)) { throw "$file 一直没完" }; if ($p.ExitCode -ne 0) { throw "$file 说 $($p.ExitCode)" } }
+$go = { param($file, $say) $why = [IO.Path]::GetTempFileName(); $p = Start-Process $file $say -PassThru -RedirectStandardError $why; if (-not $p.WaitForExit(180000)) { throw "$file 一直没完" }; if ($p.ExitCode -ne 0) { throw "$file $say 说 $($p.ExitCode)：$(Get-Content -Raw -Encoding utf8 $why)" } }
 $setup = Join-Path (Resolve-Path dist) "$name-setup.exe"
 & $go (Resolve-Path "target/$Target/release/edith-setup.exe").Path "--pack `"$(Resolve-Path "$work/$name")`" `"$setup`""
 # 在一次性的机器上真装一遍、跑一下、再卸掉

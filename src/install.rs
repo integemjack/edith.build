@@ -3,8 +3,11 @@
 //! 远程的包也下到这台来核对，再经 ssh 的标准输入送过去：那台不用能上 GitHub，也不用有 curl。
 //! 换掉正在跑的大脑的程序文件没关系：它自己看得出来，手上没活时退出，界面重连时起的就是新的。
 
+use std::fs::File;
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use crate::machines::{self, Machine};
 use crate::net::{self, Package};
@@ -161,14 +164,41 @@ pub fn wants_password(why: &str) -> bool {
     denied(why) && (why.contains("password") || why.contains("keyboard-interactive"))
 }
 
+/// 一连就被挡了：没开 SSH，也可能是那台限制了连得多快、同时连几条
+pub fn turned_away(why: &str) -> bool {
+    ["Connection refused", "Connection closed by", "Connection reset", "kex_exchange_identification"].iter().any(|w| why.contains(w))
+}
+
+/// 没连上，但过一会儿再连也许就行：没网、没回应、被挡了一下。不认密钥、没装 EDITH 这些再连也一样
+pub fn passing(why: &str) -> bool {
+    let away = ["Could not resolve hostname", "Name or service not known", "timed out", "No route to host", "Network is unreachable", "Host is down"];
+    turned_away(why) || away.iter().any(|w| why.contains(w)) || why == crate::proto::SILENT
+}
+
+/// 被挡了以后隔多久再来：常见的限制是半分钟里连几次，连得越勤越进不去
+pub const LATER: Duration = Duration::from_secs(15);
+
+/// 以前连上过的那台一时连不上：等一会儿再来，最多等半分多钟
+pub fn patiently<T>(host: &str, mut go: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for wait in [Duration::from_secs(2), LATER, LATER].iter().filter(|_| machines::known(host)) {
+        match go() {
+            Err(why) if passing(&why) => std::thread::sleep(*wait),
+            done => return done,
+        }
+    }
+    go()
+}
+
 /// ssh 自己说的那句换成看得懂的；不是 ssh 的话回 None
 pub fn explain(host: &str, why: &str) -> Option<String> {
     let has = |all: &[&str]| all.iter().any(|w| why.contains(w));
     Some(match () {
         _ if has(&["Could not resolve hostname", "Name or service not known"]) => format!("找不到 {host} 这台机器：名字写错了，或者现在没有网"),
+        // 限次数的防火墙也这么说
+        _ if has(&["Connection refused"]) && machines::known(host) => format!("{host} 没让连：连得太快、太多被它挡了，或者那台的 SSH 没开着"),
         _ if has(&["Connection refused"]) => format!("{host} 没开 SSH，或者端口不对（端口写在地址后面：主机:端口）"),
         _ if has(&["timed out", "No route to host", "Network is unreachable", "Host is down"]) => format!("{host} 没回应：看看它开着没有，是不是在同一个网里"),
-        _ if has(&["Connection closed by", "Connection reset", "kex_exchange_identification"]) => format!("{host} 一连上就断了：端口后面不是 SSH，或者被防火墙、代理挡了（{why}）"),
+        _ if turned_away(why) => format!("{host} 一连上就断了：连得太快、太多被它挡了，或者端口后面不是 SSH（{why}）"),
         _ if has(&["Host key verification failed"]) => format!("{host} 的主机密钥和上次记下的不一样，没有连。那台重装过系统的话，从 ~/.ssh/known_hosts 里删掉它那一行再连；没重装过，可能不是原来那台"),
         _ if denied(why) => {
             // 没写用户名时 ssh 用的是哪个，从它说的「谁@哪: Permission denied」里看
@@ -184,8 +214,8 @@ pub fn lacking(why: &str) -> bool {
     why.contains("edith") && ["No such file", "no such file", "not found", "没有那个文件"].iter().any(|w| why.contains(w))
 }
 
-/// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥
-pub fn there(to: &Machine, script: &str, input: Option<&Path>, password: Option<&str>) -> Result<Said, String> {
+/// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥。一时连不上的等一会儿再来
+pub fn there(to: &Machine, script: &str, input: Option<&File>, password: Option<&str>) -> Result<Said, String> {
     let host = to.host.as_str();
     let (program, mut args) = dial(to, &format!("sh -c '{script}'"));
     if password.is_some() {
@@ -193,22 +223,29 @@ pub fn there(to: &Machine, script: &str, input: Option<&Path>, password: Option<
         let only = ["BatchMode=no", "NumberOfPasswordPrompts=1", "PubkeyAuthentication=no", "PreferredAuthentications=password,keyboard-interactive"];
         args.splice(0..0, only.iter().flat_map(|o| ["-o".to_string(), o.to_string()]));
     }
-    let stdin = match input {
-        Some(file) => Stdio::from(std::fs::File::open(file).map_err(|e| e.to_string())?),
-        None => Stdio::null(),
-    };
     let envs = password.map(crate::login::envs).unwrap_or_default();
-    let out = net::command(program).args(args).envs(envs).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
-    let said = heard(&String::from_utf8_lossy(&out.stdout));
-    if said == Said::default() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        let why = why.trim().lines().last().unwrap_or("什么都没说（Windows 机器还不支持）");
-        if password.is_some() && denied(why) {
-            return Err("密码不对，或者那台不让用密码登录".into());
+    patiently(host, || {
+        let stdin = match input {
+            Some(mut file) => {
+                file.rewind().map_err(|e| e.to_string())?;
+                Stdio::from(file.try_clone().map_err(|e| e.to_string())?)
+            }
+            None => Stdio::null(),
+        };
+        let out = net::command(&program).args(&args).envs(envs.clone()).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
+        let said = heard(&String::from_utf8_lossy(&out.stdout));
+        if said == Said::default() {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(why.trim().lines().last().unwrap_or("什么都没说（Windows 机器还不支持）").to_string());
         }
-        return Err(explain(host, why).unwrap_or_else(|| format!("在 {host} 上跑不了脚本：{why}")));
-    }
-    Ok(said)
+        Ok(said)
+    })
+    .map_err(|why| {
+        if password.is_some() && denied(&why) {
+            return "密码不对，或者那台不让用密码登录".into();
+        }
+        explain(host, &why).unwrap_or_else(|| format!("在 {host} 上跑不了脚本：{why}"))
+    })
 }
 
 /// 最新的包：（本机上的文件, 标签）。EDITH_PACKAGES 指着一个目录时用那里的（文件名和发布的一样，测试、不能上网时用）
@@ -277,7 +314,24 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
             done?;
         }
         Some(host) => {
-            let said = there(&machines::find(host), &DEPLOY.replace("@TAG@", &package.tag), Some(&file), None)?;
+            let file = File::open(&file).map_err(|e| e.to_string())?;
+            let all = file.metadata().map_or(1, |m| m.len().max(1));
+            let (to, script) = (machines::find(host), DEPLOY.replace("@TAG@", &package.tag));
+            let said = std::thread::scope(|s| {
+                let job = s.spawn(|| there(&to, &script, Some(&file), None));
+                // 慢的线路上要传好一会儿：ssh 读到哪了，两边看的是同一个位置
+                let mut told = 0;
+                while !job.is_finished() {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let sent = (&file).stream_position().unwrap_or(0) * 100 / all;
+                    if sent != std::mem::replace(&mut told, sent) {
+                        // ssh 先读进来一两兆攒着：读完了还没全送到
+                        let much = if sent < 100 { format!("传了 {sent}%") } else { "快传完了".into() };
+                        say(format!("正在把 edith {} 装到 {name}（{much}）…", package.tag));
+                    }
+                }
+                job.join().unwrap_or_else(|_| Err("装的时候出错了".into()))
+            })?;
             if said.installed != package.tag {
                 return Err(format!("在 {host} 上装 edith 没成功：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
             }
@@ -311,6 +365,11 @@ mod tests {
         assert!(explain("box-94", no).unwrap().contains("登录名用的 me，不对就写成 名字@box-94"));
         // 那台上的命令说的不是 ssh 说的
         assert_eq!(explain("box", "sh: /root/.edith/bin/edith: Permission denied"), None);
+        // 哪些过一会儿再连也许就行
+        for why in ["kex_exchange_identification: read: Connection reset by peer", "ssh: connect to host box port 22: Connection refused", "ssh: Could not resolve hostname box: nodename nor servname provided"] {
+            assert!(passing(why), "{why}");
+        }
+        assert!(!passing(no) && !passing("Host key verification failed.") && !passing("sh: /root/.edith/bin/edith: No such file or directory"));
     }
 
     #[test]
