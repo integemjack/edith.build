@@ -18,6 +18,8 @@ pub enum Need {
     Voice,
     /// 点了麦克风；哪家在线服务也能听（空的是没有）
     Listen(String),
+    /// 点了麦克风，系统自带的就能听，只是没打开；后面同上，不打开系统的话接着问
+    System(String),
     /// 哪段会话里打的「/loop …」
     Loop(String, String),
 }
@@ -124,6 +126,10 @@ impl State {
         if self.fitting.is_some() {
             return self.say("还在装，好了会说一声".into());
         }
+        let need = match need {
+            Need::Listen(by) if crate::ear::refused() => Need::System(by),
+            need => need,
+        };
         // 问的时候写上要下多大
         if self.aide.connected() && self.aide.powers.is_null() {
             self.aide.ask("powers.subscribe", json!({}), Ask::Powers);
@@ -146,6 +152,9 @@ impl State {
         let kind = if self.host().is_empty() { "" } else { &there };
         // 也能用在线的：多一个按钮（ask.rs）
         let online = need.online().map_or(String::new(), |by| format!("\n也可以用在线的「{by}」：不用下载，说完一句出一句，录音会发给它。"));
+        if let Need::System(_) = need {
+            return Some(("打开系统的语音识别？", "系统自带的就能把说的话变成字，不用下载。到系统设置的「隐私与安全性 › 语音识别」里打开 EDITH，再回来点麦克风。".into(), "去打开"));
+        }
         Some(match (need, need.online()) {
             (Need::Loop(..), _) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
             (_, Some(by)) if self.aide.voiceless => {
@@ -161,25 +170,35 @@ impl State {
         })
     }
 
-    /// 弹窗里除了装，还能选「用在线的」
-    pub fn or_online(&self) -> bool {
-        !self.aide.voiceless && self.need.as_ref().is_some_and(|n| n.online().is_some())
+    /// 弹窗里还有什么别的办法
+    pub fn other_way(&self) -> Option<&'static str> {
+        match self.need.as_ref()? {
+            Need::System(_) => Some("用别的"),
+            need => (!self.aide.voiceless && need.online().is_some()).then_some(ONLINE),
+        }
     }
 
-    /// 答应用在线的：记住这一家，接着就听
-    pub fn hear_online(&mut self) {
+    /// 选了别的办法：不打开系统的，问装不装；答应用在线的，记住这一家，接着就听
+    pub fn go_other_way(&mut self) {
+        if let Some(Need::System(by)) = &self.need {
+            self.need = Some(Need::Listen(by.clone()));
+            return self.ask(Hit::Fit);
+        }
         if let Some(by) = self.need.take().and_then(|n| n.online().cloned()) {
             self.kept.borrow_mut().trust_ear(by);
-            self.dictate();
+            self.dictate_with(None);
         }
     }
 
     /// 答应了
     pub fn fit(&mut self, o: &Opts) {
         if self.aide.voiceless && self.need.as_ref().is_some_and(|n| n.online().is_some()) {
-            return self.hear_online();
+            return self.go_other_way();
         }
         let Some(need) = self.need.take() else { return };
+        if matches!(need, Need::System(_)) {
+            return crate::open_with_system("x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition");
+        }
         if need.speech() && self.aide.voiceless {
             self.open_tab(crate::settings::Tab::Powers);
             self.press_abilities(Hit::Abilities);
@@ -272,8 +291,8 @@ impl State {
 
     fn fitted(&mut self) {
         match self.fitting.take().map(|f| f.need) {
-            Some(Need::Voice | Need::Listen(_)) => self.say("语音好了，点麦克风就能说".into()),
             Some(Need::Loop(id, text)) => self.aide.looping = Some((id, text)),
+            Some(_) => self.say("语音好了，点麦克风就能说".into()),
             None => {}
         }
     }

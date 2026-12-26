@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::dictate::{feed, listen};
 use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
@@ -82,11 +83,11 @@ impl State {
                 }
                 let mut e = Enroll::default();
                 self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD, "enroll": true }), Ask::Enroll);
-                let (talk, told) = crate::dictate::listen(self.aide.sender(), self.proxy.clone(), {
+                if let Some(sender) = self.aide.sender() {
                     let level = e.level.clone();
-                    move |loud| level.store(loud.to_bits(), Relaxed)
-                });
-                (e.talk, e.told) = (talk, Some(told));
+                    let (talk, told) = listen(self.proxy.clone(), move |loud| level.store(loud.to_bits(), Relaxed), feed(sender));
+                    (e.talk, e.told) = (Some(talk), Some(told));
+                }
                 self.aide.enroll = Some(e);
             }
             Hit::PrintDo(what) => {

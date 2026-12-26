@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在 Windows、Linux（GNOME、KDE）上把真窗口开起来走一遍，一步一张截图。用法：look.py <客户端> <edith> <放截图的目录>
 模型是假的（在这个程序里），数据目录是新的；客户端照平时的样子起，按按钮、填字用 win.ps1 / linux.py。
-Mac 上只走 notice_steps.py：客户端是「应用程序」里那个 .app 的，AXREAD 放编好的 tools/axread.swift。
+Mac 上只走 notice_steps.py、ear_steps.py：客户端是「应用程序」里那个 .app 的，AXREAD 放编好的 tools/axread.swift。
 步骤：两边一样的在 look_steps.py，各自的在 win_steps.py、gnome_steps.py、kde_steps.py；只走别的几份：STEPS="几份的名字"。"""
 import json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -113,9 +113,10 @@ def do(*steps, quiet=False):
 class Mac:
     """照点开的样子起一个 .app"""
 
-    def __init__(self, args):
+    def __init__(self, args, env):
         said = os.path.join(OUT, "log.txt")
-        subprocess.run(["open", "-n", "-a", APP.split("/Contents/")[0], "--stdout", said, "--stderr", said, "--args", *args[1:]])
+        env = [part for item in env.items() for part in ("--env", "=".join(item))]
+        subprocess.run(["open", "-n", "-a", APP.split("/Contents/")[0], *env, "--stdout", said, "--stderr", said, "--args", *args[1:]])
         time.sleep(3)
         self.pid = int(subprocess.run(["pgrep", "-n", "-x", "edith-desktop"], capture_output=True, text=True).stdout or 0)
 
@@ -130,7 +131,7 @@ def start(*more, size="1000x690", env={}):
     """起客户端，等到窗口出来、大脑连上。size 空着就是客户端自己定多大"""
     global app
     args = [APP, WORK, "--edith", BRAIN, "--home", os.path.join(ROOT, "home"), "--config", os.path.join(ROOT, "config"), *(["--size", size] if size else []), *more]
-    app = Mac(args) if MAC else subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EDITH_IME_LOG": "1", **env})
+    app = Mac(args, env) if MAC else subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EDITH_IME_LOG": "1", **env})
     for tried in range(60):
         # 模型列出来了才算连上：没连上时发话不收。一个都没接的也写着「加一个模型」，多等几秒
         tree = do("tree", quiet=True)

@@ -35,6 +35,7 @@ mod doc;
 mod doing;
 #[cfg(target_os = "linux")]
 mod drops;
+mod ear;
 mod files;
 mod find;
 mod fitting;
@@ -4283,7 +4284,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                 }
                                 st.toggle_card(Card::Term);
                             }
-                            Some(Hit::Dictate) => st.dictate(),
+                            Some(Hit::Dictate) => _ = st.dictate(),
                             Some(Hit::TerminalTab(i)) => st.pick_terminal(i),
                             Some(Hit::ShutTab(i)) => st.shut_tab(i),
                             Some(Hit::StopJob) => st.stop_job(),
