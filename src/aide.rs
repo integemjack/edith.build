@@ -1760,6 +1760,8 @@ impl State {
                 _ if !a.talking() && a.speech()["slow"] == true => "正在接通…（那台没有显卡，头一次要一分多钟；先说也行，接通了再听）".into(),
                 _ if !a.talking() || a.parley.is_some() && a.heard.lock().unwrap().is_none() => "正在接通…".into(),
                 _ if !heard.is_empty() => format!("在听：{heard}"),
+                // 它停下来等你点头（那边认「可以」「不要」）
+                "listening" if a.voice["asks"] == true => "等你点头：说「可以」就做，说「不要」就不做".into(),
                 "thinking" => "在想…".into(),
                 "speaking" if a.talk.as_ref().is_some_and(Talk::clean) => "在说…（你也可以接着说）".into(),
                 "speaking" => "在说…（这会儿听不到你，要打断点停下）".into(),
@@ -1977,7 +1979,8 @@ impl State {
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));
         let on = self.focus_id() == Some(0) && !self.in_terminal();
-        let stop = if self.aide.on_call() { matches!(self.aide.voice["state"].as_str(), Some("thinking" | "speaking")) } else { reacting };
+        let voice = &self.aide.voice;
+        let stop = if self.aide.on_call() { voice["asks"] == true || matches!(voice["state"].as_str(), Some("thinking" | "speaking")) } else { reacting };
         let keys = keys_w(r[2], stop, self.aide.on_call() || self.fitting_note().is_some());
         let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
