@@ -237,7 +237,7 @@ impl State {
     pub fn draw_card(&mut self, c: Card, quads: &mut Vec<Quad>) -> f32 {
         let Some(r) = self.card_rect(c) else { return 0.0 };
         if self.cards.only.is_some() {
-            let b = [r[0] + r[2] - 44.0 - crate::frame::right(), r[1] + self.bar() / 2.0 - 14.0, 28.0, 28.0];
+            let b = [r[0] + r[2] - 44.0 - self.right(), r[1] + self.bar() / 2.0 - 14.0, 28.0, 28.0];
             self.bar_sign(Icon::Dock, "放回主窗口", b, look::SOFT, quads);
             self.hits.push((b, Hit::Card(Do::Back(c))));
             return b[0];

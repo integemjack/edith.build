@@ -347,13 +347,22 @@ impl State {
         false
     }
 
+    /// 小菜单里能开能关的、几个里挑一个的：开着的打勾
+    pub fn turned_on(&self, hit: Hit) -> Option<bool> {
+        match hit {
+            Hit::ByTime(on) => Some(on == self.kept.borrow().by_time()),
+            Hit::Files(crate::files::Do::Wrap) => Some(self.kept.borrow().wraps()),
+            Hit::Hidden => Some(self.files.dotted()),
+            _ => None,
+        }
+    }
+
     pub fn draw_popup(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
         let Some(mut p) = self.popup.take() else { return };
         let labels: Vec<_> = p.items.iter().map(|i| self.text.label(i.0, 13.0, false, None)).collect();
-        let by_time = self.kept.borrow().by_time();
-        let icon = |label, hit| match hit {
-            Hit::ByTime(on) => (on == by_time).then_some(Icon::Check),
-            _ => crate::signs::sign(label, hit, look::FILL1).map(|i| i.0),
+        let icon = |label, hit| match self.turned_on(hit) {
+            Some(on) => on.then_some(Icon::Check),
+            None => crate::signs::sign(label, hit, look::FILL1).map(|i| i.0),
         };
         let icons: Vec<_> = p.items.iter().map(|i| icon(i.0, i.1)).collect();
         // 有一项带图标，字就都往右让

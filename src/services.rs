@@ -652,7 +652,7 @@ impl State {
         }
         // Claude Code 的活是它自己的智能体干的，不会换到它
         let picked = self.brain.staff.as_deref() == Some("auto");
-        let swaps = (self.brain.fallback == "switch" || picked) && self.brain.models.len() > 1 && m.url != "power://claudecode";
+        let swaps = (self.brain.fallback == "switch" || picked) && self.brain.models.len() > 1 && m.url != crate::usage::CLAUDE_CODE;
         if swaps {
             buttons.push((if m.auto { "别自动用" } else { "可以自动用" }, look::FILL3, Hit::Auto(i)));
         }

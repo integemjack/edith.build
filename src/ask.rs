@@ -200,6 +200,11 @@ impl State {
         self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 
+    /// 弹窗后面暗下去多少
+    pub fn shade(&self) -> f32 {
+        if self.dark { 0.5 } else { 0.28 }
+    }
+
     /// 正问着什么（给读屏软件念的）
     pub fn asked(&self) -> Option<String> {
         self.asking.as_ref().and_then(|a| self.question(a.0)).map(|q| q.title)
@@ -270,7 +275,7 @@ impl State {
         self.zones.clear();
         self.lanes_at = None;
         self.hits.push(([0.0, 0.0, w, h], Hit::Sheet));
-        quads.push(Quad::new(0.0, 0.0, w, h, rgba(0, if self.dark { 0.5 } else { 0.28 }), 0.0, NO_CLIP));
+        quads.push(Quad::new(0.0, 0.0, w, h, rgba(0, self.shade()), 0.0, NO_CLIP));
         for grow in [14.0, 8.0, 3.0] {
             quads.push(Quad::new(x - grow, y - grow + 4.0, pw + grow * 2.0, ph + grow * 2.0, rgba(0, 0.05), 16.0 + grow, NO_CLIP));
         }

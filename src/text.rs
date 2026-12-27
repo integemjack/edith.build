@@ -35,6 +35,17 @@ pub struct Item {
     pub layer: usize,
 }
 
+/// clip（左上右下）去掉 r（左上宽高）还剩哪几块
+fn around(clip: [f32; 4], [x, y, w, h]: [f32; 4]) -> Vec<[f32; 4]> {
+    let [x0, y0, x1, y1] = clip;
+    let (top, bottom) = (y.clamp(y0, y1), (y + h).clamp(y0, y1));
+    if x >= x1 || x + w <= x0 || top == bottom {
+        return vec![clip];
+    }
+    let all = [[x0, y0, x1, top], [x0, bottom, x1, y1], [x0, top, x, bottom], [x + w, top, x1, bottom]];
+    all.into_iter().filter(|c| c[2] > c[0] && c[3] > c[1]).collect()
+}
+
 pub struct Label {
     pub buffer: Buffer,
     pub w: f32,
@@ -257,6 +268,19 @@ impl TextSys {
         self.items.push(Item { src, x, y, clip, color, layer: self.sheet as usize * 2 + self.top as usize });
     }
 
+    /// 已经摆了多少条
+    pub fn mark(&self) -> usize {
+        self.items.len()
+    }
+
+    /// r 那一块要盖上来了：从第 from 条起，伸到它底下的字裁掉（同一层的字都画在底色上面，光铺底色盖不住）
+    pub fn cover(&mut self, from: usize, r: [f32; 4]) {
+        for it in self.items.split_off(from) {
+            let clips = around(it.clip, r);
+            self.items.extend(clips.into_iter().map(|clip| Item { clip, ..it }));
+        }
+    }
+
     /// 按登记的条目准备 glyphon；resolve 把 Src 换成 Buffer
     pub fn prepare<'a>(
         &mut self,
@@ -340,5 +364,22 @@ impl TextSys {
 
     pub fn trim(&mut self) {
         self.atlas.trim();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::around;
+
+    /// 盖上来一块：底下的字剩四边，盖不着的原样
+    #[test]
+    fn what_shows_around_a_cover() {
+        let clip = [0.0, 0.0, 100.0, 50.0];
+        assert_eq!(around(clip, [200.0, 0.0, 10.0, 10.0]), [clip]);
+        assert_eq!(around(clip, [0.0, 50.0, 100.0, 10.0]), [clip]);
+        assert_eq!(around(clip, [-5.0, -5.0, 300.0, 300.0]), [[0.0; 4]; 0]);
+        assert_eq!(around(clip, [0.0, 20.0, 60.0, 90.0]), [[0.0, 0.0, 100.0, 20.0], [60.0, 20.0, 100.0, 50.0]]);
+        let all: f32 = around(clip, [10.0, 10.0, 20.0, 20.0]).iter().map(|c| (c[2] - c[0]) * (c[3] - c[1])).sum();
+        assert_eq!(all, 5000.0 - 400.0);
     }
 }

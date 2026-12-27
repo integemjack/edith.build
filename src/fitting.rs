@@ -16,9 +16,9 @@ use crate::{Hit, Opts, State, look};
 #[derive(Clone, PartialEq, Debug)]
 pub enum Need {
     Voice,
-    /// 点了麦克风；哪家在线服务也能听（空的是没有）
-    Listen(String),
-    /// 点了麦克风，系统自带的就能听，只是没打开；后面同上，不打开系统的话接着问
+    /// 点了麦克风；哪家在线服务也能听（空的是没有）、系统自带的为什么不行（空的是没有自带的）
+    Listen(String, String),
+    /// 点了麦克风，系统自带的就能听，只是没打开；哪家在线的同上，不打开系统的话接着问
     System(String),
     /// 哪段会话里打的「/loop …」
     Loop(String, String),
@@ -31,7 +31,7 @@ impl Need {
 
     /// 能用哪家在线的
     fn online(&self) -> Option<&String> {
-        if let Need::Listen(by) = self { Some(by).filter(|by| !by.is_empty()) } else { None }
+        if let Need::Listen(by, _) = self { Some(by).filter(|by| !by.is_empty()) } else { None }
     }
 }
 
@@ -130,7 +130,7 @@ impl State {
             return self.say("还在装，好了会说一声".into());
         }
         let need = match need {
-            Need::Listen(by) if crate::ear::refused() => Need::System(by),
+            Need::Listen(by, _) if crate::ear::refused() => Need::System(by),
             need => need,
         };
         // 问的时候写上要下多大
@@ -164,14 +164,16 @@ impl State {
             None => format!("还没有给{kind}这种机器做的本地语音"),
         };
         // 也能用在线的：多一个按钮（ask.rs）
-        let online = need.online().map_or(String::new(), |by| format!("\n也可以用在线的「{by}」：不用下载，说完一句出一句，录音会发给它。"));
+        let online = need.online().map_or(String::new(), |by| format!("\n也可以用在线的「{by}」：不用下载，边说边出字，录音会发给它。"));
         if let Need::System(_) = need {
             return Some(("打开系统的语音识别？", "系统自带的就能把说的话变成字，不用下载。到系统设置的「隐私与安全性 › 语音识别」里打开 EDITH，再回来说。".into(), "去打开"));
         }
-        Some(match (need, need.online()) {
+        // 先说清系统自带的为什么没用上
+        let failed = if let Need::Listen(_, why) = need && !why.is_empty() { format!("系统自带的听不了：{why}。\n") } else { String::new() };
+        let (title, text, yes) = match (need, need.online()) {
             (Need::Loop(..), _) => ("装上后台程序？", format!("到点由它来做，{there}还没装（四十多 MB）。装好就把这句定时交给它。{still}"), "下载安装"),
             (_, Some(by)) if self.aide.without_voice() => {
-                ("用在线的听写？", format!("{without}。「{by}」能把说的话变成字：说完一句出一句，录音会发给它。"), ONLINE)
+                ("用在线的听写？", format!("{without}。「{by}」能把说的话变成字：边说边出，录音会发给它。"), ONLINE)
             }
             _ if self.aide.without_voice() => (
                 "没有能用的本地语音",
@@ -180,7 +182,8 @@ impl State {
             ),
             _ if voice["enabled"] == false => ("打开本地语音？", format!("说话变成字要用它，念出回答也会用它，{there}装着，关了。{online}"), "打开"),
             _ => ("装上语音？", format!("{uses}会在{there}装上{program}{and}本地语音（{size}），在后台装，好了说一声。{still}{online}"), "下载安装"),
-        })
+        };
+        Some((title, failed + &text, yes))
     }
 
     /// 弹窗里还有什么别的办法
@@ -194,7 +197,7 @@ impl State {
     /// 选了别的办法：不打开系统的，问装不装；答应用在线的，记住这一家，接着就听
     pub fn go_other_way(&mut self) {
         if let Some(Need::System(by)) = &self.need {
-            self.need = Some(Need::Listen(by.clone()));
+            self.need = Some(Need::Listen(by.clone(), String::new()));
             return self.ask(Hit::Fit);
         }
         if let Some(by) = self.need.take().and_then(|n| n.online().cloned()) {
@@ -229,7 +232,7 @@ impl State {
             self.aide.powered = false; // 上回没问成的再问一次
         }
         self.aide.unfit = None;
-        let fresh = absent && matches!(need, Need::Listen(_));
+        let fresh = absent && matches!(need, Need::Listen(..));
         self.fitting = Some(Fitting::new(need, self.host(), fresh));
     }
 
@@ -291,7 +294,7 @@ impl State {
             }
             if !by.is_empty() {
                 self.fitting = None;
-                return self.want(Need::Listen(by));
+                return self.want(Need::Listen(by, String::new()));
             }
         }
         let Some(f) = &mut self.fitting else { return };
@@ -400,8 +403,8 @@ mod tests {
         // 只要后台程序的：连上就好了
         assert_eq!(Fitting::new(Need::Loop("a".into(), "/loop 10m 看 CI".into()), "", false).next(&Value::Null), Then::Done);
         // 点麦克风的一样要装语音；知道哪家在线的能听才给选
-        assert_eq!(Fitting::new(Need::Listen("听写站".into()), "", false).next(&voice("notInstalled", "")), Then::Install);
-        assert_eq!([Need::Voice, Need::Listen(String::new())].iter().filter_map(Need::online).count(), 0);
+        assert_eq!(Fitting::new(Need::Listen("听写站".into(), String::new()), "", false).next(&voice("notInstalled", "")), Then::Install);
+        assert_eq!([Need::Voice, Need::Listen(String::new(), String::new())].iter().filter_map(Need::online).count(), 0);
         // 在设置里已经在装了，又按了取消
         assert_eq!(run(&[voice("downloading", ""), voice("notInstalled", "")]), [Then::Wait, Then::Stop]);
     }

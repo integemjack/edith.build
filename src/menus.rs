@@ -23,18 +23,13 @@ pub struct Menu {
     pub pref: Pref,
     /// 从哪个按钮弹出来的
     from: [f32; 4],
-    /// 走到第几行
-    sel: usize,
-    scroll: f32,
-    /// 上一帧露着多高
-    shown: f32,
+    /// 菜单自己，和往旁边一块一块展开的（一家服务的模型、它的更多版本）
+    panes: Vec<Pane>,
     /// 滚过：画完看鼠标底下是哪项
     rolled: bool,
-    /// 旁边展开着的一家
-    side: Option<Side>,
-    /// 鼠标上次在哪；擦过别的行时，哪行、从什么时候起
+    /// 鼠标上次在哪；擦过别的行时，哪块的哪行、从什么时候起
     last: (f32, f32),
-    aim: Option<(usize, Instant)>,
+    aim: Option<(usize, usize, Instant)>,
 }
 
 impl Menu {
@@ -47,23 +42,44 @@ impl Menu {
     pub fn roams(&self) -> bool {
         matches!(self.pref, Pref::Machine | Pref::Dir)
     }
+
+    /// 走在哪一块里：最靠外的、走到了某一行的
+    fn at(&self) -> usize {
+        self.panes.iter().rposition(|p| p.sel.is_some()).unwrap_or(0)
+    }
 }
 
-struct Side {
-    /// 第几行的
-    row: usize,
-    /// 键盘、鼠标走进去了：第几个
+/// 一块
+#[derive(Default)]
+struct Pane {
+    /// 键盘、鼠标走到第几行了；刚展开还没走进去的没有
     sel: Option<usize>,
     scroll: f32,
+    /// 上一帧露着多高
     shown: f32,
     rect: [f32; 4],
+    /// 上面额度那块多高
+    top: f32,
 }
 
-/// 菜单里的一行：choices 里的第几项，或者一家服务（叫什么、有哪几项）
-#[derive(Debug, PartialEq)]
+/// 菜单里的一行：choices 里的第几项；一家服务（叫什么、有哪几项）；它的其他版本；登录它的控制台（照第几项的问）；更新以后还能选的
+#[derive(Debug, PartialEq, Clone)]
 enum Row {
     One(usize),
     Shop(String, Vec<usize>),
+    More(Vec<usize>),
+    Login(usize),
+    Later(String),
+}
+
+impl Row {
+    fn has(&self, i: usize) -> bool {
+        match self {
+            Row::One(one) => *one == i,
+            Row::Shop(_, has) | Row::More(has) => has.contains(&i),
+            _ => false,
+        }
+    }
 }
 
 /// 画出来的一行
@@ -79,6 +95,7 @@ struct Line {
     head: bool,
     /// 走到了
     lit: bool,
+    /// 没有的是一句话，点不了
     hit: Option<Hit>,
     /// 走到时后面的 ×：从列表里去掉
     drop: Option<Hit>,
@@ -96,12 +113,18 @@ impl Line {
 
     /// 还能往旁边展开
     fn more(&self) -> bool {
-        matches!(self.hit, Some(Hit::Shop(_)))
+        matches!(self.hit, Some(Hit::Shop(..)))
     }
 }
 
-/// 一个模型的说明：装多长、看不看得了图、能不能想
+/// 一个模型的说明：装多长、看不看得了图、能不能想；Claude Code 的写它自己的那句（同 Friday）
 pub fn about(m: &Model) -> String {
+    if !m.about.is_empty() {
+        return m.about.clone();
+    }
+    if m.url == usage::CLAUDE_CODE {
+        return if m.name == "default" { "Claude Code 里设的模型".into() } else { m.name.clone() };
+    }
     let long = m.tune["contextTokens"].as_u64().filter(|n| *n > 0).or(m.tune["context"].as_u64());
     let mut all: Vec<String> = long.map(|n| format!("{} 上下文", brain::tokens(n))).into_iter().collect();
     // 没试过的先当能看用，这里不说
@@ -123,10 +146,32 @@ pub fn shops(models: &[(usize, &Model)]) -> Vec<(String, Vec<usize>)> {
     names.into_iter().zip(all).map(|(name, (_, has))| (name, has)).collect()
 }
 
+/// 一家的模型怎么排：「默认」在最前面，其他版本收进「更多版本」，最下面是更新以后还能选的
+fn sorted(has: &[(usize, &Model)]) -> Vec<Row> {
+    let (more, mut main): (Vec<_>, Vec<_>) = has.iter().partition(|(_, m)| m.older);
+    if main.is_empty() {
+        return more.iter().map(|(i, _)| Row::One(*i)).collect();
+    }
+    main.sort_by_key(|(_, m)| m.name != "default");
+    let mut rows: Vec<Row> = main.iter().map(|(i, _)| Row::One(*i)).collect();
+    if !more.is_empty() {
+        rows.push(Row::More(more.iter().map(|(i, _)| *i).collect()));
+    }
+    let later: Vec<&str> = has.iter().flat_map(|(_, m)| &m.later).map(String::as_str).collect();
+    if !later.is_empty() {
+        rows.push(Row::Later(later.join("、")));
+    }
+    rows
+}
+
 /// 同名的后面写第几个
 pub fn numbered(names: Vec<String>) -> Vec<String> {
     let count = |i: usize| names[..=i].iter().filter(|n| **n == names[i]).count();
     (0..names.len()).map(|i| if count(i) > 1 { format!("{} {}", names[i], count(i)) } else { names[i].clone() }).collect()
+}
+
+fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
 /// 从 a 移到 b，是不是正往 r 那边去（在 a 和 r 靠近的那条边围成的三角里）
@@ -156,13 +201,12 @@ impl State {
         shops(&self.brain.models.iter().enumerate().collect::<Vec<_>>()).len() < 2
     }
 
+    /// 菜单自己那一块有哪些行
     fn menu_rows(&self, pref: Pref, list: &[Choice]) -> Vec<Row> {
         let of = |i: usize| self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::For(_)));
         let models: Vec<(usize, &Model)> = (0..list.len()).filter_map(|i| Some((i, of(i)?))).collect();
         let mut all = shops(&models);
-        if all.len() < 2 {
-            return (0..list.len()).map(Row::One).collect();
-        }
+        let alone = all.len() < 2;
         let mut rows = Vec::new();
         for i in 0..list.len() {
             if of(i).is_none() {
@@ -171,10 +215,77 @@ impl State {
                 let (name, has) = all.remove(at);
                 // 自己架的，就一个模型：写模型名比写地址明白
                 let own = has.len() == 1 && of(i).is_some_and(|m| usage::shop(&m.url).contains(['.', ':']));
-                rows.push(if own { Row::One(i) } else { Row::Shop(name, has) });
+                match alone {
+                    true => rows.extend(self.kin_of(list, &has)),
+                    false => rows.push(if own { Row::One(i) } else { Row::Shop(name, has) }),
+                }
             }
         }
         rows
+    }
+
+    fn kin_of(&self, list: &[Choice], has: &[usize]) -> Vec<Row> {
+        sorted(&has.iter().filter_map(|i| Some((*i, self.model_at(list, *i)?))).collect::<Vec<_>>())
+    }
+
+    /// 往旁边展开的那块有哪些行；展不开的是空的
+    fn kids(&self, list: &[Choice], row: &Row) -> Vec<Row> {
+        match row {
+            Row::Shop(_, has) => {
+                let mut rows = self.kin_of(list, has);
+                // 要登录控制台才查得到额度的
+                let lead = self.shop_lead(list, has);
+                if self.aide.usage.sign_in(lead).is_some() && !self.aide.usage.signing(lead) {
+                    rows.push(Row::Login(has[0]));
+                }
+                rows
+            }
+            Row::More(has) => has.iter().map(|i| Row::One(*i)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 现在展开着的每一块各有哪些行：开着时模型表变了，展不开的那块就没了
+    fn menu_panes(&self, list: &[Choice]) -> Vec<Vec<Row>> {
+        let Some(m) = &self.menu else { return Vec::new() };
+        let mut all = vec![self.menu_rows(m.pref, list)];
+        for p in &m.panes[..m.panes.len() - 1] {
+            let kids = p.sel.and_then(|n| all.last().unwrap().get(n)).map_or(Vec::new(), |row| self.kids(list, row));
+            if kids.is_empty() {
+                break;
+            }
+            all.push(kids);
+        }
+        all
+    }
+
+    /// 第 deep 块的第 n 行画成什么样；lit：走到了
+    fn row_line(&self, pref: Pref, list: &[Choice], now: usize, (deep, n): (usize, usize), row: &Row, lit: bool) -> Line {
+        let on = row.has(now);
+        let icon = on.then_some((Icon::Check, look::ACCENT));
+        let fresh = |has: &[usize]| has.iter().any(|i| self.model_at(list, *i).is_some_and(|m| m.fresh));
+        match row {
+            Row::One(i) => {
+                let mut line = self.menu_line(pref, list, now, *i, lit);
+                // 在它那块里，不用每行再写一遍是哪家的
+                if deep > 0 && let Some((shop, name)) = line.label.split_once(" · ")
+                    && self.model_at(list, *i).is_some_and(|m| m.url == usage::CLAUDE_CODE && usage::shop(&m.url) == shop)
+                {
+                    line.label = name.to_string();
+                }
+                line
+            }
+            Row::Shop(name, has) => {
+                let (detail, warn) = self.aide.usage.says(self.shop_lead(list, has));
+                Line { label: name.clone(), detail, warn, icon, on, fresh: fresh(has), lit, hit: Some(Hit::Shop(deep, n)), ..Line::default() }
+            }
+            Row::More(has) => Line { label: "更多版本".into(), icon, on, fresh: fresh(has), lit, hit: Some(Hit::Shop(deep, n)), ..Line::default() },
+            Row::Login(i) => {
+                let label = self.model_at(list, *i).and_then(|m| self.aide.usage.sign_in(m)).unwrap_or_default();
+                Line { label: label.into(), lit, hit: Some(Hit::ShopLogin(*i)), ..Line::default() }
+            }
+            Row::Later(names) => Line { label: "更新 Claude Code 后还能选".into(), detail: names.clone(), ..Line::default() },
+        }
     }
 
     /// 一项画成什么样
@@ -205,8 +316,9 @@ impl State {
 
     pub fn open_menu(&mut self, pref: Pref, from: [f32; 4]) {
         let (list, now) = self.choices(pref);
-        let sel = self.menu_rows(pref, &list).iter().position(|r| matches!(r, Row::One(i) if *i == now) || matches!(r, Row::Shop(_, has) if has.contains(&now)));
-        self.menu = Some(Menu { pref, from, sel: sel.unwrap_or(0), scroll: 0.0, shown: 0.0, rolled: false, side: None, last: self.mouse, aim: None });
+        let sel = self.menu_rows(pref, &list).iter().position(|r| r.has(now));
+        let pane = Pane { sel: Some(sel.unwrap_or(0)), ..Pane::default() };
+        self.menu = Some(Menu { pref, from, panes: vec![pane], rolled: false, last: self.mouse, aim: None });
         if pref == Pref::Dir && self.host().is_empty() {
             self.look_gone();
         }
@@ -255,57 +367,43 @@ impl State {
         if list.is_empty() {
             return self.menu = None;
         }
-        let rows = self.menu_rows(pref, &list);
-        self.settle_menu(&rows);
+        self.settle_menu(&list);
+        let all = self.menu_panes(&list);
         let Some(mut m) = self.menu.take() else { return };
-        let inner = m.side.as_ref().is_some_and(|s| s.sel.is_some());
-        let lines: Vec<Line> = rows
-            .iter()
-            .enumerate()
-            .map(|(n, row)| match row {
-                Row::One(i) => self.menu_line(pref, &list, now, *i, n == m.sel),
-                Row::Shop(name, has) => {
-                    let first = self.shop_lead(&list, has);
-                    let (detail, warn) = self.aide.usage.says(first);
-                    let on = has.contains(&now);
-                    let fresh = has.iter().any(|i| self.model_at(&list, *i).is_some_and(|m| m.fresh));
-                    let icon = on.then_some((Icon::Check, look::ACCENT));
-                    Line { label: name.clone(), detail, warn, icon, on, fresh, lit: n == m.sel, hit: Some(Hit::Shop(n)), ..Line::default() }
-                }
-            })
-            .collect();
-        // 只有一家：它的额度写在最上面
-        let flat: Option<Vec<usize>> = rows.iter().map(|r| if let Row::One(i) = r { Some(*i) } else { None }).collect();
-        let flat = flat.filter(|_| pref == Pref::Engine && self.one_shop() && !self.brain.models.is_empty());
-        let only = flat.map(|has| self.shop_lead(&list, &has).clone());
-        let top = only.as_ref().map_or(0.0, |m| self.shop_usage_h(m, SIDE_W - 28.0));
-        let w = self.menu_w(&lines).max(if top > 0.0 { SIDE_W } else { 0.0 });
-        // 左下角的不比那个按钮窄
-        let w = if m.pref == Pref::Machine { w.max(from[2]) } else { w };
-        let r = self.seat_menu(m.roams(), from, [w, lines.iter().map(Line::tall).sum::<f32>() + top + 12.0]);
-        m.shown = r[3] - top - 12.0;
-        m.scroll = self.draw_block(&lines, r, top, only.as_ref(), m.scroll, inner, quads);
-        // 旁边展开着的
-        if let Some(side) = &mut m.side
-            && let Some(Row::Shop(_, has)) = rows.get(side.row)
-        {
-            let model = self.shop_lead(&list, has).clone();
-            let mut lines: Vec<Line> = has.iter().enumerate().map(|(n, i)| self.menu_line(pref, &list, now, *i, side.sel == Some(n))).collect();
-            // 要登录控制台才查得到额度的
-            if let Some(label) = self.aide.usage.sign_in(&model).filter(|_| !self.aide.usage.signing(&model)) {
-                lines.push(Line { label: label.into(), lit: side.sel == Some(lines.len()), hit: Some(Hit::ShopLogin(side.row)), ..Line::default() });
-            }
-            let top = self.shop_usage_h(&model, SIDE_W - 28.0);
+        m.panes.truncate(all.len());
+        let at = m.at();
+        let first = self.text.mark();
+        for (deep, rows) in all.iter().enumerate() {
+            let sel = m.panes[deep].sel;
+            let lines: Vec<Line> = rows.iter().enumerate().map(|(n, row)| self.row_line(pref, &list, now, (deep, n), row, sel == Some(n))).collect();
+            // 是哪家的：额度写在最上面
+            let model = match deep {
+                // 只有一家
+                0 => rows.iter().find_map(|r| if let Row::One(i) = r { self.model_at(&list, *i) } else { None }).filter(|_| pref == Pref::Engine && self.one_shop()),
+                _ => match &all[deep - 1][m.panes[deep - 1].sel.unwrap()] {
+                    Row::Shop(_, has) => Some(self.shop_lead(&list, has)),
+                    _ => None,
+                },
+            };
+            let model = model.cloned();
+            let top = model.as_ref().map_or(0.0, |m| self.shop_usage_h(m, SIDE_W - 28.0));
             let w = self.menu_w(&lines).max(if top > 0.0 { SIDE_W } else { 0.0 });
-            let (whole_w, whole_h) = self.logical();
-            let h = (lines.iter().map(Line::tall).sum::<f32>() + top + 12.0).min(whole_h - HEADER_H - 16.0);
-            // 右边放不下就放左边；和那一行齐着，底下放不下往上挪
-            let x = if r[0] + r[2] + w + 6.0 < whole_w { r[0] + r[2] + 2.0 } else { (r[0] - w - 2.0).max(6.0) };
-            let from = r[1] + 6.0 - m.scroll + rows[..side.row].iter().enumerate().map(|(n, _)| self.row_h(&rows, &list, n)).sum::<f32>();
-            let y = (from - 6.0).min(whole_h - h - 8.0).max(HEADER_H + 4.0);
-            side.rect = [x, y, w, h];
-            side.shown = h - top - 12.0;
-            side.scroll = self.draw_block(&lines, side.rect, top, Some(&model), side.scroll, false, quads);
+            let full = lines.iter().map(Line::tall).sum::<f32>() + top + 12.0;
+            let r = if deep == 0 {
+                // 左下角的不比那个按钮窄
+                self.seat_menu(m.roams(), from, [if pref == Pref::Machine { w.max(from[2]) } else { w }, full])
+            } else {
+                let (over, back) = (&m.panes[deep - 1], deep > 1 && m.panes[deep - 1].rect[0] < m.panes[deep - 2].rect[0]);
+                let row = over.sel.unwrap();
+                let before = all[deep - 1][..row].iter().enumerate().map(|(n, r)| self.row_line(pref, &list, now, (deep - 1, n), r, false).tall()).sum::<f32>();
+                self.seat_side(over.rect, over.rect[1] + over.top - over.scroll + before, [w, full], back)
+            };
+            // 窄的时候会盖到更前面那块上
+            if m.panes[..deep].iter().any(|p| overlaps(p.rect, r)) {
+                self.text.cover(first, r);
+            }
+            let scroll = self.draw_block(&lines, r, top, model.as_ref(), m.panes[deep].scroll, at > deep, quads);
+            m.panes[deep] = Pane { sel, scroll, shown: r[3] - top - 12.0, rect: r, top };
         }
         let rolled = std::mem::take(&mut m.rolled);
         self.menu = Some(m);
@@ -313,6 +411,15 @@ impl State {
             self.over_menu(self.mouse.0, self.mouse.1);
             self.window.request_redraw();
         }
+    }
+
+    /// 展开的那块放哪：over 是从哪块展开的，row 是那行的上沿。右边放不下就放左边（上一块已经往左放的接着往左）；底下放不下往上挪
+    fn seat_side(&self, over: [f32; 4], row: f32, [w, h]: [f32; 2], back: bool) -> [f32; 4] {
+        let (whole_w, whole_h) = self.logical();
+        let h = h.min(whole_h - HEADER_H - 16.0);
+        let (right, left) = (over[0] + over[2] + 2.0, over[0] - w - 2.0);
+        let x = if right + w + 4.0 < whole_w && !(back && left >= 6.0) { right } else { left.max(6.0) };
+        [x, row.min(whole_h - h - 8.0).max(HEADER_H + 4.0), w, h]
     }
 
     /// 菜单放哪：输入框那排的往上弹；设置里的和按钮右边齐着、侧边栏的和左边齐着，底下放得下就往下
@@ -334,17 +441,6 @@ impl State {
     }
 
     /// 第一级里第 n 行多高
-    fn row_h(&self, rows: &[Row], list: &[Choice], n: usize) -> f32 {
-        match &rows[n] {
-            Row::One(i) if list[*i].0 == HEAD => head_h(&list[*i].1),
-            Row::One(i) => {
-                let model = self.model_at(list, *i).map(about);
-                if model.unwrap_or(list[*i].2.clone()).is_empty() { 30.0 } else { 46.0 }
-            }
-            Row::Shop(_, has) => if self.aide.usage.of(self.shop_lead(list, has)).is_empty() { 30.0 } else { 46.0 },
-        }
-    }
-
     fn menu_w(&mut self, lines: &[Line]) -> f32 {
         let wide = lines.iter().fold(120.0f32, |w, l| w.max(self.text.label(&l.label, 13.5, false, None).1).max(self.text.label(&l.detail, 11.5, false, None).1));
         let side = |is: fn(&Line) -> bool, w: f32| if lines.iter().any(is) { w } else { 0.0 };
@@ -395,7 +491,7 @@ impl State {
             }
             let end = if l.more() { 14.0 } else if l.drop.is_some() { 26.0 } else { 0.0 };
             let (k, lw, lh) = self.text.label(&l.label, 13.5, false, Some(w - 48.0 - end - if l.fresh { 30.0 } else { 0.0 }));
-            self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, ink(look::INK));
+            self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, ink(if l.hit.is_some() { look::INK } else { look::DIM }));
             if l.fresh {
                 self.draw_new([x + 40.0 + lw, ry + tall / 2.0], clip, quads);
             }
@@ -406,8 +502,8 @@ impl State {
             if l.more() {
                 self.text.push(Src::Icon(Icon::Right, 12), x + w - 22.0, ry + (row - 12.0) / 2.0, clip, ink(look::DIM));
             }
-            self.picked(r, l.on);
             if let Some(hit) = l.hit {
+                self.picked(r, l.on);
                 self.hit_in(r, clip, hit);
             }
             if let Some(hit) = l.drop.filter(|_| l.lit) {
@@ -425,64 +521,65 @@ impl State {
         let hit = self.hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1);
         let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return };
         let list = self.choices(pref).0;
-        let rows = self.menu_rows(pref, &list);
+        let all = self.menu_panes(&list);
         let m = self.menu.as_mut().unwrap();
         let before = std::mem::replace(&mut m.last, (x, y));
-        if let Some(side) = &mut m.side
-            && inside(side.rect, x, y)
-        {
-            m.aim = None;
-            let Some(Row::Shop(_, has)) = rows.get(side.row) else { return };
-            side.sel = match hit {
-                Some(Hit::Pick(i)) => has.iter().position(|h| *h == i),
-                Some(Hit::ShopLogin(_)) => Some(has.len()),
-                _ => side.sel,
-            };
-            m.sel = side.row;
-            return;
-        }
+        let Some(deep) = m.panes.iter().take(all.len()).rposition(|p| inside(p.rect, x, y)) else { return };
         let row = match hit {
-            Some(Hit::Shop(n)) => n,
-            Some(Hit::Pick(i)) => rows.iter().position(|r| *r == Row::One(i)).unwrap_or(m.sel),
-            _ => return,
+            Some(Hit::Shop(d, n)) if d == deep => Some(n),
+            Some(Hit::Pick(i)) => all[deep].iter().position(|r| *r == Row::One(i)),
+            Some(Hit::ShopLogin(i)) => all[deep].iter().position(|r| *r == Row::Login(i)),
+            _ => None,
+        };
+        let Some(row) = row else {
+            // 在展开的那块的空白处：到了就算，不再惦记路过的那行
+            if deep > 0 {
+                m.aim = None;
+            }
+            return;
         };
         // 正往旁边那块去，路过别的行：先不换，停住了再说
-        if m.side.as_ref().is_some_and(|s| s.row != row && heading(before, (x, y), s.rect)) {
-            m.aim = Some((row, Instant::now()));
+        if m.panes[deep].sel != Some(row) && m.panes.get(deep + 1).is_some_and(|p| heading(before, (x, y), p.rect)) {
+            m.aim = Some((deep, row, Instant::now()));
             return self.wake_by(Instant::now() + AIM);
         }
-        self.walk_menu(row, &rows);
+        self.walk_menu(deep, row, &list);
     }
 
     /// 停在路过的那行上了：就是它
-    fn settle_menu(&mut self, rows: &[Row]) {
-        if let Some((row, since)) = self.menu.as_ref().and_then(|m| m.aim)
+    fn settle_menu(&mut self, list: &[Choice]) {
+        if let Some((deep, row, since)) = self.menu.as_ref().and_then(|m| m.aim)
             && since.elapsed() >= AIM
         {
-            self.walk_menu(row, rows);
+            self.walk_menu(deep, row, list);
         }
     }
 
-    /// 走到第几行：是一家就在旁边展开
-    fn walk_menu(&mut self, row: usize, rows: &[Row]) {
-        let Some(m) = self.menu.as_mut() else { return };
-        (m.sel, m.aim) = (row, None);
-        match rows.get(row) {
-            Some(Row::Shop(..)) if m.side.as_ref().is_some_and(|s| s.row == row) => m.side.as_mut().unwrap().sel = None,
-            Some(Row::Shop(..)) => m.side = Some(Side { row, sel: None, scroll: 0.0, shown: 0.0, rect: [0.0; 4] }),
-            _ => m.side = None,
+    /// 走到第 deep 块的第几行：能展开的就在旁边展开
+    fn walk_menu(&mut self, deep: usize, row: usize, list: &[Choice]) {
+        let opens = self.menu_panes(list).get(deep).and_then(|rows| rows.get(row)).is_some_and(|r| !self.kids(list, r).is_empty());
+        let Some(m) = self.menu.as_mut().filter(|m| deep < m.panes.len()) else { return };
+        m.aim = None;
+        let same = m.panes[deep].sel == Some(row);
+        m.panes[deep].sel = Some(row);
+        if opens && same && let Some(p) = m.panes.get_mut(deep + 1) {
+            // 从那块里退出来了：还展开着
+            p.sel = None;
+            m.panes.truncate(deep + 2);
+        } else {
+            m.panes.truncate(deep + 1);
+            m.panes.extend(opens.then(Pane::default));
         }
     }
 
-    /// 点着了菜单里的；点一家是展开它，点别处收起来
+    /// 点着了菜单里的；点能展开的是展开它，点别处收起来
     pub fn press_menu(&mut self, hit: Option<Hit>) -> After {
         match hit {
             Some(Hit::Pick(i)) => return self.pick(i),
-            Some(Hit::Shop(row)) => {
+            Some(Hit::Shop(deep, row)) => {
                 let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return After::Nothing };
                 let list = self.choices(pref).0;
-                let rows = self.menu_rows(pref, &list);
-                self.walk_menu(row, &rows);
+                self.walk_menu(deep, row, &list);
             }
             // 去掉一个：菜单还开着
             Some(Hit::Forget(i)) => {
@@ -494,7 +591,13 @@ impl State {
                 self.menu_go(0);
                 return after;
             }
-            Some(Hit::ShopLogin(row)) => self.shop_login(row),
+            Some(Hit::ShopLogin(i)) => {
+                let Some(pref) = self.menu.take().map(|m| m.pref) else { return After::Nothing };
+                let list = self.choices(pref).0;
+                if let Some(m) = self.model_at(&list, i).cloned() {
+                    self.sign_in_console(&m);
+                }
+            }
             // 点在菜单的空白处（额度那块）
             Some(Hit::Sheet) => {}
             _ => self.menu = None,
@@ -502,41 +605,34 @@ impl State {
         After::Nothing
     }
 
-    fn shop_login(&mut self, row: usize) {
-        let Some(pref) = self.menu.take().map(|m| m.pref) else { return };
-        let list = self.choices(pref).0;
-        if let Some(Row::Shop(_, has)) = self.menu_rows(pref, &list).get(row)
-        {
-            let m = self.shop_lead(&list, has).clone();
-            self.sign_in_console(&m);
-        }
-    }
-
     pub fn wheel_menu(&mut self, dy: f32) {
         let (x, y) = self.mouse;
         let Some(m) = self.menu.as_mut() else { return };
         m.rolled = true;
-        match m.side.as_mut().filter(|s| inside(s.rect, x, y)) {
-            Some(side) => side.scroll -= dy,
-            None => m.scroll -= dy,
-        }
+        let at = m.panes.iter().rposition(|p| inside(p.rect, x, y)).unwrap_or(0);
+        m.panes[at].scroll -= dy;
     }
 
-    /// 键盘：往右、回车走进那一家，往左出来。走得了的回 true
+    /// 键盘：往右、回车走进展开的那块，往左出来。走得了的回 true
     pub fn menu_into(&mut self, into: bool) -> bool {
-        let Some((pref, sel)) = self.menu.as_ref().map(|m| (m.pref, m.sel)) else { return false };
+        let Some((pref, at)) = self.menu.as_ref().map(|m| (m.pref, m.at())) else { return false };
         let (list, now) = self.choices(pref);
-        let rows = self.menu_rows(pref, &list);
-        let (Some(Row::Shop(_, has)), Some(m)) = (rows.get(sel), self.menu.as_mut()) else { return false };
-        let inner = m.side.as_ref().is_some_and(|s| s.sel.is_some());
-        if into == inner {
+        if !into {
+            let m = self.menu.as_mut().unwrap();
+            m.panes.truncate(at + 1);
+            m.panes[at].sel = m.panes[at].sel.filter(|_| at == 0);
+            return at > 0;
+        }
+        let all = self.menu_panes(&list);
+        let m = self.menu.as_ref().unwrap();
+        let kids = m.panes[at].sel.and_then(|n| all.get(at)?.get(n)).map_or(Vec::new(), |row| self.kids(&list, row));
+        if kids.is_empty() {
             return false;
         }
-        let at = has.iter().position(|i| *i == now).unwrap_or(0);
-        m.side = into.then_some(Side { row: sel, sel: Some(at), scroll: 0.0, shown: 0.0, rect: [0.0; 4] });
-        if into {
-            self.menu_go(0);
-        }
+        let m = self.menu.as_mut().unwrap();
+        m.panes.truncate(at + 1);
+        m.panes.push(Pane { sel: Some(kids.iter().position(|r| r.has(now)).unwrap_or(0)), ..Pane::default() });
+        self.menu_go(0);
         true
     }
 
@@ -551,47 +647,46 @@ impl State {
     /// 走到哪项上了
     pub fn menu_at(&self) -> Option<Hit> {
         let m = self.menu.as_ref()?;
-        let list = self.choices(m.pref).0;
-        match (self.menu_rows(m.pref, &list).get(m.sel)?, m.side.as_ref().and_then(|s| s.sel)) {
-            (Row::One(i), _) => Some(Hit::Pick(*i)),
-            (Row::Shop(_, has), Some(n)) => Some(has.get(n).map_or(Hit::ShopLogin(m.sel), |i| Hit::Pick(*i))),
-            (Row::Shop(..), None) => Some(Hit::Shop(m.sel)),
+        let (list, at) = (self.choices(m.pref).0, m.at());
+        let n = m.panes[at].sel?;
+        match self.menu_panes(&list).get(at)?.get(n)? {
+            Row::One(i) => Some(Hit::Pick(*i)),
+            Row::Login(i) => Some(Hit::ShopLogin(*i)),
+            Row::Shop(..) | Row::More(_) => Some(Hit::Shop(at, n)),
+            Row::Later(_) => None,
         }
     }
 
     /// 键盘上下走；走到的那项露出来
     pub fn menu_go(&mut self, step: isize) {
-        let Some(pref) = self.menu.as_ref().map(|m| m.pref) else { return };
-        let list = self.choices(pref).0;
-        let rows = self.menu_rows(pref, &list);
-        let tall: Vec<f32> = (0..rows.len()).map(|n| self.row_h(&rows, &list, n)).collect();
-        // 旁边那块最后有没有「登录控制台」
-        let login = matches!(rows.get(self.menu.as_ref().unwrap().sel), Some(Row::Shop(_, has)) if {
-            let model = self.shop_lead(&list, has);
-            self.aide.usage.sign_in(model).is_some() && !self.aide.usage.signing(model)
-        });
+        let Some((pref, at)) = self.menu.as_ref().map(|m| (m.pref, m.at())) else { return };
+        let (list, now) = self.choices(pref);
+        let all = self.menu_panes(&list);
+        let Some(rows) = all.get(at).filter(|rows| !rows.is_empty()) else { return };
+        let tall: Vec<f32> = rows.iter().enumerate().map(|(n, row)| self.row_line(pref, &list, now, (at, n), row, false).tall()).collect();
+        // 走不到的：小标题（前后总有能选的）、最下面那句话
+        let past = |n: usize| match &rows[n] {
+            Row::One(i) => list[*i].0 == HEAD,
+            Row::Later(_) => true,
+            _ => false,
+        };
         let m = self.menu.as_mut().unwrap();
-        // 走在旁边那块里
-        if let Some(side) = m.side.as_mut().filter(|s| s.sel.is_some())
-            && let Some(Row::Shop(_, has)) = rows.get(side.row)
-        {
-            let extra = usize::from(login);
-            let at = side.sel.unwrap().saturating_add_signed(step).min(has.len() + extra - 1);
-            side.sel = Some(at);
-            let row = |i: usize| self.brain.models.iter().find(|m| has.get(i).is_some_and(|h| list[*h].0 == m.id)).map_or(30.0, |m| if about(m).is_empty() { 30.0 } else { 46.0 });
-            let top: f32 = (0..at).map(row).sum();
-            // 刚展开还没画过：放到它，画的时候再收到边上
-            side.scroll = if side.shown > 0.0 { side.scroll.clamp((top + row(at) - side.shown).min(top), top) } else { top };
-            return;
+        m.panes.truncate(at + 1);
+        let p = &mut m.panes[at];
+        let was = p.sel.unwrap_or(0).min(rows.len() - 1);
+        let mut n = was.saturating_add_signed(step).min(rows.len() - 1);
+        while past(n) {
+            let next = n.saturating_add_signed(step.signum()).min(rows.len() - 1);
+            if next == n {
+                n = was;
+                break;
+            }
+            n = next;
         }
-        m.side = None;
-        m.sel = m.sel.min(rows.len()).saturating_add_signed(step).min(rows.len().saturating_sub(1));
-        // 小标题跳过去（它前后总有能选的）
-        if matches!(rows.get(m.sel), Some(Row::One(i)) if list[*i].0 == HEAD) {
-            m.sel = m.sel.saturating_add_signed(step.signum());
-        }
-        let top: f32 = tall[..m.sel].iter().sum();
-        m.scroll = if m.shown > 0.0 { m.scroll.clamp((top + tall.get(m.sel).unwrap_or(&0.0) - m.shown).min(top), top) } else { top };
+        p.sel = Some(n);
+        let top: f32 = tall[..n].iter().sum();
+        // 刚展开还没画过：放到它，画的时候再收到边上
+        p.scroll = if p.shown > 0.0 { p.scroll.clamp((top + tall[n] - p.shown).min(top), top) } else { top };
     }
 
     // ---------------- 上下文用了多少 ----------------
@@ -679,6 +774,20 @@ mod tests {
         let got: Vec<(String, Vec<usize>)> = shops(&listed);
         let want = [("智谱", vec![0, 2]), ("Claude Code", vec![1]), ("智谱 Coding Plan", vec![3]), ("智谱 2", vec![4]), ("本地", vec![5]), ("Ollama", vec![6]), ("relay.example.com", vec![7])];
         assert_eq!(got, want.map(|(n, has)| (n.to_string(), has)));
+    }
+
+    #[test]
+    fn older_ones_are_put_away() {
+        let m = |name: &str, older: bool, later: &[&str]| Model { name: name.into(), older, later: later.iter().map(|l| l.to_string()).collect(), ..Model::default() };
+        let all = [m("opus", false, &["Opus 5.6", "Sonnet 5.6"]), m("opus-4-7", true, &[]), m("default", false, &[]), m("sonnet-4-6", true, &[])];
+        let listed: Vec<(usize, &Model)> = all.iter().enumerate().map(|(i, m)| (i + 3, m)).collect();
+        assert_eq!(sorted(&listed), [Row::One(5), Row::One(3), Row::More(vec![4, 6]), Row::Later("Opus 5.6、Sonnet 5.6".into())]);
+        // 别家的照原样；全是旧的就不收
+        assert_eq!(sorted(&listed[..1]).len(), 2);
+        assert_eq!(sorted(&[listed[1], listed[3]]), [Row::One(4), Row::One(6)]);
+        // 说明：它自己的那句，没有的写模型名
+        let says = |name: &str, about: &str| super::about(&Model { url: usage::CLAUDE_CODE.into(), name: name.into(), about: about.into(), ..Model::default() });
+        assert_eq!([says("opus", "Opus 5.6 · 最能干"), says("default", ""), says("opus-4-7", "")], ["Opus 5.6 · 最能干", "Claude Code 里设的模型", "opus-4-7"]);
     }
 
     #[test]

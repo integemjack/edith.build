@@ -56,7 +56,7 @@ print("拉小", at())
 shot("拉小")
 # 关窗口：收进托盘，程序还在；再点开一次叫回来
 x, y, w, h = at()
-do(f"click:{x + w - 23},{y + 22}", "sleep:1500")
+do("click:" + knob(0), "sleep:1500")
 print("关了窗口：", do("rect", quiet=True), "程序还在" if app.poll() is None else "程序没了（没有托盘的桌面就是这样）")
 again = subprocess.Popen([APP, "--config", os.path.join(ROOT, "config")])
 try:

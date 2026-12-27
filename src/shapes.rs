@@ -30,6 +30,7 @@ pub enum Shape {
     Folder,
     Clock,
     Key,
+    Home,
 }
 
 /// 一行前面放哪个、还在干吗、没成吗
@@ -117,6 +118,7 @@ fn speed((shape, run): (Shape, bool)) -> [f32; 2] {
         Shape::Tool => [0.4, 1.2],
         Shape::Text => [1.5, 0.0],
         Shape::Clock => [-2.6, 0.0],
+        Shape::Home => [0.5, 0.0],
         Shape::Wait | Shape::Key => [0.0, 0.0],
         _ => [0.4, 0.0],
     }
@@ -422,6 +424,10 @@ fn pose(k: u32, l: f32) -> Body {
     case 15u: { b.ring.z = 0.012; b.wave.z = 0.72 + 0.36 * l * sin(t * 2.4); } // 列目录：往后仰，一开一合
     case 16u: { b.ring = vec4<f32>(0.44, 0.150, 0.0, 0.0); b.wave.x = 0.105; } // 时间：一个鼓包沿着环走，像表针
     case 17u: { b.ring = vec4<f32>(0.33, 0.20, 0.0, 0.0); b.more.y = 0.100; b.size.y = 0.80; b.wave.w = 0.6 + 0.6 * l * sin(t * 2.6); } // 密钥：长长的，来回拧
+    case 18u: { // 新对话中间那个大的：原样的环，边转边左右前后侧过身来，花瓣轻轻起伏
+      let o = 0.016 * l * sin(t * 1.3); b.ring.x += o; b.ring.y -= 0.6 * o;
+      b.wave.y = 0.014 * l; b.more.z = 0.13 * l * sin(t * 0.9);
+    }
     default: { b.ring = vec4<f32>(0.33, 0.235, 0.0, 0.0); b.more.x = 0.075; } // 别的工具：四个角
   }
   return b;
@@ -490,8 +496,10 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
   let spin = o.look.z + o.speed.z * dt + (o.speed.x - o.speed.z) * slip;
   var flip = o.look.w + o.speed.w * dt + (o.speed.y - o.speed.w) * slip;
   if (o.speed.w == 0.0) { flip = mix(flip, 0.0, ease); }
-  let yaw = -0.36 + 0.26 * live * sin(u.time * 1.5) + flip + select(0.0, 0.55 * sin(3.14159 * ease), ka != kb);
-  let pitch = 0.34 + 0.10 * live * cos(u.time * 1.1);
+  // 大的那个看得清，侧身侧得多、慢
+  let big = mix(f32(ka == 18u), f32(kb == 18u), ease);
+  let yaw = -0.36 + live * mix(0.26 * sin(u.time * 1.5), 0.36 + 0.95 * sin(u.time * 0.8), big) + flip + select(0.0, 0.55 * sin(3.14159 * ease), ka != kb);
+  let pitch = 0.34 + live * mix(0.10 * cos(u.time * 1.1), 0.45 * cos(u.time * 0.55), big);
 
   // 正着看过去的一束光，形体自己歪着
   var ro = vec3<f32>(o.uv, 1.5); var rd = vec3<f32>(0.0, 0.0, -1.0);
@@ -507,6 +515,8 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
   }
   let cover = 1.0 - smoothstep(0.0, o.px, near);
   if (cover <= 0.0) { discard; }
+  // 停在离面还差一点的地方，大了看得出一圈圈细纹：再走近两步
+  if (near < o.px * 0.2) { at += 1.3 * scene(ro + rd * at, b, spin); at += 1.3 * scene(ro + rd * at, b, spin); }
   let p = ro + rd * at;
   let h = 0.012; let k = vec2<f32>(1.0, -1.0);
   let g = normalize(k.xyy * scene(p + k.xyy * h, b, spin) + k.yyx * scene(p + k.yyx * h, b, spin) + k.yxy * scene(p + k.yxy * h, b, spin) + k.xxx * scene(p + k.xxx * h, b, spin));
@@ -534,7 +544,7 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
 mod tests {
     use super::*;
 
-    const ALL: u32 = Shape::Key as u32 + 1;
+    const ALL: u32 = Shape::Home as u32 + 1;
 
     /// 每个形体停着、动着、变到下一个的中间，画出来都得有东西。图在 out/shapes.png（没有显卡的机器跳过）
     #[test]

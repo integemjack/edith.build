@@ -2,6 +2,9 @@
 <script>
 // 不露面的 Edge 里开着的那一页（edge.rs）：等一回、听一回。声音从 next 一直流过来（16 位、16000），听到的字交给 said
 const RATE = 16000, STEP = RATE / 50, Mind = window.SpeechRecognition || window.webkitSpeechRecognition;
+// 认字的服务器。连不上时它自己要试上十几秒才认输：另外看一眼，早点说
+const MIND = 'https://api.msedgeservices.com/';
+let lost = false;
 const NO_USE = ['not-allowed', 'service-not-allowed', 'language-not-supported'];
 
 async function listen(res) {
@@ -21,6 +24,9 @@ async function listen(res) {
   };
   // 一次只发一条；发着的时候又变了，发完再发最新的
   const tell = () => { fresh = true; busy ??= (async () => { while (fresh) { fresh = false; await post(); } busy = null; })(); };
+  if (lost) post({ lost });
+  fetch(MIND, { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(4000) }).then(() => false, () => true)
+    .then((now) => { if (now !== lost) { lost = now; post({ lost }); } });
   const wait = () => { ready = new Promise((go) => { open = go; }); };
   // 一次 20 毫秒
   const write = (pcm) => {
@@ -79,7 +85,7 @@ async function listen(res) {
   over = true;
   if (!failed) {
     write(new Int16Array(RATE / 2));
-    mind.stop();
+    lost && !kept.length && !now.length ? mind.abort() : mind.stop();
   }
   const error = await why;
   await busy;

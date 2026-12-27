@@ -86,9 +86,9 @@ for on in (True, False):
     do("press:终端", "sleep:800")
     x, y, w, h = at()
     inside = [x + 40, y + 60, w - 80, h - 120]
-    watch(f"{way} 最小化再叫回来", 8000, inside, lambda: do(f"click:{x + w - 115},{y + 22}", "sleep:1200") or subprocess.run([APP, "--config", CONF], timeout=20), look, away=True)
+    watch(f"{way} 最小化再叫回来", 8000, inside, lambda: do("click:" + knob(2), "sleep:1200") or subprocess.run([APP, "--config", CONF], timeout=20), look, away=True)
     watch(f"{way} 最大化再还原", 8000, inside, lambda: do(f"double:{x + w // 2},{y + 20}", "sleep:1500", f"double:{x + w // 2},20"), look)
-    watch(f"{way} 关了再叫回来", 9000, inside, lambda: do(f"click:{x + w - 23},{y + 22}", "sleep:1500") or subprocess.run([APP, "--config", CONF], timeout=20), look, away=True)
+    watch(f"{way} 关了再叫回来", 9000, inside, lambda: do("click:" + knob(0), "sleep:1500") or subprocess.run([APP, "--config", CONF], timeout=20), look, away=True)
     watch(f"{way} 设置", 6000, inside, lambda: do("press:设置", "sleep:1200", "key:{ESC}"), look)
     if on:
         watch("开着时换成浅色", 5000, inside, lambda: dark(False), 2)

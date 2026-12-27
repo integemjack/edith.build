@@ -259,6 +259,10 @@ pub struct Model {
     pub tune: Value,
     /// 套餐、Claude Code 新出的，还没打开菜单看过
     pub fresh: bool,
+    /// Claude Code 的：一句说明、是不是其他版本（菜单里收进「更多版本」）、更新它以后还能选的（记在头一个上）
+    pub about: String,
+    pub older: bool,
+    pub later: Vec<String>,
     pub vision: bool,
     pub id: String,
     pub title: String,
@@ -2691,6 +2695,9 @@ impl Brain {
                 let model = |m: &Value| Model {
                     tune: m["tune"].clone(),
                     fresh: m["new"] == true,
+                    about: text(&m["summary"]),
+                    older: m["older"] == true,
+                    later: m["needsUpdate"].as_array().into_iter().flatten().map(text).collect(),
                     vision: m["vision"] == true,
                     id: text(&m["id"]),
                     title: text(&m["title"]),
@@ -3996,7 +4003,7 @@ pub fn icon_of(name: &str) -> Icon {
         Shape::Wait => Icon::Chat,
         Shape::Hear => Icon::Speaker,
         Shape::Image => Icon::Image,
-        Shape::Memory | Shape::Think => Icon::Brain,
+        Shape::Memory | Shape::Think | Shape::Home => Icon::Brain,
         Shape::Folder => Icon::Folder,
         Shape::Clock => Icon::Clock,
         Shape::Key => Icon::Key,

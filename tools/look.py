@@ -157,6 +157,12 @@ def at():
     return [int(v) for v in do("rect", quiet=True).split(" ")[0].split(",")]
 
 
+def knob(n):
+    """窗口右上角的按钮在哪：0 关闭、1 最大化、2 最小化。Windows 上是系统的，窗口的边在看得见的外面还有 8 个点"""
+    x, y, w, h = at()
+    return f"{x + w - 23 - 46 * n - (8 if WIN else 0)},{y + (14 if WIN else 22)}"
+
+
 def stacks():
     """卡住时各个线程停在哪（Windows 用 SDK 带的调试器，Linux 用 gdb）"""
     if not WIN:

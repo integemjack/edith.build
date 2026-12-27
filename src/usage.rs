@@ -191,6 +191,9 @@ pub fn same_shop(a: &Model, b: &Model) -> bool {
     a.url.trim_end_matches('/') == b.url.trim_end_matches('/') && a.secret == b.secret
 }
 
+/// 交给 Claude Code 做的
+pub const CLAUDE_CODE: &str = "power://claudecode";
+
 /// 接口地址里的那台：「api.deepseek.com」
 pub fn host(url: &str) -> &str {
     match url.strip_prefix("power://") {

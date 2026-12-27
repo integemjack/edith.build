@@ -20,6 +20,8 @@ mod brain;
 mod bundle;
 mod bring;
 mod calm;
+#[cfg(windows)]
+mod caption;
 mod cards;
 mod channels;
 mod chat;
@@ -156,7 +158,12 @@ const MODES: [(&str, &str, &str); 3] =
     [("auto", "自动", "都自动执行，删除类的先问"), ("plan", "计划", "先给计划，确认后再做；会改动系统的都问"), ("full", "完全", "包括删除都自动执行，不再问")];
 /// 按着 ⌘ 多久才显示数字（随手按 ⌘C 不闪）
 const HOLD: Duration = Duration::from_millis(400);
-const HEADER_H: f32 = if cfg!(target_os = "macos") { 52.0 } else { 46.0 };
+const HEADER_H: f32 = match () {
+    _ if cfg!(target_os = "macos") => 52.0,
+    // 系统的按钮只有三十来高，顶着上边
+    _ if cfg!(windows) => 36.0,
+    _ => 46.0,
+};
 /// 标题行里的按钮从哪开始（高 28，居中）
 const HEAD_Y: f32 = (HEADER_H - 28.0) / 2.0;
 /// 上下文那条进度条多长
@@ -691,8 +698,8 @@ enum Hit {
     /// 多选的这一题勾好了
     AideChosen,
     AideSkip,
-    /// 菜单里的第几行是一家服务、登录它的控制台（menus.rs）
-    Shop(usize),
+    /// 菜单里第几块的第几行往旁边展开；登录第几项那家的控制台（menus.rs）
+    Shop(usize, usize),
     ShopLogin(usize),
     /// 问你的先不答：卡片收起来，接着跟助手说话
     AideLater,
@@ -801,7 +808,14 @@ struct State {
     shade: Option<shade::Shade>,
     gpu: Gpu,
     quads: QuadRenderer,
-    corners: Option<gfx::Corners>,
+    cutter: Option<gfx::Cuts>,
+    /// 最大化时画布最上面有多少行在屏幕外面（Windows 11，caption.rs）
+    sunk: u32,
+    /// 按着的是自己画的哪个窗口按钮：松手还在上面才算
+    squeezed: Option<Hit>,
+    /// 标题行上按着右键：松手出系统的窗口菜单
+    #[cfg(windows)]
+    menu_due: bool,
     text: TextSys,
     shaper: Shaper,
     chat: Chat,
@@ -940,6 +954,8 @@ struct State {
     /// 放大看的长截图是哪张、滚到哪了
     viewed: (String, f32),
     focused: bool,
+    /// 上一次有人动鼠标、键盘
+    stirred: Instant,
     /// 没配模型时自己打开过设置页了
     asked_model: bool,
     /// 命令行里要自动打开 / 发的，只管头一个目录
@@ -1213,7 +1229,7 @@ impl State {
 
     fn logical(&self) -> (f32, f32) {
         let s = self.scale();
-        (self.gpu.config.width as f32 / s, self.gpu.config.height as f32 / s)
+        (self.gpu.config.width as f32 / s, (self.gpu.config.height - self.sunk) as f32 / s)
     }
 
     // ---------------- 连接 ----------------
@@ -1898,6 +1914,10 @@ impl State {
                 Some(m) => m.pref == Pref::Plus && hit == Hit::Menu(Pref::Plus),
                 None => self.over(r),
             };
+            #[cfg(windows)]
+            if over && hit == Hit::Dictate && self.kept.borrow().offered("ear") {
+                crate::edge::warm(); // 多半要点了
+            }
             if over || on {
                 quads.push(Quad::new(x, y, KEY, KEY, rgba(if over { look::FILL3 } else { look::FILL2 }, 1.0), 6.0, NO_CLIP));
             }
@@ -2334,7 +2354,7 @@ impl State {
         // X11 只收一个点，候选框从那儿往下摆：给字的底下，不然盖住正在打的
         let y = if self.x11 { y + h } else { y };
         let z = self.zoom as f64;
-        self.window.set_ime_cursor_area(LogicalPosition::new(x as f64 * z, y as f64 * z), LogicalSize::new(2.0, h as f64 * z));
+        self.window.set_ime_cursor_area(LogicalPosition::new(x as f64 * z, y as f64 * z + self.sunk as f64 / self.window.scale_factor()), LogicalSize::new(2.0, h as f64 * z));
     }
 
     /// 字组到一半点了别的框：正在组的跟着过去，原来那个框里不留
@@ -2642,6 +2662,10 @@ impl State {
         self.drag_code_scroll();
         self.sync_tree();
         let scale = self.scale();
+        #[cfg(windows)]
+        {
+            self.sunk = caption::sunk(&self.window).min(self.gpu.config.height - 1);
+        }
         let (w, h) = self.logical();
         self.follow_shells();
         let [wide, low] = self.lay_cards(w, h);
@@ -2654,7 +2678,7 @@ impl State {
         }
         let cx = self.side();
         #[cfg(windows)]
-        frame::side_is(&self.window, cx * scale);
+        caption::looks(&self.window, cx * scale, HEADER_H * scale, self.behind_buttons());
         self.chat_rect = [cx, low, cw, h - low];
         self.move_preedit();
         self.text.begin();
@@ -2693,7 +2717,7 @@ impl State {
             Some(Card::Term) => "终端".into(),
             _ => self.brain.title(),
         };
-        let mut right = w - 16.0 - frame::right();
+        let mut right = w - 16.0 - self.right();
         let only = self.cards.only.is_some();
         // 开着的那几张亮着
         let open: Vec<Card> = cards::ALL.into_iter().filter(|c| self.card_on(*c)).collect();
@@ -3146,8 +3170,9 @@ impl State {
         });
         under.extend(over.into_iter().chain(above).chain(top));
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
-        if let Some(c) = &self.corners {
-            c.upload(&self.gpu.queue, [w, h], scale, self.round());
+        let cuts = self.cuts();
+        if let Some(c) = &mut self.cutter {
+            c.upload(&self.gpu.queue, [w, h], scale, &cuts);
         }
         self.pictures.upload(&self.gpu.queue, [w, h], scale);
         self.shapes.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale);
@@ -3162,7 +3187,7 @@ impl State {
             let chat = &self.chat;
             let composer = &self.composer;
             let (page, back, side, find, tell, web) = (&self.page, &self.back, &self.side, &self.find, &self.tell, &self.web);
-            let res = (self.gpu.config.width, self.gpu.config.height);
+            let res = (self.gpu.config.width, self.gpu.config.height - self.sunk);
             self.text.prepare(&self.gpu.device, &self.gpu.queue, res, scale, |s| match s {
                 Src::Piece(i, k) => chat.segs.get(i).and_then(|x| x.pieces.get(k)).map(|p| (&p.buffer, &p.maths[..])),
                 Src::Field(i) => pages::field_of(page, back, side, find, tell, web, i).map(|f| (&f.buffer, &[][..])),
@@ -3287,11 +3312,13 @@ impl State {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // 最大化时最上面几行在屏幕外面：都从它下面画起
+            let (fw, fh, sunk) = (self.gpu.config.width, self.gpu.config.height, self.sunk as f32);
+            pass.set_viewport(0.0, sunk, fw as f32, fh as f32 - sunk, 0.0, 1.0);
             self.quads.draw(&mut pass, 0..at[0]);
             if let Some(view) = &scene {
-                let (fw, fh) = (self.gpu.config.width, self.gpu.config.height);
                 let vx = (view[0] * scale).max(0.0);
-                let vy = (view[1] * scale).max(0.0);
+                let vy = (view[1] * scale).max(0.0) + sunk;
                 let vw = (view[2] * scale).min(fw as f32 - vx).max(1.0);
                 let vh = (view[3] * scale).min(fh as f32 - vy).max(1.0);
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
@@ -3299,7 +3326,7 @@ impl State {
                 if self.panel.scene.ready() {
                     self.panel.scene.draw(&mut pass);
                 }
-                pass.set_viewport(0.0, 0.0, fw as f32, fh as f32, 0.0, 1.0);
+                pass.set_viewport(0.0, sunk, fw as f32, fh as f32 - sunk, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, fw, fh);
             }
             self.pictures.draw(&mut pass, false);
@@ -3314,9 +3341,7 @@ impl State {
                 self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
                 self.text.render(&mut pass, layer);
             }
-            if let Some(c) = &self.corners
-                && self.round() > 0.0
-            {
+            if let Some(c) = &self.cutter {
                 c.draw(&mut pass);
             }
         }
@@ -3514,7 +3539,7 @@ impl State {
                 true
             }
             Hold::Rail(..) => {
-                self.drag_rail(y);
+                self.drag_rail(x, y);
                 true
             }
             Hold::CardEdge(i) => {
@@ -3666,7 +3691,8 @@ impl App {
         look::put_on(&scheme, dark);
         #[cfg(windows)]
         {
-            frame::side_is(&window, if main && !folded { kept.borrow().side().unwrap_or(windows::USUAL) * zoom * dpi as f32 } else { 0.0 });
+            let side = if main && !folded { kept.borrow().side().unwrap_or(windows::USUAL) } else { 0.0 };
+            caption::looks(&window, side * zoom * dpi as f32, HEADER_H * zoom * dpi as f32, look::BG);
             frame::seat(&window);
         }
         window.set_visible(true);
@@ -3693,7 +3719,7 @@ impl App {
         drop(step);
         let step = proto::slow("备好画的");
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
-        let corners = gpu.cuts.then(|| gfx::Corners::new(&gpu.device, gpu.config.format));
+        let cutter = gpu.cuts.then(|| gfx::Cuts::new(&gpu.device, gpu.config.format));
         let mut shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
         shapes.soft = gpu.soft;
         drop(step);
@@ -3742,7 +3768,11 @@ impl App {
             window,
             gpu,
             quads,
-            corners,
+            cutter,
+            sunk: 0,
+            squeezed: None,
+            #[cfg(windows)]
+            menu_due: false,
             text,
             shaper,
             chat: Chat::new(),
@@ -3828,6 +3858,7 @@ impl App {
             viewing: None,
             viewed: Default::default(),
             quiz: quiz::Quiz::default(),
+            stirred: Instant::now(),
             focused: false, // 真到了前面系统会来说；一开始就被别的窗口挡着的，什么也不会说
             asked_model: false,
             autos: from.is_none(),
@@ -4016,6 +4047,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         let mut redraw = true;
         if matches!(&ev, WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::Ime(Ime::Commit(_))) || matches!(&ev, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed) {
             proto::mark(|| "按".into());
+        }
+        if matches!(&ev, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) | WindowEvent::Focused(true)) {
+            st.stir();
         }
         match ev {
             WindowEvent::CloseRequested => st.closing = true,
@@ -4209,7 +4243,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let s = st.scale();
-                let (x, y) = (position.x as f32 / s, position.y as f32 / s);
+                let (x, y) = (position.x as f32 / s, (position.y as f32 - st.sunk as f32) / s);
                 if st.ring_stays((x, y)) {
                     return;
                 }
@@ -4267,7 +4301,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_quiz(mx, my, dy) || st.wheel_files(mx, my, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
+                } else if st.wheel_quiz(mx, my, dy) || st.wheel_files(mx, my, dx, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if !st.card_full() && st.on_chat(mx, my) {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,
@@ -4301,9 +4335,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                         // 正问着：只有那几个按钮和窗口自己的点得着
                         if st.asking.is_some() {
-                            if hit == Some(Hit::CloseWindow) {
-                                st.closing = true;
-                            } else if !st.press_frame(hit, button, mx, my)
+                            if !st.press_frame(hit, button, mx, my)
                                 && button == MouseButton::Left
                                 && let Some(hit) = st.settle(hit)
                                 && !st.press_hit(hit)
@@ -4334,7 +4366,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             context::Popped::On(hit) => (Some(hit), MouseButton::Left),
                             context::Popped::Shut if !right => (hit, button),
                             context::Popped::Shut | context::Popped::Away if right => {
-                                if st.press_right(mx, my) {
+                                if st.press_frame(hit, button, mx, my) || st.press_right(mx, my) {
                                     st.window.request_redraw();
                                     return;
                                 }
@@ -4357,10 +4389,6 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         }
                         if button == MouseButton::Left && st.press_twice(mx, my) {
                             st.window.request_redraw();
-                            return;
-                        }
-                        if hit == Some(Hit::CloseWindow) {
-                            st.closing = true;
                             return;
                         }
                         if button == MouseButton::Left && st.press_side_edge(mx, my) {
@@ -4533,6 +4561,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                     ElementState::Released => {
                         st.grab = None;
+                        st.release_frame();
                         st.release(&o);
                         {
                             let pn = &mut st.panel;

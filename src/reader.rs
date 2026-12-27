@@ -236,7 +236,7 @@ impl State {
         let mut bits: Vec<Bit> = Vec::new();
         let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
         let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
-        let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_)) || self.in_popup(s.0)).collect();
+        let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_)) || self.in_popup(s.0)).collect();
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
             // 居中的几个字从栏的左边记起：往里挪到它真在的地方
             let mut shift = 0.0;
@@ -340,7 +340,7 @@ impl State {
             let raw = words[i].iter().map(|w| w.2.as_str()).collect::<Vec<_>>().join("，");
             let written = clean(&raw);
             let group = match hit {
-                Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) => MENU,
+                Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) => MENU,
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };
@@ -377,15 +377,17 @@ impl State {
                 }
                 _ => {
                     let on = name.and_then(|n| n.on);
+                    let tick = self.turned_on(hit).filter(|_| self.in_popup(r));
                     let mut n = Node::new(match hit {
-                        Hit::Pick(_) | Hit::Shop(_) | Hit::ShopLogin(_) => Role::MenuItem,
+                        _ if tick.is_some() => Role::MenuItemCheckBox,
+                        Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) => Role::MenuItem,
                         Hit::Settings(_) if floor > 0 => Role::Tab,
                         _ if chosen.is_some() => Role::RadioButton,
                         Hit::Said(m) if matches!(said.get(&m), Some(Target::Link(_))) => Role::Link,
                         _ if on.is_some() => Role::Switch,
                         _ => Role::Button,
                     });
-                    if let Some(on) = on {
+                    if let Some(on) = on.or(tick) {
                         n.set_toggled(if on { Toggled::True } else { Toggled::False });
                     }
                     let own = match hit {
@@ -534,7 +536,8 @@ impl State {
         let mut root = Node::new(Role::Window);
         root.set_label("EDITH");
         // Wayland 上说的是点，别处是像素
-        root.set_transform(Affine::scale(if cfg!(target_os = "linux") && !self.x11 { self.zoom } else { self.scale() } as f64));
+        let scale = Affine::scale(if cfg!(target_os = "linux") && !self.x11 { self.zoom } else { self.scale() } as f64);
+        root.set_transform(Affine::translate((0.0, self.sunk as f64)) * scale);
         let (w, h) = self.logical();
         root.set_bounds(rect([0.0, 0.0, w, h]));
         let mut top = Vec::new();

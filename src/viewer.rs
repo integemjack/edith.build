@@ -8,6 +8,7 @@ use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::cards::Card;
 use crate::pages::{Kind, Page};
 use crate::places::leaf;
+use crate::rail::Of;
 use crate::ring::Place;
 use crate::text::Src;
 use crate::{Hit, Hold, State, brain, look, opener};
@@ -15,7 +16,11 @@ use winit::keyboard::NamedKey;
 
 const LINE_H: f32 = 19.0;
 const SIZE: f32 = 12.5;
+/// 等宽字一列多宽
+pub const COLUMN: f32 = SIZE * 0.602;
 const NUMBER_W: f32 = 60.0;
+/// 不自动换行时一行最多这么多列，再长的照样折：压成一行的文件几兆长，整行排一遍要卡很久
+const LONGEST: usize = 1000;
 /// 文字文件最多看多大
 pub const MOST: usize = 4 << 20;
 
@@ -63,6 +68,9 @@ pub struct Viewer {
     raw: Vec<u8>,
     /// 在卡片里滚到哪（设置里的那页归页管）
     pub scroll: f32,
+    /// 不自动换行时往右滚了多少、最长的一行多宽
+    pub across: f32,
+    pub wide: f32,
     /// 列目录时看到的大小、什么时候改的，看改动的加上增删几行：变了就重读
     pub stamp: Option<Stamp>,
     /// 看的是改动，不是内容（files.rs）
@@ -122,6 +130,16 @@ fn fold(at: usize, text: &str, colors: &Colors, columns: usize, out: &mut Vec<La
         used += wide;
     }
     cut(from, text.len());
+}
+
+/// 这么宽放几列；不自动换行的宽是无穷大
+pub fn columns(width: f32) -> usize {
+    if width.is_finite() { (width / COLUMN).floor().max(10.0) as usize } else { LONGEST }
+}
+
+/// 大概多宽：汉字用的字体比两列窄一点
+pub fn breadth(text: &str) -> f32 {
+    text.chars().map(|c| if c.is_ascii() { COLUMN } else { SIZE }).sum()
 }
 
 type Stamp = (Option<(u64, u64)>, Option<(u64, u64)>);
@@ -191,12 +209,13 @@ impl Viewer {
             return None;
         }
         let top = self.laid.1.get((scroll / LINE_H) as usize).filter(|_| scroll >= LINE_H).map(|l| (l.line, l.from));
-        let columns = (width / (SIZE * 0.602)).floor().max(10.0) as usize;
+        let columns = columns(width);
         let mut out = Vec::with_capacity(self.lines.len());
         for (i, (text, colors)) in self.lines.iter().enumerate() {
             fold(i, text, colors, columns, &mut out);
         }
         let first = self.laid.0 == 0.0 && !out.is_empty();
+        self.wide = if width.is_finite() { 0.0 } else { out.iter().map(|l| breadth(&l.text)).fold(0.0, f32::max) };
         self.laid = (width, out);
         let asked = self.laid.1.iter().position(|l| l.line + 1 == self.line).filter(|_| first && self.line > 0);
         asked.map(|at| at as f32 * LINE_H - tall / 3.0).or_else(|| Some(self.row_of(top?) as f32 * LINE_H + scroll % LINE_H))
@@ -320,10 +339,14 @@ impl State {
             return;
         }
         let Some(r) = self.viewer().map(|v| v.rect) else { return };
-        let over = if y < r[1] { y - r[1] } else { (y - r[1] - r[3]).max(0.0) };
-        if over != 0.0 {
-            *self.viewer_scroll() += (over * 0.35).clamp(-40.0, 40.0);
-            self.drag_code(x, y.clamp(r[1] + 1.0, r[1] + r[3] - 1.0));
+        let past = |at: f32, from: f32, to: f32| ((at - from).min(0.0) + (at - to).max(0.0)) * 0.35;
+        let over = past(y, r[1], r[1] + r[3]).clamp(-40.0, 40.0);
+        // 不自动换行的左右也接着滚
+        let aside = if self.unwrapped() { past(x, r[0] + NUMBER_W, r[0] + r[2]).clamp(-40.0, 40.0) } else { 0.0 };
+        if over != 0.0 || aside != 0.0 {
+            *self.viewer_scroll() += over;
+            self.viewer().unwrap().across += aside;
+            self.drag_code(x.clamp(r[0] + 1.0, r[0] + r[2] - 1.0), y.clamp(r[1] + 1.0, r[1] + r[3] - 1.0));
         }
     }
 
@@ -336,7 +359,7 @@ impl State {
 
     /// 放大看着图时的方向键、翻页：滚长截图
     pub fn picture_key(&mut self, key: NamedKey) -> bool {
-        let page = self.gpu.config.height as f32 / self.scale() - 120.0;
+        let page = self.logical().1 - 120.0;
         let by = match key {
             _ if self.viewing.is_none() => return false,
             NamedKey::ArrowUp => -60.0,
@@ -351,11 +374,20 @@ impl State {
         true
     }
 
+    /// 卡片里看着的没自动换行（设置里的那页总是折）
+    pub fn unwrapped(&self) -> bool {
+        !self.in_sheet() && !self.kept.borrow().wraps()
+    }
+
     /// 没在打字时的方向键、翻页；归它管的回 true
     pub fn viewer_key(&mut self, key: NamedKey) -> bool {
         let Some(tall) = self.viewing_file().map(|v| v.rect[3]) else { return false };
         if self.focus_id() == Some(crate::find::FIND) {
             return false;
+        }
+        if let (NamedKey::ArrowLeft | NamedKey::ArrowRight, true) = (key, self.unwrapped()) {
+            self.viewer().unwrap().across += if key == NamedKey::ArrowLeft { -COLUMN * 8.0 } else { COLUMN * 8.0 };
+            return true;
         }
         *self.viewer_scroll() += match key {
             NamedKey::ArrowUp => -LINE_H * 3.0,
@@ -387,8 +419,17 @@ impl State {
     /// 找到的那处不在眼前就滚过去
     fn show_found(&mut self) {
         let Some(v) = self.viewer() else { return };
-        let Some(&(line, from, _)) = v.found.get(v.here) else { return };
-        let (y, tall) = (v.row_of((line, from)) as f32 * LINE_H, v.rect[3]);
+        let Some(&(line, from, to)) = v.found.get(v.here) else { return };
+        let row = v.row_of((line, from));
+        let (y, tall) = (row as f32 * LINE_H, v.rect[3]);
+        // 左右也滚到看得见
+        if let Some(l) = v.laid.1.get(row).filter(|_| v.wide > 0.0) {
+            let (x, room) = (breadth(&l.text[..from.saturating_sub(l.from).min(l.text.len())]), v.rect[2] - NUMBER_W);
+            let long = breadth(&v.lines[line].0[from..to]).min(room * 0.6);
+            if x < v.across || x + long > v.across + room - 24.0 {
+                v.across = (x - room / 3.0).max(0.0);
+            }
+        }
         let at = self.viewer_scroll();
         // 查找那条盖着最上面两行
         if y < *at + LINE_H * 3.0 || y > *at + tall - LINE_H * 3.0 {
@@ -499,11 +540,11 @@ impl State {
     pub fn draw_code(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
         let [x, top, w, h] = r;
         let bottom = top + h;
-        let sheet = self.in_sheet();
+        let (sheet, free) = (self.in_sheet(), self.unwrapped());
         let had = *self.viewer_scroll();
         let v = self.viewer().unwrap();
         let line = v.line;
-        let jump = v.lay(w - NUMBER_W - 22.0, h, had);
+        let jump = v.lay(if free { f32::INFINITY } else { w - NUMBER_W - 22.0 }, h, had);
         let lines = std::mem::take(&mut v.laid.1);
         if let Some(at) = jump {
             *self.viewer_scroll() = at;
@@ -518,11 +559,14 @@ impl State {
             at
         };
         let clip = [x, top + 4.0, x + w, bottom - 4.0];
+        // 往右滚过去的字不盖着行号
+        let inner = [x + NUMBER_W - 4.0, clip[1], clip[2], clip[3]];
         self.hits.push((r, Hit::Code));
         let first = (scroll / LINE_H).floor() as usize;
+        let left = x + NUMBER_W - self.scrolled_across(r, NUMBER_W);
         let v = self.viewer().unwrap();
-        (v.rect, v.origin) = (r, (x + NUMBER_W, top + 8.0 - scroll));
-        let (range, found, here) = (v.range(), std::mem::take(&mut v.found), v.here);
+        (v.rect, v.origin) = (r, (left, top + 8.0 - scroll));
+        let (range, found, here, mut wide) = (v.range(), std::mem::take(&mut v.found), v.here, v.wide);
         for (i, l) in lines.iter().enumerate().skip(first).take((h / LINE_H).ceil() as usize + 1) {
             let ly = top + 8.0 + i as f32 * LINE_H - scroll;
             // 折下来的也算那一行
@@ -538,7 +582,7 @@ impl State {
             // 这一段底下铺颜色：选着的、找到的
             let mut paint = |st: &mut State, a: usize, b: usize, color: u32, to_edge: bool| {
                 let (a, b) = (st.text.x_at(k, a.max(l.from) - l.from), if b > end { lw } else { st.text.x_at(k, b - l.from) });
-                quads.push(Quad::new(x + NUMBER_W + a, ly, (b - a).max(0.0) + if to_edge { 6.0 } else { 0.0 }, LINE_H, rgba(color, 1.0), 0.0, clip));
+                quads.push(Quad::new(left + a, ly, (b - a).max(0.0) + if to_edge { 6.0 } else { 0.0 }, LINE_H, rgba(color, 1.0), 0.0, inner));
             };
             let at = found.partition_point(|f| (f.0, f.2) <= (l.line, l.from));
             for (n, f) in found.iter().enumerate().skip(at).take_while(|(_, f)| (f.0, f.1) < (l.line, end)) {
@@ -548,10 +592,27 @@ impl State {
                 let (from, to) = (if a.0 == l.line { a.1 } else { 0 }, if b.0 == l.line { b.1 } else { usize::MAX });
                 paint(self, from, to, look::SELECT, to == usize::MAX);
             }
-            self.text.push(Src::Label(k), x + NUMBER_W, ly + (LINE_H - lh) / 2.0, clip, look::INK);
+            self.text.push(Src::Label(k), left, ly + (LINE_H - lh) / 2.0, inner, look::INK);
+            wide = wide.max(lw);
         }
         let v = self.viewer().unwrap();
         (v.laid.1, v.found) = (lines, found);
+        // 估得窄了的照真画出来的
+        v.wide = if free { wide } else { 0.0 };
+    }
+
+    /// 不自动换行时左右滚了多少，底下放一根横的滚动条；gutter 是左边行号占的
+    pub fn scrolled_across(&mut self, r: [f32; 4], gutter: f32) -> f32 {
+        if !self.unwrapped() {
+            return 0.0;
+        }
+        let (from, to) = (r[0] + gutter, r[0] + r[2]);
+        let Some(v) = self.files.file.as_mut() else { return 0.0 };
+        let (view, total) = (to - from, v.wide + 24.0);
+        v.across = v.across.clamp(0.0, (total - view).max(0.0));
+        let at = v.across;
+        self.rail(Of::Across, [from, to - 12.0, r[1] + r[3]], view, total, at);
+        at
     }
 }
 
@@ -602,6 +663,21 @@ mod tests {
         eprintln!("读 {read:?} 折 {:?}", t.elapsed() - read);
         assert!((t.elapsed() - read).as_millis() < 500);
         assert_eq!(v.laid.1.iter().map(|l| l.text.len()).sum::<usize>(), one.len() * 40_000);
+    }
+
+    #[test]
+    fn unwrapped_keeps_a_line_whole() {
+        let mut v = Viewer { path: "a.rs".into(), ..Default::default() };
+        let long = "汉字ab ".repeat(40);
+        v.take(Ok(format!("短\n{long}\n{}", "x".repeat(LONGEST * 2 + 5)).into()), 0);
+        v.lay(200.0, 0.0, 0.0);
+        assert!(v.laid.1.len() > 10 && v.wide == 0.0);
+        v.lay(f32::INFINITY, 0.0, 0.0);
+        // 压成一行的照样折开，不然排一遍要很久
+        assert_eq!(v.laid.1.iter().map(|l| (l.line, l.from)).collect::<Vec<_>>(), [(0, 0), (1, 0), (2, 0), (2, LONGEST), (2, LONGEST * 2)]);
+        assert_eq!(v.wide, breadth(&"x".repeat(LONGEST)));
+        assert_eq!((breadth("ab"), breadth("汉")), (COLUMN * 2.0, SIZE));
+        assert_eq!((columns(200.0), columns(1.0), columns(f32::INFINITY)), (26, 10, LONGEST));
     }
 
     #[test]

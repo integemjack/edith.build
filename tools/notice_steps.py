@@ -128,7 +128,7 @@ if MAC:
     time.sleep(1.5)
 else:
     x, y, w, h = at()
-    do(f"click:{x + w - 23},{y + 22}", "sleep:1500")
+    do("click:" + knob(0), "sleep:1500")
 snap("关了窗口")
 print("关了以后：", "程序还在" if app.poll() is None else "程序没了", [w["title"] for w in linux.desk.windows(app.pid)] if not WIN and not MAC else "")
 if app.poll() is None:

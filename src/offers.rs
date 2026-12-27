@@ -85,7 +85,7 @@ impl State {
                 let now = self.brain.staff.clone().unwrap_or_default();
                 let mut all: Vec<Choice> = STAFF.map(|(v, label, about)| (v.into(), label.into(), about.into())).into();
                 // Claude Code 的活是它自己的智能体干的，派不了
-                let models: Vec<_> = self.brain.models.iter().filter(|m| m.url != "power://claudecode").collect();
+                let models: Vec<_> = self.brain.models.iter().filter(|m| m.url != crate::usage::CLAUDE_CODE).collect();
                 if all.iter().all(|c| c.0 != now) && models.iter().all(|m| m.id != now) {
                     all.push((now.clone(), "选的不在了".into(), "照和对话一样的算".into()));
                 }

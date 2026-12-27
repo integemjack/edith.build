@@ -25,8 +25,15 @@ pub struct Dictation {
     of: Option<String>,
     /// 用的是系统自带的：它听到的从后面这个来
     ear: Option<(Arc<Ear>, Receiver<Said>)>,
+    /// 走大脑那台的：已经叫它听了
+    asked: bool,
     talk: Option<Talk>,
     told: Option<Receiver<String>>,
+    sound: Arc<Mutex<Sound>>,
+    /// 系统自带的为什么不行
+    why: String,
+    /// 说过一声麦克风没声音了
+    dead: bool,
     wave: Arc<Mutex<Wave>>,
     /// 说完了，等最后一句
     finishing: Option<Instant>,
@@ -34,6 +41,53 @@ pub struct Dictation {
     heard: String,
     fresh: bool,
     spot: Spot,
+}
+
+/// 听到的声音交给谁。一个字都还没出来时留着：换一个来听的话，从头给它，说过的不用再说
+struct Sound {
+    to: Option<Box<dyn Fn(&[i16]) + Send>>,
+    kept: Option<Vec<i16>>,
+    /// 一共多久、说了多久（采样）、最响的
+    long: usize,
+    spoke: usize,
+    top: u16,
+}
+
+impl Default for Sound {
+    fn default() -> Sound {
+        Sound { to: None, kept: Some(Vec::new()), long: 0, spoke: 0, top: 0 }
+    }
+}
+
+impl Sound {
+    /// 最多留一分钟
+    const MOST: usize = HEARD as usize * 60;
+
+    fn hear(&mut self, pcm: &[i16]) {
+        self.long += pcm.len();
+        self.spoke += if crate::print::loud(pcm) > 0.05 { pcm.len() } else { 0 };
+        self.top = pcm.iter().fold(self.top, |top, v| top.max(v.unsigned_abs()));
+        if let Some(kept) = self.kept.as_mut().filter(|kept| kept.len() < Self::MOST) {
+            kept.extend(pcm);
+        }
+        self.to.iter().for_each(|to| to(pcm));
+    }
+
+    /// 换成它听：前面的先给它，一次一秒
+    fn hand(&mut self, to: impl Fn(&[i16]) + Send + 'static) {
+        self.kept.iter().flat_map(|kept| kept.chunks(HEARD as usize)).for_each(&to);
+        self.to = Some(Box::new(to));
+    }
+
+    /// 说了话（碰一下麦克风不算）
+    fn said(&self) -> bool {
+        self.spoke > HEARD as usize / 3
+    }
+
+    /// 开了好一会儿，一点声音都没有：静音了、不让用、选错了麦克风
+    fn dead(&self) -> bool {
+        self.long > HEARD as usize * 6 && self.top < 16
+    }
 }
 
 /// 说完以后，系统的识别最多再等这么久：来过字的，从最后一次来字算起；还一个字没有的（它可能刚在起来）
@@ -119,6 +173,12 @@ impl Dictation {
         *wave.lock().unwrap() = Wave::default();
         move |level| wave.lock().unwrap().hear(level, Instant::now())
     }
+
+    fn open(&mut self, post: Post) {
+        let sound = self.sound.clone();
+        let (talk, told) = listen(post, self.waving(), move |pcm| sound.lock().unwrap().hear(pcm));
+        (self.talk, self.told) = (Some(talk), Some(told));
+    }
 }
 
 impl State {
@@ -152,16 +212,35 @@ impl State {
 
     /// ear：系统自带的；没有的走大脑那台
     pub fn dictate_with(&mut self, ear: Option<(Arc<Ear>, Receiver<Said>)>) {
-        if ear.is_none() {
-            // 正装着的等它；答应过用在线的，装着也能说
-            if self.fitting.is_some() && self.kept.borrow().ears().is_empty() {
-                return self.want(Need::Voice);
-            }
-            self.retry_aide();
+        if ear.is_none() && !self.brain_hears() {
+            return;
         }
         let spot = Spot { from: self.composer.cursor, to: self.composer.cursor, text: self.composer.text.clone(), ..Default::default() };
         self.aide.dictated = None;
         self.dictation = Some(Dictation { of: self.brain.current().map(str::to_string), ear, spot, ..Default::default() });
+    }
+
+    /// 走大脑那台：正装着的等它；答应过用在线的，装着也能说
+    fn brain_hears(&mut self) -> bool {
+        if self.fitting.is_some() && self.kept.borrow().ears().is_empty() {
+            self.want(Need::Voice);
+            return false;
+        }
+        self.retry_aide();
+        true
+    }
+
+    /// 系统自带的不行，一个字都没出来：换大脑那台听，麦克风接着开着，说过的从头给它
+    fn turn_to_brain(&mut self, why: String) {
+        if !self.brain_hears() {
+            return self.drop_dictation();
+        }
+        self.aide.dictated = None;
+        if let Some(d) = &mut self.dictation {
+            crate::proto::mark(|| format!("系统的听不了：{why}"));
+            (d.ear, d.why) = (None, why);
+            d.sound.lock().unwrap().to = None;
+        }
     }
 
     pub fn finish_dictation(&mut self) {
@@ -170,7 +249,8 @@ impl State {
                 (d.talk, d.told, d.finishing) = (None, None, Some(Instant::now()));
                 match &d.ear {
                     Some((ear, _)) => ear.finish(),
-                    None => self.aide.ask("voice.dictateStop", json!({}), Ask::Dictate),
+                    None if d.asked => self.aide.ask("voice.dictateStop", json!({}), Ask::Dictate),
+                    None => {} // 还没接上：接上了，说过的都给了它再停
                 }
             }
             Some(d) if d.finishing.is_none() => self.dictation = None,
@@ -180,7 +260,7 @@ impl State {
 
     /// 不要了：写进去的留着
     pub fn drop_dictation(&mut self) {
-        if self.dictation.take().is_some_and(|d| d.ear.is_none() && (d.talk.is_some() || d.finishing.is_some())) {
+        if self.dictation.take().is_some_and(|d| d.asked) {
             self.aide.ask("voice.dictateStop", json!({ "cancel": true }), Ask::Dictate);
         }
     }
@@ -236,26 +316,26 @@ impl State {
             self.drop_dictation();
             return self.say(why);
         }
-        let (mut over, mut by, mut due) = (None, String::new(), None);
+        if !d.dead && d.talk.is_some() && d.sound.lock().unwrap().dead() {
+            d.dead = true;
+            return self.say("麦克风一直没有声音：看看是不是静音了、系统设置里选的是不是它、让不让 EDITH 用".into());
+        }
+        let (mut over, mut by, mut due, mut ready) = (None, String::new(), None, None);
         if let Some((ear, said)) = &d.ear {
             for said in said.try_iter() {
                 match said {
-                    Said::Ready => {
-                        let ear = ear.clone();
-                        let (talk, told) = listen(self.proxy.clone(), d.waving(), move |pcm| ear.hear(pcm));
-                        (d.talk, d.told) = (Some(talk), Some(told));
-                    }
+                    Said::Ready => ready = Some(ear.clone()),
                     Said::Text(text) => {
                         (d.fresh, d.heard) = (true, text);
+                        d.sound.lock().unwrap().kept = None;
                         d.finishing = d.finishing.map(|_| Instant::now());
                     }
                     Said::Over(why) => over = Some(why.unwrap_or_default()),
                 }
             }
-            // 一个字都没听出来就不行了：走大脑那台
-            if over.as_ref().is_some_and(|why| !why.is_empty()) && d.heard.is_empty() && d.finishing.is_none() {
-                self.dictation = None;
-                return self.dictate_with(None);
+            if let Some(ear) = ready {
+                d.sound.lock().unwrap().to = Some(Box::new(move |pcm| ear.hear(pcm)));
+                d.open(self.proxy.clone());
             }
             // 最后几个字迟迟不来的不等了
             match d.finishing.map(|at| at + if d.heard.is_empty() { FIRST } else { TAIL }) {
@@ -263,15 +343,30 @@ impl State {
                 Some(at) => due = Some(at),
                 None => {}
             }
-        } else if d.talk.is_none() && d.finishing.is_none() {
+            // 一个字都没听出来就不行了
+            let hopeless = d.heard.is_empty() && (d.finishing.is_none() || d.sound.lock().unwrap().said());
+            if let Some(why) = over.take_if(|why| !why.is_empty() && hopeless) {
+                self.turn_to_brain(why);
+                return self.follow_dictation(o);
+            }
+        } else if !d.asked {
             if self.aide.connected() {
-                self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD, "online": self.kept.borrow().ears() }), Ask::Dictate);
                 let Some(sender) = self.aide.sender() else { return };
-                let (talk, told) = listen(self.proxy.clone(), d.waving(), feed(sender));
-                (d.talk, d.told) = (Some(talk), Some(told));
+                self.aide.ask("voice.dictate", json!({ "sampleRate": HEARD, "online": self.kept.borrow().ears() }), Ask::Dictate);
+                let mut sound = d.sound.lock().unwrap();
+                sound.hand(feed(sender));
+                sound.kept = None;
+                drop(sound);
+                d.asked = true;
+                match d.finishing {
+                    Some(_) => self.aide.ask("voice.dictateStop", json!({}), Ask::Dictate),
+                    None if d.talk.is_none() => d.open(self.proxy.clone()),
+                    None => {}
+                }
             } else if self.aide.sender().is_none() && !self.aide.status.is_empty() {
+                let why = std::mem::take(&mut d.why);
                 self.dictation = None;
-                return if self.aide.missing { self.want(Need::Listen(String::new())) } else { self.say(self.aide.status.clone()) };
+                return if self.aide.missing { self.want(Need::Listen(String::new(), why)) } else { self.say(self.aide.status.clone()) };
             } else {
                 self.reach_aide(o);
             }
@@ -295,9 +390,10 @@ impl State {
         }
         due.into_iter().for_each(|at| self.wake_by(at));
         if let Some(why) = over {
-            let finishing = self.dictation.take().is_some_and(|d| d.finishing.is_some());
+            let Some(d) = self.dictation.take() else { return };
+            let finishing = d.finishing.is_some();
             if fitting::no_voice(&why) {
-                self.want(Need::Listen(by));
+                self.want(Need::Listen(by, d.why));
             } else if !why.is_empty() {
                 self.say(if finishing { why } else { format!("语音输入停了：{why}") });
             }
@@ -333,6 +429,32 @@ pub fn feed(sender: crate::proto::Sender) -> impl Fn(&[i16]) + Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoever_takes_over_hears_it_from_the_start() {
+        let (tx, rx) = channel();
+        let to = |tx: &std::sync::mpsc::Sender<Vec<i16>>| {
+            let tx = tx.clone();
+            move |pcm: &[i16]| drop(tx.send(pcm.to_vec()))
+        };
+        let mut s = Sound::default();
+        s.to = Some(Box::new(to(&tx)));
+        s.hear(&[1, 2]);
+        // 前一个不行了，后一个还没接上
+        s.to = None;
+        s.hear(&[3]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [vec![1, 2]]);
+        s.hand(to(&tx));
+        s.kept = None;
+        s.hear(&[4]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [vec![1, 2, 3], vec![4]]);
+        // 一直没声音；有人说话
+        assert!(!s.dead() && !s.said());
+        s.hear(&[2; HEARD as usize * 7]);
+        assert!(s.dead() && !s.said());
+        s.hear(&[4000; HEARD as usize / 2]);
+        assert!(!s.dead() && s.said());
+    }
 
     #[test]
     fn the_wave_scrolls_with_time() {

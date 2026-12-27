@@ -1,5 +1,6 @@
 //! 窗口的边框：不要系统标题栏，标题行就是窗口的最上面——空的地方拖着走，双击放大。
-//! macOS 留着系统的红黄绿三个按钮（挪到标题行中间）；Windows、Linux 的三个按钮、拖边改大小自己来。
+//! macOS 留着系统的红黄绿三个按钮（挪到标题行中间）；Windows 11 的也是系统的，在右上角（caption.rs），
+//! 更早的 Windows 用系统的标题栏；Linux 的三个按钮、拖边改大小自己来。
 
 use winit::event::MouseButton;
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
@@ -14,25 +15,44 @@ const WIDE: f32 = 46.0;
 /// 离边多近算拖边
 const EDGE: f32 = 5.0;
 
-/// 按钮、边自己画自己管（EDITH_FRAME=own：在 mac 上也这样；system：别处也用系统的，看样子用）
+/// 按钮、边自己画自己管（EDITH_FRAME=own：在哪都这样；system：都用系统的标题栏）
 pub fn own() -> bool {
-    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OWN.get_or_init(|| std::env::var("EDITH_FRAME").map_or(!cfg!(target_os = "macos"), |v| v == "own"))
+    kind() == Kind::Own
 }
 
-/// 标题行左边让出来多少（系统的三个按钮）、右边让出来多少（自己画的三个）
+/// Windows 11：系统的标题栏并进了标题行，按钮从画布底下透上来
+pub fn merged() -> bool {
+    kind() == Kind::Merged
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Own,
+    System,
+    Merged,
+}
+
+fn kind() -> Kind {
+    static KIND: std::sync::OnceLock<Kind> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| match std::env::var("EDITH_FRAME").as_deref() {
+        Ok("own") => Kind::Own,
+        Ok("system") => Kind::System,
+        #[cfg(windows)]
+        _ if crate::caption::eleven() => Kind::Merged,
+        _ if cfg!(target_os = "linux") => Kind::Own,
+        _ => Kind::System,
+    })
+}
+
+/// 标题行左边让出来多少（macOS 的三个按钮在这边）
 pub fn left() -> f32 {
-    if own() { 8.0 } else { 86.0 }
-}
-
-pub fn right() -> f32 {
-    if own() { WIDE * 3.0 } else { 0.0 }
+    if own() || !cfg!(target_os = "macos") { 8.0 } else { 86.0 }
 }
 
 pub fn bare(attrs: WindowAttributes) -> WindowAttributes {
     #[cfg(target_os = "linux")]
     let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "edith-desktop", "edith-desktop").with_window_icon(crate::icon());
-    if own() {
+    if own() || merged() {
         #[cfg(windows)]
         let attrs = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attrs, true);
         return attrs.with_decorations(false);
@@ -71,13 +91,15 @@ pub fn seat(window: &Window) {
 #[cfg(windows)]
 pub fn crossed(st: &mut State, scale: f64, size: &mut winit::event::InnerSizeWriter) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-    let (Some((_, _, room)), now) = (whereabouts(&st.window), st.window.inner_size()) else { return };
+    // 边是系统的时，winit 仍当窗口多大画布就多大：说的都是整个窗口
+    let now = if merged() { st.window.outer_size() } else { st.window.inner_size() };
+    let Some((_, _, room)) = whereabouts(&st.window) else { return };
     let want = now.to_logical::<f64>(std::mem::replace(&mut st.dpi, scale)).to_physical::<u32>(scale);
     let most = winit::dpi::PhysicalSize::new((room[2] - room[0]) as u32, (room[3] - room[1]) as u32);
     if st.window.is_maximized() || st.window.fullscreen().is_some() {
         return;
     }
-    if want.width > most.width || want.height > most.height {
+    if want.width > most.width || want.height > most.height || merged() {
         let _ = size.request_inner_size(winit::dpi::PhysicalSize::new(want.width.min(most.width), want.height.min(most.height)));
     }
     st.crossed = st.frame_no > 0 && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0;
@@ -109,96 +131,6 @@ fn whereabouts(window: &Window) -> Option<(windows::Win32::Foundation::HWND, [i3
         GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut on).ok().ok()?;
     }
     Some((h, all(at), all(on.rcWork)))
-}
-
-/// 「任务栏重建了」（改放大比例、资源管理器重开时）不给 winit：它拿着窗口的锁去问任务栏，途中又来一条消息
-/// 就自己等自己，程序卡死。它那段只管从任务栏上藏起来的窗口，我们用不着。底色也在这里铺（bottom）
-#[cfg(windows)]
-pub fn seat(window: &Window) {
-    use std::ffi::c_void;
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    type Proc = unsafe extern "system" fn(*mut c_void, u32, usize, isize, usize, usize) -> isize;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn RegisterWindowMessageW(name: *const u16) -> u32;
-        fn DefWindowProcW(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
-    }
-    #[link(name = "comctl32")]
-    unsafe extern "system" {
-        fn SetWindowSubclass(window: *mut c_void, handle: Proc, id: usize, data: usize) -> i32;
-        fn DefSubclassProc(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
-    }
-    unsafe extern "system" fn handle(window: *mut c_void, message: u32, w: usize, l: isize, _id: usize, rebuilt: usize) -> isize {
-        if message == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
-            bottom(window, w as *mut c_void);
-            return 1;
-        }
-        if message == windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY {
-            let _ = BOTTOMS.try_with(|b| b.borrow_mut().remove(&(window as isize)));
-        }
-        if message as usize == rebuilt { unsafe { DefWindowProcW(window, message, w, l) } } else { unsafe { DefSubclassProc(window, message, w, l) } }
-    }
-    let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) else { return };
-    let h = h.hwnd.get() as *mut c_void;
-    let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
-    // 再叫一次也只有一份
-    unsafe { SetWindowSubclass(h, handle, 1, RegisterWindowMessageW(name.as_ptr()) as usize) };
-}
-
-#[cfg(windows)]
-thread_local! {
-    /// 各个窗口：侧边栏多宽，底色铺到多大了（像素）
-    static BOTTOMS: std::cell::RefCell<std::collections::HashMap<isize, (i32, Option<(i32, i32)>)>> = Default::default();
-}
-
-/// 侧边栏这会儿多宽（像素）：铺底色时那一条用侧边栏的颜色
-#[cfg(windows)]
-pub fn side_is(window: &Window, wide: f32) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
-        BOTTOMS.with_borrow_mut(|all| all.entry(h.hwnd.get()).or_default().0 = wide as i32);
-    }
-}
-
-/// 画面还没画上的地方先铺上底色：刚打开时整个窗口，往大拉时新露出来的那条边。不铺，Windows 给的是白的。
-/// 只铺新露出来的：有的显卡把画面直接画在窗口上，全铺一遍会闪
-#[cfg(windows)]
-fn bottom(window: *mut std::ffi::c_void, dc: *mut std::ffi::c_void) {
-    use windows::Win32::Foundation::{COLORREF, HWND, RECT};
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC};
-    let mut all = RECT::default();
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(HWND(window), &mut all) }.is_err() {
-        return;
-    }
-    let (w, h) = (all.right, all.bottom);
-    let Ok((side, had)) = BOTTOMS.try_with(|b| {
-        let mut b = b.borrow_mut();
-        let one = b.entry(window as isize).or_default();
-        (one.0, one.1.replace((w, h)))
-    }) else {
-        return;
-    };
-    let fill = |l: i32, t: i32, r: i32, b: i32, color: u32| {
-        if l < r && t < b {
-            let c = look::hex(color);
-            unsafe {
-                let brush = CreateSolidBrush(COLORREF((c & 255) << 16 | c & 0xFF00 | c >> 16 & 255));
-                FillRect(HDC(dc), &RECT { left: l, top: t, right: r, bottom: b }, brush);
-                let _ = DeleteObject(brush.into());
-            }
-        }
-    };
-    let strip = |l: i32, t: i32| {
-        fill(l, t, side.min(w), h, look::SIDE);
-        fill(l.max(side), t, w, h, look::BG);
-    };
-    match had {
-        None => strip(0, 0),
-        Some((x, y)) => {
-            strip(x, 0);
-            strip(0, y);
-        }
-    }
 }
 
 /// 图标挂在窗口类上（程序里带着的那份），要在窗口露出来之前。一露出来任务栏就来要：问窗口的话，
@@ -233,7 +165,10 @@ pub fn badge(window: &Window) {
     });
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(windows)]
+pub use crate::caption::seat;
+
+#[cfg(target_os = "linux")]
 pub fn seat(_: &Window) {}
 
 /// Wayland 上窗口也跑不到最前面来（没有这样的接口）：换一个新窗口。新的画第一笔之前不露面，
@@ -341,6 +276,39 @@ impl State {
         self.window.is_maximized() || self.window.fullscreen().is_some()
     }
 
+    /// 右上角三个按钮占多宽（界面的单位）；在我们这一行上才算
+    pub fn right(&self) -> f32 {
+        #[cfg(windows)]
+        if merged() {
+            return crate::caption::buttons(&self.window) / self.scale();
+        }
+        if own() { WIDE * 3.0 } else { 0.0 }
+    }
+
+    /// 画完以后从画布上切掉的：四个角；系统的按钮在底下，那一块留个洞
+    pub fn cuts(&self) -> Vec<Quad> {
+        let (w, h) = self.logical();
+        #[cfg(windows)]
+        if merged() {
+            let r = [w - self.right(), 0.0, self.right(), (HEADER_H - 1.0).max(32.0 / self.zoom)];
+            return if r[2] > 0.0 { vec![crate::gfx::hole(r)] } else { Vec::new() };
+        }
+        match self.round() {
+            r if r > 0.0 => crate::gfx::arcs(w, h, r, [1.0; 4], 0.0).into(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 系统的按钮底下该是什么颜色：跟这一行别处看着一样。压着弹窗的暗一点，放大看图时是图的底
+    #[cfg(windows)]
+    pub fn behind_buttons(&self) -> u32 {
+        if self.viewing.is_some() {
+            return look::at_night(|| look::hex(look::BG));
+        }
+        let times = self.in_sheet() as i32 + self.asking.is_some() as i32;
+        crate::gfx::darker(look::BG, (1.0 - self.shade()).powi(times))
+    }
+
     /// 四个角我们切多圆（界面的单位）：别处系统自己切；Wayland 上我们来，铺满时是直的
     pub fn round(&self) -> f32 {
         #[cfg(target_os = "linux")]
@@ -361,17 +329,31 @@ impl State {
 
     /// 按在边上、标题行空的地方、窗口按钮上：归窗口管，回 true
     pub fn press_frame(&mut self, hit: Option<Hit>, button: MouseButton, x: f32, y: f32) -> bool {
+        let blank = matches!(hit, None | Some(Hit::Sheet)) && y < HEADER_H && self.viewing.is_none();
+        if button == MouseButton::Right && blank && !cfg!(target_os = "macos") {
+            // 标题栏上右键：系统的那张单子（还原、移动、大小……）。Windows 上松手才出，同系统的标题栏
+            #[cfg(windows)]
+            {
+                self.menu_due = true;
+            }
+            #[cfg(not(windows))]
+            {
+                let s = self.scale();
+                self.window.show_window_menu(winit::dpi::PhysicalPosition::new(x * s, y * s + self.sunk as f32));
+            }
+            return true;
+        }
         if button != MouseButton::Left {
             return false;
         }
+        // 先看是不是在边上：右上角的角在关闭按钮上，拖它改大小的不能给关了
         if let Some(direction) = self.on_edge(x, y) {
             let _ = self.window.drag_resize_window(direction);
             return true;
         }
         match hit {
-            Some(Hit::Minimize) => self.window.set_minimized(true),
-            Some(Hit::Maximize) => self.window.set_maximized(!self.window.is_maximized()),
-            None | Some(Hit::Sheet) if y < HEADER_H && self.viewing.is_none() => {
+            Some(Hit::Minimize | Hit::Maximize | Hit::CloseWindow) => self.squeezed = hit,
+            _ if blank => {
                 if self.clicked(x, y) == 2 {
                     self.window.set_maximized(!self.window.is_maximized());
                 } else if cfg!(target_os = "macos") {
@@ -384,6 +366,24 @@ impl State {
             _ => return false,
         }
         true
+    }
+
+    /// 自己画的窗口按钮：在上面松手才算，按着挪开就不算了
+    pub fn release_frame(&mut self) {
+        #[cfg(windows)]
+        if std::mem::take(&mut self.menu_due) && self.mouse.1 < HEADER_H {
+            crate::caption::menu(&self.window);
+        }
+        let Some(hit) = self.squeezed.take() else { return };
+        let (x, y) = self.mouse;
+        if self.hits.iter().rev().find(|h| crate::inside(h.0, x, y)).map(|h| h.1) != Some(hit) {
+            return;
+        }
+        match hit {
+            Hit::Minimize => self.window.set_minimized(true),
+            Hit::Maximize => self.window.set_maximized(!self.window.is_maximized()),
+            _ => self.closing = true,
+        }
     }
 
     /// 按住标题行挪开了：拖窗口

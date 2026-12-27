@@ -1,4 +1,5 @@
 //! 滚动条：对话、会话列表、各页、助手的会话、终端、文件卡片都是这一根。能拖，点空的地方跳过去。
+//! 看文件不自动换行时底下还有一根横的：横竖对调着算。
 
 use winit::event::MouseButton;
 
@@ -16,6 +17,8 @@ pub enum Of {
     /// 文件卡片的单子、看着的文件
     Files,
     File,
+    /// 看着的文件左右滚的那根（横的）
+    Across,
     /// 智能体卡片的列表
     Agents,
 }
@@ -36,6 +39,11 @@ pub struct Rail {
 }
 
 impl Rail {
+    /// 顺着它的、横着它的：横的那根和竖的对调
+    fn along(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.of == Of::Across { (x, y) } else { (y, x) }
+    }
+
     /// 滑块多长、上沿在哪；一屏放得下就没有
     fn thumb(&self) -> Option<(f32, f32)> {
         let (track, most) = (self.bottom - self.top - 4.0, self.total - self.view);
@@ -53,7 +61,7 @@ impl Rail {
 }
 
 impl State {
-    /// 记下一根，等 draw_rails 画。range：上、下、右边
+    /// 记下一根，等 draw_rails 画。range：上、下、右边（横的是左、右、下边）
     pub fn rail(&mut self, of: Of, [top, bottom, right]: [f32; 3], view: f32, total: f32, at: f32) {
         self.rails.push(Rail { of, top, bottom, right, view, total, at });
     }
@@ -74,14 +82,16 @@ impl State {
             let held = match self.hold {
                 Hold::Rail(of, grab) if of == r.of => {
                     // 拖着的跟着手走：没排过的段高是估的，边拖边变
-                    y = r.top + 2.0 + (r.bottom - r.top - 4.0 - long) * r.part(long, self.mouse.1 - grab);
+                    y = r.top + 2.0 + (r.bottom - r.top - 4.0 - long) * r.part(long, r.along(self.mouse.0, self.mouse.1).0 - grab);
                     true
                 }
                 _ => false,
             };
             let hot = held || self.hold == Hold::None && !self.behind && self.rail_at(self.mouse.0, self.mouse.1).is_some_and(|o| o.of == r.of);
             let (wide, color) = if hot { (8.0, rgba(look::INK, if held { 0.42 } else { 0.3 })) } else { (4.0, rgba(look::INK, 0.14)) };
-            quads.push(Quad::new(r.right - 3.0 - wide, y, wide, long, color, wide / 2.0, crate::NO_CLIP));
+            let edge = r.right - 3.0 - wide;
+            let [x, y, w, h] = if r.of == Of::Across { [y, edge, long, wide] } else { [edge, y, wide, long] };
+            quads.push(Quad::new(x, y, w, h, color, wide / 2.0, crate::NO_CLIP));
         }
     }
 
@@ -90,7 +100,8 @@ impl State {
         let on = |r: &&Rail| {
             // 会话列表的行贴着右边，让它几点
             let near = if r.of == Of::Side { NEAR - 4.0 } else { NEAR };
-            x >= r.right - near && x < r.right && y >= r.top && y < r.bottom && r.thumb().is_some()
+            let (along, across) = r.along(x, y);
+            across >= r.right - near && across < r.right && along >= r.top && along < r.bottom && r.thumb().is_some()
         };
         self.rails.iter().rev().filter(|r| !self.in_sheet() || r.of == Of::Page).find(on).copied()
     }
@@ -99,16 +110,18 @@ impl State {
     pub fn press_rail(&mut self, button: MouseButton, x: f32, y: f32) -> bool {
         let Some(r) = self.rail_at(x, y).filter(|_| button == MouseButton::Left && self.viewing.is_none()) else { return false };
         let (long, from) = r.thumb().unwrap();
-        let grab = if y >= from && y < from + long { y - from } else { long / 2.0 };
+        let at = r.along(x, y).0;
+        let grab = if at >= from && at < from + long { at - from } else { long / 2.0 };
         self.hold = Hold::Rail(r.of, grab);
-        self.drag_rail(y);
+        self.drag_rail(x, y);
         true
     }
 
-    pub fn drag_rail(&mut self, y: f32) {
+    pub fn drag_rail(&mut self, x: f32, y: f32) {
         let Hold::Rail(of, grab) = self.hold else { return };
         let Some(r) = self.rails.iter().rev().find(|r| r.of == of).copied() else { return };
         let Some((long, from)) = r.thumb() else { return };
+        let y = r.along(x, y).0;
         // 只按下没挪：不动
         if (y - grab - from).abs() < 0.5 {
             return;
@@ -122,6 +135,7 @@ impl State {
             Of::Board => self.aide.board.scroll = to,
             Of::Term => self.scroll_terminal(part),
             Of::Files | Of::File => self.roll_files(of == Of::Files, |_| to),
+            Of::Across => self.files.file.iter_mut().for_each(|v| v.across = to),
             Of::Agents => self.roll_roster(|_| to),
         }
     }
@@ -142,5 +156,7 @@ mod tests {
         assert_eq!(r.thumb(), None);
         r.total = 1e6; // 很长的也抓得住
         assert_eq!(r.thumb().unwrap().0, 28.0);
+        // 横的那根：顺着它的是 x
+        assert_eq!((r.along(3.0, 9.0), Rail { of: Of::Across, ..r }.along(3.0, 9.0)), ((9.0, 3.0), (3.0, 9.0)));
     }
 }

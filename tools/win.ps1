@@ -39,6 +39,8 @@ public static class U {
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DEVMODE {
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short spec, driver, size, extra; public int fields, x, y, orient, fixedOut;
@@ -107,7 +109,8 @@ foreach ($step in $args) {
       $e = Find $name; $p = $null
       if ($e) { if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $p.SetValue($text) } else { "「$name」填不了字" } }
     }
-    'move' { $x, $y = $what -split ','; Mouse @() $x $y }
+    # 末了真动一下：光是放过去的，系统不当有人停在上面（贴靠布局不出来）
+    'move' { $x, $y = $what -split ','; Mouse @() $x $y; [U]::mouse_event(1, 1, 0, 0, [IntPtr]::Zero) }
     'click' { $x, $y = $what -split ','; Mouse @(2, 4) $x $y }
     'double' { $x, $y = $what -split ','; Mouse @(2, 4, 2, 4) $x $y }
     'right' { $x, $y = $what -split ','; Mouse @(8, 16) $x $y }
@@ -136,7 +139,7 @@ foreach ($step in $args) {
     'lang' { $l = [U]::LoadKeyboardLayoutW("0000$what", 1); "输入法 $what：$l"; [void][U]::PostMessageW($handle, 0x50, [IntPtr]::Zero, $l) }
     'where' { $e = Find $what; if ($e) { $r = $e.Current.BoundingRectangle; '{0:0},{1:0}' -f ($r.X + $r.Width / 2), ($r.Y + $r.Height / 2) } }
     'rects' { foreach ($t in $A::RootElement.FindAll($S::Children, $mine)) { $r = $t.Current.BoundingRectangle; if ($r.Width -gt 200) { '{0:0},{1:0},{2:0},{3:0} {4}' -f $r.X, $r.Y, $r.Width, $r.Height, $t.Current.Name } } }
-    'rect' { $r = $win.Current.BoundingRectangle; $dpi = [U]::GetDpiForWindow($handle); $as = [U]::GetAwarenessFromDpiAwarenessContext([U]::GetWindowDpiAwarenessContext($handle)); '{0:0},{1:0},{2:0},{3:0} {4} dpi={5}/{6}' -f $r.X, $r.Y, $r.Width, $r.Height, $win.Current.Name, $dpi, $as }
+    'rect' { $r = New-Object U+RECT; [void][U]::GetWindowRect($handle, [ref]$r); $dpi = [U]::GetDpiForWindow($handle); $as = [U]::GetAwarenessFromDpiAwarenessContext([U]::GetWindowDpiAwarenessContext($handle)); '{0:0},{1:0},{2:0},{3:0} {4} dpi={5}/{6}' -f $r.l, $r.t, ($r.r - $r.l), ($r.b - $r.t), $win.Current.Name, $dpi, $as }
     'place' { $x, $y, $w, $h = [int[]]($what -split ','); [void][U]::MoveWindow($handle, $x, $y, $w, $h, $true) }
     'shot' {
       $b = [System.Windows.Forms.SystemInformation]::VirtualScreen

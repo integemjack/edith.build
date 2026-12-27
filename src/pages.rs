@@ -860,7 +860,7 @@ impl State {
         } else {
             "看它在哪"
         };
-        let mut x = w - 16.0 - crate::frame::right();
+        let mut x = w - 16.0 - self.right();
         for (label, hit) in [("关闭", Hit::CloseView), (label, Hit::RevealView), ("复制图片", Hit::CopyView)] {
             x = self.corner(x, HEAD_Y, label, hit, look::SOFT, over);
         }

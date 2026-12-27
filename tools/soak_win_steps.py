@@ -37,9 +37,9 @@ def again(name, times, *steps, act=None):
     bad.extend([] if ok else [name])
 
 
-def back(x, y):
+def back(n):
     """点窗口右上角的一个按钮，再叫回来"""
-    do(f"click:{x},{y}", "sleep:900", quiet=True)
+    do("click:" + knob(n), "sleep:900", quiet=True)
     subprocess.run([APP, "--config", CONF], timeout=20)
     time.sleep(1.2)
 
@@ -67,8 +67,8 @@ again("终端在新窗口中打开再放回来", 4, "press:在新窗口中打开
 do("press:终端", "sleep:800")
 again("设置翻几页", 3, "press:设置", "sleep:500", "press:模型", "sleep:500", "press:扩展", "sleep:500", "press:助手", "sleep:500", "key:{ESC}", "sleep:400")
 x, y, w, h = at()
-again("最小化再叫回来", 4, act=lambda: back(x + w - 115, y + 22))
-again("关了再叫回来", 4, act=lambda: back(x + w - 23, y + 22))
+again("最小化再叫回来", 4, act=lambda: back(2))
+again("关了再叫回来", 4, act=lambda: back(0))
 again("换深浅", 4, act=lambda: (dark(True), dark(False)))
 shot("最后")
 print("  最后：", used(), flush=True)

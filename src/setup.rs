@@ -13,13 +13,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use accesskit::{Action, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
+#[cfg(windows)]
+use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{CursorIcon, Window, WindowButtons, WindowId};
 
-use crate::gfx::{Gpu, NO_CLIP, Quad, QuadRenderer, rgba};
+use crate::gfx::{Cuts, Gpu, NO_CLIP, Quad, QuadRenderer, rgba};
 use crate::icon::Icon;
 use crate::pictures::{Look, Pictures};
 use crate::reader::Reader;
@@ -29,6 +31,8 @@ use crate::{UserEvent, crash, frame, inside, look, wrap};
 
 const SIZE: (f32, f32) = (440.0, 340.0);
 const PICTURE: &str = "图标";
+/// 系统的关闭按钮在最上面这几行里（Windows 11，caption.rs）
+const HEAD: f32 = 32.0;
 
 /// 到哪一步了
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +133,7 @@ struct View {
     text: TextSys,
     pictures: Pictures,
     reader: Reader,
+    cutter: Option<Cuts>,
 }
 
 struct Little<J> {
@@ -171,12 +176,19 @@ impl<J: Job> ApplicationHandler<(u32, UserEvent)> for Little<J> {
             window.set_outer_position(PhysicalPosition::new(mid(at.x, all.width, own.width), mid(at.y, all.height, own.height)));
         }
         #[cfg(windows)]
-        {
-            frame::badge(&window);
-            frame::seat(&window);
-        }
+        frame::badge(&window);
         let reader = Reader::new(el, &window, &self.post);
         look::put_on("neutral", crate::system_dark(&window));
+        #[cfg(windows)]
+        {
+            crate::caption::looks(&window, 0.0, HEAD * window.scale_factor() as f32, look::BG);
+            frame::seat(&window);
+            // 边是系统的：里面还要这么大
+            if frame::merged() {
+                let (want, all, own) = (size.to_physical::<u32>(window.scale_factor()), window.outer_size(), window.inner_size());
+                let _ = window.request_inner_size(PhysicalSize::new(want.width + all.width - own.width, want.height + all.height - own.height));
+            }
+        }
         let wake = || {
             let p = self.post.clone();
             move || {
@@ -186,7 +198,8 @@ impl<J: Job> ApplicationHandler<(u32, UserEvent)> for Little<J> {
         let gpu = Gpu::new(&window, el.owned_display_handle(), Arc::new(wake())).unwrap_or_else(|e| crash::no_picture(&e));
         let (quads, text) = (QuadRenderer::new(&gpu.device, gpu.config.format), TextSys::new(&gpu.device, &gpu.queue, gpu.config.format, false));
         let pictures = Pictures::new(&gpu.device, gpu.config.format, wake());
-        self.view = Some(View { window, gpu, quads, text, pictures, reader });
+        let cutter = frame::merged().then(|| Cuts::new(&gpu.device, gpu.config.format));
+        self.view = Some(View { window, gpu, quads, text, pictures, reader, cutter });
         // 画好了再露出来，不闪一下白的
         self.draw();
         if let Some(v) = &self.view {
@@ -329,10 +342,14 @@ impl<J: Job> Little<J> {
         v.pictures.begin(&v.gpu.device, &v.gpu.queue);
         // 顶上一层很淡的品牌色，到一半多一点收干净
         let (from, high) = (pick(0xF1EDFF, 0x2B2545), (SIZE.1 * 0.55) as usize);
+        // 系统的按钮底下只有一种颜色：那几行不渐变
+        let flat = if frame::merged() { HEAD as usize } else { 0 };
+        #[cfg(windows)]
+        crate::caption::looks(&v.window, 0.0, HEAD * scale, from);
         for y in 0..high {
             let mix = |s: u32| {
                 let (a, b) = ((from >> s & 255) as f32, (back >> s & 255) as f32);
-                ((a + (b - a) * y as f32 / high as f32).round() as u32) << s
+                ((a + (b - a) * y.saturating_sub(flat) as f32 / (high - flat) as f32).round() as u32) << s
             };
             quads.push(Quad::fill([0.0, y as f32, w, 1.0], mix(16) | mix(8) | mix(0), 0.0, NO_CLIP));
         }
@@ -460,6 +477,11 @@ impl<J: Job> Little<J> {
         let screen = [v.gpu.config.width as f32 / scale, v.gpu.config.height as f32 / scale];
         v.quads.upload(&v.gpu.device, &v.gpu.queue, screen, scale, &quads);
         v.pictures.upload(&v.gpu.queue, screen, scale);
+        #[cfg(windows)]
+        if let Some(c) = &mut v.cutter {
+            let wide = crate::caption::buttons(&v.window) / scale;
+            c.upload(&v.gpu.queue, screen, scale, &[crate::gfx::hole([screen[0] - wide, 0.0, wide, HEAD])]);
+        }
         v.text.prepare(&v.gpu.device, &v.gpu.queue, (v.gpu.config.width, v.gpu.config.height), scale, |_| None);
         use wgpu::CurrentSurfaceTexture as Got;
         let shown = match v.gpu.frame() {
@@ -495,6 +517,9 @@ impl<J: Job> Little<J> {
             v.text.render(&mut pass, 0);
             v.quads.draw(&mut pass, below..quads.len());
             v.text.render(&mut pass, 1);
+            if let Some(c) = &v.cutter {
+                c.draw(&mut pass);
+            }
         }
         v.gpu.queue.submit(Some(enc.finish()));
         v.window.pre_present_notify();

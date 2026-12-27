@@ -16,7 +16,7 @@ use crate::places::leaf;
 use crate::rail::Of;
 use crate::ring::{Place, Zone};
 use crate::text::Src;
-use crate::viewer::Viewer;
+use crate::viewer::{self, Viewer};
 use crate::{Duration, Hit, Hold, Instant, State, brain, inside, look};
 
 pub const ROW: f32 = 26.0;
@@ -50,6 +50,8 @@ pub enum Do {
     Collapse,
     CopyRoot,
     ShowRoot,
+    /// 长的一行折下来，还是左右滚着看
+    Wrap,
     /// 图放大看
     Zoom,
     /// 那台机器上的存到这台来
@@ -194,6 +196,10 @@ fn fold(rows: &[Line], columns: usize) -> Vec<Laid> {
 }
 
 impl Files {
+    pub fn dotted(&self) -> bool {
+        self.hidden
+    }
+
     /// 从 dir 往下排，展开着的接着排；还没有的那几层记进 want
     fn lay(&mut self, dir: &str, depth: usize, brain: &brain::Brain, want: &mut Vec<String>) {
         want.push(dir.to_string());
@@ -483,6 +489,7 @@ impl State {
             Do::Collapse => self.files.open.clear(),
             Do::CopyRoot => self.copy(self.brain.root()),
             Do::ShowRoot => self.show_file(self.brain.root()),
+            Do::Wrap => self.kept.borrow_mut().switch_wrap(),
             Do::Zoom => self.viewing = path,
             Do::Keep => {
                 if let Some(path) = path {
@@ -515,7 +522,8 @@ impl State {
         }
         all.extend([
             (free && self.brain.changes.iter().any(|c| c.known), "撤回全部改动", Hit::RevertAll),
-            (true, if self.files.hidden { "不显示隐藏文件" } else { "显示隐藏文件" }, Hit::Hidden),
+            (true, "自动换行", Hit::Files(Do::Wrap)),
+            (true, "显示隐藏文件", Hit::Hidden),
             (!self.files.open.is_empty(), "目录全部收起", Hit::Files(Do::Collapse)),
             (true, "复制目录路径", Hit::Files(Do::CopyRoot)),
             (here, reveal, Hit::Files(Do::ShowRoot)),
@@ -541,11 +549,15 @@ impl State {
 
     // ---------------- 滚、拖 ----------------
 
-    pub fn wheel_files(&mut self, x: f32, y: f32, dy: f32) -> bool {
+    pub fn wheel_files(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
         if !self.card_rect(Card::Files).is_some_and(|r| inside(r, x, y)) {
             return false;
         }
+        // 不自动换行的：横着滚，或者按住 Shift 转滚轮（macOS 自己会换成横的）
+        let aside = if dx == 0.0 && self.mods.shift_key() { dy } else { dx };
+        let free = self.unwrapped() && (aside == dy || aside.abs() > dy.abs());
         match self.files.file.as_mut() {
+            Some(v) if free && inside(self.files.pane, x, y) => v.across -= aside,
             Some(v) if inside(self.files.pane, x, y) => v.scroll -= dy,
             _ => self.files.scroll -= dy,
         }
@@ -959,14 +971,18 @@ impl State {
         });
         let number = most.max().unwrap_or(0).to_string().len().max(2) as f32 * 6.7 + 10.0;
         let left = r[0] + number * 2.0 + 24.0;
-        let width = r[0] + r[2] - left - 14.0;
+        let free = self.unwrapped();
+        let width = if free { f32::INFINITY } else { r[0] + r[2] - left - 14.0 };
+        let v = self.files.file.as_mut().unwrap();
+        let d = v.diff.as_mut().unwrap();
         let mut at = had;
         if d.laid.0 != width {
             // 宽窄变了：最上面看着的那行还在最上面
             let starts = |all: &[Laid], n: usize| all.iter().take(n).filter(|l| l.0 == '…' || l.1 + l.2 > 0).count();
             let top = starts(&d.laid.1, (had / LINE_H) as usize + 1);
             let was = d.laid.0;
-            d.laid = (width, fold(&d.rows, (width / (SIZE * 0.602)).floor().max(10.0) as usize));
+            d.laid = (width, fold(&d.rows, viewer::columns(width)));
+            v.wide = if free { d.laid.1.iter().filter(|l| l.0 != '…').map(|l| viewer::breadth(&l.3)).fold(0.0, f32::max) } else { 0.0 };
             if was > 0.0 && top > 0 {
                 at = (0..d.laid.1.len()).find(|&n| starts(&d.laid.1, n + 1) == top).unwrap_or(0) as f32 * LINE_H + had % LINE_H;
             }
@@ -975,6 +991,10 @@ impl State {
         let scroll = self.scrolled_in(Place::File, r, lines.len() as f32 * LINE_H + 8.0, at);
         self.files.file.as_mut().unwrap().scroll = scroll;
         let clip = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+        // 往右滚过去的字不盖着行号和 + −
+        let inner = [left - 3.0, clip[1], clip[2], clip[3]];
+        let from = left - self.scrolled_across(r, left - r[0]);
+        let mut wide = 0.0f32;
         let first = (scroll / LINE_H).floor() as usize;
         for (i, (mark, old, new, text)) in lines.iter().enumerate().skip(first).take((r[3] / LINE_H).ceil() as usize + 1) {
             let y = r[1] + 4.0 + i as f32 * LINE_H - scroll;
@@ -1005,10 +1025,13 @@ impl State {
                 let (k, _, lh) = self.text.mono(&mark.to_string(), SIZE);
                 self.text.push(Src::Label(k), left - 14.0, y + (LINE_H - lh) / 2.0, clip, color);
             }
-            let (k, _, lh) = self.text.mono(text, SIZE);
-            self.text.push(Src::Label(k), left, y + (LINE_H - lh) / 2.0, clip, if *mark == ' ' { look::SOFT } else { look::INK });
+            let (k, lw, lh) = self.text.mono(text, SIZE);
+            self.text.push(Src::Label(k), from, y + (LINE_H - lh) / 2.0, inner, if *mark == ' ' { look::SOFT } else { look::INK });
+            wide = wide.max(lw);
         }
-        self.files.file.as_mut().unwrap().diff.as_mut().unwrap().laid.1 = lines;
+        let v = self.files.file.as_mut().unwrap();
+        v.diff.as_mut().unwrap().laid.1 = lines;
+        v.wide = if free { v.wide.max(wide) } else { 0.0 };
     }
 }
 

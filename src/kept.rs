@@ -91,6 +91,8 @@ struct Data {
     /// 看文件时左边列着单子、它多宽（拖过才有）
     file_side: bool,
     file_side_wide: Option<f32>,
+    /// 看文件时长的一行不折，左右滚着看
+    no_wrap: bool,
     /// 改过的快捷键（keys.rs）
     keys: BTreeMap<String, String>,
     /// 别的工具里有新东西时怎么办（bring.rs）：空的是提一句，auto 直接导入，off 不管；提过的不再提
@@ -291,6 +293,15 @@ impl Kept {
         self.data.file_side_wide = wide;
     }
 
+    pub fn wraps(&self) -> bool {
+        !self.data.no_wrap
+    }
+
+    pub fn switch_wrap(&mut self) {
+        self.data.no_wrap ^= true;
+        self.save();
+    }
+
     pub fn key(&self, id: &str) -> Option<&str> {
         self.data.keys.get(id).map(String::as_str)
     }
@@ -378,7 +389,8 @@ impl Kept {
             return; // 不放大时多大还是记着的那样
         }
         let s = w.scale_factor();
-        let size: LogicalSize<f64> = w.inner_size().to_logical(s);
+        // 边是系统的时，开窗口说的大小是连边一起的（caption.rs）
+        let size: LogicalSize<f64> = if crate::frame::merged() { w.outer_size() } else { w.inner_size() }.to_logical(s);
         // Wayland 不说窗口在哪
         let at = w.outer_position().map(|p| if cfg!(target_os = "macos") { (p.x as f64 / s, p.y as f64 / s) } else { (p.x as f64, p.y as f64) });
         let (x, y) = at.unwrap_or(self.data.window.map_or((-1e6, -1e6), |w| (w[0], w[1])));
@@ -530,6 +542,11 @@ impl State {
     pub fn fit_least(&self) {
         let z = self.zoom.max(1.0) as f64;
         let least = if self.alone.is_some() { ALONE } else { LEAST };
+        // winit 说一次就照画布重排一次大小，不算系统的边框：窗口一回比一回小。自己来
+        #[cfg(windows)]
+        if crate::frame::merged() {
+            return crate::caption::least(&self.window, least.0 * z, least.1 * z);
+        }
         self.window.set_min_inner_size(Some(LogicalSize::new(least.0 * z, least.1 * z)));
     }
 }

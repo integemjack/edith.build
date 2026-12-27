@@ -1,18 +1,31 @@
 //! 从哪里开始：还没打开目录时、带会话走时选地方的那页，和空着的对话上那几个最近的目录（同 Friday 的）。
 
+use std::time::{Duration, Instant};
+
 use crate::gfx::{NO_CLIP, Quad};
 use crate::icon::Icon;
 use crate::machines;
 use crate::pages::{Kind, Page};
 use crate::places::{Place, titles};
+use crate::shapes::{Shape, Sign};
 use crate::text::Src;
 use crate::{Hit, State, look};
 
 /// 空着的对话上最多列几个
 const FEW: usize = 4;
 const CHIP: f32 = 46.0;
+/// 没人碰窗口，中间的环再动多久就歇着
+const AWAKE: Duration = Duration::from_secs(120);
 
 impl State {
+    /// 有人动了鼠标、键盘
+    pub fn stir(&mut self) {
+        if self.stirred.elapsed() >= AWAKE {
+            self.window.request_redraw();
+        }
+        self.stirred = Instant::now();
+    }
+
     pub fn pick_place(&mut self) {
         self.page = Some(Page::new(Kind::Place { give: None }));
     }
@@ -93,7 +106,10 @@ impl State {
         let two = w >= 560.0;
         let wide = if two { (w - 64.0).min(560.0) } else { (w - 48.0).min(320.0) };
         let rows = if two { dirs.len().div_ceil(2) } else { dirs.len() };
-        let tall = 78.0 + if rows > 0 { 22.0 + rows as f32 * (CHIP + 8.0) } else { 0.0 };
+        // 中间的图标：我们自己的环，立体的，一直在动。地方小就小一点
+        let ring = if h >= 260.0 { 84.0 } else { 40.0 };
+        let head = ring + 50.0;
+        let tall = head + if rows > 0 { 22.0 + rows as f32 * (CHIP + 8.0) } else { 0.0 };
         if h < 90.0 {
             return;
         }
@@ -101,10 +117,14 @@ impl State {
         if tall > h {
             dirs.clear();
         }
-        let tall = if dirs.is_empty() { 78.0 } else { tall };
+        let tall = if dirs.is_empty() { head } else { tall };
         let (mid, mut y) = (x + w / 2.0, y + ((h - tall) * 0.45).max(0.0));
-        self.text.push(Src::Icon(Icon::Sparkles, 34), mid - 17.0, y, NO_CLIP, look::ACCENT);
-        y += 46.0;
+        let awake = self.stirred.elapsed() < AWAKE;
+        if awake {
+            self.wake_by(self.stirred + AWAKE);
+        }
+        self.shapes.put("home", Sign { shape: Shape::Home, run: awake, bad: false }, [mid - ring / 2.0, y, ring, ring], NO_CLIP, 1.0);
+        y += ring + 12.0;
         let (k, lw, _) = self.text.label("有什么可以帮你？", 20.0, true, None);
         self.text.push(Src::Label(k), mid - lw / 2.0, y, NO_CLIP, look::INK);
         y += 54.0;

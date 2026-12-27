@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::ear::{Said, Tell, join};
 use crate::proto::mark;
+use crate::voice::HEARD;
 
 /// 起来、收尾最多等这么久；没人说话了留这么久
 const LATE: Duration = Duration::from_secs(12);
@@ -38,7 +39,15 @@ struct Live {
     closed: Option<Instant>,
     /// 不再往外说
     done: bool,
+    /// 网页说连不上认字的服务器；听到有人说了多久（采样）、来过字了
+    lost: bool,
+    spoke: usize,
+    heard: bool,
 }
+
+/// 说了这么久还没有字，那边又连不上：不等它自己认输了
+const ENOUGH: usize = HEARD as usize;
+const LOST: &str = "连不上微软认字的服务器";
 
 /// 开着的那个 Edge
 struct Edge {
@@ -78,6 +87,16 @@ impl Turn {
         self.more.notify_all();
     }
 
+    /// 听不了了就说一声
+    fn check(&self) {
+        let l = self.live.lock().unwrap();
+        let hopeless = l.lost && !l.heard && l.spoke >= ENOUGH;
+        drop(l);
+        if hopeless {
+            self.over(Some(LOST.into()));
+        }
+    }
+
     fn done(&self) -> bool {
         self.live.lock().unwrap().done
     }
@@ -101,7 +120,10 @@ impl Ear {
         let mut l = self.0.live.lock().unwrap();
         if l.closed.is_none() {
             l.sound.extend(pcm.iter().flat_map(|v| v.to_le_bytes()));
+            l.spoke += if crate::print::loud(pcm) > 0.05 { pcm.len() } else { 0 };
             self.0.more.notify_all();
+            drop(l);
+            self.0.check();
         }
     }
 
@@ -251,13 +273,19 @@ impl Edge {
         drop(t);
         let text = v["parts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).fold(String::new(), join);
         mark(|| format!("Edge 第 {n} 回 {text} {}", if over { "完" } else { "" }));
+        if let Some(lost) = v["lost"].as_bool() {
+            mark(|| format!("Edge 第 {n} 回 {}", if lost { LOST } else { "又连上了" }));
+            turn.live.lock().unwrap().lost = lost;
+            turn.check();
+        }
         if !text.is_empty() && !turn.done() {
+            turn.live.lock().unwrap().heard = true;
             (turn.tell)(Said::Text(text));
         }
         if over {
             turn.over(match v["why"].as_str().unwrap_or("") {
                 "" => None,
-                "network" => Some("连不上微软认字的服务器".into()),
+                "network" => Some(LOST.into()),
                 "not-allowed" | "service-not-allowed" => Some("这台的 Edge 不让用语音识别".into()),
                 "language-not-supported" => Some("Edge 听不了这种话".into()),
                 other => Some(format!("Edge 的语音识别停了：{other}")),
@@ -320,13 +348,18 @@ mod here {
         AT.is_some()
     }
 
+    /// 先叫起来：它要两三秒，等真开口了再叫，头几个字就来得晚
+    pub fn warm() {
+        let mut edge = OPEN.lock().unwrap();
+        if able() && edge.as_ref().is_none_or(|e| e.turns.lock().unwrap().gone) {
+            *edge = Edge::open(mine(), start);
+        }
+    }
+
     /// 不用问。要接着听好多句的（跟助手说话）先叫起来，头一句就不用等
     pub fn allow(then: impl Fn(bool) + 'static) -> bool {
         if able() {
-            let mut edge = OPEN.lock().unwrap();
-            if edge.as_ref().is_none_or(|e| e.turns.lock().unwrap().gone) {
-                *edge = Edge::open(mine(), start);
-            }
+            warm();
             then(true);
         }
         able()
@@ -390,7 +423,7 @@ mod here {
 }
 
 #[cfg(windows)]
-pub use here::{able, allow, refused};
+pub use here::{able, allow, refused, warm};
 
 #[cfg(test)]
 mod tests {
@@ -485,6 +518,45 @@ mod tests {
         // 不知道暗号的什么都问不到
         let bare = &opened[0][..opened[0].trim_end_matches('/').rfind('/').unwrap() + 1];
         assert!(ask(bare, "next", "").0.contains("404") && ask(&opened[0], "", "").0.contains("200 OK"));
+    }
+
+    /// 连不上微软的服务器：说了一秒还没有字就算了；来过字的接着听
+    #[test]
+    fn gives_up_soon_when_the_server_is_out_of_reach() {
+        for (says, end) in [(&["{\"lost\":true}"][..], "完：连不上微软认字的服务器"), (&["{\"parts\":[\"听到了\"]}", "{\"lost\":true}"], "听到了")] {
+            let (tx, rx) = channel();
+            let start = move |url: &str| {
+                let url = url.to_string();
+                std::thread::spawn(move || {
+                    let (host, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+                    let mut to = TcpStream::connect(host).unwrap();
+                    write!(to, "POST /{path}next HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    let mut from = BufReader::new(to);
+                    let mut line = String::new();
+                    while !line.starts_with("X-Turn: ") {
+                        line.clear();
+                        assert!(from.read_line(&mut line).unwrap() > 0);
+                    }
+                    says.iter().for_each(|body| drop(ask(&url, &format!("said?{}", line[8..].trim()), body)));
+                    drop(from.read_to_end(&mut Vec::new()));
+                });
+                Some(Box::new(|_| true) as Life)
+            };
+            let ear = Ear::at(&Mutex::new(None), Box::new(move |said| drop(tx.send(said))), || Edge::open("zh-CN", start)).unwrap();
+            assert!(matches!(rx.recv().unwrap(), Said::Ready));
+            // 没出声的不算
+            ear.hear(&[0; 32000]);
+            let mut last = String::new();
+            for _ in 0..20 {
+                ear.hear(&[9000; 1600]);
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Said::Text(t)) => last = t,
+                    Ok(Said::Over(why)) => last = format!("完：{}", why.unwrap_or_default()),
+                    _ => {}
+                }
+            }
+            assert_eq!(last, end);
+        }
     }
 
     #[test]
