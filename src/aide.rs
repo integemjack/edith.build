@@ -209,6 +209,7 @@ impl Aide {
         use std::collections::{HashMap, HashSet};
         // 用的工具画在用它的那条回复里；那条不给看的、没拿到的，照旧自己一行
         let shown: HashSet<&str> = self.entries.iter().filter(|e| e.kind == "assistant" && e.shown()).map(|e| e.id.as_str()).collect();
+        let known: HashSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
         let within = |e: &'_ Entry| e.within().and_then(|id| shown.get(id).copied());
         let mut used: HashMap<&str, Vec<&Entry>> = HashMap::new();
         for e in &self.entries {
@@ -217,6 +218,11 @@ impl Aide {
         let mut msgs: Vec<(Msg, bool)> = Vec::new();
         let (mut using, mut day, today) = (false, None, when::today());
         for e in self.entries.iter().filter(|e| within(e).is_none()) {
+            // 用它们的那条、连着的前几个还在更早那批里：等那批来了再画。先画的话那批一到就并过去了，对不上位置，画面跳走
+            let lone = |e: &Entry| e.kind == "tool" && e.within().is_none_or(|id| !known.contains(id));
+            if self.older && msgs.is_empty() && lone(e) {
+                continue;
+            }
             let Some(m) = e.msg(used.get(&*e.id).map_or(&[], |t| t)) else { continue };
             // 换了一天隔开；最上面那天的等前面的都来了再写（不然补上来的在它上面）
             let on = when::date(brain::parse_iso(&e.at));
@@ -770,6 +776,7 @@ impl Aide {
                 self.hellos += 1;
                 self.terminals = v["state"]["terminals"]["terminals"].as_array().cloned().unwrap_or_default();
                 self.browser = v["state"]["browser"].clone();
+                crate::web::again(&mut self.loads, &self.browser["downloads"]);
                 self.ask("assistant.subscribe", json!({ "count": BATCH }), Ask::Subscribe);
                 self.ask("voice.state", json!({}), Ask::Voice);
             }
@@ -1940,6 +1947,9 @@ for line in sys.stdin:
         assert_eq!(look(vec![reply(), tool("t1", "a", first), tool("t3", "a", 999)]), [want.as_str()]);
         // 没说话先用的在最前面；还没出字、不给看的那条：工具自己一行
         assert_eq!(look(vec![tool("t1", "a", 0), reply()])[0], format!("a: {sent} | {said} | <给看的内容 清单>"));
+        // 用它的那条还在更早那批里：先不画
+        assert_eq!(look(vec![tool("t0", "更早的", 3), reply()]).len(), 1);
+        assert_eq!(look(vec![reply(), tool("t0", "更早的", 3)]).len(), 2);
         let quiet = entry("a", "assistant", "", json!({ "silent": true }));
         assert_eq!(look(vec![tool("t1", "a", 0), tool("t2", "a", 0), quiet]), [format!("t1: {sent} | {sent}")]);
 

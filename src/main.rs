@@ -818,6 +818,8 @@ struct State {
     aide: aide::Aide,
     /// 正往那台带配置（bring.rs）
     carrying: Option<bring::Carrying>,
+    /// 从那台取回来、正在放进「下载」的
+    storing: Vec<opener::Storing>,
     /// 导入分几头：大脑搬完了还要助手搬的（bring.rs）
     rest: Option<bring::Rest>,
     /// 别的工具里有、这里没有的（bring.rs）
@@ -1330,6 +1332,9 @@ impl State {
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
         self.drop_aide(same);
         self.line = self.brain.leave().filter(|_| same);
+        if let Some(left) = self.brain.fetch.take() {
+            self.say(format!("「{}」没取完，换了地方就停了", places::leaf(&left.path)));
+        }
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
@@ -3746,6 +3751,7 @@ impl App {
             files: Default::default(),
             aide: Default::default(),
             carrying: None,
+            storing: Vec::new(),
             rest: None,
             news: None,
             over: None,

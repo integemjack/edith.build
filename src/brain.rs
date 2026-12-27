@@ -2307,6 +2307,8 @@ impl Brain {
         // 没传完的附件接着传
         let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
         self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
+        // 正在重连时点了要取的
+        self.fetch_on();
         // 断了重连的：打开着的那段重新取
         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
             self.look_changes(&id);

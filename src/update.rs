@@ -578,6 +578,10 @@ impl State {
 
     pub fn switch_updates(&mut self) {
         let on = !self.kept.borrow().updates();
+        self.set_updates(on);
+    }
+
+    pub fn set_updates(&mut self, on: bool) {
         self.kept.borrow_mut().set_updates(on);
         if let Some(to) = &self.updater {
             let _ = to.send(Ask::Auto(on));

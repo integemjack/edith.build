@@ -75,7 +75,7 @@ impl State {
             return self.dress();
         }
         if taste == Taste::NoUpdates {
-            return self.switch_updates();
+            return self.set_updates(false);
         }
         let mut kept = self.kept.borrow_mut();
         match taste {
@@ -84,10 +84,11 @@ impl State {
                 kept.show_full(true);
                 self.brain.changed = self.brain.changed.max(Changed::All);
             }
-            Taste::NoTray => kept.switch_tray(),
-            Taste::Deaf => kept.switch_deaf(),
+            // 大脑那半没搬成会再点一次：已经是了就不动，别翻回去
+            Taste::NoTray if kept.tray() => kept.switch_tray(),
+            Taste::Deaf if kept.listens() => kept.switch_deaf(),
             Taste::Talk(combo) => kept.set_key("dictate", Some(combo)),
-            Taste::Scheme(_) | Taste::NoUpdates => {}
+            Taste::Scheme(_) | Taste::NoUpdates | Taste::NoTray | Taste::Deaf => {}
         }
     }
 }

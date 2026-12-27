@@ -23,16 +23,17 @@ def edges():
 
 def again(name, times, *steps, act=None):
     """分四截做：头一截是热身。steps 一次交给 win.ps1 做一截的；act 是一次一次叫的"""
-    rows = []
+    rows, missed = [], 0
     for part in range(4):
         said = do(*(steps * times), quiet=True) if steps else [act() for _ in range(times)]
-        if part == 0 and "没有「" in str(said):
+        if "没有「" in str(said):
+            missed += str(said).count("没有「")
             print("  ", str(said)[:300])
         time.sleep(4)
         rows.append(used())
     grew = [round(b - a, 1) for a, b in zip(rows[1], rows[3])]
-    ok = grew[0] < 6 and grew[1] < 25 and grew[2] < 4 and grew[3] < 6 and grew[4] < 6
-    print(f"◆ {name}，{times * 4} 回：", "没越占越多" if ok else "✗ 还在涨", "｜", " → ".join(f"{r[0]:.0f} MB" for r in rows), "｜ 后一半涨了：内存 {} MB，句柄 {:.0f}，线程 {:.0f}，画图 {}，窗口 {}".format(*grew), flush=True)
+    ok = grew[0] < 6 and grew[1] < 25 and grew[2] < 4 and grew[3] < 6 and grew[4] < 6 and not missed
+    print(f"◆ {name}，{times * 4} 回：", "没越占越多" if ok else f"✗ {missed} 下没按到，不算数" if missed else "✗ 还在涨", "｜", " → ".join(f"{r[0]:.0f} MB" for r in rows), "｜ 后一半涨了：内存 {} MB，句柄 {:.0f}，线程 {:.0f}，画图 {}，窗口 {}".format(*grew), flush=True)
     bad.extend([] if ok else [name])
 
 
@@ -71,4 +72,4 @@ again("关了再叫回来", 4, act=lambda: back(x + w - 23, y + 22))
 again("换深浅", 4, act=lambda: (dark(True), dark(False)))
 shot("最后")
 print("  最后：", used(), flush=True)
-print("◆ 还在涨的：", bad or "没有")
+print("◆ 没过的：", bad or "没有")

@@ -19,6 +19,8 @@ use crate::{Composer, Hit, Hold, State, inside, look};
 
 /// 鼠标动、滚轮多久递一次
 const EACH: Duration = Duration::from_millis(25);
+/// 拖着边时，隔多久才改一次画面大小
+const RESIZE: Duration = Duration::from_millis(120);
 /// 下载最多列几个
 const MOST: usize = 3;
 const MAC: bool = cfg!(target_os = "macos");
@@ -87,6 +89,17 @@ pub fn heard(loads: &mut Vec<Load>, p: &Value) {
     }
 }
 
+/// 断过，又连上了：还在下的照后台现在说的；它也不知道了的（重启过、是旧的），不再当还在下
+pub fn again(loads: &mut Vec<Load>, now: &Value) {
+    let going: Vec<String> = loads.iter().filter(|l| l.state == "progress").map(|l| l.id.clone()).collect();
+    for id in going {
+        match now.as_array().into_iter().flatten().find(|p| p["id"] == *id) {
+            Some(p) => heard(loads, p),
+            None => loads.iter_mut().filter(|l| l.id == id).for_each(|l| (l.state, l.halted) = ("lost".into(), false)),
+        }
+    }
+}
+
 impl Load {
     /// 名字后面写什么
     fn says(&self) -> String {
@@ -94,6 +107,7 @@ impl Load {
             "done" if self.here.is_some() => "存在这台的「下载」里了".into(),
             "done" => "下好了".into(),
             "failed" => "没下成".into(),
+            "lost" => "断开过，不知道下完没有".into(),
             _ if self.part > 0.0 => format!("{:.0}%", self.part * 100.0),
             _ if self.got > 0 => bytes(self.got),
             _ => "正在下".into(),
@@ -117,6 +131,8 @@ pub struct Web {
     moved: Option<(f32, f32)>,
     wheel: (f32, f32),
     sent: Option<Instant>,
+    /// 上回什么时候说要多大的画面
+    sized: Option<Instant>,
     /// 连着点了几下、最后点在哪（输入法的候选框摆在那儿）
     clicks: u32,
     at: (f32, f32),
@@ -262,6 +278,12 @@ impl State {
         let sharp = scale > 1.2 && self.place.as_ref().is_some_and(|p| p.host.is_none());
         let want = tab.map(|id| (id, (w as f32 * scale) as u32, (h as f32 * scale) as u32));
         if self.aide.connected() && want != self.aide.watching {
+            // 正拖着边：大小别一帧一改，那边每改一次都重排、重开画面
+            let same = want.as_ref().map(|t| &t.0) == self.aide.watching.as_ref().map(|t| &t.0);
+            if let Some(at) = self.web.sized.map(|t| t + RESIZE).filter(|at| same && *at > Instant::now()) {
+                return self.wake_by(at);
+            }
+            self.web.sized = Some(Instant::now());
             let had = std::mem::replace(&mut self.aide.watching, want.clone());
             if had.as_ref().map(|t| &t.0) != want.as_ref().map(|t| &t.0) && !self.in_sheet() && !unseen {
                 self.pictures.drop_live();
@@ -281,9 +303,10 @@ impl State {
     fn tell_loads(&mut self) {
         let (now, seen) = (self.brain.current().map(str::to_string), self.at_web());
         let mut says = None;
-        for l in self.aide.loads.iter_mut().filter(|l| l.state != "progress" && !l.told) {
+        // 正看着别的会话：切回来再说
+        for l in self.aide.loads.iter_mut().filter(|l| l.state != "progress" && !l.told && now.as_ref().is_some_and(|id| l.session.eq_ignore_ascii_case(id))) {
             l.told = true;
-            if !seen && now.as_ref().is_some_and(|id| l.session.eq_ignore_ascii_case(id)) {
+            if !seen {
                 says = Some(format!("网页里的「{}」{}", l.name, l.says()));
             }
         }
@@ -369,6 +392,7 @@ impl State {
                 self.web.keys = None;
                 self.chat.at_bottom = true;
             }
+            Do::Halt(_) if !self.aide.connected() => self.say("那台的助手程序还没连上，现在停不了".into()),
             Do::Halt(i) => {
                 let Some(l) = self.aide.loads.get_mut(i) else { return };
                 l.halted = true;
@@ -700,6 +724,17 @@ mod tests {
         // 旧的后台程序不说是哪一个
         heard(&mut all, &json!({ "name": "x" }));
         assert_eq!(all, []);
+        // 断过：还在下的照后台说的，它也不知道的就说不知道；下好了的不动
+        heard(&mut all, &said("progress", 0.5, 9));
+        again(&mut all, &json!([said("done", 1.0, 9)]));
+        assert_eq!(all[0].says(), "下好了");
+        again(&mut all, &Value::Null);
+        assert_eq!(all[0].says(), "下好了");
+        heard(&mut all, &said("progress", 0.5, 9));
+        again(&mut all, &json!([{ "id": "别的" }]));
+        assert_eq!(all[0].says(), "断开过，不知道下完没有");
+        heard(&mut all, &said("progress", 0.7, 9));
+        assert_eq!(all[0].says(), "70%");
     }
 
     #[test]

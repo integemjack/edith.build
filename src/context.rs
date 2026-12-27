@@ -313,9 +313,8 @@ impl State {
             Do::Reveal => self.show_file(p.link),
             Do::Outside => self.open_outside(&p.link),
             Do::Keep => {
-                self.say(format!("正在取「{}」…", crate::places::leaf(&p.link)));
                 let path = self.brain.full(&p.link);
-                self.fetch_there(&path, true);
+                self.keep_there(&path);
             }
             Do::Code(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);

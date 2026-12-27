@@ -29,7 +29,20 @@ pub struct Fetch {
     from: crate::Instant,
     /// 取回来是存着，不是打开看看
     keep: bool,
+    done: bool,
 }
+
+/// 没取完就不要了的（停下、断了、换了地方）：半截的删掉
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.to);
+        }
+    }
+}
+
+/// 正在放进「下载」的：是那台的哪个文件、放好了没有
+pub type Storing = (String, std::sync::mpsc::Receiver<std::io::Result<PathBuf>>);
 
 /// 取回来了：放在哪、是那台的哪个文件、是不是要存着
 pub struct Got {
@@ -39,6 +52,11 @@ pub struct Got {
 }
 
 impl Fetch {
+    /// 取了百分之几
+    fn part(&self) -> f64 {
+        self.got as f64 / self.size.max(1) as f64 * 100.0
+    }
+
     /// dir：放在哪（一天前取的顺手清掉）
     pub fn new(path: &str, dir: &Path, keep: bool) -> std::io::Result<Fetch> {
         std::fs::create_dir_all(dir)?;
@@ -51,7 +69,7 @@ impl Fetch {
         let name: String = leaf(path).chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
         let to = dir.join(format!("{stamp}-{name}"));
-        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now(), keep })
+        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now(), keep, done: false })
     }
 
     /// 又来一截；取完了回放在哪
@@ -59,15 +77,12 @@ impl Fetch {
         self.file.write_all(bytes).map_err(|e| format!("存不下：{e}"))?;
         self.got += bytes.len() as u64;
         self.size = size;
-        match (self.got >= size, bytes.is_empty()) {
+        self.done = self.got >= size;
+        match (self.done, bytes.is_empty()) {
             (true, _) => Ok(Some(self.to.clone())),
             (false, true) => Err("没取全，再试一次".into()),
             _ => Ok(None),
         }
-    }
-
-    pub fn drop_it(self) {
-        let _ = std::fs::remove_file(&self.to);
     }
 }
 
@@ -103,10 +118,11 @@ fn put(at: &Path, dir: &Path) -> std::io::Result<PathBuf> {
         }
         to = dir.join(format!("{stem} ({n}){ext}"));
     }
-    // 不在一个盘上挪不动
+    // 不在一个盘上挪不动；放不下的别留半个
     if std::fs::rename(at, &to).is_err() {
-        std::fs::copy(at, &to)?;
+        let copied = std::fs::copy(at, &to).inspect_err(|_| drop(std::fs::remove_file(&to)));
         let _ = std::fs::remove_file(at);
+        copied?;
     }
     Ok(to)
 }
@@ -182,10 +198,13 @@ impl State {
 
     /// 那台机器上的取回来：打开看看，或者存着
     pub fn fetch_there(&mut self, path: &str, keep: bool) {
+        if self.storing.iter().any(|s| s.0 == path) {
+            return;
+        }
         if let Some(fetch) = self.brain.fetch.take() {
             // 再点一下是停下（双击的第二下不算）；在取别的就先等它
             if fetch.path == path && fetch.from.elapsed().as_millis() > 600 {
-                return fetch.drop_it();
+                return;
             }
             if fetch.path != path {
                 self.say(format!("还在取「{}」，取完再取这个", leaf(&fetch.path)));
@@ -196,16 +215,42 @@ impl State {
         }
     }
 
-    /// 取回来了：打开；要存着的放进「下载」
+    /// 右键点的「存到这台」：菜单上看不到取了多少，在取着的就接着取，不当成停下
+    pub fn keep_there(&mut self, path: &str) {
+        if let Some(fetch) = self.brain.fetch.as_mut().filter(|f| f.path == path) {
+            fetch.keep = true;
+            let part = fetch.part();
+            return self.say(format!("正在取「{}」，{part:.0}% 了", leaf(path)));
+        }
+        let free = self.brain.fetch.is_none();
+        self.fetch_there(path, true);
+        if free && self.brain.fetch.is_some() {
+            self.say(format!("正在取「{}」…", leaf(path)));
+        }
+    }
+
+    /// 取回来了：打开；要存着的放进「下载」（不在一个盘上要拷，在后台做）
     pub fn follow_fetch(&mut self) {
-        match self.brain.fetched.take() {
-            Some(Ok(got)) if got.keep => match put(&got.at, &downloads()) {
+        let done: Vec<_> = self.storing.iter().enumerate().filter_map(|(i, s)| s.1.try_recv().ok().map(|r| (i, r))).collect();
+        for (i, result) in done.into_iter().rev() {
+            let (path, _) = self.storing.remove(i);
+            match result {
                 Ok(to) => {
                     self.say(format!("存在这台的「下载」里了：{}", leaf(&to.to_string_lossy())));
-                    self.brought(&got.path, to);
+                    self.brought(&path, to);
                 }
                 Err(e) => self.say(format!("存不下：{e}")),
-            },
+            }
+        }
+        match self.brain.fetched.take() {
+            Some(Ok(got)) if got.keep => {
+                let ((tx, rx), proxy) = (std::sync::mpsc::channel(), self.proxy.clone());
+                self.storing.push((got.path, rx));
+                std::thread::spawn(move || {
+                    let _ = tx.send(put(&got.at, &downloads()));
+                    let _ = proxy.send_event(crate::UserEvent::Wake);
+                });
+            }
             Some(Ok(got)) => {
                 if let Err(why) = open_file(&got.at) {
                     self.say(why);
@@ -222,8 +267,11 @@ impl State {
     }
 
     fn fetched_part(&self, full: &str) -> Option<String> {
+        if self.storing.iter().any(|s| s.0 == full) {
+            return Some("正在存…".into());
+        }
         let f = self.brain.fetch.as_ref().filter(|f| f.path == full)?;
-        Some(format!("停下 · 取了 {:.0}%", f.got as f64 / f.size.max(1) as f64 * 100.0))
+        Some(format!("停下 · 取了 {:.0}%", f.part()))
     }
 
     /// 按钮上写什么
@@ -254,9 +302,6 @@ impl brain::Brain {
             done => {
                 let fetch = self.fetch.take().unwrap();
                 let (path, keep) = (fetch.path.clone(), fetch.keep);
-                if done.is_err() {
-                    fetch.drop_it();
-                }
                 self.fetched = done.transpose().map(|got| got.map(|at| Got { at, path, keep }));
             }
         }
@@ -297,7 +342,12 @@ mod tests {
         assert_eq!(f.take(b"abc", 5), Ok(None));
         let at = f.take(b"de", 5).unwrap().unwrap();
         assert!(at.to_string_lossy().ends_with("-演示.mp4") && std::fs::read(&at).unwrap() == b"abcde");
-        assert!(f.take(b"", 9).is_err());
+        // 没取完就不要了：半截的不留
+        let mut half = Fetch::new("/那边/b.mp4", &dir.join("half"), true).unwrap();
+        assert!(half.take(b"abc", 5).is_ok() && half.take(b"", 5).is_err());
+        drop(half);
+        assert_eq!(std::fs::read_dir(dir.join("half")).unwrap().count(), 0);
+        drop(f);
         // 存着的：名字照原来的，有同名的不盖
         let home = dir.join("下载");
         let first = put(&at, &home).unwrap();
@@ -305,7 +355,6 @@ mod tests {
         let second = put(&at, &home).unwrap();
         assert_eq!((first, std::fs::read(&second).unwrap()), (home.join("演示.mp4"), b"new".to_vec()));
         assert_eq!(second, home.join("演示 (1).mp4"));
-        f.drop_it();
         assert!(!at.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
