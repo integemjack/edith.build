@@ -49,11 +49,19 @@ if [ -n "${EDITH_BRAIN:-}" ]; then
   BRAIN="$EDITH_BRAIN"; BRAIN_TAG="${EDITH_BRAIN_TAG:?给了 EDITH_BRAIN 也要给 EDITH_BRAIN_TAG}"
 else
   FROM=https://github.com/integemjack/edith/releases
-  curl -fsSL --retry 3 "$FROM/latest/download/SHA256SUMS" -o "$WORK/SUMS"
-  LINE="$(grep -E "  edith-v[0-9.]+-${KEY}\.tar\.gz$" "$WORK/SUMS")"
-  FILE="${LINE##* }"; BRAIN_TAG="${FILE#edith-}"; BRAIN_TAG="${BRAIN_TAG%-"${KEY}".tar.gz}"
-  curl -fsSL --retry 3 "$FROM/download/${BRAIN_TAG}/${FILE}" -o "$WORK/$FILE"
-  (cd "$WORK" && echo "$LINE" | shasum -a 256 -c -)
+  fetch() {
+    curl -fsSL --retry 3 "$FROM/latest/download/SHA256SUMS" -o "$WORK/SUMS" &&
+      LINE="$(grep -E "  edith-v[0-9.]+-${KEY}\.tar\.gz$" "$WORK/SUMS")" &&
+      FILE="${LINE##* }" && BRAIN_TAG="${FILE#edith-}" && BRAIN_TAG="${BRAIN_TAG%-"${KEY}".tar.gz}" &&
+      curl -fsSL --retry 3 "$FROM/download/${BRAIN_TAG}/${FILE}" -o "$WORK/$FILE" &&
+      (cd "$WORK" && echo "$LINE" | shasum -a 256 -c -)
+  }
+  # edith 正好在换新版：刚看到的那一版转眼就删了，等一会儿从头再取
+  for n in 1 2 3 4 5 6; do
+    if fetch; then break; fi
+    [ "$n" -lt 6 ] || { echo "取不到 edith 的包" >&2; exit 1; }
+    sleep 20
+  done
   tar -xzf "$WORK/$FILE" -C "$WORK"
   BRAIN="$WORK/${FILE%.tar.gz}/edith"
 fi

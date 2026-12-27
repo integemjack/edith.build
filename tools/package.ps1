@@ -18,12 +18,22 @@ $program = "target/$Target/release/edith-desktop.exe"
 # 跑一下看是不是这一版（自动更新换上之前也这么看）
 if ("$(& $program --version | Out-String)".Trim() -ne $Tag) { throw "编出来的跑不起来，或者不是 $Tag" }
 $from = 'https://github.com/integemjack/edith/releases'
-Invoke-WebRequest "$from/latest/download/SHA256SUMS" -OutFile "$work/SUMS"
-$line = Get-Content "$work/SUMS" | Where-Object { $_ -match "^([0-9a-f]{64})\s+\*?(edith-(v[\d.]+)-$key\.zip)$" } | Select-Object -First 1
-if (-not $line -or $line -notmatch "^([0-9a-f]{64})\s+\*?(edith-(v[\d.]+)-$key\.zip)$") { throw "最新的 edith 发布里没有 $key 的包" }
-$sha, $file, $brain = $Matches[1], $Matches[2], $Matches[3]
-Invoke-WebRequest "$from/download/$brain/$file" -OutFile "$work/$file"
-if ((Get-FileHash "$work/$file" -Algorithm SHA256).Hash -ne $sha) { throw 'edith 的包校验不对' }
+# edith 正好在换新版：刚看到的那一版转眼就删了，等一会儿从头再取
+for ($n = 1; ; $n++) {
+    try {
+        Invoke-WebRequest "$from/latest/download/SHA256SUMS" -OutFile "$work/SUMS"
+        $line = Get-Content "$work/SUMS" | Where-Object { $_ -match "^([0-9a-f]{64})\s+\*?(edith-(v[\d.]+)-$key\.zip)$" } | Select-Object -First 1
+        if (-not $line -or $line -notmatch "^([0-9a-f]{64})\s+\*?(edith-(v[\d.]+)-$key\.zip)$") { throw "最新的 edith 发布里没有 $key 的包" }
+        $sha, $file, $brain = $Matches[1], $Matches[2], $Matches[3]
+        Invoke-WebRequest "$from/download/$brain/$file" -OutFile "$work/$file"
+        if ((Get-FileHash "$work/$file" -Algorithm SHA256).Hash -ne $sha) { throw 'edith 的包校验不对' }
+        break
+    } catch {
+        if ($n -ge 6) { throw }
+        Write-Host "没取到，再试：$_"
+        Start-Sleep 20
+    }
+}
 Expand-Archive "$work/$file" "$work/brain"
 Copy-Item (Get-ChildItem "$work/brain" -Recurse -Filter edith.exe | Select-Object -First 1).FullName "$work/$name/"
 Copy-Item $program "$work/$name/"
