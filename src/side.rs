@@ -665,6 +665,7 @@ impl State {
         let (busy, waits) = self.aide.board.working();
         let (shape, says) = match () {
             _ if self.aide.on_call() => (Shape::Hear, "在说话".into()),
+            _ if self.aide.begs() => (Shape::Wait, "在等你确认".into()),
             _ if waits > 0 => (Shape::Wait, format!("{waits} 段在等你")),
             _ if busy > 0 => (Shape::Text, format!("{busy} 段在跑")),
             _ if self.aide.connected() => (Shape::Text, "没有在跑的".into()),

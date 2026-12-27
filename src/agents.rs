@@ -123,9 +123,16 @@ pub fn agent_color(a: &Agent, st: St) -> u32 {
     }
 }
 
+/// 用了多久：1:05、2:03:05，过了一天写「3 天 2 小时」（等人点头可以等很久）
 pub fn fmt_t(t: f32) -> String {
     let t = t.max(0.0) as u32;
-    format!("{}:{:02}", t / 60, t % 60)
+    let (day, hour, minute, second) = (t / 86400, t / 3600 % 24, t / 60 % 60, t % 60);
+    match (day, hour) {
+        (0, 0) => format!("{minute}:{second:02}"),
+        (0, _) => format!("{hour}:{minute:02}:{second:02}"),
+        (_, 0) => format!("{day} 天"),
+        _ => format!("{day} 天 {hour} 小时"),
+    }
 }
 
 /// 画着的那段会话
@@ -559,5 +566,14 @@ impl Overview3d {
             }
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_waits_read_as_hours_and_days() {
+        let all = [0.0, 65.9, 3599.0, 7385.0, 86400.0, 3.0 * 86400.0 + 2.5 * 3600.0].map(super::fmt_t);
+        assert_eq!(all, ["0:00", "1:05", "59:59", "2:03:05", "1 天", "3 天 2 小时"]);
     }
 }

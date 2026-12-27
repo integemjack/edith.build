@@ -561,8 +561,9 @@ pub struct Aide {
     pub alerts: Vec<(String, String)>,
     /// 说了先不答的卡片
     later: std::collections::HashSet<String>,
-    /// 摆着的是哪一张
+    /// 摆着的是哪一张、什么时候换上来的
     showing: String,
+    swapped: Option<Instant>,
     /// 正写着的是哪个问题的回答：开始写的时候挂着的那个（写到一半才冒出来的不算，那句是跟助手说的）
     answers: Option<String>,
     picks: Picks,
@@ -623,10 +624,42 @@ impl Aide {
         self.on_call() && self.voice["active"] == true
     }
 
-    /// 等着你点头的：最近的先；已经摆出来的一张先答完，别在手按下去时换掉
+    /// 等着你点头的：最近的先；已经摆出来的一张先答完。「可以接着做」点不点都行，不挡着那边停下来等的
     fn waiting(&self) -> Option<&Entry> {
         let all = || self.entries.iter().rev().take(200).filter(|e| e.waiting() && !self.later.contains(&e.id) && !self.settled(e));
-        all().find(|e| e.id == self.showing).or_else(|| all().next())
+        let stuck = || all().filter(|e| !e.data["question"]["proposal"].is_string());
+        let shown = |e: &&Entry| e.id == self.showing;
+        stuck().find(shown).or_else(|| stuck().next()).or_else(|| all().find(shown)).or_else(|| all().next())
+    }
+
+    /// 摆出来了：记着是哪张、什么时候换上的
+    fn place(&mut self) {
+        let id = self.waiting().map(|e| e.id.clone()).unwrap_or_default();
+        if id != self.showing {
+            (self.showing, self.swapped) = (id, Some(Instant::now()));
+        }
+    }
+
+    /// 刚换上来：这一下多半是冲着前一张去的，不算
+    fn just_swapped(&self) -> bool {
+        self.swapped.is_some_and(|t| t.elapsed().as_millis() < 500)
+    }
+
+    /// 它自己要做的事停在那儿等你点头
+    pub fn begs(&self) -> bool {
+        self.begging().is_some()
+    }
+
+    /// 停了多少秒：照它开始等的时候算，窗口关过再开也接着数
+    pub fn begged(&self) -> Option<f32> {
+        self.begging().map(|e| match brain::parse_iso(&e.at) {
+            0 => 0.0,
+            at => (crate::usage::now() - at) as f32,
+        })
+    }
+
+    fn begging(&self) -> Option<&Entry> {
+        self.entries.iter().rev().take(200).find(|e| e.data["approvalSession"].is_string() && e.waiting())
     }
 
     /// 答了，还没送到：先收起来，撤回了再摆出来。批的正在交的不收，写着正在转达
@@ -1649,6 +1682,7 @@ impl State {
                 let on = config(self, key) == true;
                 self.aide.tell("改设置", "assistant.settings.update", json!({ key: !on }));
             }
+            Hit::AideDecide(_) | Hit::AideChoose(_) | Hit::AideChosen | Hit::AideSkip | Hit::AideLater if self.aide.just_swapped() => {}
             Hit::AideDecide(yes) => {
                 if let Some((event, id)) = self.aide.waiting().map(|e| (e.data["approvalEventID"].clone(), e.id.clone())) {
                     self.aide.answer(json!({ "machineID": "local", "eventID": event, "approved": yes, "entryID": id }), String::new());
@@ -1664,6 +1698,8 @@ impl State {
                     self.aide.answer(json!({ "id": id, "answer": { "answers": answers } }), String::new());
                 }
             }
+            // 会话的还能去那边答；它自己的没有别处能点，关掉就是不让做
+            Hit::AideLater if self.aide.waiting().is_some_and(|e| e.data["approvalSession"].is_string()) => return self.press_aide(Hit::AideDecide(false), o),
             Hit::AideLater => {
                 let id = self.aide.waiting().map(|e| e.id.clone());
                 self.aide.later.extend(id);
@@ -1813,7 +1849,7 @@ impl State {
     pub fn draw_aide_card(&mut self, w: f32, seat: Seat, quads: &mut Vec<Quad>) -> f32 {
         if self.aide.asked().is_some_and(|q| q["proposal"].is_string()) {
             if seat.is_some() {
-                self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
+                self.aide.place();
             }
             return self.draw_next(w, seat, quads).unwrap_or(0.0);
         }
@@ -1823,7 +1859,7 @@ impl State {
         let foot = from + card.options.iter().map(|o| o.tall() + 6.0).sum::<f32>();
         let h = foot + if rows == 0 { 6.0 } else { 24.0 + rows as f32 * 34.0 };
         let Some((x, y, clip)) = self.plate(seat, w, h, quads) else { return h };
-        self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
+        self.aide.place();
         // 关掉只是先不答，它还等着
         self.close_sign(x + w, y, Hit::AideLater, clip, quads);
         for (i, line) in card.text.iter().enumerate() {
@@ -2101,6 +2137,34 @@ for line in sys.stdin:
     }
 
     /// 定时任务交给助手的那条：只写第几次、做什么；聊天工具里说的写从哪来
+    /// 它自己要做的事等着：左边那行、输入框上面那条写「等你确认」，点了就不写了
+    #[test]
+    fn its_own_nod_shows_until_answered() {
+        let mut a = Aide::default();
+        let entry = |data: Value| Entry::new(&json!({ "id": "1", "kind": "receipt", "text": "等确认", "data": data }));
+        a.entries.push(entry(json!({ "approvalEventID": "E", "conversationID": "C" })));
+        assert!(!a.begs(), "会话的不算");
+        a.entries.push(entry(json!({ "approvalEventID": "F", "approvalSession": "s" })));
+        assert!(a.begs());
+        assert_eq!(a.begged(), Some(0.0), "没写什么时候的，不瞎算");
+        a.entries.last_mut().unwrap().at = chrono::DateTime::from_timestamp(crate::usage::now() - 700, 0).unwrap().to_rfc3339();
+        assert!((700.0..760.0).contains(&a.begged().unwrap()));
+        // 「可以接着做」的后来，也不挡着它；摆着的那张先答完
+        let card = |a: &Aide| a.waiting().map(|e| e.data["approvalEventID"].as_str().unwrap_or("可以接着做").to_string()).unwrap_or_default();
+        let named = |id: &str, data: Value| Entry { id: id.into(), ..entry(data) };
+        a.entries = vec![named("1", json!({ "approvalEventID": "F", "approvalSession": "s" })), named("2", json!({ "question": { "state": "pending", "proposal": "接着做登录" } }))].into();
+        a.showing = "2".into();
+        a.place();
+        assert_eq!((card(&a), a.just_swapped()), ("F".into(), true));
+        a.entries.push(named("3", json!({ "approvalEventID": "E" })));
+        assert_eq!(card(&a), "F");
+        a.entries[0].data["approval"] = json!({ "state": "denied" });
+        assert!(!a.begs());
+        assert_eq!(card(&a), "E");
+        a.entries.pop();
+        assert_eq!(card(&a), "可以接着做");
+    }
+
     #[test]
     fn a_loop_given_to_the_assistant_is_shown_short() {
         let shown = |source: &str, text: &str| {

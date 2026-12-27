@@ -2875,6 +2875,8 @@ impl Brain {
                 Ok(introduce(true))
             }
             "ping" => Ok(json!({})),
+            // 藏起来的会话（助手自己的）：在助手页上问，这里不摆
+            "approve" if text("owner").starts_with('#') => return,
             "approve" => {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
