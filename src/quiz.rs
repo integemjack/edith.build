@@ -15,6 +15,19 @@ pub struct Quiz {
     picked: Vec<usize>,
     /// 等批准的内容折好了的行（哪件、多宽折的）
     asked: (String, f32, Vec<(String, u32)>),
+    /// 开始打这句的时候等着批准的是哪件：打到一半才冒出来的不算，那句不是冲它说的
+    pub over: Option<String>,
+}
+
+/// 打的字就是点哪个按钮：整句只有这一个意思才算（同 Friday 的 AgentPowers.isApproval）
+pub fn nod(text: &str) -> Option<&'static str> {
+    let said = text.trim_matches(|c: char| c.is_whitespace() || "。！!.，,~～".contains(c)).to_lowercase();
+    let all: [(&str, &[&str]); 3] = [
+        ("allow", &["允许", "允许执行", "批准", "同意", "可以", "可以的", "好", "好的", "行", "行的", "是", "是的", "嗯", "确认", "继续", "执行", "yes", "y", "ok", "allow"]),
+        ("always", &["都行", "都可以", "都允许", "这个会话里都行", "总是允许", "一直允许", "始终允许", "以后都允许", "always"]),
+        ("deny", &["拒绝", "不", "不行", "不要", "不可以", "不允许", "不批准", "不同意", "别", "别执行", "取消", "no", "n", "deny"]),
+    ];
+    all.iter().find(|(_, words)| words.contains(&said.as_str())).map(|a| a.0)
 }
 
 /// 问题的一个选项
@@ -290,6 +303,12 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_words_press_the_button() {
+        let all = ["可以", " 好的。", "OK!", "都行", "不行", "别。", "可以，但先看一眼", "不要删 build", "继续改登录页", ""];
+        assert_eq!(all.map(nod), [Some("allow"), Some("allow"), Some("allow"), Some("always"), Some("deny"), Some("deny"), None, None, None, None]);
+    }
 
     #[test]
     fn takes_an_approval_apart() {

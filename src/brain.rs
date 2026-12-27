@@ -6119,6 +6119,16 @@ mod tests {
         until(&mut [&mut a, &mut b], "停下", |c| idle(c[0]) && c[0].approvals.is_empty() && c[1].approvals.is_empty());
         assert!(!file("3.txt").exists());
         assert!(shows(&a).last().unwrap().contains("已停止"), "{:?}", shows(&a));
+        // 没点、另外说了话：这张收掉、没做，马上看那句；要做新的再问
+        a.send(ask("4.txt"), false);
+        until(&mut [&mut a, &mut b], "问", |c| c[0].asking().is_some() && c[1].asking().is_some());
+        a.send(ask("5.txt"), false);
+        until(&mut [&mut a, &mut b], "改问第二件", |c| c.iter().all(|c| c.approvals.len() == 1 && c.asking().unwrap().summary.contains("5.txt")));
+        a.answer("allow");
+        until(&mut [&mut a, &mut b], "做完", |c| idle(c[0]) && idle(c[1]));
+        assert!(!file("4.txt").exists() && file("5.txt").exists());
+        assert!(shows(&a).iter().any(|m| m.contains("4.txt") && m.contains("没批准")), "{:?}", shows(&a));
+        same_after_reopen(&mut a);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
 use crate::when;
 use crate::fitting::Need;
-use crate::{keys_w, look, wrap, Hit, Opts, State, UserEvent, TEXT_X};
+use crate::{keys_w, look, quiz, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 
 /// 一次要多少条
 const BATCH: usize = 60;
@@ -632,6 +632,25 @@ impl Aide {
         stuck().find(shown).or_else(|| stuck().next()).or_else(|| all().find(shown)).or_else(|| all().next())
     }
 
+    /// 摆着的要是等你批准的，是哪条
+    fn wanted(&self) -> Option<&Entry> {
+        self.waiting().filter(|e| e.data["approvalEventID"].is_string())
+    }
+
+    /// 打的字就是点了摆着的那张哪个按钮：开始打的时候它已经摆着才算
+    fn nodded(&self, text: &str) -> Option<bool> {
+        self.wanted().filter(|e| self.answers.as_ref() == Some(&e.id))?;
+        // 「都行」这里没有那个按钮，就当批了这一件
+        quiz::nod(text).map(|d| d != "deny")
+    }
+
+    /// 摆着的那件批了、拒绝了
+    fn decide(&mut self, yes: bool) {
+        if let Some((event, id)) = self.wanted().map(|e| (e.data["approvalEventID"].clone(), e.id.clone())) {
+            self.answer(json!({ "machineID": "local", "eventID": event, "approved": yes, "entryID": id }), String::new());
+        }
+    }
+
     /// 摆出来了：记着是哪张、什么时候换上的
     fn place(&mut self) {
         let id = self.waiting().map(|e| e.id.clone()).unwrap_or_default();
@@ -650,10 +669,10 @@ impl Aide {
         self.begging().is_some()
     }
 
-    /// 停了多少秒：照它开始等的时候算，窗口关过再开也接着数
-    pub fn begged(&self) -> Option<f32> {
+    /// 停了多少秒：照它开始等的时候算，窗口关过再开也接着数。没写什么时候的，照看到它的时候算（secs）
+    pub fn begged(&self, secs: f32) -> Option<f32> {
         self.begging().map(|e| match brain::parse_iso(&e.at) {
-            0 => 0.0,
+            0 => secs,
             at => (crate::usage::now() - at) as f32,
         })
     }
@@ -1598,11 +1617,11 @@ impl State {
         self.aide.changed = self.aide.changed.max(Changed::All);
     }
 
-    /// 现在这句发得了吗：命令、直接发给一段会话的、回答会话问你的，助手关着也行
+    /// 现在这句发得了吗：命令、直接发给一段会话的、回答会话问你的、批会话要做的，助手关着也行
     fn aide_takes(&self) -> bool {
         let text = self.page.as_ref().and_then(|p| p.fields.first()).map_or("", |f| f.text.trim());
         let asked = || self.aide.asked().is_some_and(|q| q["call"].is_string() && q["id"].as_str() == self.aide.answers.as_deref());
-        self.aide.enabled() || self.told_directly().is_some() || text.starts_with('/') || !text.is_empty() && asked()
+        self.aide.enabled() || self.told_directly().is_some() || text.starts_with('/') || !text.is_empty() && asked() || self.aide.nodded(text).is_some()
     }
 
     /// 回车：发给它；正问着你的，就是回答
@@ -1620,12 +1639,14 @@ impl State {
         // 写明直接发给哪段的、带着附件的，不是回答
         let direct = self.told_directly().is_some() || !self.brain.aside.is_empty();
         let asked = self.aide.asks().filter(|_| !direct).and_then(|q| q["id"].as_str()).filter(|id| self.aide.answers.as_deref() == Some(id)).map(str::to_string);
-        match asked {
-            Some(id) => {
+        // 摆着要你批准的：「可以」「不行」就是点了按钮
+        match (self.aide.nodded(&text).filter(|_| !direct), asked) {
+            (Some(yes), _) => self.aide.decide(yes),
+            (_, Some(id)) => {
                 let reply = [self.aide.ticked(), vec![&text]].concat().join("、");
                 self.aide.answer(json!({ "id": id, "answer": { "answers": [], "reply": reply } }), text);
             }
-            None => self.aide.put(text, std::mem::take(&mut self.brain.aside)),
+            _ => self.aide.put(text, std::mem::take(&mut self.brain.aside)),
         }
         if let Some(p) = self.page.as_mut() {
             p.fields[0].take();
@@ -1683,11 +1704,7 @@ impl State {
                 self.aide.tell("改设置", "assistant.settings.update", json!({ key: !on }));
             }
             Hit::AideDecide(_) | Hit::AideChoose(_) | Hit::AideChosen | Hit::AideSkip | Hit::AideLater if self.aide.just_swapped() => {}
-            Hit::AideDecide(yes) => {
-                if let Some((event, id)) = self.aide.waiting().map(|e| (e.data["approvalEventID"].clone(), e.id.clone())) {
-                    self.aide.answer(json!({ "machineID": "local", "eventID": event, "approved": yes, "entryID": id }), String::new());
-                }
-            }
+            Hit::AideDecide(yes) => self.aide.decide(yes),
             Hit::AideChoose(_) | Hit::AideChosen | Hit::AideSkip => {
                 let answered = match hit {
                     Hit::AideChoose(i) => self.aide.pick(Some(i)),
@@ -1965,7 +1982,8 @@ impl State {
         let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
         if self.page.as_ref().is_some_and(|p| p.fields[0].text.is_empty()) {
-            self.aide.answers = self.aide.asks().and_then(|q| q["id"].as_str()).map(str::to_string);
+            let nod = self.aide.wanted().map(|e| e.id.clone());
+            self.aide.answers = nod.or_else(|| self.aide.asks().and_then(|q| q["id"].as_str()).map(str::to_string));
         }
         let takes = self.aide_takes();
         let State { page, text, aide, brain, .. } = self;
@@ -1973,7 +1991,12 @@ impl State {
         field.wide = Some(r[2] - TEXT_X - keys);
         let can = takes && field.preedit.is_none() && (!field.text.trim().is_empty() || !brain.aside.is_empty());
         aide.draft.clone_from(&field.text);
-        let hint = if aide.asks().is_some() { "在这里写你的回答" } else { "跟助手说…  / 用命令，@ 直接发给一段会话" };
+        let hint = match aide.wanted() {
+            Some(e) if e.data["approvalSession"].is_string() => "说「可以」就是批准；说别的，这件先不做，听你的",
+            Some(_) => "说「可以」就是批准，「不行」就是拒绝",
+            None if aide.asks().is_some() => "在这里写你的回答",
+            None => "跟助手说…  / 用命令，@ 直接发给一段会话",
+        };
         field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, hint, on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
@@ -2146,9 +2169,9 @@ for line in sys.stdin:
         assert!(!a.begs(), "会话的不算");
         a.entries.push(entry(json!({ "approvalEventID": "F", "approvalSession": "s" })));
         assert!(a.begs());
-        assert_eq!(a.begged(), Some(0.0), "没写什么时候的，不瞎算");
+        assert_eq!(a.begged(3.0), Some(3.0), "没写什么时候的，照看到它的时候算");
         a.entries.last_mut().unwrap().at = chrono::DateTime::from_timestamp(crate::usage::now() - 700, 0).unwrap().to_rfc3339();
-        assert!((700.0..760.0).contains(&a.begged().unwrap()));
+        assert!((700.0..760.0).contains(&a.begged(900.0).unwrap()));
         // 「可以接着做」的后来，也不挡着它；摆着的那张先答完
         let card = |a: &Aide| a.waiting().map(|e| e.data["approvalEventID"].as_str().unwrap_or("可以接着做").to_string()).unwrap_or_default();
         let named = |id: &str, data: Value| Entry { id: id.into(), ..entry(data) };
@@ -2158,9 +2181,13 @@ for line in sys.stdin:
         assert_eq!((card(&a), a.just_swapped()), ("F".into(), true));
         a.entries.push(named("3", json!({ "approvalEventID": "E" })));
         assert_eq!(card(&a), "F");
+        // 打的「可以」「不行」就是点按钮；打到一半换上来的那张不算
+        assert_eq!(a.nodded("可以"), None);
+        a.answers = Some("1".into());
+        assert_eq!(["可以", "都行", "不行。", "先别动 dist"].map(|t| a.nodded(t)), [Some(true), Some(true), Some(false), None]);
         a.entries[0].data["approval"] = json!({ "state": "denied" });
         assert!(!a.begs());
-        assert_eq!(card(&a), "E");
+        assert_eq!((card(&a), a.nodded("可以")), ("E".into(), None));
         a.entries.pop();
         assert_eq!(card(&a), "可以接着做");
     }

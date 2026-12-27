@@ -1755,6 +1755,13 @@ impl State {
         if self.hold_on(&text, later) {
             return;
         }
+        // 正等着你批准：打的是「可以」「不行」，就是点了那个按钮。别的话照常发，大脑先看话、这件先不做
+        let over = self.brain.asking().is_some_and(|a| self.quiz.over.as_deref() == Some(&a.call));
+        if over && !later && self.editing.is_none() && self.brain.files.is_empty() && let Some(decision) = quiz::nod(&text) {
+            self.composer.take();
+            self.done_with(&self.draft_key());
+            return self.brain.answer(decision);
+        }
         // 正在问你：打的字是这一题的回答（带着附件的、改以前的话照常发）
         if self.brain.questioned().is_some_and(|q| q.secret.is_none()) && self.brain.asking().is_none() && self.editing.is_none() && self.brain.files.is_empty() {
             if !text.trim().is_empty() {
@@ -2980,7 +2987,12 @@ impl State {
             under.push(Quad::fill(cr, look::FILL1, 16.0, NO_CLIP));
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.moving(), self.dictation.is_some() || self.fitting_note().is_some()), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal() && !self.in_web() && !self.on_file();
+            if self.composer.text.is_empty() && self.composer.preedit.is_none() {
+                self.quiz.over = self.brain.asking().map(|a| a.call.clone());
+            }
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
+                _ if self.brain.asking().is_some_and(|a| a.agent.is_some()) => "说「可以」就是批准，「不行」就是拒绝",
+                _ if self.brain.asking().is_some() => "说「可以」就是批准；说别的，这件先不做，听你的",
                 true if self.wants_secret().is_some() => "密钥填在上面那格；写在这里的，它看得到",
                 true => "点上面的选项，或者在这里写你的回答",
                 false if self.brain.generating() && cfg!(target_os = "macos") => "补充一句…  Enter 这就告诉它，⌘Enter 排到这一轮后面",

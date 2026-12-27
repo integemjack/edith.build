@@ -104,8 +104,8 @@ impl State {
             return None;
         }
         let secs = self.strip.since.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
-        if let Some(waited) = a.begged() {
-            return Some(Doing(Shape::Wait, "等你确认".into(), waited.max(secs)));
+        if let Some(waited) = a.begged(secs) {
+            return Some(Doing(Shape::Wait, "等你确认".into(), waited));
         }
         let (using, writing) = (a.using(), a.writing());
         let id = using.as_ref().map_or(self.strip.used.0.clone(), |u| u.0.clone());
