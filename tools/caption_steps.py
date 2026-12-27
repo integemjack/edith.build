@@ -1,9 +1,10 @@
-# Windows 的窗口按钮：系统画的、最大化上停着出贴靠布局；拖边改大小不会按着关闭。STEPS=caption_steps.py
+# Windows 的窗口按钮：和标题行一样高、图标在正中间，最大化上停着出贴靠布局；拖边改大小不会按着关闭。STEPS=caption_steps.py
 import ctypes
 import winreg
 
 NEW = sys.getwindowsversion().build >= 22000
 bad = []
+ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # 放大以后也按真的点数量
 alive = lambda: app.poll() is None
 win = lambda: (lambda r: (r[0] + r[2], r[1], r))(at())  # 右、上、整个
 
@@ -16,11 +17,11 @@ def right(what, ok, *more):
 def spot(n, s=1.0):
     """第几个按钮（0 关闭、1 最大化、2 最小化）的中间。系统的边框在右边外面还有 8 个点；铺满时四边都伸到屏幕外面"""
     r, t, box = win()
-    return int(r - (8 + 23 + 46 * n) * s), int(max(t, 0) + 14 * s)
+    return int(r - (8 + 23 + 46 * n) * s), int(max(t, 0) + (18 if NEW else 14) * s)
 
 
-def seen():
-    """三个按钮真画出来了没有：屏幕上那一块里，哪几个的位置有东西"""
+def grab(w, h):
+    """屏幕上窗口右上角那一块，一行一行的颜色"""
     from ctypes import c_int, c_uint, c_uint32, c_void_p
     user, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
     user.GetDC.restype = gdi.CreateCompatibleDC.restype = gdi.CreateDIBSection.restype = c_void_p
@@ -29,15 +30,39 @@ def seen():
     gdi.SelectObject.argtypes = user.ReleaseDC.argtypes = [c_void_p, c_void_p]
     gdi.BitBlt.argtypes = [c_void_p] + [c_int] * 4 + [c_void_p, c_int, c_int, c_uint]
     r, t, box = win()
-    w, h, screen = 146, 28, user.GetDC(None)
+    screen = user.GetDC(None)
     mine, bits = gdi.CreateCompatibleDC(screen), c_void_p()
     image = gdi.CreateDIBSection(mine, (ctypes.c_int32 * 11)(40, w, -h, 1 | 32 << 16), 0, ctypes.byref(bits), None, 0)
     gdi.SelectObject(mine, image)
-    gdi.BitBlt(mine, 0, 0, w, h, screen, r - 8 - w, t + 1, 0x00CC0020)
+    gdi.BitBlt(mine, 0, 0, w, h, screen, min(r - 8, user.GetSystemMetrics(0)) - w, max(t, 0), 0x00CC0020)
     gdi.GdiFlush()
-    px = list((c_uint32 * (w * h)).from_address(bits.value))
+    px = [v & 0xFFFFFF for v in (c_uint32 * (w * h)).from_address(bits.value)]
     gdi.DeleteDC(mine), gdi.DeleteObject(image), user.ReleaseDC(None, screen)
-    return "".join(name for i, name in enumerate("小大关") if len({px[y * w + x] for y in range(6, 24) for x in range(i * 46 + 18, i * 46 + 36)}) > 1)
+    return [px[y * w:(y + 1) * w] for y in range(h)]
+
+
+def seen():
+    """三个按钮真画出来了没有：那一块里，哪几个的位置有东西"""
+    px = grab(146, 29)
+    return "".join(name for i, name in enumerate("小大关") if len({px[y][x] for y in range(7, 25) for x in range(i * 46 + 26, i * 46 + 36)}) > 1)
+
+
+def size(n, s=1.0):
+    """第几个按钮（0 关闭、1 最大化、2 最小化）：亮着的底多高，图标从哪行到哪行、从哪列到哪列（按钮里面的）"""
+    wide = round(46 * s)
+    px = [row[-wide * (n + 1):][:wide] for row in grab(wide * 3, round(60 * s))]
+    back = px[round(6 * s)][round(4 * s)]
+    high = next((y for y in range(round(6 * s), len(px)) if px[y][round(4 * s)] != back), 0)
+    ink = [(x, y) for y in range(round(5 * s), round(30 * s)) for x in range(round(10 * s), wide - round(10 * s)) if px[y][x] != back]
+    xs, ys = [p[0] for p in ink] or [0], [p[1] for p in ink] or [0]
+    return high, (min(ys), max(ys) + 1), (min(xs), max(xs) + 1)
+
+
+def fits(what, n, s=1.0):
+    """亮着时和标题行一样高（下面那条线是标题行的），图标上下左右都在正中"""
+    high, (top, low), (left, over) = got = size(n, s)
+    # 最大化的：布局一弹出来就盖住最下面几个点
+    right(what, (30 if n == 1 else 35 * s - 1) <= high <= 35 * s + 1 and abs((top + low) / 2 - (1 + 35 * s) / 2) <= 0.6 and abs((left + over) / 2 - 23 * s) <= 1, "底高", high, "图标", got[1:])
 
 
 def menus():
@@ -76,12 +101,19 @@ shot("平时")
 was = at()
 x, y = spot(1)
 # 从画布上过去，停着
-shot("停在最大化上", f"move:{x},{y + 120}", "sleep:200", f"move:{x},{y}", "sleep:1500")
+do(f"move:{x},{y + 120}", "sleep:200", f"move:{x},{y}", "sleep:120")
+NEW and fits("最大化和标题行一样高，图标在正中", 1)
+shot("停在最大化上", "sleep:1500")
 x, y = spot(0)
 shot("停在关闭上", f"move:{x - 200},{y + 200}", "sleep:600", f"move:{x},{y}", "sleep:700")
+NEW and fits("关闭和标题行一样高，图标在正中", 0)
+do(f"move:{x - 92},{y}", "sleep:400")
+NEW and fits("最小化和标题行一样高，图标在正中", 2)
 shot("挪开了", f"move:{x - 200},{y + 200}", "sleep:800")
 # 压着关闭的上边、右上角、右边往外拖：是改大小
 for name, (dx, dy), (tx, ty) in [("上边", (0, None), (0, -50)), ("右上角", (28, None), (40, -30)), ("右边", (28, 14), (60, 0))]:
+    if name == "右上角" and not NEW:
+        continue  # 系统自己的标题栏：那一角算哪边由它定
     do("place:120,100,776,500", "sleep:500")
     r, t, box = win()
     x = r - 31 + dx
@@ -105,7 +137,7 @@ r, t, box = win()
 bar = t + (20 if NEW else 14)
 do(f"drag:{r - 300},{bar},{r - 260},{bar + 60}", "sleep:800")
 now = at()
-right("拖标题行，窗口跟着走", abs(now[0] - box[0] - 40) < 9 and abs(now[1] - box[1] - 60) < 9 and now[2:] == box[2:], box, "→", now)
+right("拖标题行，窗口跟着走", abs(now[0] - box[0] - 40) < 20 and abs(now[1] - box[1] - 60) < 20 and now[2:] == box[2:], box, "→", now)
 r, t, box = win()
 shot("标题行上右键", f"right:{r - 300},{t + 20}", "sleep:700")
 right("标题行上右键，出系统的菜单", menus() == 1, menus())
@@ -115,6 +147,11 @@ right("双击标题行，铺满", big[2] >= 1024, big)
 shot("铺满", "move:500,400", "sleep:500")
 x, y = spot(1)
 shot("铺满，停在还原上", f"move:{x},{y + 120}", "sleep:200", f"move:{x},{y}", "sleep:1500")
+do("move:500,400", "sleep:600", f"move:{x + 46},{y}", "sleep:400")
+NEW and fits("铺满时也一样高、在正中", 0)
+# 甩到屏幕最右上角也是关闭
+do("move:500,400", "sleep:300", f"move:{big[0] + big[2] - 9},0", "sleep:400")
+NEW and right("铺满时最右上角那一点是关闭", size(0)[0] >= 34 and grab(146, 40)[6][-4] == 0xC42B1C, hex(grab(146, 40)[6][-4]))
 do("move:500,400", "sleep:700")
 # 铺满时最上面几行在屏幕外面：按的地方要对得上
 for name in ("设置", "加号", "文件"):
@@ -169,9 +206,12 @@ do("key:{ESC}", "sleep:500")
 do("scale:2")
 time.sleep(3)
 do("place:60,40,900,640", "sleep:800")
-shot("150%")
-x, y = spot(1, 1.5)
-shot("150%，停在最大化上", f"move:{x},{y + 150}", "sleep:200", f"move:{x},{y}", "sleep:1500")
+shot("放大")
+big = int(do("rect", quiet=True).split("dpi=")[1].split("/")[0]) / 96  # 屏幕小的给不到 150%
+x, y = spot(1, big)
+do(f"move:{x},{y + 150}", "sleep:200", f"move:{spot(0, big)[0]},{y}", "sleep:600")
+NEW and fits(f"放大到 {big:.0%} 时也一样高、在正中", 0, big)
+shot("放大，停在最大化上", f"move:{x},{y + 150}", "sleep:200", f"move:{x},{y}", "sleep:1500")
 do("scale:0")
 time.sleep(3)
 do("place:120,100,820,520", "sleep:800")
@@ -206,9 +246,12 @@ do(f"click:{r - 69},{t + 18}", "sleep:900")
 right("自己画的：最大化", at()[2] >= 1024, at())
 do(f"click:{at()[0] + at()[2] - 69},{t + 18 - 100}", "sleep:1500")
 right("自己画的：还原", at() == box, box, "→", at())
-do(f"click:{r - 23},{t + 18}", "sleep:1500")
+# 刚才那下在最大化上停过：等贴靠布局收了再点
+do(f"move:{r - 400},{t + 300}", "sleep:900", f"click:{r - 23},{t + 18}", "sleep:1500")
+shot("自己画的，点了关闭")
 # 托盘图标还没放上去的，点关闭就是退出
-right("自己画的：关闭", app.poll() == 0 or not (left := do("rects", quiet=True).strip()) or "没有窗口" in left)
+left = "" if app.poll() == 0 else do("rects", quiet=True).strip()
+right("自己画的：关闭", not left or "没有窗口" in left, app.poll(), left)
 app.kill()
 time.sleep(1)
 

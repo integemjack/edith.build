@@ -790,7 +790,7 @@ impl State {
         let (x, w, clip) = self.draw_top(area, "", "都存在大脑那台机器上，下一句话起生效", &[], quads);
         let usual = MODES.iter().position(|m| m.0 == self.brain.usual);
         let own = self.brain.own.clone();
-        let parts = usize::from(usual.is_some()) + usize::from(own.is_some()) + usize::from(!self.brain.stops.is_empty());
+        let parts = usize::from(usual.is_some()) + usize::from(self.brain.auto.is_some()) + usize::from(own.is_some()) + usize::from(!self.brain.stops.is_empty());
         let mut ry = clip[1] - self.scrolled(clip[1], clip[3], parts as f32 * (PART + ROW) + 20.0);
         if let Some(now) = usual {
             self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
@@ -799,6 +799,13 @@ impl State {
             self.card([x, ry, w, ROW], ROW, clip, quads);
             let all: Vec<(&str, u32, Hit)> = MODES.iter().enumerate().map(|(i, m)| (m.1, if i == now { look::TINT } else { look::FILL3 }, Hit::Usual(i))).collect();
             self.draw_row(x, ry, w, "默认权限", ("", look::DIM), (MODES[now].2, look::FAINT), false, true, &all, clip, quads);
+            ry += ROW;
+        }
+        if let Some(on) = self.brain.auto {
+            self.words("做完一块", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.text_right("关着时弹一张卡片，你点了才做", x + w, ry + 15.0, clip, look::FAINT);
+            ry += PART;
+            self.switches(&[(on, "自动继续", "还有能接着做的，不问你、直接做下一块；连着做五轮停下来问一次", Hit::AutoNext(!on))], [x, ry, w], clip, quads);
             ry += ROW;
         }
         if let Some(own) = own {

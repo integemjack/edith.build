@@ -549,9 +549,7 @@ mod tests {
     /// 每个形体停着、动着、变到下一个的中间，画出来都得有东西。图在 out/shapes.png（没有显卡的机器跳过）
     #[test]
     fn every_shape_shows_and_never_vanishes_midway() {
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some((_alone, device, queue)) = crate::gfx::alone() else { return };
         let mut s = Shapes::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         // 停着、动着两刻、变的六刻、列表里那么大的
         const COLS: u32 = 10;

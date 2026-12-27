@@ -217,6 +217,13 @@ pub fn load() -> FontSystem {
     copy(locale.clone(), db.clone())
 }
 
+/// Windows 的图标字体（窗口按钮用）
+#[cfg(windows)]
+pub fn signs() -> Option<&'static str> {
+    static NAME: OnceLock<Option<&'static str>> = OnceLock::new();
+    *NAME.get_or_init(|| first(&all().1, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]))
+}
+
 /// 另一个线程用的：字体、id 都一样
 pub fn copy(locale: String, db: Database) -> FontSystem {
     match FOUND.get() {

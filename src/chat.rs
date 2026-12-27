@@ -144,8 +144,9 @@ pub struct Chat {
     pub ring: Option<[f32; 4]>,
     /// 最后一条的下沿、正文从哪开始（最后一条露着才有）
     pub end: Option<[f32; 2]>,
-    /// 最后一条下面留多高（放按钮、它在干什么）
+    /// 最后一条下面留多高（放按钮、它在干什么）；再下面那张卡片多高（inset.rs）
     pub foot: f32,
+    pub low: f32,
     /// 鼠标在哪（指着的那行亮一点）
     pub mouse: (f32, f32),
     /// 选中的：按下的那头、现在的那头
@@ -185,6 +186,7 @@ impl Chat {
             ring: None,
             end: None,
             foot: 24.0,
+            low: 0.0,
             mouse: (-1.0, -1.0),
             sel: None,
             edited: false,
@@ -493,7 +495,7 @@ impl Chat {
 
     pub fn scroll_to_fraction(&mut self, f: f32) {
         let total: f32 = (0..self.segs.len()).map(|i| self.h(i)).sum();
-        let mut target = (total - self.view_h).max(0.0) * f.clamp(0.0, 1.0);
+        let mut target = (total + self.foot + self.low - self.view_h).max(0.0) * f.clamp(0.0, 1.0);
         self.at_bottom = f >= 1.0;
         self.anchor = 0;
         self.off = 0.0;
@@ -501,7 +503,7 @@ impl Chat {
             let h = self.h(i);
             if target < h || i + 1 == self.segs.len() {
                 self.anchor = i;
-                self.off = target.min(h);
+                self.off = target;
                 break;
             }
             target -= h;
@@ -518,7 +520,7 @@ impl Chat {
             }
             total += h;
         }
-        (before + self.off, total)
+        (before + self.off, total + self.foot + self.low)
     }
 
     /// 定这一帧摆哪几段、在哪：看得见的要排版（就地或交给后台）。rect = [x, y, w, h]
@@ -527,7 +529,8 @@ impl Chat {
         self.view_h = rect[3];
         self.waiting.clear();
         let top = rect[1];
-        let bottom = rect[1] + rect[3] - self.foot;
+        let edge = rect[1] + rect[3];
+        let bottom = edge - self.foot - self.low;
         let n = self.segs.len();
         let mut placed: Vec<(usize, f32)> = Vec::new();
         if n == 0 {
@@ -537,7 +540,7 @@ impl Chat {
         if self.reveal {
             self.go_reveal(fs, shaper, prio);
         }
-        self.go_opened(fs, shaper, prio, bottom - top);
+        self.go_opened(fs, shaper, prio, edge - self.foot - top);
         if !self.at_bottom {
             let mut y = top - self.off;
             let mut i = self.anchor.min(n - 1);
@@ -548,7 +551,7 @@ impl Chat {
                 let h = self.h(i);
                 placed.push((i, y));
                 y += h;
-                if y >= bottom || i + 1 >= n {
+                if y >= edge || i + 1 >= n {
                     break;
                 }
                 i += 1;
@@ -727,8 +730,7 @@ impl Chat {
         self.spins.clear();
         self.ring = None;
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
-        let tw = (rect[2] - 48.0).min(MAX_TEXT_W);
-        let x0 = rect[0] + (rect[2] - tw) / 2.0;
+        let [x0, tw] = column(rect);
         self.clip = clip;
         self.end = placed.last().filter(|p| p.0 + 1 == self.segs.len()).map(|p| [x0, p.1 + self.h(p.0)]);
         let range = self.selection();
@@ -1023,6 +1025,12 @@ impl Chat {
     }
 }
 
+/// 正文从哪开始、多宽
+pub fn column(rect: [f32; 4]) -> [f32; 2] {
+    let w = (rect[2] - 48.0).min(MAX_TEXT_W);
+    [rect[0] + (rect[2] - w) / 2.0, w]
+}
+
 /// 选中的那一段落在第 i 段第 k 块里的部分
 fn part(i: usize, k: usize, (a, b): (Pos, Pos)) -> Option<(Cursor, Cursor)> {
     if (i, k) < (a.seg, a.piece) || (i, k) > (b.seg, b.piece) {
@@ -1266,6 +1274,34 @@ pub fn mark_dirty(b: &mut cosmic_text::Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 最后面放着卡片：到底时整张露出来，往上翻时跟着内容一起往下走
+    #[test]
+    fn a_card_at_the_end_scrolls_along() {
+        let mut fs = crate::fonts::load();
+        let shaper = Shaper::new(&fs, || {});
+        let mut chat = Chat::new();
+        for i in 0..40 {
+            chat.push_message(MsgView { id: format!("h{i}"), user: false, lines: vec![Line::Body(format!("第 {i} 条"))] }, false);
+        }
+        let view = [0.0, 40.0, 700.0, 600.0];
+        chat.low = 200.0;
+        let mut end = |chat: &mut Chat| {
+            let placed = chat.layout(view, &mut fs, &shaper);
+            placed.last().filter(|p| p.0 == 39).map(|&(i, y)| y + chat.h(i) + chat.foot)
+        };
+        assert_eq!(end(&mut chat).map(f32::round), Some(440.0), "卡片正好占最下面 200");
+        // 往上翻 120：卡片露着上面 80
+        chat.scroll_by(-120.0);
+        assert_eq!(end(&mut chat).map(f32::round), Some(560.0));
+        // 再往上：看不见了，条数照样铺到最下面
+        chat.scroll_by(-400.0);
+        assert_eq!(end(&mut chat), None);
+        assert!(chat.progress().1 > 600.0);
+        // 比窗口还高的：到底时露的是最下面那截
+        (chat.low, chat.at_bottom) = (900.0, true);
+        assert_eq!(end(&mut chat).map(f32::round), Some(-260.0));
+    }
 
     #[test]
     fn far_segments_give_their_glyphs_back() {

@@ -993,7 +993,9 @@ impl<'a> Builder<'a> {
             }
             Line::Middle(t, rule) => {
                 let base = sans(12.0, 18.0, look::DIM);
-                self.start(Kind::Middle(*rule), 0.0, 0).lines.push((t.clone(), AttrsList::new(&base), Some(Align::Center)));
+                let d = self.start(Kind::Middle(*rule), 0.0, 0);
+                Self::plain(d, t, &base);
+                d.lines.last_mut().unwrap().2 = Some(Align::Center);
                 Ctx::None
             }
             Line::Press(label, key) => {
@@ -1358,6 +1360,12 @@ mod tests {
         // 提到的会话能点，不写编号；写成代码的原样
         let p = inline("**会话「甲」（1a2b3c4d）**做完了，`会话「乙」（1a2b3c4d）`");
         assert_eq!((p.text.as_str(), p.links.len(), p.links[0].as_str()), ("会话「甲」做完了，会话「乙」（1a2b3c4d）", 1, "session:1a2b3c4d"));
+        // 居中的那种说明也一样
+        let lines = [Line::Middle("[#3f2a](session:3f2a1111-2222) 登录页 做完了".into(), false)];
+        let mut b = Builder::new(&lines, usize::MAX, Vec::new());
+        b.run(0, Ctx::None);
+        let p = &b.segs[0].1[0];
+        assert_eq!((p.buffer.lines[0].text(), &p.links[..]), ("#3f2a 登录页 做完了", &["session:3f2a1111-2222".to_string()][..]));
     }
 
     fn build(src: &str) -> Vec<Piece> {

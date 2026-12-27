@@ -102,6 +102,8 @@ struct Data {
     deaf: bool,
     /// 答应过把录音发给哪几家在线服务（fitting.rs）
     ears: BTreeSet<String>,
+    /// 关掉了的「可以接着做」（next.rs）：哪段会话的、哪一块
+    closed: Vec<(String, String)>,
 }
 
 /// 收着的展开、展开的收着
@@ -229,6 +231,19 @@ impl Kept {
 
     pub fn trust_ear(&mut self, by: String) {
         self.data.ears.insert(by);
+        self.save();
+    }
+
+    pub fn closed(&self, session: &str, text: &str) -> bool {
+        self.data.closed.iter().any(|c| c.0 == session && c.1 == text)
+    }
+
+    /// 一段会话只记最近关掉的那块
+    pub fn close(&mut self, session: &str, text: &str) {
+        self.data.closed.retain(|c| c.0 != session);
+        self.data.closed.push((session.into(), text.into()));
+        let extra = self.data.closed.len().saturating_sub(MOST);
+        self.data.closed.drain(..extra);
         self.save();
     }
 

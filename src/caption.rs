@@ -1,19 +1,18 @@
 //! Windows 的窗口：边框、右上角的按钮、画面底下的底色。
 //!
-//! Windows 11 上系统的标题栏并进我们的标题行：左、右、下三条边照旧是系统的，上边让给画布；右上角的三个按钮是系统画的
-//! （悬停、按下、最大化上停一会儿出来的贴靠布局都归它），画布在那儿留一个洞（gfx::Cuts），按钮从底下透上来。
-//! 画布得能透，所以挂在 DirectComposition 上（gfx::Gpu::open）。
-//! 更早的 Windows 上按钮的底色换不了、也没有贴靠布局：用系统的标题栏（EDITH_FRAME=system 在 Windows 11 上也这样）。
+//! Windows 11 上系统的标题栏并进我们的标题行：左、右、下三条边照旧是系统的，上边让给画布。右上角的三个按钮画在画布上
+//! （frame.rs），和标题行一样高——系统自己画的只有三十来高，不给改。哪一块是最小化、最大化、关闭告诉系统：
+//! 最大化上停一会儿出来的贴靠布局还是它的。
+//! 更早的 Windows 没有贴靠布局：用系统的标题栏（EDITH_FRAME=system 在 Windows 11 上也这样）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DwmDefWindowProc, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GdiFlush, HDC, InvalidateRect, SRCCOPY, StretchDIBits};
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateSolidBrush, DeleteObject, FillRect, GdiFlush, HDC, RDW_INTERNALPAINT, RedrawWindow};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -24,25 +23,21 @@ use crate::look;
 const EDGE: i32 = 5;
 /// 盯着鼠标离没离开按钮的定时器
 const WATCH: usize = 0xED17;
-const BUTTONS: [u32; 3] = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
+/// 从右往左
+const BUTTONS: [u32; 3] = [HTCLOSE, HTMAXBUTTON, HTMINBUTTON];
 
 #[derive(Default)]
 struct Seat {
-    /// 侧边栏多宽、标题行多高（像素）、按钮底下什么颜色
+    /// 侧边栏多宽，底色铺到多大了（像素）
     side: i32,
-    head: i32,
-    color: u32,
-    /// 系统的标题栏伸进来多高、底色铺到多大了
-    deep: i32,
     had: Option<(i32, i32)>,
-    /// 三个按钮一共多宽
-    wide: i32,
+    /// 右上角的三个按钮：一个多宽、多高（像素）。没有的是 0
+    knob: (i32, i32),
     /// 画布最小多大（放大比例是 1 时的像素）
     least: (f64, f64),
-    /// 鼠标在按钮上；刚从别处进来（跟着来的那声「走了」是假的）；定时器开着
-    over: bool,
-    fresh: bool,
-    watching: bool,
+    /// 鼠标在哪个按钮上、按着哪个
+    over: Option<u32>,
+    down: Option<u32>,
 }
 
 thread_local! {
@@ -104,7 +99,6 @@ pub fn seat(window: &Window) {
     if crate::frame::merged() {
         // 边框按我们的重新量一遍
         let _ = unsafe { SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
-        spread(h);
     }
 }
 
@@ -135,14 +129,6 @@ unsafe extern "system" fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: us
     if m == WM_GETMINMAXINFO && merged {
         let (w, h) = small(h);
         unsafe { (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: w, y: h } };
-    }
-    let anew = match m {
-        WM_ACTIVATE | WM_SIZE | WM_DPICHANGED => true,
-        WM_WINDOWPOSCHANGED => unsafe { (*(l.0 as *const WINDOWPOS)).flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW) != Default::default() },
-        _ => false,
-    };
-    if anew && crate::frame::merged() {
-        spread(h);
     }
     done
 }
@@ -192,7 +178,7 @@ fn framed(h: HWND) -> bool {
 /// 归系统的标题栏管的消息。回 None 的照旧往下走
 fn system(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     match m {
-        // 三条边按系统的，上边顶到头。最大化时窗口四边伸出屏幕一点，也从那儿算起（不然系统不认那几个按钮），画的时候让开（sunk）
+        // 三条边按系统的，上边顶到头。最大化时窗口四边伸出屏幕一点，也从那儿算起，画的时候让开（sunk）
         WM_NCCALCSIZE if w.0 != 0 => unsafe {
             let all = l.0 as *mut NCCALCSIZE_PARAMS;
             let top = (*all).rgrc[0].top;
@@ -204,46 +190,79 @@ fn system(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         },
         // 上边留一条拖着改大小，压在按钮上的也算：想拖边的不能按着了关闭
         WM_NCHITTEST => {
-            if let Some(hit) = upper_edge(h, l.0 as i16 as i32, (l.0 >> 16) as i16 as i32) {
-                return Some(LRESULT(hit as isize));
-            }
+            let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+            return upper_edge(h, x, y).or_else(|| knob(h, x, y)).map(|hit| LRESULT(hit as isize));
         }
-        // 鼠标从画布上直接到了按钮上，系统紧跟着会报一声「走了」，刚亮起来的又灭了（标题行按说还在窗口里面）。
-        // 那一声不给它；真走了的时候我们来报
-        WM_NCMOUSEMOVE => {
-            let on = BUTTONS.contains(&(w.0 as u32));
-            seat_of(h, |s| {
-                s.fresh |= on && !s.over;
-                s.over = on;
-            });
-            if !on {
-                gone(h);
-            }
-        }
-        WM_MOUSEMOVE => {
-            seat_of(h, |s| (s.fresh, s.over) = (false, false));
-            gone(h);
-        }
-        WM_NCMOUSELEAVE => {
-            if seat_of(h, |s| std::mem::take(&mut s.fresh)) && on_buttons(h) {
-                if !seat_of(h, |s| std::mem::replace(&mut s.watching, true)) {
-                    unsafe { SetTimer(Some(h), WATCH, 50, None) };
-                }
-                return Some(LRESULT(0));
-            }
-            seat_of(h, |s| s.over = false);
-        }
-        WM_MOUSELEAVE if seat_of(h, |s| s.fresh) && on_buttons(h) => return None,
+        WM_NCMOUSEMOVE => hover(h),
+        // 离开的那一声不可靠（从画布上过来时会先报一声假的），另有定时器盯着
+        WM_NCMOUSELEAVE | WM_MOUSEMOVE if seat_of(h, |s| s.over.is_some() || s.down.is_some()) => hover(h),
         WM_TIMER if w.0 == WATCH => {
-            if !on_buttons(h) {
-                gone(h);
-            }
+            hover(h);
             return Some(LRESULT(0));
         }
+        // 按钮上的按下、松手不给系统：它会照老样子画一遍。按着时鼠标归我们，挪开再松手就不算
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if BUTTONS.contains(&(w.0 as u32)) => {
+            seat_of(h, |s| s.down = Some(w.0 as u32));
+            unsafe { SetCapture(h) };
+            hover(h);
+            return Some(LRESULT(0));
+        }
+        WM_LBUTTONUP if seat_of(h, |s| s.down.is_some()) => {
+            hover(h);
+            let (down, over) = seat_of(h, |s| (s.down.take(), s.over));
+            let what = match down.filter(|_| down == over) {
+                Some(HTMINBUTTON) => SC_MINIMIZE,
+                Some(HTMAXBUTTON) if unsafe { IsZoomed(h) }.as_bool() => SC_RESTORE,
+                Some(HTMAXBUTTON) => SC_MAXIMIZE,
+                Some(_) => SC_CLOSE,
+                None => 0,
+            };
+            unsafe {
+                let _ = ReleaseCapture();
+                if what != 0 {
+                    let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(what as usize), l);
+                }
+            }
+            again(h);
+            return Some(LRESULT(0));
+        }
+        WM_CAPTURECHANGED if seat_of(h, |s| s.down.take()).is_some() => again(h),
         _ => {}
     }
-    let mut done = LRESULT(0);
-    unsafe { DwmDefWindowProc(h, m, w, l, &mut done) }.as_bool().then_some(done)
+    None
+}
+
+/// 屏幕上这一点是哪个按钮
+fn knob(h: HWND, x: i32, y: i32) -> Option<u32> {
+    let ((wide, high), mut all, mut at) = (seat_of(h, |s| s.knob), RECT::default(), POINT::default());
+    if wide == 0 || unsafe { GetClientRect(h, &mut all).is_err() || !ClientToScreen(h, &mut at).as_bool() } {
+        return None;
+    }
+    let (from_right, down) = (at.x + all.right - 1 - x, y - at.y);
+    (from_right >= 0 && (0..deep_top(h) + high).contains(&down)).then(|| BUTTONS.get((from_right / wide) as usize).copied()).flatten()
+}
+
+/// 鼠标这会儿在哪个按钮上；在的时候一直盯着，走了才停
+fn hover(h: HWND) {
+    let mut at = POINT::default();
+    let down = seat_of(h, |s| s.down);
+    let on = unsafe { GetCursorPos(&mut at).is_ok() && (down.is_some() || WindowFromPoint(at) == h) };
+    // 按着一个时，别的不亮
+    let over = on.then(|| knob(h, at.x, at.y)).flatten().filter(|k| down.is_none_or(|d| d == *k));
+    if seat_of(h, |s| std::mem::replace(&mut s.over, over)) != over {
+        unsafe {
+            match over {
+                Some(_) => _ = SetTimer(Some(h), WATCH, 50, None),
+                None => _ = KillTimer(Some(h), WATCH),
+            }
+        }
+        again(h);
+    }
+}
+
+/// 画下一帧
+fn again(h: HWND) {
+    let _ = unsafe { RedrawWindow(Some(h), None, None, RDW_INTERNALPAINT) };
 }
 
 fn upper_edge(h: HWND, x: i32, y: i32) -> Option<u32> {
@@ -277,89 +296,21 @@ fn border(h: HWND) -> i32 {
     unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi(h) as u32) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi(h) as u32) }
 }
 
-/// 三个按钮在窗口里的哪
-fn bounds(h: HWND) -> Option<RECT> {
-    let mut r = RECT::default();
-    unsafe { DwmGetWindowAttribute(h, DWMWA_CAPTION_BUTTON_BOUNDS, (&raw mut r).cast(), size_of::<RECT>() as u32) }.ok()?;
-    (r.right > r.left).then_some(r)
-}
-
-fn on_buttons(h: HWND) -> bool {
-    let (mut at, mut r) = (POINT::default(), RECT::default());
-    unsafe {
-        if GetCursorPos(&mut at).is_err() || WindowFromPoint(at) != h || GetWindowRect(h, &mut r).is_err() {
-            return false;
-        }
-    }
-    // 最大化时按钮其实还要低一点，它没算上
-    bounds(h).is_some_and(|b| (r.left + b.left..r.left + b.right).contains(&at.x) && (r.top + b.top..r.top + b.bottom + deep_top(h)).contains(&at.y))
-}
-
-/// 鼠标真的离开按钮了，补报一声
-fn gone(h: HWND) {
-    if !seat_of(h, |s| std::mem::take(&mut s.watching)) {
-        return;
-    }
-    seat_of(h, |s| s.over = false);
-    let mut done = LRESULT(0);
-    unsafe {
-        let _ = KillTimer(Some(h), WATCH);
-        let _ = DwmDefWindowProc(h, WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0), &mut done);
-        DefWindowProcW(h, WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0));
-    }
-}
-
 /// 最大化时窗口的上边伸到屏幕外面多少
 fn deep_top(h: HWND) -> i32 {
     if unsafe { IsZoomed(h) }.as_bool() && framed(h) { border(h) } else { 0 }
 }
 
-/// 系统的标题栏伸进画布多高、底色是什么；这会儿按钮多宽
-fn spread(h: HWND) {
-    // 刚缩下去的先不管：叫回来时还会来
-    if unsafe { IsIconic(h) }.as_bool() {
-        return;
-    }
-    let (head, color) = seat_of(h, |s| (s.head, s.color));
-    let deep = if framed(h) { deep_top(h) + head.max(32 * dpi(h) / 96) } else { 0 };
-    let c = (color & 255) << 16 | color & 0xFF00 | color >> 16;
-    unsafe {
-        let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cyTopHeight: deep, ..Default::default() });
-        let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, (&raw const c).cast(), 4);
-    }
-    let wide = if unsafe { IsWindowVisible(h) }.as_bool() { bounds(h).map(|b| b.right - b.left) } else { None };
-    let moved = seat_of(h, |s| {
-        s.wide = wide.unwrap_or(s.wide);
-        std::mem::replace(&mut s.deep, deep) != deep
-    });
-    if moved {
-        seat_of(h, |s| s.had = None);
-        let _ = unsafe { InvalidateRect(Some(h), None, true) };
-    }
-}
-
-/// 这会儿长什么样：侧边栏多宽、标题行多高（像素），按钮底下是什么颜色
-pub fn looks(window: &Window, side: f32, head: f32, color: u32) {
+/// 这会儿长什么样：侧边栏多宽，右上角的按钮一个多宽、多高（像素；没有的是 0）
+pub fn looks(window: &Window, side: f32, knob: [f32; 2]) {
     let Some(h) = handle(window) else { return };
-    let new = (head.round() as i32, look::hex(color));
-    let changed = seat_of(h, |s| {
-        s.side = side as i32;
-        let old = (s.head, s.color);
-        (s.head, s.color) = new;
-        old != new
-    });
-    if changed && crate::frame::merged() {
-        spread(h);
-    }
+    seat_of(h, |s| (s.side, s.knob) = (side as i32, (knob[0].round() as i32, knob[1].round() as i32)));
 }
 
-/// 三个按钮占多宽（像素）；没有并进来的、全屏的是 0
-pub fn buttons(window: &Window) -> f32 {
-    let Some(h) = handle(window).filter(|h| crate::frame::merged() && framed(*h)) else { return 0.0 };
-    match seat_of(h, |s| s.wide) {
-        0 => (146 * dpi(h) / 96) as f32,
-        wide => wide as f32,
-    }
+/// 鼠标在第几个按钮上（从左往右数）、是不是按着
+pub fn over(window: &Window) -> Option<(usize, bool)> {
+    let (over, down) = seat_of(handle(window)?, |s| (s.over, s.down));
+    Some((2 - BUTTONS.iter().position(|b| Some(*b) == over)?, down.is_some()))
 }
 
 /// 系统的那张窗口菜单，出在鼠标这里。winit 的那个是按下的当口就地弹，弹不出来；这条消息系统自己（任务栏上右键）也用
@@ -379,28 +330,28 @@ pub fn sunk(window: &Window) -> u32 {
 }
 
 /// 画面还没画上的地方先铺上底色：刚打开时整个窗口，往大拉时新露出来的那条边。不铺，Windows 给的是白的。
-/// 只铺新露出来的：有的显卡把画面直接画在窗口上，全铺一遍会闪。系统的标题栏伸进来的那几行铺全透的，它才露得出来：
-/// 那时候画面在另一层，每回都全铺——边挪边变大小时系统会把原来铺的搬错地方，盖住它的按钮
+/// 只铺新露出来的：有的显卡把画面直接画在窗口上，全铺一遍会闪
 fn bottom(h: HWND, dc: HDC) {
     let mut all = RECT::default();
     if unsafe { GetClientRect(h, &mut all) }.is_err() {
         return;
     }
-    let (w, h, (side, deep, had)) = (all.right, all.bottom, seat_of(h, |s| (s.side, s.deep, s.had.replace((all.right, all.bottom)))));
-    // 带着不透明度的一个点拉开：平常的画刷画上去的，在系统的标题栏里都算透的
+    let (w, h, (side, had)) = (all.right, all.bottom, seat_of(h, |s| (s.side, s.had.replace((all.right, all.bottom)))));
     let fill = |l: i32, t: i32, r: i32, b: i32, color: u32| {
         if l < r && t < b {
-            let one = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 1, biHeight: 1, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-            unsafe { StretchDIBits(dc, l, t, r - l, b - t, 0, 0, 1, 1, Some((&raw const color).cast()), &one, DIB_RGB_COLORS, SRCCOPY) };
+            let c = look::hex(color);
+            unsafe {
+                let brush = CreateSolidBrush(COLORREF((c & 255) << 16 | c & 0xFF00 | c >> 16 & 255));
+                FillRect(dc, &RECT { left: l, top: t, right: r, bottom: b }, brush);
+                let _ = DeleteObject(brush.into());
+            }
         }
     };
-    let solid = |color: u32| look::hex(color) | 0xFF00_0000;
     let strip = |l: i32, t: i32| {
-        fill(l, t, side.min(w), h, solid(look::SIDE));
-        fill(l.max(side), t, w, deep.min(h), 0);
-        fill(l.max(side), t.max(deep), w, h, solid(look::BG));
+        fill(l, t, side.min(w), h, look::SIDE);
+        fill(l.max(side), t, w, h, look::BG);
     };
-    match had.filter(|_| deep == 0) {
+    match had {
         None => strip(0, 0),
         Some((x, y)) => {
             strip(x, 0);

@@ -1,6 +1,7 @@
-//! 等批准的事、智能体问你的题、要的密钥：画在输入框上面（样子同 Friday 工具卡片里的那几种）。
+//! 等批准的事、智能体问你的题、要的密钥：对话最后面的卡片（inset.rs；样子同 Friday 工具卡片里的那几种）。
 //! 题点一下选项就答，一次一题，答完最后一题一起交；在输入框里打的字算这一题的回答，多选的和勾着的一起交。
 
+use crate::inset::{Seat, plate};
 use crate::look;
 use super::*;
 use crate::pages::KEY;
@@ -12,20 +13,8 @@ pub struct Quiz {
     answers: Vec<String>,
     /// 多选勾着的
     picked: Vec<usize>,
-    roll: Roll,
     /// 等批准的内容折好了的行（哪件、多宽折的）
     asked: (String, f32, Vec<(String, u32)>),
-}
-
-/// 卡片中间那段滚到哪：哪张卡片、最多滚多少、画在哪
-#[derive(Default)]
-struct Roll {
-    key: String,
-    at: f32,
-    most: f32,
-    rect: [f32; 4],
-    /// 哪一帧画的
-    frame: usize,
 }
 
 /// 问题的一个选项
@@ -142,45 +131,8 @@ impl State {
         }
     }
 
-    /// 输入框上面的一张卡片（底色、上下留多少、中间那段多高）：放不下的中间那段滚着看。返回（上沿，中间那段画在哪，从哪开始画）
-    fn seat_card(&mut self, cr: [f32; 4], key: &str, bg: u32, (top, body, foot): (f32, f32, f32), under: &mut Vec<Quad>) -> (f32, [f32; 4], f32) {
-        let seen = body.min(((cr[1] - HEADER_H) * 0.7 - top - foot).max(80.0));
-        let h = top + seen + foot;
-        let y = cr[1] - h - 8.0;
-        under.push(Quad::fill([cr[0], y, cr[2], h], bg, 16.0, NO_CLIP));
-        let clip = [cr[0], y + top, cr[0] + cr[2], y + top + seen];
-        (y, clip, self.roll_card(key, [cr[0], y, cr[2], h], clip, body, under))
-    }
-
-    /// 卡片里 clip 这一段滚到哪了：返回从哪开始画，放不下的右边画一条
-    pub fn roll_card(&mut self, key: &str, rect: [f32; 4], clip: [f32; 4], body: f32, under: &mut Vec<Quad>) -> f32 {
-        let (roll, seen) = (&mut self.quiz.roll, clip[3] - clip[1]);
-        if roll.key != key {
-            *roll = Roll { key: key.into(), ..Roll::default() };
-        }
-        roll.most = (body - seen).max(0.0);
-        roll.at = roll.at.clamp(0.0, roll.most);
-        (roll.rect, roll.frame) = (rect, self.frame_no);
-        if roll.most > 0.0 {
-            let size = (seen * seen / body).max(24.0);
-            under.push(Quad::fill([clip[2] - 7.0, clip[1] + (seen - size) * roll.at / roll.most, 4.0, size], look::FILL3, 2.0, NO_CLIP));
-        }
-        clip[1] - roll.at
-    }
-
-    /// 滚轮在卡片上：放不下的滚着看
-    pub fn wheel_quiz(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        let roll = &mut self.quiz.roll;
-        // 上一帧还画着的才算
-        let on = roll.most > 0.0 && inside(roll.rect, x, y) && roll.frame + 1 >= self.frame_no;
-        if on {
-            roll.at -= dy;
-        }
-        on
-    }
-
     /// 等批准的：要做什么、原样的内容、三个按钮
-    pub fn draw_approval(&mut self, cr: [f32; 4], under: &mut Vec<Quad>) -> Option<f32> {
+    pub fn draw_approval(&mut self, w: f32, seat: Seat, under: &mut Vec<Quad>) -> Option<f32> {
         let id = self.brain.current()?;
         let mut waiting = self.brain.approvals.iter().filter(|a| a.session == id);
         let a = waiting.next()?;
@@ -188,49 +140,50 @@ impl State {
         let (title, body, at) = split(&a.summary);
         let who = a.agent.as_ref().map(|id| self.brain.agents.iter().find(|r| r.id == *id).map_or("子智能体", |r| r.name.as_str()));
         let note = [who.map(|w| format!("{w} 要做的")), (more > 0).then(|| format!("后面还有 {more} 件"))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let (key, icon) = (a.call.clone(), brain::icon_of(&a.tool));
-        if (self.quiz.asked.0.as_str(), self.quiz.asked.1) != (&key, cr[2]) {
+        let icon = brain::icon_of(&a.tool);
+        if (self.quiz.asked.0.as_str(), self.quiz.asked.1) != (&a.call, w) {
             let all = brain::asked_lines(a, &body).into_iter().flat_map(|(line, color)| match line.is_empty() {
                 true => vec![(line, color)],
-                false => wrap(&line, 12.5, cr[2] - 56.0).into_iter().map(|l| (l, color)).collect(),
+                false => wrap(&line, 12.5, w - 56.0).into_iter().map(|l| (l, color)).collect(),
             });
-            self.quiz.asked = (key.clone(), cr[2], all.collect());
+            self.quiz.asked = (a.call.clone(), w, all.collect());
         }
-        let lines = std::mem::take(&mut self.quiz.asked.2);
-        let block = lines.len() as f32 * 18.0 + 16.0;
-        let (y, clip, mut oy) = self.seat_card(cr, &key, look::AMBER_BG, (40.0, block, 48.0 + if at.is_empty() { 0.0 } else { 22.0 }), under);
-        let (x, end) = (cr[0] + 14.0, cr[0] + cr[2] - 14.0);
-        self.text.push(Src::Icon(icon, 16), x, y + 12.0, NO_CLIP, look::DIM);
+        let block = self.quiz.asked.2.len() as f32 * 18.0 + 16.0;
+        let h = 40.0 + block + if at.is_empty() { 0.0 } else { 22.0 } + 48.0;
+        let Some((x, y, clip)) = plate(seat, w, h, look::AMBER_BG, under) else { return Some(h) };
+        let (right, x) = (x + w, x + 14.0);
+        self.text.push(Src::Icon(icon, 16), x, y + 12.0, clip, look::DIM);
+        // 关掉就是不许
+        let left = self.close_sign(right, y, Hit::Answer("deny"), clip, under) - 6.0;
         let (hand, hw, _) = self.text.label("待确认", 12.5, false, None);
-        self.text.push(Src::Label(hand), end - hw, y + 12.0, NO_CLIP, look::AMBER);
-        self.text.push(Src::Icon(icon::Icon::Hand, 14), end - hw - 19.0, y + 12.0, NO_CLIP, look::AMBER);
-        let room = end - hw - 30.0 - x - 24.0;
-        let tw = self.words(&title, 13.5, true, x + 24.0, y + 11.0, room, NO_CLIP, look::INK);
+        self.text.push(Src::Label(hand), left - hw, y + 12.0, clip, look::AMBER);
+        self.text.push(Src::Icon(icon::Icon::Hand, 14), left - hw - 19.0, y + 12.0, clip, look::AMBER);
+        let room = left - hw - 30.0 - x - 24.0;
+        let tw = self.words(&title, 13.5, true, x + 24.0, y + 11.0, room, clip, look::INK);
         if !note.is_empty() && room - tw > 60.0 {
-            self.words(&note, 12.5, false, x + 34.0 + tw, y + 12.0, room - tw - 10.0, NO_CLIP, look::DIM);
+            self.words(&note, 12.5, false, x + 34.0 + tw, y + 12.0, room - tw - 10.0, clip, look::DIM);
         }
-        under.push(Quad::fill([x, clip[1], end - x, clip[3] - clip[1]], look::BG, 10.0, NO_CLIP));
-        let inner = [clip[0], clip[1] + 4.0, clip[2], clip[3] - 4.0];
-        oy += 8.0;
-        for (line, color) in &lines {
+        under.push(Quad::fill([x, y + 40.0, w - 28.0, block], look::BG, 10.0, clip));
+        let lines = std::mem::take(&mut self.quiz.asked.2);
+        for (i, (line, color)) in lines.iter().enumerate() {
+            let oy = y + 48.0 + i as f32 * 18.0;
             if oy + 18.0 > clip[1] && oy < clip[3] {
                 let (k, _, _) = self.text.mono(line, 12.5);
-                self.text.push(Src::Label(k), x + 10.0, oy, inner, *color);
+                self.text.push(Src::Label(k), x + 10.0, oy, clip, *color);
             }
-            oy += 18.0;
         }
         self.quiz.asked.2 = lines;
         if !at.is_empty() {
-            self.words(&at, 12.0, false, x, clip[3] + 7.0, end - x, NO_CLIP, look::DIM);
+            self.words(&at, 12.0, false, x, y + 47.0 + block, w - 28.0, clip, look::DIM);
         }
-        let mut right = end;
+        let mut right = right - 14.0;
         for (label, decision, bg, fg) in [("允许执行", "allow", look::AMBER, look::BG), ("这个会话里都行", "always", look::FILL3, look::INK), ("拒绝", "deny", look::FILL3, look::INK)] {
             let hit = Hit::Answer(decision);
             right -= self.button_w(label, hit, bg);
-            self.button(right, cr[1] - 8.0 - 38.0, label, bg, fg, hit, under);
+            self.button_in(right, y + h - 38.0, label, bg, fg, hit, clip, under);
             right -= 8.0;
         }
-        Some(y)
+        Some(h)
     }
 
     /// 问题的一个选项，一行一个：圆圈、名字、「推荐」，下面是说明；推荐的、勾上的描边（会话里、助手页共用）
@@ -263,68 +216,74 @@ impl State {
         }
     }
 
-    /// 返回卡片的上沿；没在问就是 None
-    pub fn draw_quiz(&mut self, cr: [f32; 4], under: &mut Vec<Quad>) -> Option<f32> {
+    /// 智能体问你的（要密钥的在下面）
+    pub fn draw_quiz(&mut self, w: f32, seat: Seat, under: &mut Vec<Quad>) -> Option<f32> {
         let (at, ask, all) = self.quiz_at()?;
         if let Some(name) = self.wants_secret().map(str::to_string) {
-            return Some(self.draw_wanted(cr, &name, &ask.text, under));
+            return Some(self.draw_wanted(&name, &ask.text, w, seat, under));
         }
-        let (x, w) = (cr[0] + 14.0, cr[2] - 28.0);
-        let title = wrap(&ask.text, 14.0, w);
-        let rows: Vec<Choice> = ask.options.iter().enumerate().map(|(i, (label, detail))| Choice::new(label, detail, ask.recommended == Some(i), self.quiz.picked.contains(&i), w)).collect();
-        let body = title.len() as f32 * 21.0 + 8.0 + rows.iter().map(|r| r.tall() + 6.0).sum::<f32>();
+        let room = w - 28.0;
+        // 只有一题的，右上角的关闭在这一行
+        let title = wrap(&ask.text, 14.0, if all > 1 { room } else { room - 30.0 });
+        let rows: Vec<Choice> = ask.options.iter().enumerate().map(|(i, (label, detail))| Choice::new(label, detail, ask.recommended == Some(i), self.quiz.picked.contains(&i), room)).collect();
         let top = if all > 1 { 38.0 } else { 12.0 };
-        let key = format!("{}#{at}", self.quiz.call);
-        let (y, clip, mut oy) = self.seat_card(cr, &key, look::TINT1, (top, body, 44.0), under);
+        let h = top + title.len() as f32 * 21.0 + 8.0 + rows.iter().map(|r| r.tall() + 6.0).sum::<f32>() + 44.0;
+        let Some((x, y, clip)) = plate(seat, w, h, look::TINT1, under) else { return Some(h) };
+        // 关掉就是跳过
+        let left = self.close_sign(x + w, y, Hit::SkipAsk, clip, under) - 6.0;
+        let x = x + 14.0;
         if all > 1 {
-            self.words(&format!("第 {} / {all} 题", at + 1), 12.0, false, x, y + 13.0, 200.0, NO_CLIP, look::DIM);
+            self.words(&format!("第 {} / {all} 题", at + 1), 12.0, false, x, y + 13.0, 200.0, clip, look::DIM);
             if at > 0 {
-                self.buttons(x + w, y + 6.0, &[("上一题", look::TINT2, Hit::BackAsk)], NO_CLIP, under);
+                self.buttons(left, y + 6.0, &[("上一题", look::TINT2, Hit::BackAsk)], clip, under);
             }
         }
+        let mut oy = y + top;
         for line in &title {
-            self.words(line, 14.0, true, x, oy, w, clip, look::INK);
+            self.words(line, 14.0, true, x, oy, room, clip, look::INK);
             oy += 21.0;
         }
         oy += 8.0;
         for (i, one) in rows.iter().enumerate() {
-            self.draw_choice([x, oy, w, one.tall()], one, ask.multiple, Hit::Choose(i), clip, under);
+            self.draw_choice([x, oy, room, one.tall()], one, ask.multiple, Hit::Choose(i), clip, under);
             oy += one.tall() + 6.0;
         }
-        let mut right = x + w;
+        let (mut right, foot) = (x + room, y + h - 36.0);
         if ask.multiple {
             let ready = !self.quiz.picked.is_empty() || !self.composer.text.trim().is_empty();
             let (label, hit) = (if at + 1 == all { "确定" } else { "下一题" }, if ready { Hit::Chosen } else { Hit::Composer });
             let (bg, fg) = if ready { (look::ACCENT, look::BG) } else { (look::FILL2, look::FAINT) };
             right -= self.button_w(label, hit, bg);
-            self.button(right, cr[1] - 8.0 - 36.0, label, bg, fg, hit, under);
+            self.button_in(right, foot, label, bg, fg, hit, clip, under);
             right -= 8.0;
         }
-        self.buttons(right, cr[1] - 8.0 - 36.0, &[("跳过", look::TINT2, Hit::SkipAsk)], NO_CLIP, under);
-        Some(y)
+        self.buttons(right, foot, &[("跳过", look::TINT2, Hit::SkipAsk)], clip, under);
+        Some(h)
     }
 
     /// 要密钥的卡片：哪个、做什么用、填的那格
-    fn draw_wanted(&mut self, cr: [f32; 4], name: &str, reason: &str, under: &mut Vec<Quad>) -> f32 {
-        let (x, w) = (cr[0] + 14.0, cr[2] - 28.0);
-        let lines = wrap(reason, 13.0, w);
+    fn draw_wanted(&mut self, name: &str, reason: &str, w: f32, seat: Seat, under: &mut Vec<Quad>) -> f32 {
+        let room = w - 28.0;
+        let lines = wrap(reason, 13.0, room);
         let body = lines.len() as f32 * 20.0;
-        let (y, clip, mut oy) = self.seat_card(cr, name, look::TINT1, (38.0, body, 118.0), under);
-        self.text.push(Src::Icon(icon::Icon::Key, 16), x, y + 12.0, NO_CLIP, look::HEAD);
-        self.words(&format!("需要密钥 {name}"), 13.5, true, x + 24.0, y + 11.0, w - 24.0, NO_CLIP, look::INK);
-        for line in &lines {
-            self.words(line, 13.0, false, x, oy, w, clip, look::DIM);
-            oy += 20.0;
+        let h = 38.0 + body + 118.0;
+        let Some((x, y, clip)) = plate(seat, w, h, look::TINT1, under) else { return h };
+        self.close_sign(x + w, y, Hit::SkipAsk, clip, under);
+        let x = x + 14.0;
+        self.text.push(Src::Icon(icon::Icon::Key, 16), x, y + 12.0, clip, look::HEAD);
+        self.words(&format!("需要密钥 {name}"), 13.5, true, x + 24.0, y + 11.0, room - 54.0, clip, look::INK);
+        for (i, line) in lines.iter().enumerate() {
+            self.words(line, 13.0, false, x, y + 38.0 + i as f32 * 20.0, room, clip, look::DIM);
         }
         let ready = !self.side.key.text.trim().is_empty();
-        let foot = clip[3] + 8.0;
-        self.draw_field(KEY, [x, foot, w, 36.0], "贴在这里", NO_CLIP, under);
-        self.words("直接存进大脑那台的密钥库，它只知道存好了，看不到是什么", 11.5, false, x, foot + 41.0, w, NO_CLIP, look::DIM);
+        let foot = y + 46.0 + body;
+        self.draw_field(KEY, [x, foot, room, 36.0], "贴在这里", clip, under);
+        self.words("直接存进大脑那台的密钥库，它只知道存好了，看不到是什么", 11.5, false, x, foot + 41.0, room, clip, look::DIM);
         let (bg, fg, hit) = if ready { (look::ACCENT, look::BG, Hit::Chosen) } else { (look::FILL2, look::FAINT, Hit::Field(KEY)) };
-        let right = x + w - self.button_w("保存并继续", hit, bg);
-        self.button(right, foot + 66.0, "保存并继续", bg, fg, hit, under);
-        self.buttons(right - 8.0, foot + 66.0, &[("拒绝", look::TINT2, Hit::SkipAsk)], NO_CLIP, under);
-        y
+        let right = x + room - self.button_w("保存并继续", hit, bg);
+        self.button_in(right, foot + 66.0, "保存并继续", bg, fg, hit, clip, under);
+        self.buttons(right - 8.0, foot + 66.0, &[("拒绝", look::TINT2, Hit::SkipAsk)], clip, under);
+        h
     }
 }
 

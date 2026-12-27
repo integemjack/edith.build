@@ -188,6 +188,22 @@ impl TextSys {
         self.label_in(Family::Name(crate::fonts::mono_name()), text, size, bold, None)
     }
 
+    /// 图标字体里的一个
+    #[cfg(windows)]
+    pub fn sign(&mut self, font: &'static str, sign: &str, size: f32) -> (u64, f32, f32) {
+        self.label_in(Family::Name(font), sign, size, false, None)
+    }
+
+    /// 一个图标字放在哪，画出来的那些点正好在 r 的中间（行高里上下空多少各字体不一样，照行高放会偏一个点）
+    #[cfg(windows)]
+    pub fn middle(&mut self, key: u64, r: [f32; 4], scale: f32) -> Option<[f32; 2]> {
+        let run = self.labels.get(&key)?.buffer.layout_runs().next()?;
+        let (glyph, line) = (run.glyphs.first()?.physical((0.0, 0.0), scale), (run.line_y * scale).round());
+        let ink = self.swash.get_image(&mut self.fs, glyph.cache_key).as_ref()?.placement;
+        let at = |from: f32, all: f32, size: u32, first: f32| (((from + all / 2.0) * scale - size as f32 / 2.0).round() - first) / scale;
+        Some([at(r[0], r[2], ink.width, (glyph.x + ink.left) as f32), at(r[1], r[3], ink.height, glyph.y as f32 + line - ink.top as f32)])
+    }
+
     /// 等宽的一行，一段段上色（没说颜色的照画的时候给的）
     pub fn code(&mut self, text: &str, size: f32, colors: &[(std::ops::Range<usize>, crate::code::Tok)]) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
@@ -234,7 +250,7 @@ impl TextSys {
     fn label_in(&mut self, family: Family<'static>, text: &str, size: f32, bold: bool, max_w: Option<f32>) -> (u64, f32, f32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family == Family::Name(crate::fonts::mono_name())).hash(&mut h);
+        (text, size.to_bits(), bold, max_w.map(f32::to_bits), family).hash(&mut h);
         let key = h.finish();
         let frame = self.frame;
         if let Some(l) = self.labels.get_mut(&key) {

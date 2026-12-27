@@ -378,6 +378,8 @@ pub enum Job {
     Hunt(bool),
     /// 点开着的那项本地能力装哪一种
     Platform,
+    /// 卡片上要另开的那段用的（next.rs）
+    Fresh,
 }
 
 impl Pref {
@@ -595,7 +597,10 @@ impl Live {
         }
         match kind {
             "turn.started" => {
-                let said = first(&self.turn, text, at);
+                let mut said = first(&self.turn, text, at);
+                if data["origin"]["kind"] == "next" {
+                    said.from = Some(WENT_ON.into());
+                }
                 if said.user {
                     self.track.turn(at, text);
                 }
@@ -661,6 +666,8 @@ impl Conv {
 pub const FAILED: &str = "出错：";
 /// 它干着活时用户又说的一句
 const ADDED: &str = "工作中补充";
+/// 开着「自动继续」，没等你点就开始的一轮
+const WENT_ON: &str = "自动接着做";
 
 /// 要发的一句：话、附件（大脑那台上的路径）
 #[derive(Clone)]
@@ -864,6 +871,8 @@ pub struct Brain {
     pub defs: Vec<Def>,
     /// 会话上没选过权限的按哪个（空的：还没报，或者那台旧了不会）
     pub usual: String,
+    /// 做完一块，有能接着做的就自己接着做（旧的大脑不会：None）
+    pub auto: Option<bool>,
     /// 点了停、还没停下来的那段
     stopping: Option<String>,
     /// 停的是连下面的子会话一起
@@ -1022,6 +1031,7 @@ impl Brain {
             skills: Vec::new(),
             defs: Vec::new(),
             usual: String::new(),
+            auto: None,
             stopping: None,
             halting: false,
             own: None,
@@ -1190,6 +1200,15 @@ impl Brain {
     pub fn questioned(&self) -> Option<&Question> {
         let id = self.current()?;
         self.questions.iter().find(|q| q.session == id)
+    }
+
+    /// 打开着的会话最后一轮做完时，说还能接着做哪一块；跟这段无关、该另开一段做的是 true
+    pub fn next(&self) -> Option<(&str, bool)> {
+        let (msgs, _) = self.messages();
+        let blocks = msgs.iter().rev().take_while(|m| !m.user).flat_map(|m| m.blocks.iter().rev());
+        let said = |b: &'_ &Block| matches!(b, Block::Tool(t) if t.name == crate::next::TOOL && t.status == "完成");
+        let Some(Block::Tool(t)) = blocks.into_iter().find(said) else { return None };
+        t.arguments["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|text| (text, t.arguments["apart"] == true))
     }
 
     /// 打开着的会话里哪几步在等你：调用的编号、等你做什么
@@ -1954,6 +1973,11 @@ impl Brain {
 
     pub fn set_usual(&mut self, mode: &str) {
         self.ask_models("modes.default", json!({ "mode": mode }), Req::Usual { new: true });
+    }
+
+    pub fn set_auto(&mut self, on: bool) {
+        self.ask_models("modes.default", json!({ "autoContinue": on }), Req::Usual { new: true });
+        self.auto = Some(on);
     }
 
     pub fn look_own(&mut self) {
@@ -2872,6 +2896,7 @@ impl Brain {
             }
             Req::Usual { new } => {
                 self.usual = r["mode"].as_str().unwrap_or("").to_string();
+                self.auto = r["autoContinue"].as_bool();
                 if new {
                     self.waiting = false;
                     self.eased = true;
@@ -3677,6 +3702,9 @@ fn sender(text: &str) -> Option<String> {
         if let Some((from, _)) = line.strip_prefix("（下面这段由会话「").and_then(|rest| rest.split_once("）传来，")) {
             return Some(format!("会话「{from}）"));
         }
+        if line.contains("开着「自动继续」") {
+            return Some(WENT_ON.into());
+        }
         let (from, rest) = line.strip_prefix("（这条是「")?.split_once('」')?;
         (rest.starts_with("替用户转达的") || rest.contains("点了同意才发给你")).then(|| from.to_string())
     })
@@ -3703,7 +3731,7 @@ pub fn shown(text: &str) -> String {
             Some((first, rest))
                 if first.starts_with('（')
                     && first.ends_with('）')
-                    && ["传来", "补充了下面这段", "记下了下面这段", "替用户转达的", "点了同意才发给你"].iter().any(|k| first.contains(k)) =>
+                    && ["传来", "补充了下面这段", "记下了下面这段", "替用户转达的", "点了同意才发给你", "开着「自动继续」"].iter().any(|k| first.contains(k)) =>
             {
                 text = rest;
             }
@@ -3773,6 +3801,7 @@ pub fn runs(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> Vec<
         match b {
             Block::Text(t) if t.trim().is_empty() => {}
             Block::Think(_) if !how.full => {}
+            Block::Tool(t) if t.name == crate::next::TOOL => {}
             Block::Tool(t) if folds(n, t) => runs.last_mut().unwrap().push(n),
             _ => runs.push(Vec::new()),
         }
@@ -3827,6 +3856,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
     let last = m.blocks.iter().rposition(|b| match b {
         Block::Text(t) => !t.trim().is_empty(),
         Block::Think(_) => how.full,
+        Block::Tool(t) => t.name != crate::next::TOOL,
         _ => true,
     });
     let gap = |lines: &mut Vec<Line>| {
@@ -3890,6 +3920,8 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                     detail(&mut lines, t, Tone::Plain);
                 }
             }
+            // 接着做哪一块写在对话最后的卡片里
+            Block::Tool(t) if t.name == crate::next::TOOL => {}
             // 派出去了的写在它自己那行上（和 Friday 一样一个一行），派的那步不再写一遍
             Block::Tool(t) if t.name == "delegate_task" && t.status == "完成" && agents.iter().any(|a| t.result.contains(a.1.name.trim_start_matches("子智能体"))) => {}
             Block::Tool(t) => {
@@ -4050,6 +4082,7 @@ pub fn tool_title(name: &str) -> String {
         "read_session" => "看会话",
         "list_sessions" => "列出会话",
         "use_skill" => "用技能",
+        crate::next::TOOL => "说接着做哪一块",
         "save_memory" => "记住",
         "search_memory" => "查记忆",
         "read_history" => "翻前面的对话",
@@ -4189,7 +4222,7 @@ pub fn introduce(whole: bool) -> Value {
     json!({
         "protocolVersion": "1", "name": "desktop",
         "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
-        "senses": [], "actions": [], "receives": if whole { &["*", "changed"][..] } else { &[] }, "sessions": "all", "approves": whole, "asks": whole, "secrets": whole,
+        "senses": [], "actions": [], "receives": if whole { &["*", "changed"][..] } else { &[] }, "sessions": "all", "approves": whole, "asks": whole, "secrets": whole, "offers": whole,
         // 那台的时区常和这里不一样（服务器多半是 UTC）：说的钟点照这里的
         "utcOffset": chrono::Local::now().offset().local_minus_utc() / 60,
     })

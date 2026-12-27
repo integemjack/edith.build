@@ -72,11 +72,13 @@ mod menus;
 mod mouth;
 mod parley;
 mod loops;
+mod inset;
 mod install;
 mod look;
 mod math;
 mod net;
 mod news;
+mod next;
 mod notify;
 mod offers;
 mod opener;
@@ -160,7 +162,6 @@ const MODES: [(&str, &str, &str); 3] =
 const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = match () {
     _ if cfg!(target_os = "macos") => 52.0,
-    // 系统的按钮只有三十来高，顶着上边
     _ if cfg!(windows) => 36.0,
     _ => 46.0,
 };
@@ -492,6 +493,11 @@ enum Hit {
     Chosen,
     SkipAsk,
     BackAsk,
+    /// 能接着做的那张卡片（next.rs）：开始、不做、选项；以后自动继续开关
+    NextGo,
+    NextDrop,
+    NextMore,
+    AutoNext(bool),
     /// 「/」「@」弹的单子里的第几个；查找：上 / 下一处、关掉
     Word(usize),
     Seek(isize),
@@ -808,7 +814,7 @@ struct State {
     shade: Option<shade::Shade>,
     gpu: Gpu,
     quads: QuadRenderer,
-    cutter: Option<gfx::Cuts>,
+    corners: Option<gfx::Corners>,
     /// 最大化时画布最上面有多少行在屏幕外面（Windows 11，caption.rs）
     sunk: u32,
     /// 按着的是自己画的哪个窗口按钮：松手还在上面才算
@@ -949,6 +955,8 @@ struct State {
     web: web::Web,
     pictures: Pictures,
     quiz: quiz::Quiz,
+    /// 「新建会话」的卡片上挑的模型；没挑就是默认的
+    fresh: Option<String>,
     /// 放大看着哪张图
     viewing: Option<String>,
     /// 放大看的长截图是哪张、滚到哪了
@@ -2438,11 +2446,8 @@ impl State {
         }
     }
 
-    /// 输入框上面：等批准的事、问你的题、补充交过去了的提示。返回它们的上沿
-    fn draw_above(&mut self, cr: [f32; 4], under: &mut Vec<Quad>) -> f32 {
-        if let Some(y) = self.draw_approval(cr, under).or_else(|| self.draw_quiz(cr, under)) {
-            return y;
-        }
+    /// 输入框上面：补充交过去了的提示。返回它的上沿
+    fn draw_above(&mut self, cr: [f32; 4]) -> f32 {
         if self.brain.hint.is_empty() {
             return cr[1];
         }
@@ -2678,7 +2683,7 @@ impl State {
         }
         let cx = self.side();
         #[cfg(windows)]
-        caption::looks(&self.window, cx * scale, HEADER_H * scale, self.behind_buttons());
+        caption::looks(&self.window, cx * scale, self.knob().map(|v| v * scale));
         self.chat_rect = [cx, low, cw, h - low];
         self.move_preedit();
         self.text.begin();
@@ -2809,12 +2814,13 @@ impl State {
             cr[1]
         } else {
             let y = self.draw_attached(cr, &mut under);
-            self.draw_above([cr[0], y, cr[2], cr[3]], &mut under)
+            self.draw_above([cr[0], y, cr[2], cr[3]])
         };
         let head = low.max(HEADER_H);
         let area = [cx, head, cw, h - head];
         let list = if self.at_aide() { self.aide_list(area) } else { [cx, head, cw, (above - 6.0 - head).max(0.0)] };
         self.list_rect = if cover { [0.0; 4] } else { list };
+        self.seat_inset(list, !cover && (!picking || self.aide.shown));
         // 后台排好的先换上
         while let Some(d) = self.shaper.try_recv() {
             self.chat.apply(d);
@@ -2853,7 +2859,9 @@ impl State {
         } else if picking {
             if self.aide.shown {
                 self.chat.emit(&placed, list, &mut self.text, &mut under, t_layout);
-                self.chat_zone(self.hits.len());
+                let from = self.hits.len();
+                self.draw_inset(list, &mut under);
+                self.chat_zone(from);
                 self.draw_doing(list, &mut under);
                 self.draw_pictures(list, &mut under);
             }
@@ -2866,6 +2874,7 @@ impl State {
             self.over_msg = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.chat.bubble_at(self.mouse.0, self.mouse.1) } else { None };
             let from = self.hits.len();
             self.draw_message_actions(list);
+            self.draw_inset(list, &mut under);
             self.chat_zone(from);
             self.draw_doing(list, &mut under);
             self.draw_pictures(list, &mut under);
@@ -2988,14 +2997,15 @@ impl State {
             }
         }
         self.draw_dragged(&mut over);
-        // 翻上去了：一下回到最下面
-        if !self.chat.at_bottom && !cover && self.viewing.is_none() && self.chat.msg_count() > 0 && (self.page.is_none() || self.at_aide() && !self.in_sheet()) {
+        // 翻上去了：一下回到最下面（正挑 @、/ 的时候让开，列表就在那儿）
+        if !self.chat.at_bottom && !self.words.open() && !cover && self.viewing.is_none() && self.chat.msg_count() > 0 && (self.page.is_none() || self.at_aide() && !self.in_sheet()) {
             let r = [list[0] + list[2] / 2.0 - 17.0, list[1] + list[3] - 44.0, 34.0, 34.0];
             let over_it = self.over(r);
             over.push(Quad::new(r[0] - 1.0, r[1] - 1.0, 36.0, 36.0, rgba(look::FILL3, 1.0), 18.0, NO_CLIP));
             over.push(Quad::fill(r, if over_it { look::FILL2 } else { look::BG }, 17.0, NO_CLIP));
             self.text.top = true;
-            self.text.push(Src::Icon(icon::Icon::Down, 16), r[0] + 9.0, r[1] + 9.0, NO_CLIP, look::SOFT);
+            // 下面有张卡片等着你
+            self.text.push(Src::Icon(icon::Icon::Down, 16), r[0] + 9.0, r[1] + 9.0, NO_CLIP, if self.chat.low > 0.0 { look::AMBER } else { look::SOFT });
             self.text.top = false;
             self.hits.push((r, Hit::Bottom));
         }
@@ -3170,9 +3180,8 @@ impl State {
         });
         under.extend(over.into_iter().chain(above).chain(top));
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
-        let cuts = self.cuts();
-        if let Some(c) = &mut self.cutter {
-            c.upload(&self.gpu.queue, [w, h], scale, &cuts);
+        if let Some(c) = &self.corners {
+            c.upload(&self.gpu.queue, [w, h], scale, self.round());
         }
         self.pictures.upload(&self.gpu.queue, [w, h], scale);
         self.shapes.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale);
@@ -3341,7 +3350,9 @@ impl State {
                 self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
                 self.text.render(&mut pass, layer);
             }
-            if let Some(c) = &self.cutter {
+            if let Some(c) = &self.corners
+                && self.round() > 0.0
+            {
                 c.draw(&mut pass);
             }
         }
@@ -3692,7 +3703,7 @@ impl App {
         #[cfg(windows)]
         {
             let side = if main && !folded { kept.borrow().side().unwrap_or(windows::USUAL) } else { 0.0 };
-            caption::looks(&window, side * zoom * dpi as f32, HEADER_H * zoom * dpi as f32, look::BG);
+            caption::looks(&window, side * zoom * dpi as f32, [0.0; 2]);
             frame::seat(&window);
         }
         window.set_visible(true);
@@ -3719,7 +3730,7 @@ impl App {
         drop(step);
         let step = proto::slow("备好画的");
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
-        let cutter = gpu.cuts.then(|| gfx::Cuts::new(&gpu.device, gpu.config.format));
+        let corners = gpu.cuts.then(|| gfx::Corners::new(&gpu.device, gpu.config.format));
         let mut shapes = shapes::Shapes::new(&gpu.device, gpu.config.format);
         shapes.soft = gpu.soft;
         drop(step);
@@ -3768,7 +3779,7 @@ impl App {
             window,
             gpu,
             quads,
-            cutter,
+            corners,
             sunk: 0,
             squeezed: None,
             #[cfg(windows)]
@@ -3858,6 +3869,7 @@ impl App {
             viewing: None,
             viewed: Default::default(),
             quiz: quiz::Quiz::default(),
+            fresh: None,
             stirred: Instant::now(),
             focused: false, // 真到了前面系统会来说；一开始就被别的窗口挡着的，什么也不会说
             asked_model: false,
@@ -4301,7 +4313,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.words.wheel(dy);
                 } else if mx < st.side() {
                     st.side_scroll -= dy;
-                } else if st.wheel_quiz(mx, my, dy) || st.wheel_files(mx, my, dx, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
+                } else if st.wheel_files(mx, my, dx, dy) || st.wheel_terminal(mx, my, dx, dy) || st.wheel_roster(mx, my, dy) || st.wheel_web(mx, my, dx, dy) || (st.aide.shown && st.aide.board.wheel(mx, my, dy)) {
                 } else if !st.card_full() && st.on_chat(mx, my) {
                     match st.page.as_mut() {
                         Some(p) if !st.aide.shown => p.scroll -= dy,

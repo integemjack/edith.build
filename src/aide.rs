@@ -15,8 +15,9 @@ use crate::brain::{self, Attachment, Block, Changed, Command, Job, Msg, Pref, To
 use crate::chat::{self, Chat};
 use crate::composer::Composer;
 use crate::dictate::Wave;
-use crate::gfx::{rgba, Quad, NO_CLIP};
+use crate::gfx::{Quad, NO_CLIP};
 use crate::icon::Icon;
+use crate::inset::{Seat, plate};
 use crate::pages::{Kind, Page};
 use crate::parley::{self, In, Parley};
 use crate::proto::{Answer, Conn, Incoming};
@@ -286,7 +287,7 @@ fn asked(card: &Value, picks: &Picks) -> (String, Vec<(String, String)>) {
     (lines.join("\n").trim().to_string(), options.iter().map(|o| (s(o, "label"), s(o, "detail"))).collect())
 }
 
-/// 输入框上面那张卡片：几行字、问题的选项（能不能多选）、几个按钮
+/// 对话最后面要你点头、回答的那张卡片：几行字、问题的选项（能不能多选）、几个按钮；能接着做的在 next.rs
 #[derive(Default)]
 struct Card {
     text: Vec<String>,
@@ -566,8 +567,14 @@ impl Aide {
         all().find(|e| e.id == self.showing).or_else(|| all().next())
     }
 
+    /// 它看过这段会话以后说可以接着做的那张，还没点的
+    pub fn offered(&self, session: &str) -> Option<&Value> {
+        let all = self.entries.iter().rev().take(200).filter(|e| e.waiting()).map(|e| &e.data["question"]);
+        all.into_iter().find(|q| q["proposal"].is_string() && q["conversationID"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(session)))
+    }
+
     /// 挂着的问题（要批准的不算）
-    fn asked(&self) -> Option<&Value> {
+    pub fn asked(&self) -> Option<&Value> {
         self.waiting().map(|e| &e.data["question"]).filter(|q| q.is_object())
     }
 
@@ -1420,7 +1427,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_hooks(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_hunt(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_hooks(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_hunt(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) || self.press_next(hit) {
             return true;
         }
         match hit {
@@ -1481,23 +1488,22 @@ impl State {
         [area[0] + (area[2] - w) / 2.0, area[1] + area[3] - h - 38.0, w, h]
     }
 
-    /// 对话画在哪：上面留一行标题，下面留输入框和要你点头的
+    /// 对话画在哪：上面留一行标题，下面留输入框和它上面那条（在说话、直接发给谁）
     pub fn aide_list(&mut self, area: [f32; 4]) -> [f32; 4] {
         let area = self.split_aide(area).0;
         let mut r = self.aide_field(area);
         r[1] -= self.files_h(r[2], true);
         let top = area[1] + 44.0;
-        [area[0], top, area[2], (r[1] - self.aide_card_h(r[2]) - 8.0 - top).max(0.0)]
+        [area[0], top, area[2], (r[1] - self.aide_bar_h(r[2]) - 8.0 - top).max(0.0)]
     }
 
-    /// 输入框上面那张卡片：在说话的样子、要你点头的（说着话也看得见）
-    fn aide_card(&self, w: f32) -> Option<Card> {
+    /// 输入框上面那条：在说话的样子，或者正写着直接发给哪段的话；点关闭是什么
+    fn aide_bar(&self, w: f32) -> Option<(Vec<String>, Hit)> {
         let a = &self.aide;
-        let (mut text, mut all, mut card_of) = (Vec::new(), Vec::new(), Card::default());
-        if a.talk.is_some() {
+        let (text, close, side) = if a.talk.is_some() {
             let (state, heard) = (a.voice["state"].as_str().unwrap_or(""), a.voice["caption"].as_str().unwrap_or(""));
             let heard = format!("{}{heard}", a.voice["pending"].as_str().unwrap_or(""));
-            text.push(match state {
+            let text = match state {
                 // 系统还在问让不让用
                 _ if !a.talking() && a.speech()["slow"] == true => "正在接通…（那台没有显卡，头一次要一分多钟；先说也行，接通了再听）".into(),
                 _ if !a.talking() || a.parley.is_some() && a.heard.lock().unwrap().is_none() => "正在接通…".into(),
@@ -1507,50 +1513,78 @@ impl State {
                 "speaking" => "在说…（这会儿听不到你，要打断点停下）".into(),
                 _ if a.voice["mute"] == true => "在听，直接说就行（这台念得太慢，只写不念）".into(),
                 _ => "在听，直接说就行".into(),
-            });
+            };
+            (text, Hit::AideTalk, TALK)
+        } else {
+            (format!("直接发给「{}」，不经过助手", self.told_directly()?), Hit::BoardTell(None), 0.0)
+        };
+        let mut lines = wrap(&text, 13.5, w - 66.0 - side);
+        if lines.len() > 8 {
+            lines.truncate(8);
+            lines[7] = "……".into();
         }
-        // 正写着直接发给哪段的话：要你点头的先让一让
-        if a.talk.is_none() && let Some(title) = self.told_directly() {
-            text.push(format!("直接发给「{title}」，不经过助手"));
-            all.push(("还是跟助手说".into(), look::FILL3, Hit::BoardTell(None)));
-        } else if let Some(e) = a.waiting() {
-            let card = &e.data["question"];
-            if e.data["approval"]["state"] == "resolving" {
-                text.push("正在转达…".into());
-            } else if e.data["approvalEventID"].is_string() {
-                text.push(e.text.clone());
-                all.splice(0..0, [("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))]);
-                // 光看这几行定不了的：去那边看它在干什么
-                if let Some(i) = a.board.at_row(e.data["conversationID"].as_str().unwrap_or("")) {
-                    all.push(("去会话里看".into(), look::FILL3, Hit::BoardOpen(i)));
-                }
-            } else if card.is_object() {
-                let none = Picks::default();
-                let picks = if card["id"].as_str() == Some(&a.picks.card) { &a.picks } else { &none };
-                let (asked, options) = asked(card, picks);
-                text.push(asked);
-                // 单选的标出推荐的，多选的标出勾了的
-                let q = &card["questions"][picks.done.len()];
-                let many = q["multiple"] == true;
-                let best = q["recommended"].as_u64().or(card["proposal"].is_string().then_some(0));
-                let one = |(i, (label, detail)): (usize, (String, String))| crate::quiz::Choice::new(&label, &detail, best == Some(i as u64), many && picks.on.contains(&i), w - 28.0);
-                (card_of.options, card_of.many) = (options.into_iter().enumerate().map(one).collect(), many);
-                if many {
-                    all.push(("确定".into(), if picks.on.is_empty() { look::FILL3 } else { look::TINT }, Hit::AideChosen));
-                }
-                // 会话停在那儿问的：也能去那边答
-                if card["call"].is_string() && let Some(i) = a.board.at_row(card["conversationID"].as_str().unwrap_or("")) {
-                    all.push(("去会话里答".into(), look::FILL3, Hit::BoardOpen(i)));
-                }
-                // 「接着做」的有「否」，不用这个
-                if !card["proposal"].is_string() {
-                    all.push(("跳过".into(), look::FILL3, Hit::AideSkip));
-                    all.push(("先不答".into(), look::FILL3, Hit::AideLater));
-                }
+        Some((lines, close))
+    }
+
+    fn aide_bar_h(&self, w: f32) -> f32 {
+        self.aide_bar(w).map_or(0.0, |b| b.0.len() as f32 * 21.0 + 22.0)
+    }
+
+    fn draw_aide_bar(&mut self, [x, bottom, w]: [f32; 3], quads: &mut Vec<Quad>) {
+        let Some((lines, close)) = self.aide_bar(w) else { return };
+        let h = lines.len() as f32 * 21.0 + 22.0;
+        let y = bottom - h;
+        quads.push(Quad::fill([x, y, w, h], look::FILL2, 16.0, NO_CLIP));
+        // 说着话：前面是在听 / 在想 / 在说的样子
+        let side = if self.aide.talk.is_some() { TALK } else { 0.0 };
+        if side > 0.0 {
+            // 它在想的时候你又开口了：在听
+            let heard = ["caption", "pending"].iter().any(|k| self.aide.voice[*k].as_str().is_some_and(|t| !t.is_empty()));
+            let shape = if self.aide.voice["state"] == "thinking" && !heard { Shape::Think } else { Shape::Hear };
+            self.shapes.put("talk", Sign { shape, run: self.aide.talking(), bad: false }, [x + 10.0, y + 8.0, 28.0, 28.0], NO_CLIP, 1.0);
+        }
+        for (i, line) in lines.iter().enumerate() {
+            self.words(line, 13.5, false, x + 16.0 + side, y + 12.0 + i as f32 * 21.0, w - 32.0 - side, NO_CLIP, look::INK);
+        }
+        self.close_sign(x + w, y, close, NO_CLIP, quads);
+    }
+
+    /// 要你点头、回答的那张（说着话也看得见）
+    fn aide_card(&self, w: f32) -> Option<Card> {
+        let a = &self.aide;
+        let e = a.waiting()?;
+        let card = &e.data["question"];
+        let (mut out, mut text) = (Card::default(), e.text.clone());
+        if e.data["approval"]["state"] == "resolving" {
+            text = "正在转达…".into();
+        } else if e.data["approvalEventID"].is_string() {
+            out.keys = vec![("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))];
+            // 光看这几行定不了的：去那边看它在干什么
+            if let Some(i) = a.board.at_row(e.data["conversationID"].as_str().unwrap_or("")) {
+                out.keys.push(("去会话里看".into(), look::FILL3, Hit::BoardOpen(i)));
             }
+        } else if card.is_object() {
+            let none = Picks::default();
+            let picks = if card["id"].as_str() == Some(&a.picks.card) { &a.picks } else { &none };
+            let options;
+            (text, options) = asked(card, picks);
+            // 单选的标出推荐的，多选的标出勾了的
+            let q = &card["questions"][picks.done.len()];
+            out.many = q["multiple"] == true;
+            let best = q["recommended"].as_u64();
+            let one = |(i, (label, detail)): (usize, (String, String))| crate::quiz::Choice::new(&label, &detail, best == Some(i as u64), out.many && picks.on.contains(&i), w - 28.0);
+            out.options = options.into_iter().enumerate().map(one).collect();
+            if out.many {
+                out.keys.push(("确定".into(), if picks.on.is_empty() { look::FILL3 } else { look::TINT }, Hit::AideChosen));
+            }
+            // 会话停在那儿问的：也能去那边答
+            if card["call"].is_string() && let Some(i) = a.board.at_row(card["conversationID"].as_str().unwrap_or("")) {
+                out.keys.push(("去会话里答".into(), look::FILL3, Hit::BoardOpen(i)));
+            }
+            out.keys.push(("跳过".into(), look::FILL3, Hit::AideSkip));
         }
-        let lines = text.iter().flat_map(|t| wrap(t, 13.5, w - 36.0 - if a.talk.is_some() { TALK } else { 0.0 })).collect();
-        (!text.is_empty()).then_some(Card { text: lines, keys: all, ..card_of })
+        out.text = wrap(&text, 13.5, w - 66.0);
+        Some(out)
     }
 
     /// 卡片的按钮各放哪（从卡片左上角量）、几行；放不下的换行，太长的截到一行
@@ -1576,16 +1610,35 @@ impl State {
         (at, if buttons.is_empty() { 0 } else { row + 1 })
     }
 
-    fn aide_card_h(&mut self, w: f32) -> f32 {
+    /// 对话最后面的（inset.rs）
+    pub fn draw_aide_card(&mut self, w: f32, seat: Seat, quads: &mut Vec<Quad>) -> f32 {
+        if self.aide.asked().is_some_and(|q| q["proposal"].is_string()) {
+            if seat.is_some() {
+                self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
+            }
+            return self.draw_next(w, seat, quads).unwrap_or(0.0);
+        }
         let Some(mut card) = self.aide_card(w) else { return 0.0 };
-        let rows = self.card_keys(&mut card.keys, w).1;
-        card.text.len().min(8) as f32 * 21.0 + self.options_h(&card).1 + if rows == 0 { 22.0 } else { 40.0 + rows as f32 * 34.0 }
-    }
-
-    /// 选项一共多高、给它们多高（放不下的滚着看）
-    fn options_h(&self, card: &Card) -> (f32, f32) {
-        let all = card.options.iter().map(|o| o.tall() + 6.0).sum::<f32>();
-        (all, all.min((self.logical().1 * 0.4).max(100.0)))
+        let (at, rows) = self.card_keys(&mut card.keys, w);
+        let from = 16.0 + card.text.len() as f32 * 21.0;
+        let foot = from + card.options.iter().map(|o| o.tall() + 6.0).sum::<f32>();
+        let h = foot + if rows == 0 { 6.0 } else { 24.0 + rows as f32 * 34.0 };
+        let Some((x, y, clip)) = plate(seat, w, h, look::AMBER_BG, quads) else { return h };
+        self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
+        // 关掉只是先不答，它还等着
+        self.close_sign(x + w, y, Hit::AideLater, clip, quads);
+        for (i, line) in card.text.iter().enumerate() {
+            self.words(line, 13.5, false, x + 16.0, y + 12.0 + i as f32 * 21.0, w - 32.0, clip, look::INK);
+        }
+        let mut oy = y + from;
+        for (i, one) in card.options.iter().enumerate() {
+            self.draw_choice([x + 14.0, oy, w - 28.0, one.tall()], one, card.many, Hit::AideChoose(i), clip, quads);
+            oy += one.tall() + 6.0;
+        }
+        for ((label, bg, hit), [bx, by]) in card.keys.into_iter().zip(at) {
+            self.button_in(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, clip, quads);
+        }
+        h
     }
 
     pub fn draw_aide(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -1658,41 +1711,7 @@ impl State {
         }
 
         let top = self.draw_chosen(r, true, quads);
-        if let Some(mut card) = self.aide_card(r[2]) {
-            let mut lines = std::mem::take(&mut card.text);
-            self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
-            let more = lines.len() > 8;
-            lines.truncate(8);
-            if more {
-                lines[7] = "……".into();
-            }
-            let h = self.aide_card_h(r[2]);
-            let y = top - h - 6.0;
-            let (all, seen) = self.options_h(&card);
-            quads.push(Quad::new(x, y, r[2], h, rgba(if self.aide.talk.is_some() || self.told_directly().is_some() { look::FILL2 } else { look::AMBER_BG }, 1.0), 16.0, NO_CLIP));
-            // 说着话：前面是在听 / 在想 / 在说的样子
-            let side = if self.aide.talk.is_some() { TALK } else { 0.0 };
-            if side > 0.0 {
-                // 它在想的时候你又开口了：在听
-                let heard = ["caption", "pending"].iter().any(|k| self.aide.voice[*k].as_str().is_some_and(|t| !t.is_empty()));
-                let shape = if self.aide.voice["state"] == "thinking" && !heard { Shape::Think } else { Shape::Hear };
-                self.shapes.put("talk", Sign { shape, run: self.aide.talking(), bad: false }, [x + 10.0, y + 8.0, 28.0, 28.0], NO_CLIP, 1.0);
-            }
-            for (i, line) in lines.iter().enumerate() {
-                self.words(line, 13.5, false, x + 16.0 + side, y + 12.0 + i as f32 * 21.0, r[2] - 32.0 - side, NO_CLIP, look::INK);
-            }
-            let from = y + 16.0 + lines.len() as f32 * 21.0;
-            let clip = [x, from, x + r[2], from + seen];
-            let mut oy = if card.options.is_empty() { from } else { self.roll_card(&self.aide.showing.clone(), [x, y, r[2], h], clip, all, quads) };
-            for (i, one) in card.options.iter().enumerate() {
-                self.draw_choice([x + 14.0, oy, r[2] - 28.0, one.tall()], one, card.many, Hit::AideChoose(i), clip, quads);
-                oy += one.tall() + 6.0;
-            }
-            let (at, rows) = self.card_keys(&mut card.keys, r[2]);
-            for ((label, bg, hit), [bx, by]) in card.keys.into_iter().zip(at) {
-                self.button(x + bx, y + h - 6.0 - rows as f32 * 34.0 + by, &label, bg, look::INK, hit, quads);
-            }
-        }
+        self.draw_aide_bar([x, top - 6.0, r[2]], quads);
         quads.push(Quad::fill(r, look::FILL1, 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
         self.hits.push(([r[0] + TEXT_X - 10.0, r[1] + 4.0, r[2] - TEXT_X + 4.0, r[3] - 8.0], Hit::Field(0)));

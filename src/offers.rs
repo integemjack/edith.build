@@ -96,6 +96,10 @@ impl State {
             Job::Tool(i) => self.able_offers(i),
             Job::Hunt(sort) => self.hunt_offers(sort),
             Job::Platform => self.platform_offers(),
+            Job::Fresh => {
+                let all = self.brain.models.iter().map(|m| (m.id.clone(), self.brain.model_name(m), left(&m.id))).collect();
+                (all, self.fresh.clone().unwrap_or_else(|| self.brain.default_model.clone()))
+            }
         }
     }
 
@@ -115,6 +119,7 @@ impl State {
             Job::Tool(i) => self.able_assign(i, value),
             Job::Hunt(sort) => self.hunt_assign(sort, value),
             Job::Platform => self.platform_assign(value),
+            Job::Fresh => self.fresh = Some(value.to_string()),
         }
     }
 

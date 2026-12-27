@@ -1,5 +1,5 @@
 //! 窗口的边框：不要系统标题栏，标题行就是窗口的最上面——空的地方拖着走，双击放大。
-//! macOS 留着系统的红黄绿三个按钮（挪到标题行中间）；Windows 11 的也是系统的，在右上角（caption.rs），
+//! macOS 留着系统的红黄绿三个按钮（挪到标题行中间）；Windows 11 的画成系统那样、和标题行一样高，管按钮的还是系统（caption.rs）；
 //! 更早的 Windows 用系统的标题栏；Linux 的三个按钮、拖边改大小自己来。
 
 use winit::event::MouseButton;
@@ -7,7 +7,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 
 use crate::gfx::{Quad, rgba};
 use crate::icon::Icon;
-use crate::text::Src;
+use crate::text::{Src, TextSys};
 use crate::{HEADER_H, Hit, NO_CLIP, State, look};
 
 /// 一个按钮多宽（同 Windows 11）
@@ -20,7 +20,7 @@ pub fn own() -> bool {
     kind() == Kind::Own
 }
 
-/// Windows 11：系统的标题栏并进了标题行，按钮从画布底下透上来
+/// Windows 11：系统的标题栏并进了标题行，边框是系统的
 pub fn merged() -> bool {
     kind() == Kind::Merged
 }
@@ -276,37 +276,14 @@ impl State {
         self.window.is_maximized() || self.window.fullscreen().is_some()
     }
 
-    /// 右上角三个按钮占多宽（界面的单位）；在我们这一行上才算
+    /// 右上角的按钮一个多宽、多高（界面的单位）；没有画在这一行上的是 0
+    pub fn knob(&self) -> [f32; 2] {
+        if (own() || merged()) && self.window.fullscreen().is_none() { [WIDE, HEADER_H - 1.0] } else { [0.0; 2] }
+    }
+
+    /// 三个一共多宽
     pub fn right(&self) -> f32 {
-        #[cfg(windows)]
-        if merged() {
-            return crate::caption::buttons(&self.window) / self.scale();
-        }
-        if own() { WIDE * 3.0 } else { 0.0 }
-    }
-
-    /// 画完以后从画布上切掉的：四个角；系统的按钮在底下，那一块留个洞
-    pub fn cuts(&self) -> Vec<Quad> {
-        let (w, h) = self.logical();
-        #[cfg(windows)]
-        if merged() {
-            let r = [w - self.right(), 0.0, self.right(), (HEADER_H - 1.0).max(32.0 / self.zoom)];
-            return if r[2] > 0.0 { vec![crate::gfx::hole(r)] } else { Vec::new() };
-        }
-        match self.round() {
-            r if r > 0.0 => crate::gfx::arcs(w, h, r, [1.0; 4], 0.0).into(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// 系统的按钮底下该是什么颜色：跟这一行别处看着一样。压着弹窗的暗一点，放大看图时是图的底
-    #[cfg(windows)]
-    pub fn behind_buttons(&self) -> u32 {
-        if self.viewing.is_some() {
-            return look::at_night(|| look::hex(look::BG));
-        }
-        let times = self.in_sheet() as i32 + self.asking.is_some() as i32;
-        crate::gfx::darker(look::BG, (1.0 - self.shade()).powi(times))
+        self.knob()[0] * 3.0
     }
 
     /// 四个角我们切多圆（界面的单位）：别处系统自己切；Wayland 上我们来，铺满时是直的
@@ -396,19 +373,36 @@ impl State {
         }
     }
 
-    /// 右上角自己画的三个
+    /// 右上角的三个
     pub fn draw_frame(&mut self, w: f32, quads: &mut Vec<Quad>) {
-        if !own() || self.window.fullscreen().is_some() {
+        let [wide, high] = self.knob();
+        if wide == 0.0 {
             return;
         }
+        // 放大看图时底是黑的
+        let night = self.viewing.is_some();
+        let shade = |c: u32| if night { look::at_night(|| look::hex(c)) } else { look::hex(c) };
+        #[cfg(windows)]
+        let on = if merged() { crate::caption::over(&self.window) } else { None };
+        #[cfg(not(windows))]
+        let on: Option<(usize, bool)> = None;
+        // 最上面一个点让系统画窗口的边占了：图标在看得见的那块的正中间
+        let scale = self.scale();
+        let (from, to) = match merged() {
+            true if self.window.is_maximized() => (0.0, high),
+            true => (crate::gfx::hair(scale), high),
+            false => (0.0, HEADER_H),
+        };
         let middle = if self.window.is_maximized() { Icon::Restore } else { Icon::Maximize };
         for (i, (icon, hit)) in [(Icon::Minimize, Hit::Minimize), (middle, Hit::Maximize), (Icon::Close, Hit::CloseWindow)].into_iter().enumerate() {
-            let r = [w - WIDE * (3 - i) as f32, 0.0, WIDE, HEADER_H - 1.0];
-            let over = self.over(r);
+            let r = [w - wide * (3 - i) as f32, 0.0, wide, high];
+            let over = if merged() { on.is_some_and(|o| o.0 == i) } else { self.over(r) };
+            let down = if merged() { on.is_some_and(|o| o.1) } else { self.squeezed == Some(hit) };
+            let (back, ink) = colors(hit == Hit::CloseWindow, over, down, self.focused);
             if over {
-                quads.push(Quad::fill(r, if hit == Hit::CloseWindow { look::RED_BG } else { look::FILL3 }, 0.0, NO_CLIP));
+                quads.push(Quad::fill(r, shade(back), 0.0, NO_CLIP));
             }
-            self.text.push(Src::Icon(icon, 16), r[0] + (WIDE - 16.0) / 2.0, r[1] + (r[3] - 16.0) / 2.0, NO_CLIP, if over { look::INK } else { look::SOFT });
+            draw_knob(&mut self.text, icon, [r[0], from, wide, to - from], scale, shade(ink));
             self.hits.push((r, hit));
         }
         // Linux 的桌面不给没边框的窗口描边：自己描一圈，不然白窗口叠着白窗口分不出边
@@ -420,6 +414,35 @@ impl State {
             quads.extend(crate::gfx::arcs(w, h, r, rgba(look::FILL3, 1.0), e));
         }
     }
+}
+
+/// 窗口按钮的底、图标是什么颜色：Windows 上同系统的（关闭是红底白叉，窗口不在前面时淡下去）
+pub fn colors(close: bool, over: bool, down: bool, front: bool) -> (u32, u32) {
+    match (cfg!(windows), over) {
+        (true, true) if close => (if down { 0xB12A1D } else { 0xC42B1C }, 0xFFFFFF),
+        (true, true) => (if down { look::FILL1 } else { look::FILL2 }, look::INK),
+        (true, false) => (0, if front { look::INK } else { look::DIM }),
+        (_, true) => (if close { look::RED_BG } else { look::FILL3 }, look::INK),
+        _ => (0, look::SOFT),
+    }
+}
+
+/// 窗口按钮的图标，在这一块的正中间：Windows 上用系统的图标字体，没有它、别处的画自己的
+pub fn draw_knob(text: &mut TextSys, icon: Icon, r: [f32; 4], scale: f32, color: u32) {
+    #[cfg(windows)]
+    if let Some(font) = crate::fonts::signs() {
+        let sign = match icon {
+            Icon::Minimize => "\u{E921}",
+            Icon::Maximize => "\u{E922}",
+            Icon::Restore => "\u{E923}",
+            _ => "\u{E8BB}",
+        };
+        let (key, w, h) = text.sign(font, sign, 10.0);
+        let [x, y] = text.middle(key, r, scale).unwrap_or([r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - h) / 2.0]);
+        return text.push(Src::Label(key), x, y, NO_CLIP, color);
+    }
+    let _ = scale;
+    text.push(Src::Icon(icon, 16), r[0] + (r[2] - 16.0) / 2.0, r[1] + (r[3] - 16.0) / 2.0, NO_CLIP, color);
 }
 
 #[cfg(test)]
