@@ -579,11 +579,13 @@ struct Live {
     tail: Vec<Value>,
     /// 在等额度恢复：什么时候再试（秒）
     resting: Option<i64>,
+    /// 中间断开过：先照样画着，连上了重新取
+    cut: bool,
 }
 
 impl Live {
     fn new(turn: &str) -> Live {
-        Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new(), resting: None }
+        Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new(), resting: None, cut: false }
     }
 
     /// 整轮都是别的会话派来的（用户自己没说话）。没人说话、是派出去的交回来带起的：None，照上一轮
@@ -636,6 +638,9 @@ const PAGE: usize = 24;
 
 /// 交过去这么久没应：线多半僵住了
 pub const LATE: Duration = Duration::from_secs(2);
+
+/// 连上这么久了大脑还没再问起的：别处答了，或者它不等了
+pub const FADE: Duration = Duration::from_secs(5);
 
 /// 图片最多读这么大
 const READ_MAX: usize = 40 << 20;
@@ -721,6 +726,62 @@ pub struct Question {
     pub asks: Vec<Ask>,
     /// 要的是一个密钥：叫什么（asks 里那题写着做什么用）
     pub secret: Option<String>,
+}
+
+impl Approval {
+    /// 是不是同一件：要做的一个字都不差才算
+    fn same(&self, other: &Approval) -> bool {
+        (&self.session, &self.call, &self.agent, &self.summary, &self.arguments) == (&other.session, &other.call, &other.agent, &other.summary, &other.arguments)
+    }
+}
+
+impl Question {
+    fn same(&self, other: &Question) -> bool {
+        (&self.session, &self.call, &self.asks, &self.secret) == (&other.session, &other.call, &other.asks, &other.secret)
+    }
+}
+
+/// 等着你的一件：要批准的，问你的
+enum Card {
+    Nod(Approval),
+    Ask(Question),
+}
+
+impl Card {
+    fn session(&self) -> &str {
+        match self {
+            Card::Nod(a) => &a.session,
+            Card::Ask(q) => &q.session,
+        }
+    }
+
+    /// 大脑那边的编号，断开了就作废（空的）
+    fn request(&mut self) -> &mut Value {
+        match self {
+            Card::Nod(a) => &mut a.request,
+            Card::Ask(q) => &mut q.request,
+        }
+    }
+
+    fn same(&self, other: &Card) -> bool {
+        match (self, other) {
+            (Card::Nod(a), Card::Nod(b)) => a.same(b),
+            (Card::Ask(a), Card::Ask(b)) => a.same(b),
+            _ => false,
+        }
+    }
+}
+
+/// 答了、还没见它收下的一件：断着的时候答的、答了正好断开的。连上了它再问起，照这个答
+struct Given {
+    card: Card,
+    answer: Value,
+    shown: String,
+    at: Instant,
+    /// 交出去过（到没到不知道）
+    sent: bool,
+    /// 断开以前的，等它再问起
+    old: bool,
 }
 
 /// 交给一段会话的一句。带着编号：断开了不知道到没到，连上再拿同一个来，说过了的大脑不会说两遍
@@ -922,6 +983,9 @@ pub struct Brain {
     held: Vec<First>,
     /// 等着交的：断着的、前一句还没应的（大脑各开线程处理，一起交会换顺序）
     after: Vec<Word>,
+    given: Vec<Given>,
+    /// 到这时还没再问起的收掉
+    pub doubt: Option<Instant>,
     /// 那边认得出一句说没说过
     once: bool,
     /// 点了停、还没停下来的那段
@@ -1087,6 +1151,8 @@ impl Brain {
             lost: Vec::new(),
             held: Vec::new(),
             after: Vec::new(),
+            given: Vec::new(),
+            doubt: None,
             once: false,
             stopping: None,
             halting: false,
@@ -1168,10 +1234,14 @@ impl Brain {
         self.relist = false;
         self.relisting = true;
         self.pace = Pace(64 << 10); // 换了线路
-        self.approvals.clear();
-        self.questions.clear();
+        self.unhook();
         self.looked = (String::new(), true);
-        self.live.clear();
+        // 打开着的这段正在干的先照样画着
+        self.live.retain(|id, _| self.conv.as_ref().is_some_and(|c| c.id == *id));
+        for l in self.live.values_mut() {
+            (l.whole, l.cut) = (false, true);
+            self.conv.as_mut().unwrap().refetch = true;
+        }
         self.out.clear();
         self.hint.clear();
         self.waiting = false;
@@ -1187,6 +1257,13 @@ impl Brain {
                 self.status = format!("连不上：{e}");
             }
         }
+    }
+
+    /// 断开了：等着你的几件还摆着，能答；大脑那边的编号作废，连上了它会再问
+    fn unhook(&mut self) {
+        self.approvals.iter_mut().for_each(|a| a.request = Value::Null);
+        self.questions.iter_mut().for_each(|q| q.request = Value::Null);
+        self.doubt = None;
     }
 
     pub fn connected(&self) -> bool {
@@ -1774,6 +1851,9 @@ impl Brain {
     }
 
     fn send_off(&mut self, f: First) {
+        if !self.ready {
+            return self.held.push(f);
+        }
         // 等着的时候又改了选的：照现在的
         let now = self.conv.as_ref().filter(|c| c.id == f.id && c.known).map(|c| c.prefs.clone());
         let Some(prefs) = now.or(f.prefs.clone()) else {
@@ -1802,12 +1882,20 @@ impl Brain {
 
     /// 打开着的这段有话在等连上
     pub fn holding(&self) -> bool {
-        self.current().is_some_and(|id| self.held(id) || !self.ready && self.after.iter().any(|l| l.id == id))
+        let left = |id| self.after.iter().any(|l| l.id == id) || self.given.iter().any(|g| g.card.session() == id);
+        self.current().is_some_and(|id| self.held(id) || !self.ready && left(id))
     }
 
-    /// 不等了：打开着的这段的那几句还给输入框
+    /// 不等了：打开着的这段的那几句还给输入框，答了的几件重新摆出来
     pub fn recall(&mut self) {
         let Some(id) = self.current().map(str::to_string) else { return };
+        let given: Vec<Given> = self.given.extract_if(.., |g| g.card.session() == id).collect();
+        for g in given.into_iter().rev() {
+            match g.card {
+                Card::Nod(a) => self.approvals.insert(0, a),
+                Card::Ask(q) => self.questions.insert(0, q),
+            }
+        }
         let says = self.held.extract_if(.., |f| f.id == id).map(|f| f.say);
         let says = says.chain(self.after.extract_if(.., |l| l.id == id).map(|l| l.say)).collect();
         self.give_all(says);
@@ -1858,9 +1946,9 @@ impl Brain {
         conv.under.as_deref().or_else(|| self.summaries.iter().find(|s| s.id == conv.id)?.parent.as_deref())
     }
 
-    /// 这会儿能发的一句；没连上、空的、附件没传完就不能
+    /// 能发的一句；空的、附件没传完就不能
     fn ready(&mut self, text: String) -> Option<Say> {
-        if !self.connected() || (text.trim().is_empty() && self.files.is_empty()) {
+        if text.trim().is_empty() && self.files.is_empty() {
             return None;
         }
         if self.files.iter().any(|f| f.path.is_none()) {
@@ -1896,12 +1984,13 @@ impl Brain {
 
     /// 发出去好一会儿没应的：线多半僵住了。空的带着还要等多久再看
     pub fn stuck(&self) -> Result<Vec<&str>, Option<Instant>> {
-        let says = self.sending();
-        let due = says.first().map(|s| s.at + LATE);
+        let given = self.given.iter().filter(|g| self.current() == Some(g.card.session())).map(|g| (g.at, g.shown.as_str()));
+        let all: Vec<(Instant, &str)> = given.chain(self.sending().into_iter().map(|s| (s.at, s.text.as_str()))).collect();
+        let due = all.first().map(|s| s.0 + LATE);
         if due.is_none_or(|at| at > Instant::now() && !self.holding()) {
             return Err(due);
         }
-        Ok(says.into_iter().map(|s| s.text.as_str()).collect())
+        Ok(all.into_iter().map(|s| s.1).collect())
     }
 
     /// 撤回没轮到的一句：真拿掉了，话才还回输入框
@@ -1917,6 +2006,7 @@ impl Brain {
         self.unseen.remove(id);
         self.approvals.retain(|a| a.session != id);
         self.questions.retain(|q| q.session != id);
+        self.given.retain(|g| g.card.session() != id);
         self.live.remove(id);
         if self.current() == Some(id) {
             self.conv = None;
@@ -1930,7 +2020,7 @@ impl Brain {
         self.list_others();
     }
 
-    /// 发一句；没连上就不收（话留在输入框里）
+    /// 发一句；断着的先排着，连上了自己交
     pub fn send(&mut self, text: String, later: bool) -> bool {
         let Some(say) = self.ready(text) else { return false };
         let say = Say { later, ..say };
@@ -1938,7 +2028,9 @@ impl Brain {
         if self.conv.is_none() {
             self.new_conversation();
         }
-        self.status.clear();
+        if self.ready {
+            self.status.clear();
+        }
         let conv = self.conv.as_ref().unwrap();
         let id = conv.id.clone();
         if conv.blank && !self.starting(&id) {
@@ -2503,7 +2595,7 @@ impl Brain {
 
     /// 停下打开着的这段：它自己说完了、只剩派出去的在干的也停
     pub fn stop(&mut self) {
-        if self.moving() {
+        if self.connected() && self.moving() {
             let id = self.current().unwrap().to_string();
             (self.stopping, self.halting) = (Some(id.clone()), false);
             self.request("sessions.stop", json!({ "id": id }), Req::Stop);
@@ -2535,28 +2627,77 @@ impl Brain {
         let Some(id) = self.current().map(str::to_string) else { return };
         let Some(i) = self.approvals.iter().position(|a| a.session == id) else { return };
         let a = self.approvals.remove(i);
-        if let Some(c) = self.conn.as_mut() {
-            c.reply(a.request, Ok(json!({ "decision": decision })));
+        let shown = match decision {
+            "allow" => "允许执行",
+            "always" => "这个会话里都行",
+            _ => "拒绝",
+        };
+        self.give(Card::Nod(a), json!({ "decision": decision }), shown.into());
+    }
+
+    /// 交一件的答案。断着的先记着，它再问起时交
+    fn give(&mut self, mut card: Card, answer: Value, shown: String) {
+        let request = card.request().take();
+        let sent = !request.is_null();
+        if let Some(c) = self.conn.as_mut().filter(|_| sent) {
+            c.reply(request, Ok(answer.clone()));
+        }
+        self.given.push(Given { card, answer, shown, at: Instant::now(), sent, old: !sent });
+    }
+
+    /// 大脑问起一件：答过了、断在半路的照答；断开前就摆着的接着摆着；新的摆出来，提醒一声
+    fn raise(&mut self, mut card: Card, alert: String) {
+        if let Some(g) = self.given.iter_mut().find(|g| g.card.same(&card)) {
+            (g.sent, g.old, g.at) = (true, false, Instant::now());
+            let answer = g.answer.clone();
+            if let Some(c) = self.conn.as_mut() {
+                c.reply(card.request().take(), Ok(answer));
+            }
+            return;
+        }
+        let had = match &card {
+            Card::Nod(a) => self.approvals.iter_mut().find(|o| o.same(a)).map(|o| &mut o.request),
+            Card::Ask(q) => self.questions.iter_mut().find(|o| o.same(q)).map(|o| &mut o.request),
+        };
+        if let Some(had) = had {
+            *had = card.request().take();
+            return;
+        }
+        let session = card.session().to_string();
+        match card {
+            Card::Nod(a) => self.approvals.push(a),
+            Card::Ask(q) => self.questions.push(q),
+        }
+        self.alerts.push((session, alert));
+    }
+
+    /// 连上好一会儿了大脑也没再问起的：别处答了，或者它不等了
+    fn fade(&mut self) {
+        self.doubt = None;
+        self.approvals.retain(|a| !a.request.is_null());
+        self.questions.retain(|q| !q.request.is_null());
+        if self.given.extract_if(.., |g| g.old).filter(|g| !g.sent).count() > 0 {
+            self.refused = Some("刚才答的没用上：它已经不等这个了".into());
         }
     }
 
     /// 答打开着的会话里问的：每题一条，空的是没选
     pub fn reply_question(&mut self, answers: Vec<String>) {
-        self.reply(json!({ "answers": answers }));
+        let said: Vec<&str> = answers.iter().map(String::as_str).filter(|a| !a.is_empty()).collect();
+        let shown = if said.is_empty() { "跳过".into() } else { said.join(" · ") };
+        self.reply(json!({ "answers": answers }), shown);
     }
 
     /// 给它要的密钥，空的是不给
     pub fn reply_secret(&mut self, value: &str) {
-        self.reply(json!({ "value": value }));
+        self.reply(json!({ "value": value }), if value.is_empty() { "不给密钥" } else { "填好的密钥" }.into());
     }
 
-    fn reply(&mut self, answer: Value) {
+    fn reply(&mut self, answer: Value, shown: String) {
         let Some(id) = self.current().map(str::to_string) else { return };
         let Some(i) = self.questions.iter().position(|q| q.session == id) else { return };
         let q = self.questions.remove(i);
-        if let Some(c) = self.conn.as_mut() {
-            c.reply(q.request, Ok(answer));
-        }
+        self.give(Card::Ask(q), answer, shown);
     }
 
     /// 按内容找会话；上一次的还没回来就先等着（回来了词变了再问）
@@ -2621,7 +2762,13 @@ impl Brain {
         }
         let waiting: Vec<String> = self.after.iter().map(|l| l.id.clone()).collect();
         waiting.iter().for_each(|id| self.go_on(id));
-        // 断了重连的：打开着的那段重新取
+        // 等着你的、答了没送到的几件：它会再问起的
+        self.given.iter_mut().for_each(|g| g.old = true);
+        if !self.given.is_empty() || !self.approvals.is_empty() || !self.questions.is_empty() {
+            self.doubt = Some(Instant::now() + FADE);
+        }
+        // 断了重连的：打开着的那段重新取。断着的时候又翻走了的不留着，它可能早做完了
+        self.live.retain(|id, l| !l.cut || self.conv.as_ref().is_some_and(|c| c.id == *id));
         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
             self.look_changes(&id);
             self.request("agents.list", json!({ "session": id }), Req::Agents { id: id.clone() });
@@ -2659,9 +2806,15 @@ impl Brain {
                     "approve.cancel" => {
                         let text = |key: &str| params[key].as_str().unwrap_or("").to_string();
                         let (session, call, agent) = (text("session"), text("call"), params["agent"].as_str().map(str::to_string));
-                        self.approvals.retain(|a| !(a.session == session && a.call == call && a.agent == agent));
+                        let this = |a: &Approval| a.session == session && a.call == call && a.agent == agent;
+                        self.approvals.retain(|a| !this(a));
+                        self.given.retain(|g| !matches!(&g.card, Card::Nod(a) if this(a)));
                     }
-                    "question.cancel" | "secret.cancel" => self.questions.retain(|q| params["session"] != q.session.as_str() || params["call"] != q.call.as_str()),
+                    "question.cancel" | "secret.cancel" => {
+                        let this = |q: &Question| params["session"] == q.session.as_str() && params["call"] == q.call.as_str();
+                        self.questions.retain(|q| !this(q));
+                        self.given.retain(|g| !matches!(&g.card, Card::Ask(q) if this(q)));
+                    }
                     _ => {} // shutdown：大脑要退了，接着就断
                 },
                 Incoming::Closed(why) => {
@@ -2680,8 +2833,7 @@ impl Brain {
                     let host = conn.map(|c| c.label.clone()).filter(|l| l != "本机");
                     self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
                     self.server.clear();
-                    self.approvals.clear();
-                    self.questions.clear();
+                    self.unhook();
                     self.leveling.clear();
                     self.space = None;
                     self.stale = true;
@@ -2696,6 +2848,9 @@ impl Brain {
                     };
                 }
             }
+        }
+        if self.doubt.is_some_and(|at| at <= Instant::now()) {
+            self.fade();
         }
         // 别处开始的、排着轮到的：开始时选着的就是它用的
         let going = self.generating();
@@ -2723,22 +2878,19 @@ impl Brain {
             "approve" => {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
-                self.alerts.push((text("session"), format!("等你确认：{summary}")));
-                self.approvals.push(Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, arguments: p["arguments"].clone() });
-                return;
+                let alert = format!("等你确认：{summary}");
+                let a = Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, arguments: p["arguments"].clone() };
+                return self.raise(Card::Nod(a), alert);
             }
             "question" => {
-                let (session, call) = (text("session"), text("call"));
                 let asks = asks(&p["questions"]);
-                self.alerts.push((session.clone(), format!("问你：{}", asks.first().map_or("", |a| &a.text))));
-                self.questions.push(Question { request: id, session, call, asks, secret: None });
-                return;
+                let alert = format!("问你：{}", asks.first().map_or("", |a| &a.text));
+                return self.raise(Card::Ask(Question { request: id, session: text("session"), call: text("call"), asks, secret: None }), alert);
             }
             "secret" => {
                 let ask = Ask { text: text("reason"), options: Vec::new(), multiple: false, recommended: None };
-                self.questions.push(Question { request: id, session: text("session"), call: text("call"), asks: vec![ask], secret: Some(text("name")) });
-                self.alerts.push((text("session"), format!("要你填密钥 {}", text("name"))));
-                return;
+                let q = Question { request: id, session: text("session"), call: text("call"), asks: vec![ask], secret: Some(text("name")) };
+                return self.raise(Card::Ask(q), format!("要你填密钥 {}", text("name")));
             }
             _ => Err((-32601, "没有这个方法")),
         };
@@ -2869,6 +3021,7 @@ impl Brain {
                         self.status.clear();
                         self.refused = Some(if code == NO_SESSION { "这段对话在那边已经删掉了".into() } else { format!("打不开：{msg}") });
                     }
+                    Req::Get { id, .. } if self.live.get(&id).is_some_and(|l| l.cut) => drop(self.live.remove(&id)),
                     // 取不来的不再自己一直取；重新打开、重连时再说
                     Req::Older { .. } => {}
                     _ => {}
@@ -2942,6 +3095,10 @@ impl Brain {
                 conv.usage = items.iter().rev().find_map(|m| Usage::new(&m["x_edith_stats"])).or(conv.usage.take());
                 conv.loaded = true;
                 conv.refetch = false;
+                // 断开前在干的那一轮已经做完了（都在存档里）
+                if self.live.get(&id).is_some_and(|l| l.cut && r["working"] != l.turn.as_str()) {
+                    self.live.remove(&id);
+                }
                 if let Some(turn) = r["working"].as_str() {
                     if self.catch_up(&id, &r["live"]) {
                         self.list();
@@ -5821,6 +5978,111 @@ mod tests {
         assert_eq!([999, 1_234, 45_678, 1_000_000, 1_250_000].map(tokens), ["999", "1.2k", "46k", "1M", "1.2M"]);
     }
 
+    /// 断着的时候答的、答了正好断开的：连上了它再问起，自己照答，只做一遍；拿得回来；别处先答了的收掉，说一声
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn answers_survive_a_break() {
+        let w = World::new("given");
+        let (mut b, mut other) = (w.client(), w.client());
+        until(&mut [&mut b, &mut other], "模型", |b| b.iter().all(|b| !b.models.is_empty() && idle(b)));
+        let file = |n: &str| w.root.join("work").join(n);
+        let write = |n: &str| format!(r#"调用工具 write_file 参数 {{"path":"{n}","content":"x"}}"#);
+        let row = |b: &Brain| b.stuck().map(|t| t.join(" ")).unwrap_or_default();
+        b.choose(Pref::Mode, "plan");
+        for how in ["断着答", "交了没到"] {
+            let name = format!("{how}.txt");
+            b.send(write(&name), false);
+            until(&mut [&mut b], "问", |b| b[0].asking().is_some());
+            b.alerts.clear();
+            if how == "断着答" {
+                let shown = shows(&b);
+                cut_off(&w, &mut b);
+                b.attach(Err(std::io::ErrorKind::NotFound.into())); // 重连没成一回
+                assert!(shows(&b) == shown && !shown.is_empty(), "{shown:?}");
+                // 卡片还在；答了收起来，写在输入框上面；撤回又摆出来
+                assert!(b.asking().is_some_and(|a| a.summary.contains(&name)) && !b.holding());
+                b.answer("deny");
+                assert_eq!((b.asking().is_none(), b.holding(), row(&b).as_str()), (true, true, "拒绝"));
+                b.recall();
+                assert!(b.asking().is_some() && !b.holding() && b.returned.is_none());
+                b.answer("allow");
+            } else {
+                b.conn = w.conn().ok();
+                b.conn.as_ref().unwrap().cut();
+                b.answer("allow");
+                until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+            }
+            assert_eq!((b.holding(), row(&b).as_str(), file(&name).exists()), (true, "允许执行", false), "{how}");
+            b.attach(w.conn());
+            until(&mut [&mut b], "做完", |b| idle(b[0]) && !b[0].generating() && b[0].given.is_empty() && file(&name).exists());
+            assert!(!b.alerts.iter().any(|a| a.1.contains("等你确认")) && b.refused.is_none(), "{:?}", b.alerts);
+        }
+        same_after_reopen(&mut b);
+        // 断着的时候做完了：画着的那半轮收掉，不留第二份
+        b.send("慢：一句".into(), false);
+        until(&mut [&mut b], "开始", |b| b[0].generating());
+        cut_off(&w, &mut b);
+        b.attach(Err(std::io::ErrorKind::NotFound.into()));
+        assert!(b.generating());
+        until(&mut [&mut other], "那边看着做完", |c| idle(c[0]) && c[0].summaries.iter().all(|s| !s.working) && c[0].live.is_empty());
+        b.attach(w.conn());
+        until(&mut [&mut b], "接上了", |b| b[0].connected() && idle(b[0]) && !b[0].generating());
+        same_after_reopen(&mut b);
+        // 没答的：连上了还是那张，不再提醒一遍，照样能答
+        b.send(write("没答.txt"), false);
+        until(&mut [&mut b], "问", |b| b[0].asking().is_some());
+        b.alerts.clear();
+        cut_off(&w, &mut b);
+        b.attach(w.conn());
+        until(&mut [&mut b], "又问起", |b| b[0].asking().is_some_and(|a| !a.request.is_null()));
+        assert!(b.approvals.len() == 1 && b.alerts.is_empty());
+        b.answer("allow");
+        until(&mut [&mut b], "做完", |b| idle(b[0]) && !b[0].generating() && b[0].given.is_empty() && file("没答.txt").exists());
+        // 断着的时候那边先答了：这边答的不算，说一声
+        other.approvals.clear();
+        b.send(write("别处.txt"), false);
+        until(&mut [&mut b, &mut other], "两边都问", |c| c[0].asking().is_some() && c[1].approvals.len() == 1);
+        cut_off(&w, &mut b);
+        b.answer("allow");
+        other.open(&b.current().unwrap().to_string());
+        other.answer("deny");
+        until(&mut [&mut other], "那边答完", |c| idle(c[0]) && c[0].given.is_empty());
+        b.attach(w.conn());
+        until(&mut [&mut b], "收掉", |b| b[0].connected() && b[0].doubt.is_none());
+        assert!(b.given.is_empty() && !b.holding() && b.refused.take().is_some_and(|t| t.contains("没用上")) && !file("别处.txt").exists());
+        // 问你的：断着答
+        b.send(r#"调用工具 ask_user 参数 {"questions":[{"question":"哪种","options":["甲","乙"]},{"question":"几个","options":["一","二"]}]}"#.into(), false);
+        until(&mut [&mut b], "问你", |b| b[0].questioned().is_some());
+        cut_off(&w, &mut b);
+        b.reply_question(vec!["乙".into(), String::new()]);
+        assert_eq!((b.questioned().is_none(), row(&b).as_str()), (true, "乙"));
+        b.attach(w.conn());
+        until(&mut [&mut b], "做完", |b| idle(b[0]) && !b[0].generating() && b[0].given.is_empty());
+        assert!(shows(&b).join("\n").contains("哪种 → 乙"), "{:?}", shows(&b));
+    }
+
+    /// 已经断着、还没连上过的时候按发送：排着，连上了按先后各说一遍
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn lines_typed_while_away_go_out_later() {
+        let w = World::new("away");
+        let mut b = Brain::new();
+        assert!(b.send("只聊天 甲".into(), false) && b.send("只聊天 乙".into(), true) && !b.send(" ".into(), false));
+        assert!(b.holding() && b.stuck().is_ok_and(|t| t == ["只聊天 甲", "只聊天 乙"]));
+        let users = |b: &Brain| b.messages().0.iter().filter(|m| m.user).map(|m| m.text().to_string()).collect::<Vec<_>>();
+        let quiet = |b: &[&mut Brain]| idle(b[0]) && b[0].after.is_empty() && !b[0].generating();
+        b.attach(w.conn());
+        until(&mut [&mut b], "都说了", |b| quiet(b) && users(b[0]).len() == 2);
+        cut_off(&w, &mut b);
+        let status = b.status.clone();
+        let at = b.messages().0.iter().rfind(|m| m.user).unwrap().index.unwrap();
+        assert!(b.resend(at, "只聊天 丙".into()) && b.send("只聊天 丁".into(), true) && b.holding() && b.status == status);
+        b.attach(w.conn());
+        until(&mut [&mut b], "都说了", |b| quiet(b) && users(b[0]).last().is_some_and(|t| t.contains('丁')));
+        assert_eq!((users(&b), b.holding()), (["甲", "丙", "丁"].map(|t| format!("只聊天 {t}")).to_vec(), false));
+        same_after_reopen(&mut b);
+    }
+
     #[test]
     #[ignore]
     fn approves_with_two_windows() {
@@ -6368,7 +6630,9 @@ mod tests {
             Command::new("kill").arg("-9").arg(pid).status().unwrap();
         }
         until(&mut [&mut a], "断开", |c| !c[0].has_conn());
-        assert!(!a.send("没连上".into(), false), "断了不该收话");
+        assert!(a.send("没连上".into(), false) && a.holding(), "断着也收，排着");
+        a.recall();
+        assert_eq!((a.returned.take().as_deref(), a.holding()), (Some("没连上"), false));
         // 断着的时候改的模式、加的附件，连上了接着算数
         let far = w.root.join("大的.bin");
         std::fs::write(&far, vec![7; 1_500_000]).unwrap();

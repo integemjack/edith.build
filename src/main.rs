@@ -1591,6 +1591,9 @@ impl State {
             self.retries = 0;
             if !was {
                 (self.met, self.moved) = (Some(Instant::now()), false);
+                if self.brain.doubt.is_some() {
+                    later(brain::FADE, UserEvent::Wake, proxy);
+                }
                 if self.place.as_ref().is_some_and(|p| p.host.is_some()) {
                     later(SETTLE, UserEvent::Wake, proxy);
                 }
@@ -1741,7 +1744,7 @@ impl State {
         self.unpark();
     }
 
-    /// 发一句；没连上、附件没传完的先收着，能发了自己发
+    /// 发一句；断着的排着，附件没传完的先收着，能发了自己发
     fn send(&mut self, text: String) {
         self.send_as(text, false);
     }
@@ -2989,7 +2992,7 @@ impl State {
             self.hits.push((cr, Hit::Composer));
             let c = &self.composer;
             let can = self.eager.is_none() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
-            let stop = self.brain.moving().then(|| (Hit::Stop, self.brain.stopping()));
+            let stop = (self.brain.connected() && self.brain.moving()).then(|| (Hit::Stop, self.brain.stopping()));
             self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
             if self.brain.connected() {
                 self.draw_box_keys(cr, stop.is_some(), false, &mut under);

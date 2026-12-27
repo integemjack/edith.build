@@ -518,9 +518,9 @@ impl State {
     }
 
     /// 这会儿还发不了的先收着（`eager`）：为什么、等什么
-    fn not_yet(&self) -> Option<&'static str> {
+    fn not_yet(&self, text: &str) -> Option<&'static str> {
         match () {
-            _ if !self.brain.connected() || self.to_open().is_some() => Some("还没连上，连上就发出去"),
+            _ if self.to_open().is_some() || !self.brain.connected() && crate::loops::is_loop(text) => Some("还没连上，连上就发出去"),
             _ if self.brain.files.iter().any(|f| f.path.is_none()) => Some("附件还没传完，传完就发出去"),
             _ => None,
         }
@@ -528,7 +528,7 @@ impl State {
 
     /// 按了发送。还发不了的：话留在输入框里，能发了自己发
     pub fn hold_on(&mut self, text: &str, later: bool) -> bool {
-        let Some(why) = self.not_yet() else { return false };
+        let Some(why) = self.not_yet(text) else { return false };
         if !text.trim().is_empty() || !self.brain.files.is_empty() {
             // 命令行给的话还不在输入框里
             if self.composer.text != text {
@@ -547,7 +547,7 @@ impl State {
             self.eager = None;
             return self.say("和按发送的时候不一样了，要发再按一次".into());
         }
-        if self.composer.preedit.is_none() && self.not_yet().is_none() && let Some(e) = self.eager.take() {
+        if self.composer.preedit.is_none() && self.not_yet(&e.text).is_none() && let Some(e) = self.eager.take() {
             self.send_as(e.text, e.later);
         }
     }

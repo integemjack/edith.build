@@ -236,9 +236,6 @@ impl State {
         if let Some((card, yes)) = offer.by {
             return self.answer_offer(card, &yes);
         }
-        if !self.brain.connected() {
-            return self.say("还没连上，连上了再点".into());
-        }
         self.chat.at_bottom = true;
         if offer.apart {
             let Some(from) = self.brain.current().map(str::to_string) else { return };

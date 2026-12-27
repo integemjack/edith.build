@@ -55,15 +55,28 @@ struct Word {
 }
 
 impl Word {
-    /// 是回答的话，哪张卡片
+    /// 是回答的话，哪张卡片；要批准的是哪条回执
     fn card(&self) -> Option<&str> {
-        self.params["id"].as_str()
+        self.params["id"].as_str().or(self.params["entryID"].as_str())
+    }
+
+    /// 答的是这一条
+    fn about(&self, e: &Entry) -> bool {
+        self.card().is_some_and(|id| if self.nods() { e.id == id } else { e.data["question"]["id"] == id })
+    }
+
+    /// 批准、拒绝
+    fn nods(&self) -> bool {
+        self.params["eventID"].is_string()
     }
 
     /// 「连上就发」那行写什么
     fn shown(&self) -> String {
         if !self.text.is_empty() {
             return self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        if self.nods() {
+            return if self.params["approved"] == true { "批准" } else { "拒绝" }.into();
         }
         let files = self.files.iter().map(|f| f.name.as_str());
         let picked = self.params["answer"]["answers"].as_array().into_iter().flatten().filter_map(Value::as_str);
@@ -616,9 +629,13 @@ impl Aide {
         all().find(|e| e.id == self.showing).or_else(|| all().next())
     }
 
-    /// 答了，还没送到：先收起来，撤回了再摆出来
+    /// 答了，还没送到：先收起来，撤回了再摆出来。批的正在交的不收，写着正在转达
     fn settled(&self, e: &Entry) -> bool {
-        self.words.iter().any(|w| w.card().is_some_and(|id| e.data["question"]["id"] == id))
+        self.words.iter().any(|w| w.about(e) && !(w.nods() && w.out))
+    }
+
+    fn relaying(&self, e: &Entry) -> bool {
+        e.data["approval"]["state"] == "resolving" || self.words.iter().any(|w| w.nods() && w.out && w.about(e))
     }
 
     /// 它看过这段会话以后说可以接着做的那张，还没点的
@@ -736,7 +753,11 @@ impl Aide {
         let ready = self.connected();
         let Some(word) = self.words.front_mut().filter(|w| ready && !w.out) else { return };
         (word.out, word.tries) = (true, word.tries + 1);
-        let method = if word.card().is_some() { "assistant.answerQuestion" } else { "assistant.say" };
+        let method = match word.card() {
+            _ if word.nods() => "assistant.resolveApproval",
+            Some(_) => "assistant.answerQuestion",
+            None => "assistant.say",
+        };
         let params = word.params.clone();
         self.ask(method, params, Ask::Word);
     }
@@ -752,12 +773,14 @@ impl Aide {
         }
     }
 
-    /// 又连上了：交过的，那头认得就再交一遍；卡片已经答过的不用了
+    /// 又连上了：交过的，那头认得就再交一遍（批两遍不会做两次）；卡片已经答过的不用了
     fn resume(&mut self) {
         for word in std::mem::take(&mut self.words) {
-            let card = |id: &str| self.entries.iter().rev().map(|e| &e.data["question"]).find(|q| q["id"] == id);
-            let done = word.card().and_then(card).is_some_and(|q| q["state"] != "pending");
-            if word.tries == 0 || word.card().is_some() && !done || word.card().is_none() && self.once {
+            let done = self.entries.iter().rev().find(|e| word.about(e)).is_some_and(|e| !e.waiting());
+            if done && word.tries == 0 {
+                self.note = Some("刚才答的没用上：它已经不等这个了".into());
+                self.give_back(word.text, word.files);
+            } else if word.tries == 0 || word.card().is_some() && !done || word.card().is_none() && self.once {
                 self.words.push_back(word);
             } else if !done {
                 self.words.push_front(word);
@@ -770,8 +793,9 @@ impl Aide {
     /// 最前面那句说不准到没到，不替人再说一遍
     fn doubt(&mut self) {
         if let Some(word) = self.words.pop_front() {
+            let picked = word.card().is_some() && word.text.is_empty();
+            self.note = Some(if picked { "和助手断开了，刚才答的不一定送到了" } else { "和助手断开了，刚才那句不一定送到了，放回输入框里" }.into());
             self.give_back(word.text, word.files);
-            self.note = Some("和助手断开了，刚才那句不一定送到了，放回输入框里".into());
         }
     }
 
@@ -788,6 +812,10 @@ impl Aide {
     /// 不等了：还给输入框
     pub fn recall(&mut self) {
         for word in std::mem::take(&mut self.words) {
+            // 撤回的那张摆回来，不是后面顶上来的
+            if let Some(e) = self.entries.iter().rev().find(|e| word.about(e)) {
+                self.showing = e.id.clone();
+            }
             self.give_back(word.text, word.files);
         }
     }
@@ -1013,9 +1041,18 @@ impl Aide {
                 }
             }
             (Ask::Word, r) => {
-                if let (Some(word), Err((_, e))) = (self.words.pop_front(), r) {
-                    self.note = Some(format!("{}：{e}", if word.card().is_some() { "没回答成" } else { "没发出去" }));
-                    self.give_back(word.text, word.files);
+                match (self.words.pop_front(), r) {
+                    (Some(word), Err((_, e))) => {
+                        self.note = Some(format!("{}：{e}", if word.card().is_some() { "没回答成" } else { "没发出去" }));
+                        self.give_back(word.text, word.files);
+                    }
+                    // 它收下了、还没报怎样了：接着写正在转达，按钮别又露出来
+                    (Some(word), Ok(_)) if word.nods() => {
+                        if let Some(e) = self.entries.iter_mut().rev().find(|e| word.about(e) && e.data["approval"].is_null()) {
+                            e.data["approval"] = json!({ "state": "resolving" });
+                        }
+                    }
+                    _ => {}
                 }
                 self.pump();
             }
@@ -1614,7 +1651,7 @@ impl State {
             }
             Hit::AideDecide(yes) => {
                 if let Some((event, id)) = self.aide.waiting().map(|e| (e.data["approvalEventID"].clone(), e.id.clone())) {
-                    self.aide.tell("转达", "assistant.resolveApproval", json!({ "machineID": "local", "eventID": event, "approved": yes, "entryID": id }));
+                    self.aide.answer(json!({ "machineID": "local", "eventID": event, "approved": yes, "entryID": id }), String::new());
                 }
             }
             Hit::AideChoose(_) | Hit::AideChosen | Hit::AideSkip => {
@@ -1717,7 +1754,7 @@ impl State {
         let e = a.waiting()?;
         let card = &e.data["question"];
         let (mut out, mut text) = (Card::default(), e.text.clone());
-        if e.data["approval"]["state"] == "resolving" {
+        if a.relaying(e) {
             text = "正在转达…".into();
         } else if e.data["approvalEventID"].is_string() {
             out.keys = vec![("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL2, Hit::AideDecide(false))];
@@ -2167,13 +2204,15 @@ root = sys.argv[1]
 have = lambda name: os.path.exists(root + "/" + name)
 for line in sys.stdin:
     m = json.loads(line); p = m["params"]
-    if m["method"] in ("assistant.say", "assistant.answerQuestion"):
+    if m["method"] in ("assistant.say", "assistant.answerQuestion", "assistant.resolveApproval"):
+        nod = {True: "批准", False: "拒绝"}.get(p.get("approved"))
         with open(root + "/log", "a") as f:
-            f.write(json.dumps([p.get("once"), p.get("text") or p["answer"]["answers"][0]], ensure_ascii=False) + "\n")
-        if "id" in p: open(root + "/answered", "w").close()
+            f.write(json.dumps([p.get("once"), p.get("text") or nod or p["answer"]["answers"][0]], ensure_ascii=False) + "\n")
+        if "id" in p or nod and not have("deaf"): open(root + ("/nodded" if nod else "/answered"), "w").close()
         if have("cut"): sys.exit()
     card = {"id": "Q", "state": "answered" if have("answered") else "pending"}
-    result = {"once": not have("old"), "state": {"enabled": True}, "entries": [{"id": "1", "at": "2026-12-22T10:00:00Z", "kind": "receipt", "text": "问", "data": {"question": card}}]}
+    nod = {"id": "2", "at": "2026-12-22T09:00:00Z", "kind": "receipt", "text": "等确认", "data": {"approvalEventID": "E", **({"approval": {"state": "approved"}} if have("nodded") else {})}}
+    result = {"once": not have("old"), "state": {"enabled": True}, "entries": [nod] * have("ask") + [{"id": "1", "at": "2026-12-22T10:00:00Z", "kind": "receipt", "text": "问", "data": {"question": card}}]}
     if "id" in m: print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
 "#;
 
@@ -2230,6 +2269,37 @@ for line in sys.stdin:
         join(&mut a);
         assert!(a.words.is_empty() && a.returned.is_none());
         assert_eq!(log().len(), 1);
+
+        // 批准也一样：没到的再交，在别处批过了的说一声
+        let nod = |a: &mut Aide, yes: bool| a.answer(json!({ "eventID": "E", "approved": yes, "entryID": "2" }), String::new());
+        let card = |a: &Aide| a.waiting().map(|e| (e.id.clone(), a.relaying(e)));
+        on("ask");
+        join(&mut a);
+        assert_eq!(card(&a), Some(("2".into(), false)));
+        on("deaf");
+        on("cut");
+        nod(&mut a, true);
+        assert_eq!(card(&a), Some(("2".into(), true)));
+        until(&mut a, "断开", |a| a.conn.is_none());
+        assert_eq!((a.unsent(), card(&a)), (Ok("批准".into()), None));
+        off("cut");
+        join(&mut a);
+        until(&mut a, "交了", |a| a.words.is_empty());
+        assert_eq!((log().iter().map(|l| l.1.clone()).collect::<Vec<_>>().join(" "), card(&a)), ("批准 批准".into(), Some(("2".into(), true))));
+        off("deaf");
+        a.conn = None;
+        nod(&mut a, true);
+        a.entries.push(Entry::new(&json!({ "id": "3", "kind": "receipt", "data": { "approvalEventID": "F" } })));
+        a.showing = "3".into();
+        a.recall();
+        assert_eq!(card(&a).map(|c| c.0), Some("2".into()), "摆回来的是撤回的那张");
+        a.entries.pop();
+        nod(&mut a, false);
+        assert_eq!(a.unsent(), Ok("拒绝".into()));
+        on("nodded");
+        join(&mut a);
+        until(&mut a, "不用交了", |a| a.words.is_empty());
+        assert!(card(&a).is_none() && a.note.take().is_some() && log().is_empty());
 
         // 每回都断在它上面的，三回就不交了；旧的网关一回就还
         let mut cut = |old: bool| {

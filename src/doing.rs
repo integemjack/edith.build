@@ -46,9 +46,12 @@ const WRITING: &str = "写回答";
 
 impl State {
     fn doing(&mut self) -> Option<Doing> {
-        let stopping = self.brain.stopping();
+        let (stopping, away) = (self.brain.stopping(), !self.brain.connected());
         let team = || format!("{} 个子智能体在干", self.brain.agents.iter().filter(|a| a.running()).count());
         if !self.brain.generating() {
+            if away {
+                return None;
+            }
             // 它自己说完了，派出去的、子会话还没完
             let began = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min();
             let (words, secs) = match (began, self.kids_doing()) {
@@ -72,6 +75,8 @@ impl State {
             (Shape::Wait, "等你确认".into())
         } else if let Some(q) = self.brain.questioned() {
             (Shape::Wait, if q.secret.is_some() { "等你填密钥" } else { "等你回答" }.into())
+        } else if away {
+            return Some(Doing(Shape::Wait, "断开了，那边可能还在干".into(), 0.0));
         } else if let Some(at) = self.brain.resting() {
             (Shape::Wait, format!("等额度，{} 再试", crate::usage::clock(at)))
         } else if let Some(t) = tools().find(|t| t.status == "在跑") {
