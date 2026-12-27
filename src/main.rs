@@ -41,6 +41,7 @@ mod ear;
 #[cfg(any(windows, test))]
 mod edge;
 mod echo;
+mod far;
 mod files;
 mod find;
 mod fitting;
@@ -1090,9 +1091,7 @@ fn later(wait: Duration, event: UserEvent, proxy: &Post) {
 fn edith_command(o: &Opts, place: &Place, args: &[&str]) -> (String, Vec<String>, Vec<(String, String)>) {
     match &place.host {
         Some(host) => {
-            let edith = quoted(o.edith.as_deref().unwrap_or("~/.edith/bin/edith"));
-            let home = o.home.as_deref().map(|h| format!("EDITH_HOME={} ", quoted(h))).unwrap_or_default();
-            let (ssh, args) = install::ssh(host, &format!("{home}exec {edith} {}", args.iter().map(|a| quoted(a)).collect::<Vec<_>>().join(" ")));
+            let (ssh, args) = install::ssh(host, &machines::shell(host).edith(o.home.as_deref(), o.edith.as_deref(), args));
             (ssh, args, Vec::new())
         }
         None => {
@@ -2027,9 +2026,10 @@ impl State {
         let mut right = cr[0] + cr[2] - 6.0;
         let edge = right - think - whole.min(110.0) - ARROW - 27.0;
         // 目录旁边：在 git 的哪个分支。后面那几样先占着，剩下的写不全、又看不出是哪个的就不写
-        let marks = [Pref::Mode, Pref::Team].map(|pref| self.choices(pref)).into_iter().filter(|(_, at)| *at > 0).filter_map(|(list, at)| list.get(at).map(|c| c.1.clone()));
+        let (teams, team) = self.choices(Pref::Team);
+        let mark = teams.get(team).filter(|_| team > 0).map(|c| c.1.clone());
         let part = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| u.percent());
-        let after: Vec<String> = marks.chain((!self.brain.next_turn().is_empty()).then(|| "下一轮生效".into())).chain(part).collect();
+        let after: Vec<String> = mark.clone().into_iter().chain((!self.brain.next_turn().is_empty()).then(|| "下一轮生效".into())).chain(part).collect();
         let room = (edge - x - after.iter().map(|label| self.text.label(label, 12.5, false, Some(120.0)).1 + 22.0).sum::<f32>()).min(180.0);
         let whole = self.brain.branch.as_ref().map(|branch| self.text.label(branch, 12.5, false, None).1 + 22.0);
         if let Some(branch) = self.brain.branch.clone().filter(|_| self.place.is_some() && (room > 90.0 || whole.is_some_and(|w| w <= room))) {
@@ -2040,12 +2040,9 @@ impl State {
             self.explain(&format!("git 分支：{branch}"), r, NO_CLIP);
             x += r[2] + 6.0;
         }
-        // 权限、模式收在加号里；不是平常那样的写出来，免得忘了开着「完全」
-        for pref in [Pref::Mode, Pref::Team] {
-            let (list, at) = self.choices(pref);
-            let Some((value, label, _)) = list.get(at).filter(|_| at > 0) else { continue };
-            let color = if value == "full" { look::AMBER } else { look::DIM };
-            x += item(self, quads, x, label, color, Hit::Menu(Pref::Plus), false, 120.0);
+        // 权限、模式收在加号里；开着工作流的写出来
+        if let Some(label) = mark {
+            x += item(self, quads, x, &label, look::DIM, Hit::Menu(Pref::Plus), false, 120.0);
         }
         // 在干的这一轮还用原来的（同 Friday）：停上去说是哪个
         let next = self.brain.next_turn();

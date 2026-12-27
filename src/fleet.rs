@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::board::{Board, News};
 use crate::brain::{Summary, introduce, summary};
+use crate::far::HELLO;
 use crate::places::{Place, Places};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::windows::Post;
@@ -127,8 +128,17 @@ impl Line {
             let recent = Places::load(o.config.as_deref()).recent;
             let dir = recent.into_iter().find(|p| p.host == host).map_or_else(String::new, |p| p.dir);
             let dir = if !dir.is_empty() { dir } else if host.is_some() { "~".into() } else { std::env::home_dir().unwrap_or_default().to_string_lossy().into_owned() };
-            let done = visit(&o, &host, &dir, None).map(|d| d.1);
-            let _ = tx.send((host, true, done));
+            let mut done = visit(&o, &host, &dir, None);
+            // 以前记下的机器，没问过登录 shell 是哪种：说的它不认就先问清，再来一次
+            if let (Some(h), Err(why)) = (&host, &done)
+                && machines::shell(h).plain()
+                && install::lacking(why)
+                && install::there(&machines::find(h), &HELLO, None, None).is_ok()
+                && !machines::shell(h).plain()
+            {
+                done = visit(&o, &host, &dir, None);
+            }
+            let _ = tx.send((host, true, done.map(|d| d.1)));
             let _ = post.send_event(UserEvent::Fleet);
         });
     }

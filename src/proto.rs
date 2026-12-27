@@ -202,9 +202,9 @@ impl Conn {
             })?;
         std::thread::Builder::new().name("proto-stderr".into()).spawn(move || {
             let show = std::env::var("EDITH_TRACE").is_ok();
-            // 不是 UTF-8 的（shell 报错里截断的汉字）照样要
+            // 不是 UTF-8 的（中文 Windows 的 cmd）照样要
             for l in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                let l = String::from_utf8_lossy(&l).trim_end().to_string();
+                let l = crate::install::legible(&l).trim_end().to_string();
                 if show {
                     eprintln!("[那头] {l}");
                 }

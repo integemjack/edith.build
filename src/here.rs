@@ -54,7 +54,7 @@ impl State {
             ADD => match (&place.host, self.brain.current().map(str::to_string)) {
                 (Some(host), Some(id)) => {
                     // 多半在旁边：从上一层找起
-                    let above = place.dir.trim_end_matches('/').rsplit_once('/').map(|d| d.0).filter(|d| !d.is_empty());
+                    let above = place.dir.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']).map(|d| d.0).filter(|d| !d.is_empty());
                     self.open_folders(host, above.unwrap_or(&place.dir));
                     if let Some(f) = self.folders() {
                         f.adds = Some(id);

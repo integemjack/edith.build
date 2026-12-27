@@ -7,6 +7,7 @@ use std::process::Stdio;
 use crate::composer::Composer;
 use crate::gfx::Quad;
 use crate::pages::{Kind, Page};
+use crate::far::{HELLO, Script};
 use crate::machines::{self, Machine};
 use crate::{install, look, net, wrap, Hit, State, UserEvent, NO_CLIP};
 
@@ -27,8 +28,9 @@ pub fn envs(password: &str) -> Vec<(String, String)> {
     [("SSH_ASKPASS", me.as_str()), ("SSH_ASKPASS_REQUIRE", "force"), ("DISPLAY", &display), (SECRET, password)].map(|(k, v)| (k.into(), v.into())).to_vec()
 }
 
-/// 公钥从标准输入读进去。送过去时放在单引号里：里面不能有单引号
-const PUT_KEY: &str = r#"umask 077
+/// 公钥从标准输入读进去
+pub const PUT_KEY: Script = Script {
+    sh: r#"umask 077
 fail() { echo "EDITH-SETUP fail $1"; exit 1; }
 f="$HOME/.ssh/authorized_keys"
 mkdir -p "$HOME/.ssh" && touch "$f" || fail "写不了 ~/.ssh"
@@ -39,7 +41,23 @@ if ! grep -qxF "$k" "$f"; then
 fi
 chmod 700 "$HOME/.ssh"; chmod 600 "$f"
 echo "EDITH-SETUP installed key"
-exit 0"#;
+exit 0"#,
+    // 管理员的密钥 Windows 只认 ProgramData 里那一份，还要求别人都碰不到它
+    windows: r#"$k = (Hear).ReadToEnd().Trim(); if (-not $k) { Fail '没收到公钥' }
+$admin = [bool]((whoami /groups) -match 'S-1-5-32-544')
+$f = if ($admin) { Join-Path $env:ProgramData 'ssh\administrators_authorized_keys' } else { Join-Path $env:USERPROFILE '.ssh\authorized_keys' }
+try {
+  New-Item -ItemType Directory -Force -Path (Split-Path $f) -ErrorAction Stop | Out-Null
+  $t = ''; if (Test-Path -LiteralPath $f) { $t = [IO.File]::ReadAllText($f) }
+  if (@($t -split '\r?\n' | ForEach-Object { $_.Trim() }) -notcontains $k) {
+    if ($t -and -not $t.EndsWith("`n")) { $t += "`r`n" }
+    [IO.File]::WriteAllText($f, "$t$k`r`n", (New-Object Text.UTF8Encoding $false))
+  }
+  if ($admin) { icacls.exe $f /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null }
+} catch { Fail "写不进 ${f}：$_" }
+Say 'installed key'
+exit 0"#,
+};
 
 /// 连那台时 ssh 会用哪把密钥：设置里写了的、平常的那几把里挑有公钥的；一把都没有就生成一把
 fn key_file(to: &Machine, home: &Path) -> Result<PathBuf, String> {
@@ -80,11 +98,11 @@ fn key_file(to: &Machine, home: &Path) -> Result<PathBuf, String> {
 pub fn put_key(to: &Machine, password: &str, home: &Path) -> Result<(), String> {
     let public = key_file(to, home)?;
     let key = std::fs::File::open(&public).map_err(|e| e.to_string())?;
-    let said = install::there(to, PUT_KEY, Some(&key), Some(password))?;
+    let said = install::there(to, &PUT_KEY, Some(&key), Some(password))?;
     if said.installed != "key" {
         return Err(format!("公钥没放成：{}", if said.failed.is_empty() { "中途断了" } else { &said.failed }));
     }
-    install::there(to, "echo EDITH-SETUP installed ok", None, None)
+    install::there(to, &HELLO, None, None)
         .map(|_| ())
         .map_err(|_| format!("公钥放过去了，还是登录不了。{} 有口令的话，先在终端里跑一次 ssh-add；没有的话，那台可能不让用密钥登录", public.with_extension("").display()))
 }
@@ -215,7 +233,6 @@ mod tests {
         assert_eq!(put_key(&to, "对的", &here), Ok(())); // 再来一次不会放两份
         assert_eq!(std::fs::read_to_string(there.join(".ssh/authorized_keys")).unwrap(), format!("ssh-ed25519 AAAA old\n{made}"));
         assert_eq!(std::fs::read_to_string(here.join(".ssh/id_ed25519.pub")).unwrap(), made, "没有重新生成");
-        assert!(!PUT_KEY.contains('\''));
         unsafe { std::env::remove_var("EDITH_SSH") };
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -654,6 +654,8 @@ pub struct Conv {
     fetching: bool,
     /// 打开时那一轮已经在干了：前面的部分没看到，做完重新取一次
     refetch: bool,
+    /// 看着做完的上一轮是什么时候做完的：这以前去要的存档里没有它
+    ended: Option<Instant>,
     /// 还没在大脑里建（发第一句时才建）；要建在哪段会话下面
     blank: bool,
     under: Option<String>,
@@ -671,7 +673,7 @@ pub struct Conv {
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, blank, under: None, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, ran: None, forks: Vec::new(), usage: None }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, ended: None, blank, under: None, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, ran: None, forks: Vec::new(), usage: None }
     }
 }
 
@@ -2831,7 +2833,9 @@ impl Brain {
                     let mut conn = self.conn.take();
                     let code = conn.as_mut().and_then(|c| c.exit_code());
                     let host = conn.map(|c| c.label.clone()).filter(|l| l != "本机");
-                    self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio"));
+                    // 没问过那台用的是哪种 shell、它又不认这句的（Windows 的 cmd 退出码是 1）：也去装，装之前会先问清
+                    let odd = |h: &String| code == Some(1) && crate::machines::shell(h).plain() && !why.starts_with("edith：");
+                    self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio") || host.as_ref().is_some_and(odd));
                     self.server.clear();
                     self.unhook();
                     self.leveling.clear();
@@ -3085,6 +3089,13 @@ impl Brain {
             Req::Get { id, t } => {
                 let Some(conv) = self.conv.as_mut().filter(|c| c.id == id) else { return };
                 self.reply_ms = t.elapsed().as_secs_f64() * 1000.0;
+                if conv.ended.is_some_and(|ended| ended > t) {
+                    // 去要的时候那一轮还没做完、这会儿做完了：放上去会把它盖掉，重新要
+                    if !self.pending.values().any(|req| matches!(req, Req::Get { id: other, .. } if *other == id)) {
+                        self.fetch(&id);
+                    }
+                    return;
+                }
                 let items = r["history"].as_array().map(Vec::as_slice).unwrap_or_default();
                 conv.from = r["from"].as_u64().unwrap_or(0) as usize;
                 conv.fetching = false;
@@ -3097,11 +3108,12 @@ impl Brain {
                 conv.usage = items.iter().rev().find_map(|m| Usage::new(&m["x_edith_stats"])).or(conv.usage.take());
                 conv.loaded = true;
                 conv.refetch = false;
-                // 断开前在干的那一轮已经做完了（都在存档里）
-                if self.live.get(&id).is_some_and(|l| l.cut && r["working"] != l.turn.as_str()) {
+                // 断开前在干的那一轮已经做完了；已经存好、「做完」还没到的也一样：都在存档里，不再画一遍
+                let saved = |turn: &str| r["live"].is_null() && items.iter().any(|m| m["x_edith_turn"] == turn);
+                if self.live.get(&id).is_some_and(|l| l.cut && r["working"] != l.turn.as_str() || saved(&l.turn)) {
                     self.live.remove(&id);
                 }
-                if let Some(turn) = r["working"].as_str() {
+                if let Some(turn) = r["working"].as_str().filter(|turn| !saved(turn)) {
                     if self.catch_up(&id, &r["live"]) {
                         self.list();
                     } else if self.join(&id, turn) {
@@ -3791,6 +3803,7 @@ impl Brain {
                 let id = session.to_string();
                 self.request("changes.list", json!({ "session": id }), Req::Changes { id });
                 let conv = self.conv.as_mut().unwrap();
+                conv.ended = Some(Instant::now());
                 if let Some(mut live) = live.filter(|l| l.turn == turn && conv.loaded) {
                     let end = match data["error"].as_str() {
                         Some(e) => Some(fault(e, &data["fault"])),
@@ -6195,6 +6208,36 @@ mod tests {
         queued(&mut b);
         listed(&mut b, json!([]));
         assert!(items(&b).is_empty());
+    }
+
+    /// 要来的存档和「做完」谁先到都一样：不少一句，也不多一句
+    #[test]
+    fn the_archive_and_the_end_may_cross() {
+        let say = |turn: &str, text: &str| [json!({ "role": "user", "content": text, "x_edith_turn": turn }), json!({ "role": "assistant", "content": "好", "x_edith_turn": turn })];
+        let event = |kind: &str, data: Value| json!({ "session": "s", "turn": "2", "type": kind, "at": 5, "data": data });
+        let users = |b: &Brain| b.messages().0.iter().filter(|m| m.user).map(|m| m.text().to_string()).collect::<Vec<_>>();
+        let begin = || {
+            let mut b = Brain::new();
+            b.conv = Some(Conv::new("s".into(), false));
+            b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": say("1", "甲"), "from": 0 })));
+            b.on_event(&event("turn.started", json!({ "text": "乙", "origin": { "kind": "user" } })));
+            b.on_event(&event("text", json!({ "text": "好" })));
+            assert_eq!(users(&b), ["甲", "乙"]);
+            b
+        };
+        let done = event("done", json!({ "answer": "好", "start": 2 }));
+        // 做完以前要的，做完以后才到
+        let mut b = begin();
+        let t = Instant::now();
+        b.on_event(&done);
+        b.on_reply(Req::Get { id: "s".into(), t }, Ok(json!({ "history": say("1", "甲"), "from": 0 })));
+        assert_eq!(users(&b), ["甲", "乙"]);
+        // 已经存好了，「做完」还没到
+        let mut b = begin();
+        b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": ([say("1", "甲"), say("2", "乙")].concat()), "from": 0, "working": "2" })));
+        assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
+        b.on_event(&done);
+        assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
     }
 
     #[test]

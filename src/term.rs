@@ -149,10 +149,9 @@ impl Drop for Terminal {
 /// 别的机器上的目录：ssh -t 过去，进到目录里开登录 shell（要密码就在这里打，所以不加 BatchMode）
 pub fn far_shell(place: &Place) -> Option<(String, Vec<String>)> {
     let host = place.host.as_ref()?;
-    let there = format!("cd {} 2>/dev/null || echo 工作目录找不到了，现在在家目录; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
     let mut args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"].map(str::to_string).to_vec();
     args.extend(crate::machines::find(host).to());
-    args.push(there);
+    args.push(crate::machines::shell(host).terminal(&place.dir));
     Some((crate::install::program(), args))
 }
 
@@ -226,7 +225,7 @@ impl Terminal {
         }
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) {
         for event in std::mem::take(&mut *self.ears.said.lock().unwrap()) {
             match event {
                 Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(80).collect(),
@@ -238,7 +237,7 @@ impl Terminal {
         }
     }
 
-    fn resize(&mut self, cols: usize, rows: usize) {
+    pub fn resize(&mut self, cols: usize, rows: usize) {
         let size = Size { cols: cols.clamp(10, 500), rows: rows.clamp(2, 200) };
         if size != self.size && self.early.is_none() {
             self.size = size;
@@ -302,7 +301,7 @@ impl Terminal {
     }
 
     /// 从上到下看得见的字
-    fn screen(&self) -> String {
+    pub fn screen(&self) -> String {
         let term = self.term.lock();
         term.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(self.size.rows as i32 - 1), Column(self.size.cols - 1)))
     }
@@ -551,7 +550,8 @@ pub struct Mine {
 /// 标签上写什么：shell 报的多半是「用户@机器:目录」，只留目录名；Windows 报的是程序在哪，只留程序名
 fn tab_name(title: &str) -> &str {
     if let Some(exe) = title.rsplit('\\').next().and_then(|exe| exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE"))) {
-        return if exe.eq_ignore_ascii_case("powershell") { "PowerShell" } else { exe };
+        // 连 Windows 服务器的，SSH 那头报的是给它当窗口的 conhost
+        return if ["powershell", "conhost"].iter().any(|name| exe.eq_ignore_ascii_case(name)) { "PowerShell" } else { exe };
     }
     let there = title.split_once(':').filter(|(who, _)| who.contains('@') && !who.contains(' '));
     let name = there.map_or(title, |(_, dir)| crate::places::leaf(dir.trim())).trim();
@@ -1251,6 +1251,7 @@ mod tests {
     #[test]
     fn names_a_tab_by_its_directory() {
         assert_eq!(tab_name("Administrator: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), "PowerShell");
+        assert_eq!(tab_name("C:\\Windows\\system32\\conhost.exe"), "PowerShell");
         assert_eq!((tab_name("C:\\Windows\\system32\\cmd.exe"), tab_name("在编 a.exe 里")), ("cmd", "在编 a.exe 里"));
         let names = ["wang@mac:/a b/work", "wang@mac: ~", "npm run dev", "vim: a@b.txt", ""].map(tab_name);
         assert_eq!(names, ["work", "~", "npm run dev", "vim: a@b.txt", "终端"]);

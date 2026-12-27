@@ -1,6 +1,7 @@
 //! 在本机、远程机器上装好和升级 edith（大脑）。都装在那台的 `~/.edith/bin/edith`，版本记在旁边的 `.versions`——
 //! 和 Friday 客户端装的是同一个地方、同一种记法，两边谁先装都行。
 //! 远程的包也下到这台来核对，再经 ssh 的标准输入送过去：那台不用能上 GitHub，也不用有 curl。
+//! 那台是 Windows 的，同样几段用 PowerShell 写一遍（far.rs）。
 //! 换掉正在跑的大脑的程序文件没关系：它自己看得出来，手上没活时退出，界面重连时起的就是新的。
 
 use std::fs::File;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::far::{Script, Shell, WINDOWS};
 use crate::machines::{self, Machine};
 use crate::net::{self, Package};
 
@@ -93,6 +95,8 @@ pub struct Said {
     system: String,
     machine: String,
     have: String,
+    /// Windows 才报：登录 shell 设成了哪个
+    shell: Option<String>,
     pub installed: String,
     pub failed: String,
 }
@@ -105,6 +109,7 @@ fn heard(output: &str) -> Said {
         match word {
             "uname" => (said.system, said.machine) = rest.split_once(' ').map(|(a, b)| (a.into(), b.into())).unwrap_or_default(),
             "have" => said.have = rest.into(),
+            "shell" => said.shell = Some(rest.into()),
             "installed" => said.installed = rest.into(),
             "fail" => said.failed = rest.into(),
             _ => {}
@@ -113,14 +118,27 @@ fn heard(output: &str) -> Said {
     said
 }
 
-// 送过去的脚本整个放在单引号里：里面不能有单引号
-const INSPECT: &str = r#"d="$HOME/.edith/bin"; echo "EDITH-SETUP uname $(uname -s) $(uname -m)"
+pub const INSPECT: Script = Script {
+    sh: r#"d="$HOME/.edith/bin"; echo "EDITH-SETUP uname $(uname -s) $(uname -m)"
 if [ -e "$d/edith" ]; then
   if "$d/edith" --version >/dev/null 2>&1; then echo "EDITH-SETUP have $(sed -n "s/^edith //p" "$d/.versions" 2>/dev/null | head -n 1 | grep . || echo unknown)"; else echo "EDITH-SETUP have broken"; fi
 fi
-exit 0"#;
+exit 0"#,
+    windows: r#"$d = Join-Path $env:USERPROFILE '.edith\bin'; $e = Join-Path $d 'edith.exe'; $t = Join-Path $d '.versions'
+$a = $env:PROCESSOR_ARCHITEW6432; if (-not $a) { $a = $env:PROCESSOR_ARCHITECTURE }
+Say "uname Windows $a"
+if (Test-Path -LiteralPath $e) {
+  $v = 'unknown'
+  if (Test-Path -LiteralPath $t) { Get-Content -LiteralPath $t | ForEach-Object { if ($_ -like 'edith v*') { $v = $_.Substring(6) } } }
+  $ok = $false; try { & $e --version *> $null; $ok = $LASTEXITCODE -eq 0 } catch {}
+  if (-not $ok) { $v = 'broken' }
+  Say "have $v"
+}
+exit 0"#,
+};
 
-const DEPLOY: &str = r#"d="$HOME/.edith/bin"; s="$d/.stage-edith-$$"
+pub const DEPLOY: Script = Script {
+    sh: r#"d="$HOME/.edith/bin"; s="$d/.stage-edith-$$"
 fail() { rm -rf "$s"; echo "EDITH-SETUP fail $1"; exit 1; }
 mkdir -p "$s" || fail "建不了 ~/.edith/bin"
 tar -xzf - -C "$s" || fail "解不开包（要有 tar 和 gzip）"
@@ -131,7 +149,28 @@ mv -f "$f" "$d/edith" || fail "放不进 ~/.edith/bin"
 rm -rf "$s"
 t="$d/.versions"; { grep -v "^edith " "$t" 2>/dev/null; echo "edith @TAG@"; } > "$t.tmp" && mv -f "$t.tmp" "$t"
 echo "EDITH-SETUP installed @TAG@"
-exit 0"#;
+exit 0"#,
+    // 正在跑的不能盖，能改名；它的 tar 打不开系统语言写不出的路径，到里面去解
+    windows: r#"$d = Join-Path $env:USERPROFILE '.edith\bin'; $e = Join-Path $d 'edith.exe'; $s = Join-Path $d ".stage-edith-$PID"
+function Quit($m) { Set-Location $env:USERPROFILE; Remove-Item -LiteralPath $s -Recurse -Force -ErrorAction SilentlyContinue; Fail $m }
+try { New-Item -ItemType Directory -Force -Path $s -ErrorAction Stop | Out-Null; Set-Location -LiteralPath $s } catch { Quit '建不了 .edith\bin' }
+$n = 0; try { $w = [IO.File]::Create("$s\.pack"); (Hear).BaseStream.CopyTo($w); $n = $w.Length; $w.Close(); & "$env:SystemRoot\System32\tar.exe" -xf .pack 2>$null; $ok = $LASTEXITCODE -eq 0 } catch { $ok = $false }
+if (-not $ok) { Quit "解不开包（收到 $n 字节；要 Windows 10 1803 以后的）" }
+$f = Get-ChildItem -LiteralPath $s -Recurse -File -Filter edith.exe | Select-Object -First 1
+if (-not $f) { Quit '包里没有 edith' }
+$o = ''; $ok = $false; try { $o = (& $f.FullName --version 2>&1 | Out-String).Trim(); $ok = $LASTEXITCODE -eq 0 } catch { $o = "$_" }
+if (-not $ok) { $o = $o -replace '\s+', ' '; Quit "在那台上跑不起来：$($o.Substring(0, [Math]::Min(300, $o.Length)))" }
+Get-ChildItem -LiteralPath $d -Filter 'edith.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
+try {
+  if (Test-Path -LiteralPath $e) { Move-Item -LiteralPath $e -Destination "$e.old-$PID" -Force -ErrorAction Stop }
+  Move-Item -LiteralPath $f.FullName -Destination $e -Force -ErrorAction Stop
+} catch { Quit "放不进 .edith\bin：$_" }
+Set-Location $env:USERPROFILE; Remove-Item -LiteralPath $s -Recurse -Force -ErrorAction SilentlyContinue
+$t = Join-Path $d '.versions'; $l = @(); if (Test-Path -LiteralPath $t) { $l = @(Get-Content -LiteralPath $t | Where-Object { $_ -notlike 'edith *' }) }
+Set-Content -LiteralPath $t -Value ($l + 'edith @TAG@') -Encoding ascii
+Say 'installed @TAG@'
+exit 0"#,
+};
 
 /// 连远程用的 ssh 和它的参数；没连过的机器记下它的主机密钥，和记着的不一样就不连。script 是交给那台登录 shell 的一整句
 pub fn ssh(host: &str, script: &str) -> (String, Vec<String>) {
@@ -209,15 +248,37 @@ pub fn explain(host: &str, why: &str) -> Option<String> {
     })
 }
 
-/// 那台没有 edith 这个程序（各种 shell 的说法）
+/// 那台没有 edith 这个程序（各种 shell 的说法）；还没问过那台用的是哪种 shell、说的它不认，也先当没有
 pub fn lacking(why: &str) -> bool {
-    why.contains("edith") && ["No such file", "no such file", "not found", "没有那个文件"].iter().any(|w| why.contains(w))
+    let none = ["No such file", "no such file", "not found", "没有那个文件"];
+    why.contains("edith") && none.iter().any(|w| why.contains(w)) || ["batch file.", "批处理文件。", "FullyQualifiedErrorId"].iter().any(|w| why.contains(w))
 }
 
-/// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥。一时连不上的等一会儿再来
-pub fn there(to: &Machine, script: &str, input: Option<&File>, password: Option<&str>) -> Result<Said, String> {
+/// 别的机器说的话：不是 UTF-8 的多半是中文 Windows 的 cmd
+pub fn legible(said: &[u8]) -> String {
+    match std::str::from_utf8(said) {
+        Ok(said) => said.into(),
+        Err(_) => encoding_rs::GB18030.decode(said).0.into_owned(),
+    }
+}
+
+/// 在那台上跑一段脚本，听它打的那几行。给了密码就只用密码登录，不试密钥。一时连不上的等一会儿再来。
+/// 登录进去了、脚本却一句没说的，是换了一种 shell：照另一种再说一次，问清是哪种记下来
+pub fn there(to: &Machine, script: &Script, input: Option<&File>, password: Option<&str>) -> Result<Said, String> {
+    let known = machines::shell(&to.host);
+    let other = if known.windows() { Shell::Sh } else { Shell::Cmd };
+    let said = match speak(to, known, script, input, password)? {
+        Ok(said) if said.shell.as_deref() != Some(WINDOWS) => said,
+        no => speak(to, other, script, input, password)?.map_err(|why| format!("在 {} 上跑不了脚本：{}", to.host, no.err().unwrap_or(why)))?,
+    };
+    machines::speaks(&to.host, said.shell.as_deref().map_or(Shell::Sh, Shell::told));
+    Ok(said)
+}
+
+/// 照这种 shell 说一次。外面的错是没登录进去，里面的是登录进去了但脚本没跑起来
+fn speak(to: &Machine, shell: Shell, script: &Script, input: Option<&File>, password: Option<&str>) -> Result<Result<Said, String>, String> {
     let host = to.host.as_str();
-    let (program, mut args) = dial(to, &format!("sh -c '{script}'"));
+    let (program, mut args) = dial(to, &shell.run(script));
     if password.is_some() {
         // 写在前面的算数
         let only = ["BatchMode=no", "NumberOfPasswordPrompts=1", "PubkeyAuthentication=no", "PreferredAuthentications=password,keyboard-interactive"];
@@ -235,10 +296,12 @@ pub fn there(to: &Machine, script: &str, input: Option<&File>, password: Option<
         let out = net::command(&program).args(&args).envs(envs.clone()).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
         let said = heard(&String::from_utf8_lossy(&out.stdout));
         if said == Said::default() {
-            let why = String::from_utf8_lossy(&out.stderr);
-            return Err(why.trim().lines().last().unwrap_or("什么都没说（Windows 机器还不支持）").to_string());
+            let why = legible(&out.stderr);
+            let why = why.trim().lines().last().unwrap_or("什么都没说").to_string();
+            // 255 是 ssh 自己的
+            return if out.status.code().is_some_and(|code| code != 255) { Ok(Err(why)) } else { Err(why) };
         }
-        Ok(said)
+        Ok(Ok(said))
     })
     .map_err(|why| {
         if password.is_some() && denied(&why) {
@@ -264,12 +327,17 @@ fn latest(platform: &str) -> Result<(Package, Option<PathBuf>), String> {
 }
 
 /// 装上 / 升级，回装好的标签（不用装的回 None）。host 空的是本机。cache：下载的包放哪
-pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)) -> Result<Option<String>, String> {
+pub fn ensure(host: Option<&str>, mut want: Want, cache: &Path, say: &dyn Fn(String)) -> Result<Option<String>, String> {
     let name = host.unwrap_or("本机");
     let (platform, have) = match host {
         None => (net::here(), if local().is_some() { local_version() } else { String::new() }),
         Some(host) => {
-            let said = there(&machines::find(host), INSPECT, None, None)?;
+            let before = machines::shell(host);
+            let said = there(&machines::find(host), &INSPECT, None, None)?;
+            // 连不上只是因为话说错了：装着的能用就用它，旧的照样升级
+            if before != machines::shell(host) && !matches!(said.have.as_str(), "" | "broken") {
+                want = Want::Upgrade;
+            }
             (net::platform(&said.system, &said.machine), said.have)
         }
     };
@@ -316,9 +384,10 @@ pub fn ensure(host: Option<&str>, want: Want, cache: &Path, say: &dyn Fn(String)
         Some(host) => {
             let file = File::open(&file).map_err(|e| e.to_string())?;
             let all = file.metadata().map_or(1, |m| m.len().max(1));
-            let (to, script) = (machines::find(host), DEPLOY.replace("@TAG@", &package.tag));
+            let [sh, windows] = [DEPLOY.sh, DEPLOY.windows].map(|s| s.replace("@TAG@", &package.tag));
+            let to = machines::find(host);
             let said = std::thread::scope(|s| {
-                let job = s.spawn(|| there(&to, &script, Some(&file), None));
+                let job = s.spawn(|| there(&to, &Script { sh: &sh, windows: &windows }, Some(&file), None));
                 // 慢的线路上要传好一会儿：ssh 读到哪了，两边看的是同一个位置
                 let mut told = 0;
                 while !job.is_finished() {
@@ -350,7 +419,8 @@ mod tests {
         assert_eq!(said, Said { system: "Linux".into(), machine: "x86_64".into(), have: "unknown".into(), ..Default::default() });
         assert_eq!(heard("EDITH-SETUP fail 解不开包（要有 tar 和 gzip）").failed, "解不开包（要有 tar 和 gzip）");
         assert_eq!(heard("bash: uname: 没有"), Said::default());
-        assert!(!INSPECT.contains('\'') && !DEPLOY.contains('\''));
+        assert_eq!(heard("EDITH-SETUP shell \r\nEDITH-SETUP uname Windows AMD64\r\n").shell.as_deref(), Some(""));
+        assert_eq!(legible(&encoding_rs::GB18030.encode("不是内部或外部命令").0), "不是内部或外部命令");
     }
 
     #[test]

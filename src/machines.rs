@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::brain::Pref;
 use crate::composer::Composer;
+use crate::far::{HELLO, Shell};
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
@@ -24,7 +25,13 @@ pub struct Machine {
     /// 指定的私钥文件（空的用 ssh 平常会用的）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
+    /// 那台的登录 shell
+    #[serde(default, skip_serializing_if = "Shell::plain")]
+    pub shell: Shell,
 }
+
+/// 问出来的登录 shell：还没记进单子的那台也要知道
+static SHELLS: RwLock<Vec<(String, Shell)>> = RwLock::new(Vec::new());
 
 /// 记在哪个文件、有哪几台
 static KNOWN: RwLock<(PathBuf, Vec<Machine>)> = RwLock::new((PathBuf::new(), Vec::new()));
@@ -84,6 +91,24 @@ pub fn find(host: &str) -> Machine {
     all().into_iter().find(|m| m.host == host).unwrap_or_else(|| Machine { host: host.into(), ..Machine::default() })
 }
 
+/// 那台的登录 shell 是哪种
+pub fn shell(host: &str) -> Shell {
+    let asked = SHELLS.read().unwrap().iter().find(|s| s.0 == host).map(|s| s.1);
+    asked.unwrap_or_else(|| find(host).shell)
+}
+
+/// 问出来了是哪种
+pub fn speaks(host: &str, shell: Shell) {
+    {
+        let mut asked = SHELLS.write().unwrap();
+        asked.retain(|s| s.0 != host);
+        asked.push((host.into(), shell));
+    }
+    if all().iter().any(|m| m.host == host && m.shell != shell) {
+        change(|all| all.iter_mut().filter(|m| m.host == host).for_each(|m| m.shell = shell));
+    }
+}
+
 pub fn title(host: &str) -> String {
     find(host).title().to_string()
 }
@@ -102,7 +127,8 @@ fn change(f: impl FnOnce(&mut Vec<Machine>)) {
 }
 
 /// 加一台；已经有的换成新填的
-pub fn keep(new: Machine) {
+pub fn keep(mut new: Machine) {
+    new.shell = shell(&new.host);
     change(|all| match all.iter_mut().find(|m| m.host == new.host) {
         Some(old) => *old = new,
         None => all.push(new),
@@ -117,7 +143,7 @@ pub fn theirs(data: &Path) -> Vec<Machine> {
     let one = |v: &serde_json::Value| {
         let host = text(v, "target").strip_prefix("ssh:")?.trim_start_matches('/').to_string();
         let name = text(v, "name");
-        Some(Machine { name: if name == host { String::new() } else { name }, key: text(v, "identityFile"), host })
+        Some(Machine { name: if name == host { String::new() } else { name }, key: text(v, "identityFile"), host, ..Machine::default() })
     };
     let all = found["remotes"].as_array().into_iter().flatten().filter_map(one);
     all.filter(|m| !m.host.is_empty() && !had.iter().any(|h| h.host == m.host)).collect()
@@ -374,7 +400,7 @@ impl State {
         let Some((a, fields, _)) = self.adding() else { return };
         let at = |i: usize| fields[i].text.trim().to_string();
         let way = a.way;
-        let m = Machine { host: address(&at(0)), name: at(1), key: if way == Way::File { at(2) } else { String::new() } };
+        let m = Machine { host: address(&at(0)), name: at(1), key: if way == Way::File { at(2) } else { String::new() }, ..Machine::default() };
         let wrong = if m.host.is_empty() {
             "先写地址"
         } else if m.host.starts_with('-') || m.host.contains(char::is_whitespace) {
@@ -397,7 +423,7 @@ impl State {
         std::thread::spawn(move || {
             let done = match password {
                 Some(password) => login::put_key(&m, &password, &std::env::home_dir().unwrap_or_default()),
-                None => install::there(&m, "echo EDITH-SETUP installed ok", None, None).map(|_| ()),
+                None => install::there(&m, &HELLO, None, None).map(|_| ()),
             };
             let _ = proxy.send_event(UserEvent::Added(m, done));
         });
@@ -521,7 +547,7 @@ mod tests {
 
     #[test]
     fn dials_with_the_port_and_key() {
-        let to = |host: &str, key: &str| Machine { host: host.into(), name: String::new(), key: key.into() }.to().join(" ");
+        let to = |host: &str, key: &str| Machine { host: host.into(), name: String::new(), key: key.into(), ..Machine::default() }.to().join(" ");
         assert_eq!(to("me@box", ""), "-- me@box");
         assert_eq!(to("me@box:2222", ""), "-p 2222 -- me@box");
         assert_eq!((to("me@[::1]:22", "").as_str(), to("me@::1", "").as_str()), ("-p 22 -- me@::1", "-- me@::1"));
@@ -538,7 +564,7 @@ mod tests {
         load(&dir, &[at(Some("m177-a")), at(None), at(Some("m177-b")), at(Some("m177-a"))]);
         let hosts = || all().iter().map(|m| m.host.clone()).collect::<Vec<_>>();
         assert_eq!(hosts(), ["m177-a", "m177-b"]);
-        keep(Machine { host: "m177-b".into(), name: "公司".into(), key: "~/k".into() });
+        keep(Machine { host: "m177-b".into(), name: "公司".into(), key: "~/k".into(), ..Machine::default() });
         assert_eq!((title("m177-b").as_str(), title("m177-a").as_str(), title("没记着的").as_str()), ("公司", "m177-a", "没记着的"));
         // 另一个程序也记了一台
         std::fs::write(dir.join("machines.json"), r#"[{"host":"m177-b","name":"公司"},{"host":"m177-c"}]"#).unwrap();
