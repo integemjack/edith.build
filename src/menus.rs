@@ -62,7 +62,8 @@ struct Pane {
     top: f32,
 }
 
-/// 菜单里的一行：choices 里的第几项；一家服务（叫什么、有哪几项）；它的其他版本；登录它的控制台（照第几项的问）；更新以后还能选的
+/// 菜单里的一行：choices 里的第几项；一家服务（叫什么、有哪几项）；它的其他版本；登录它的控制台（照第几项的问）；更新以后还能选的；
+/// 这段会话里不再问的、其中第几条
 #[derive(Debug, PartialEq, Clone)]
 enum Row {
     One(usize),
@@ -70,6 +71,8 @@ enum Row {
     More(Vec<usize>),
     Login(usize),
     Later(String),
+    Allowed,
+    Unsay(usize),
 }
 
 impl Row {
@@ -114,6 +117,11 @@ impl Line {
     /// 还能往旁边展开
     fn more(&self) -> bool {
         matches!(self.hit, Some(Hit::Shop(..)))
+    }
+
+    /// 点了就从这儿没了
+    fn leaves(&self) -> bool {
+        matches!(self.hit, Some(Hit::Unsay(_)))
     }
 }
 
@@ -211,6 +219,10 @@ impl State {
         for i in 0..list.len() {
             if of(i).is_none() {
                 rows.push(Row::One(i));
+                // 权限那几项下面
+                if pref == Pref::Plus && i == crate::MODES.len() + 1 && self.brain.allowed().next().is_some() {
+                    rows.push(Row::Allowed);
+                }
             } else if let Some(at) = all.iter().position(|s| s.1[0] == i) {
                 let (name, has) = all.remove(at);
                 // 自己架的，就一个模型：写模型名比写地址明白
@@ -241,6 +253,7 @@ impl State {
                 rows
             }
             Row::More(has) => has.iter().map(|i| Row::One(*i)).collect(),
+            Row::Allowed => (0..self.brain.allowed().count()).map(Row::Unsay).collect(),
             _ => Vec::new(),
         }
     }
@@ -284,6 +297,8 @@ impl State {
                 let label = self.model_at(list, *i).and_then(|m| self.aide.usage.sign_in(m)).unwrap_or_default();
                 Line { label: label.into(), lit, hit: Some(Hit::ShopLogin(*i)), ..Line::default() }
             }
+            Row::Allowed => Line { label: format!("不再问的 {} 项", self.brain.allowed().count()), lit, hit: Some(Hit::Shop(deep, n)), ..Line::default() },
+            Row::Unsay(i) => Line { label: self.brain.allowed().nth(*i).unwrap_or("").replace('\n', " "), icon: Some((Icon::Check, look::ACCENT)), lit, hit: Some(Hit::Unsay(*i)), ..Line::default() },
             Row::Later(names) => Line { label: "更新 Claude Code 后还能选".into(), detail: names.clone(), ..Line::default() },
         }
     }
@@ -461,7 +476,7 @@ impl State {
     fn menu_w(&mut self, lines: &[Line]) -> f32 {
         let wide = lines.iter().fold(120.0f32, |w, l| w.max(self.text.label(&l.label, 13.5, false, None).1).max(self.text.label(&l.detail, 11.5, false, None).1));
         let side = |is: fn(&Line) -> bool, w: f32| if lines.iter().any(is) { w } else { 0.0 };
-        wide.min(360.0) + 52.0 + side(|l| l.fresh, 30.0) + side(Line::more, 14.0) + side(|l| l.drop.is_some(), 26.0)
+        wide.min(360.0) + 52.0 + side(|l| l.fresh, 30.0) + side(Line::more, 14.0) + side(|l| l.drop.is_some() || l.leaves(), 26.0)
     }
 
     /// 画一块菜单：上面 top 高是额度（model 是哪家的），下面一行一项。dim：走到的那行淡一点（正走在旁边那块里）。返回滚到哪了
@@ -506,7 +521,7 @@ impl State {
             if let Some((icon, color)) = l.icon {
                 self.text.push(Src::Icon(icon, 14), x + 14.0, ry + (tall - 14.0) / 2.0, clip, ink(color));
             }
-            let end = if l.more() { 14.0 } else if l.drop.is_some() { 26.0 } else { 0.0 };
+            let end = if l.more() { 14.0 } else if l.drop.is_some() || l.leaves() { 26.0 } else { 0.0 };
             let (k, lw, lh) = self.text.label(&l.label, 13.5, false, Some(w - 48.0 - end - if l.fresh { 30.0 } else { 0.0 }));
             self.text.push(Src::Label(k), x + 34.0, ry + (tall - lh) / 2.0, clip, ink(if l.hit.is_some() { look::INK } else { look::DIM }));
             if l.fresh {
@@ -522,6 +537,13 @@ impl State {
             if let Some(hit) = l.hit {
                 self.picked(r, l.on);
                 self.hit_in(r, clip, hit);
+                if l.leaves() {
+                    let what = format!("收回，以后再问你：{}", l.label);
+                    self.explain(&what, r, clip);
+                    if l.lit {
+                        self.text.push(Src::Icon(Icon::Close, 12), x + w - 27.0, ry + (row - 12.0) / 2.0, clip, ink(look::DIM));
+                    }
+                }
             }
             // 走到了才露出来；读屏的一直够得着
             if let Some(hit) = l.drop.filter(|_| l.lit || self.heard()) {
@@ -560,6 +582,7 @@ impl State {
             Some(Hit::Shop(d, n)) if d == deep => Some(n),
             Some(Hit::Pick(i)) => all[deep].iter().position(|r| *r == Row::One(i)),
             Some(Hit::ShopLogin(i)) => all[deep].iter().position(|r| *r == Row::Login(i)),
+            Some(Hit::Unsay(i)) => all[deep].iter().position(|r| *r == Row::Unsay(i)),
             _ => None,
         };
         let Some(row) = row else {
@@ -619,6 +642,14 @@ impl State {
             }
             Some(Hit::DropDir(i)) => {
                 self.brain.drop_dir(i);
+                self.menu_go(0);
+            }
+            Some(Hit::Unsay(i)) => {
+                self.brain.unsay(i);
+                // 都收回了：那行也没了，退回上一块
+                if let Some(m) = self.menu.as_mut().filter(|_| self.brain.allowed().next().is_none()) {
+                    m.panes.truncate(1);
+                }
                 self.menu_go(0);
             }
             Some(Hit::Machine(Do::Drop(i))) => {
@@ -687,7 +718,8 @@ impl State {
         match self.menu_panes(&list).get(at)?.get(n)? {
             Row::One(i) => Some(Hit::Pick(*i)),
             Row::Login(i) => Some(Hit::ShopLogin(*i)),
-            Row::Shop(..) | Row::More(_) => Some(Hit::Shop(at, n)),
+            Row::Shop(..) | Row::More(_) | Row::Allowed => Some(Hit::Shop(at, n)),
+            Row::Unsay(i) => Some(Hit::Unsay(*i)),
             Row::Later(_) => None,
         }
     }

@@ -331,13 +331,15 @@ pub struct Prefs {
     pub team: String,
     /// 工作目录以外另外加的（全路径）；那边的 edith 还不会的是 None
     pub dirs: Option<Vec<String>>,
+    /// 点过「这个会话里都行」、不再问的：大脑给的原样，`text` 是给人看的一句
+    pub allowed: Vec<Value>,
 }
 
 impl Prefs {
     fn read(r: &Value) -> Prefs {
         let text = |key: &str| r[key].as_str().unwrap_or("").to_string();
         let dirs = r["dirs"].as_array().map(|all| all.iter().filter_map(|d| d.as_str().map(str::to_string)).collect());
-        Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team"), dirs }
+        Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team"), dirs, allowed: r["allowed"].as_array().cloned().unwrap_or_default() }
     }
 
     /// 那份里选了的盖上来
@@ -704,6 +706,8 @@ pub struct Approval {
     pub agent: Option<String>,
     pub tool: String,
     pub summary: String,
+    /// 答「都行」放开的是什么；老的 edith 不说
+    pub always: String,
     arguments: Value,
 }
 
@@ -1656,6 +1660,19 @@ impl Brain {
         all.remove(i);
         let (id, all) = (c.id.clone(), all.clone());
         self.request("sessions.prefs", json!({ "id": id, "dirs": all }), Req::Dirs { id });
+    }
+
+    /// 打开着的会话里不再问的，每条一句
+    pub fn allowed(&self) -> impl Iterator<Item = &str> {
+        self.conv.iter().flat_map(|c| &c.prefs.allowed).map(|one| one["text"].as_str().unwrap_or(""))
+    }
+
+    /// 收回一条：以后再问
+    pub fn unsay(&mut self, i: usize) {
+        let Some(c) = self.conv.as_mut().filter(|c| i < c.prefs.allowed.len()) else { return };
+        c.prefs.allowed.remove(i);
+        let (id, all) = (c.id.clone(), c.prefs.allowed.clone());
+        self.request("sessions.prefs", json!({ "id": id, "allowed": all }), Req::Dirs { id });
     }
 
     /// 没连上时改的先留着：连上了问来以前的，就会把它们送去
@@ -2888,7 +2905,7 @@ impl Brain {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
                 let alert = format!("等你确认：{summary}");
-                let a = Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, arguments: p["arguments"].clone() };
+                let a = Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, always: text("always"), arguments: p["arguments"].clone() };
                 return self.raise(Card::Nod(a), alert);
             }
             "question" => {
@@ -4823,7 +4840,7 @@ mod tests {
     #[test]
     fn shows_all_that_waits_for_a_nod() {
         let lines = |arguments: Value, said: &str| {
-            let a = Approval { request: json!(1), session: "s".into(), call: "c".into(), agent: None, tool: "x".into(), summary: String::new(), arguments };
+            let a = Approval { request: json!(1), session: "s".into(), call: "c".into(), agent: None, tool: "x".into(), summary: String::new(), always: String::new(), arguments };
             asked_lines(&a, said).into_iter().map(|l| l.0).collect::<Vec<_>>()
         };
         let long = "echo 一\n".repeat(60) + "rm -rf /";
@@ -6121,6 +6138,38 @@ mod tests {
         same_after_reopen(&mut b);
     }
 
+    /// 「这个会话里都行」：放开了什么两个窗口都看得到，大脑重启了还算；收回了又问
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_was_allowed_can_be_taken_back() {
+        let w = World::new("allowed");
+        let (mut b, mut other) = (w.client(), w.client());
+        until(&mut [&mut b, &mut other], "模型", |b| b.iter().all(|b| !b.models.is_empty() && idle(b)));
+        b.choose(Pref::Mode, "plan");
+        let run = r#"调用工具 run_shell 参数 {"command":"echo 1"}"#;
+        b.send(run.into(), false);
+        until(&mut [&mut b], "问", |b| b[0].asking().is_some());
+        assert_eq!((b.approvals[0].always.as_str(), b.allowed().count()), ("跑命令：echo 1", 0));
+        let id = b.current().unwrap().to_string();
+        other.open(&id);
+        b.answer("always");
+        let done = |b: &Brain, n: usize| idle(b) && !b.generating() && b.given.is_empty() && shows(b).len() == n;
+        until(&mut [&mut b, &mut other], "两边都看得到", |b| done(b[0], 2) && b.iter().all(|b| b.allowed().eq(["跑命令：echo 1"])));
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+        until(&mut [&mut b, &mut other], "断开", |b| b.iter().all(|b| !b.has_conn()));
+        b.attach(w.conn());
+        other.attach(w.conn());
+        until(&mut [&mut b, &mut other], "连上", |b| b.iter().all(|b| b.connected() && idle(b)));
+        b.send(run.into(), false);
+        until(&mut [&mut b, &mut other], "没再问就做完了", |b| done(b[0], 4));
+        other.unsay(0);
+        until(&mut [&mut b, &mut other], "收回了", |b| b.iter().all(|b| b.allowed().next().is_none() && idle(b)));
+        b.send(run.into(), false);
+        until(&mut [&mut b], "又问", |b| b[0].asking().is_some());
+        b.answer("deny");
+        until(&mut [&mut b], "做完", |b| done(b[0], 6));
+    }
+
     /// 派出去的子智能体停在那儿等你时也一样：主智能体早说完了，大脑没了又起来，还是那张卡片、那个子智能体，批了接着做完、交回
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -6671,7 +6720,7 @@ mod tests {
         let sent = requests(&w).pop().unwrap();
         assert_eq!((sent["model"].as_str(), sent["reasoning_effort"].as_str()), (Some("other"), Some("high")), "{sent}");
         assert!(sent["messages"][0]["content"].as_str().unwrap().contains("工作方式：工作流"));
-        let want = Prefs { mode: "full".into(), thinking: "high".into(), engine: "E2".into(), team: "workflow".into(), dirs: Some(Vec::new()) };
+        let want = Prefs { mode: "full".into(), thinking: "high".into(), engine: "E2".into(), team: "workflow".into(), dirs: Some(Vec::new()), allowed: Vec::new() };
         // 在干的时候换：说得出还用着的是哪个，换回来、做完了就不说
         b.send(r#"调用工具 run_shell 参数 {"command":"sleep 2"}"#.into(), false);
         until(&mut [&mut b], "在干", |b| b[0].generating());

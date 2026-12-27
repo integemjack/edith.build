@@ -151,6 +151,7 @@ impl State {
         let a = waiting.next()?;
         let more = waiting.count();
         let (title, body, at) = split(&a.summary);
+        let always = a.always.clone();
         let who = a.agent.as_ref().map(|id| self.brain.agents.iter().find(|r| r.id == *id).map_or("子智能体", |r| r.name.as_str()));
         let note = [who.map(|w| format!("{w} 要做的")), (more > 0).then(|| format!("后面还有 {more} 件"))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let icon = brain::icon_of(&a.tool);
@@ -193,7 +194,10 @@ impl State {
         for (label, decision, bg, fg) in [("允许执行", "allow", look::AMBER, look::BG), ("这个会话里都行", "always", look::FILL2, look::INK), ("拒绝", "deny", look::FILL2, look::INK)] {
             let hit = Hit::Answer(decision);
             right -= self.button_w(label, hit, bg);
-            self.button_in(right, y + h - 38.0, label, bg, fg, hit, clip, under);
+            let r = self.button_in(right, y + h - 38.0, label, bg, fg, hit, clip, under);
+            if decision == "always" && !always.is_empty() {
+                self.hint(&format!("以后不再问：{always}"), r, clip);
+            }
             right -= 8.0;
         }
         Some(h)

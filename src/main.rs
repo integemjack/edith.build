@@ -722,6 +722,8 @@ enum Hit {
     /// 菜单里第几块的第几行往旁边展开；登录第几项那家的控制台（menus.rs）
     Shop(usize, usize),
     ShopLogin(usize),
+    /// 菜单里不再问的第几条：收回
+    Unsay(usize),
     /// 问你的先不答：卡片收起来，接着跟助手说话
     AideLater,
     AideTalk,

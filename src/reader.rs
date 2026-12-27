@@ -237,7 +237,7 @@ impl State {
         let mut bits: Vec<Bit> = Vec::new();
         let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
         let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
-        let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_)) || self.in_popup(s.0)).collect();
+        let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) | Hit::Unsay(_)) || self.in_popup(s.0)).collect();
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
             // 居中的几个字从栏的左边记起：往里挪到它真在的地方
             let mut shift = 0.0;
@@ -346,7 +346,7 @@ impl State {
             let raw = words[i].iter().map(|w| w.2.as_str()).collect::<Vec<_>>().join("，");
             let written = clean(&raw);
             let group = match hit {
-                Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) => MENU,
+                Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) | Hit::Unsay(_) => MENU,
                 Hit::Forget(_) | Hit::DropDir(_) | Hit::Machine(_) if self.in_menu(r) => MENU,
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
@@ -387,7 +387,7 @@ impl State {
                     let tick = self.turned_on(hit).filter(|_| self.in_popup(r));
                     let mut n = Node::new(match hit {
                         _ if tick.is_some() => Role::MenuItemCheckBox,
-                        Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) => Role::MenuItem,
+                        Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) | Hit::Unsay(_) => Role::MenuItem,
                         Hit::Settings(_) if floor > 0 => Role::Tab,
                         _ if chosen.is_some() => Role::RadioButton,
                         Hit::Said(m) if matches!(said.get(&m), Some(Target::Link(_))) => Role::Link,
