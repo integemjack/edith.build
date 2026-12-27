@@ -255,7 +255,12 @@ impl State {
                         // 右边写着字的（等你确认、没批准）自己会念
                         Kind::Row(row) => {
                             let says = if matches!(row.state, Now::Asks(_) | Now::Denied) { row.words() } else { row.says() };
-                            format!("{} {}", if row.open { '▾' } else { '▸' }, crate::kin::mentions(&says).0)
+                            let says = crate::kin::mentions(&says).0;
+                            match row.open {
+                                _ if row.key.is_empty() => says,
+                                true => format!("▾ {says}"),
+                                false => format!("▸ {says}"),
+                            }
                         }
                         _ => p.text(),
                     };
@@ -342,6 +347,7 @@ impl State {
             let written = clean(&raw);
             let group = match hit {
                 Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) => MENU,
+                Hit::Forget(_) | Hit::DropDir(_) | Hit::Machine(_) if self.in_menu(r) => MENU,
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };

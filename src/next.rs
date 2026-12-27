@@ -75,7 +75,8 @@ impl State {
         let (now, said) = (self.brain.now(), self.brain.said_at());
         let one = |(id, text, at): (String, String, i64)| {
             let first = || (text.lines().next().unwrap_or("").to_string(), Some(Shape::Think), None);
-            let (title, shape, asks) = self.standing(&id).or_else(|| (now - at < LISTED).then(first))?;
+            let held = self.brain.held(&id);
+            let (title, shape, asks) = self.standing(&id).or_else(|| (held || now - at < LISTED).then(first))?;
             let shape = shape.or((now - at < MOVED).then_some(Shape::Think));
             if shape.is_none() && (aide || said > at || kept.is_away(&id)) {
                 return None;
@@ -83,12 +84,20 @@ impl State {
             let word = match asks {
                 Some(true) => "等你回答",
                 Some(false) => "等你确认",
+                None if held => "连上了就开始",
                 None => "运行中",
             };
             let run = shape.map(|s| (s, word, self.brain.began(&id).max(at)));
             Some(Kid { id, title, run })
         };
         all.into_iter().filter_map(one).collect()
+    }
+
+    /// 换地方、要退了，还没连上：没开成的几段，卡片放回去
+    pub fn put_back_held(&mut self) {
+        for id in self.brain.drop_held() {
+            self.kept.borrow_mut().unstart(&id);
+        }
     }
 
     /// 这一段是从「新建会话」的卡片开出去的

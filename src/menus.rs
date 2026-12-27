@@ -303,17 +303,32 @@ impl State {
             Pref::Dir => Some((if value == machines::ADD { Icon::Plus } else { Icon::Folder }, look::SOFT)),
             _ => None,
         };
-        let drop = match pref {
-            Pref::Machine => machines::all().iter().position(|m| m.host == *value).map(|n| Hit::Machine(Do::Drop(n))),
-            Pref::Dir if !on => self.places.recent.iter().position(|p| p.dir == *value && p.host.as_deref().unwrap_or("") == self.host()).map(Hit::Forget),
-            Pref::Here => self.brain.dirs().and_then(|all| all.iter().position(|dir| dir == value)).map(Hit::DropDir),
-            _ => None,
-        };
+        let drop = self.dropping(pref, value, on);
         let warn = pref == Pref::Dir && self.gone.contains(value);
         let model = self.model_at(list, i).filter(|_| matches!(pref, Pref::Engine | Pref::For(_)));
         let detail = model.map_or(detail.clone(), about);
         let label = if warn { format!("{label}（已不在）") } else { label.clone() };
         Line { label, detail, warn, icon, on, fresh: model.is_some_and(|m| m.fresh), lit, hit: Some(Hit::Pick(i)), drop, ..Line::default() }
+    }
+
+    /// 这项能去掉的：按它右边的「×」是哪个
+    fn dropping(&self, pref: Pref, value: &str, on: bool) -> Option<Hit> {
+        match pref {
+            Pref::Machine => machines::all().iter().position(|m| m.host == value).map(|n| Hit::Machine(Do::Drop(n))),
+            Pref::Dir if !on => self.places.recent.iter().position(|p| p.dir == value && p.host.as_deref().unwrap_or("") == self.host()).map(Hit::Forget),
+            Pref::Here => self.brain.dirs().and_then(|all| all.iter().position(|dir| dir == value)).map(Hit::DropDir),
+            _ => None,
+        }
+    }
+
+    /// 键盘按删除：去掉走到的那项
+    pub fn menu_drop(&mut self) -> After {
+        let Some((pref, Some(Hit::Pick(i)))) = self.menu.as_ref().map(|m| (m.pref, self.menu_at())) else { return After::Nothing };
+        let (list, now) = self.choices(pref);
+        match self.dropping(pref, &list[i].0, self.ticked(pref, i, now)) {
+            Some(hit) => self.press_menu(Some(hit)),
+            None => After::Nothing,
+        }
     }
 
     pub fn open_menu(&mut self, pref: Pref, from: [f32; 4]) {
@@ -508,19 +523,28 @@ impl State {
                 self.picked(r, l.on);
                 self.hit_in(r, clip, hit);
             }
-            if let Some(hit) = l.drop.filter(|_| l.lit) {
+            // 走到了才露出来；读屏的一直够得着
+            if let Some(hit) = l.drop.filter(|_| l.lit || self.heard()) {
                 let r = [x + w - 32.0, ry + (row - 22.0) / 2.0, 22.0, 22.0];
-                self.text.push(Src::Icon(Icon::Close, 12), r[0] + 5.0, r[1] + 5.0, clip, look::BG);
+                if l.lit {
+                    self.text.push(Src::Icon(Icon::Close, 12), r[0] + 5.0, r[1] + 5.0, clip, look::BG);
+                }
                 let what = match hit {
                     Hit::Forget(_) => "从最近里去掉",
                     Hit::DropDir(_) => "这段会话不再用它，里面的东西不动",
                     _ => "从列表移除；那台上的 EDITH 和会话都还在",
                 };
-                self.explain(what, r, clip);
+                self.name(&format!("去掉 {}", l.label), r, None);
+                self.hint(what, r, clip);
                 self.hit_in(r, clip, hit);
             }
         }
         scroll
+    }
+
+    /// 这块地方在打开着的菜单里
+    pub fn in_menu(&self, r: [f32; 4]) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.panes.iter().any(|p| inside(p.rect, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)))
     }
 
     /// 鼠标移到（移出）菜单里的哪项上了

@@ -982,7 +982,7 @@ impl<'a> Builder<'a> {
             Line::Row(row) => {
                 let base = sans(SMALL, 18.0, if row.icon == Icon::Warn { look::RED } else { look::DIM });
                 let d = self.start(Kind::Row(row.clone()), if row.joined { 0.0 } else { 2.0 }, 0);
-                d.action = Some(row.key.clone());
+                d.action = Some(row.key.clone()).filter(|k| !k.is_empty());
                 // 名字加粗、深一点
                 let name = crate::kin::mentions(&row.title).0.len();
                 Self::titled(d, &row.words(), &base, (name, &sans(SMALL, 18.0, look::SOFT).weight(Weight::SEMIBOLD)));

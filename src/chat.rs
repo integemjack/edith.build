@@ -1106,7 +1106,7 @@ fn draw_row(row: &doc::Row, r: [f32; 4], clip: [f32; 4], mouse: (f32, f32), s: f
     } {
         quads.push(Quad { line: crate::gfx::hair(s), ..Quad::new(x, y, w, h, rgba(color, 0.45), 8.0, clip) });
     }
-    if over {
+    if over && !row.key.is_empty() {
         quads.push(Quad::new(x, y, w, h, rgba(look::FILL2, 0.7), 8.0, clip));
     }
     if row.joined {
@@ -1115,7 +1115,11 @@ fn draw_row(row: &doc::Row, r: [f32; 4], clip: [f32; 4], mouse: (f32, f32), s: f
     let mid = |size: f32| y + (h - size) / 2.0;
     let mut icon = |icon: Icon, size: u8, x: f32, color: u32| text.push(Src::Icon(icon, size), x, mid(size as f32), clip, color);
     let mut right = x + w - doc::ROW_PAD - 14.0;
-    icon(if row.open { Icon::Expand } else { Icon::Right }, 14, right, look::FAINT);
+    if row.key.is_empty() {
+        right += 14.0;
+    } else {
+        icon(if row.open { Icon::Expand } else { Icon::Right }, 14, right, look::FAINT);
+    }
     match row.state {
         doc::State::Thinking => ring = Some([x + 6.0, mid(24.0), 24.0, 24.0]),
         state => icon(row.icon, 16, x + doc::ROW_PAD, if state == doc::State::Fail && row.title.is_empty() { look::RED } else { look::DIM }),

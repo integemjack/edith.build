@@ -1368,6 +1368,7 @@ impl State {
         if let Some(left) = self.brain.fetch.take() {
             self.say(format!("「{}」没取完，换了地方就停了", places::leaf(&left.path)));
         }
+        self.put_back_held();
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
@@ -1601,7 +1602,8 @@ impl State {
         self.follow_eager();
         self.follow_reading(o);
         self.follow_brain();
-        if let Some(id) = self.brain.parted.take() {
+        if let Some((id, offer)) = self.brain.parted.take() {
+            offer.into_iter().for_each(|text| self.kept.borrow_mut().close(&id, &text));
             self.open(&id);
             self.say("另开了一段，原来那段还在".into());
         }
@@ -4763,6 +4765,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     }
                     Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) if st.menu.is_some() => _ = st.menu_into(*key == NamedKey::ArrowRight),
                     Key::Named(NamedKey::Escape) if st.menu.is_some() => st.menu = None,
+                    Key::Named(NamedKey::Delete | NamedKey::Backspace) if st.menu.is_some() => {
+                        let after = st.menu_drop();
+                        st.follow_menu(after, &o, &post);
+                    }
                     Key::Named(key) if !cmd && st.picture_key(*key) => {}
                     _ if st.viewing.is_some() && !(cmd || matches!(event.logical_key, Key::Named(NamedKey::Escape))) => {}
                     Key::Named(key) if !shift && !cmd && st.word_key(*key) => {}
@@ -4915,6 +4921,7 @@ impl App {
     fn leaving(&mut self) {
         for st in &mut self.windows {
             st.keep(!self.o.sized && st.alone.is_none());
+            st.put_back_held();
             st.leave_lists();
         }
         if let Some(dir) = &self.one {
