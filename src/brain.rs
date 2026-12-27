@@ -77,6 +77,8 @@ pub enum Block {
     Think(String),
     Tool(Box<Tool>),
     Note(String),
+    /// 收着的一段 Markdown：标题、内容
+    Fold(String, String),
     /// 居中的一行；true 是两边带线的（哪一天）
     Middle(String, bool),
     /// 居中的一个按钮：写什么、点了是哪件事
@@ -3848,11 +3850,19 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                     continue;
                 }
                 gap(&mut lines);
-                let mut fenced = false;
-                lines.extend(t.lines().map(|l| {
-                    fenced ^= l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
-                    picture(l).filter(|_| !fenced).unwrap_or_else(|| Line::Body(l.to_string()))
-                }));
+                body(&mut lines, t);
+            }
+            Block::Fold(title, t) => {
+                let key = format!("{}#{n}", m.id);
+                let open = how.open.contains(&key);
+                if matches!(lines.last(), Some(Line::Body(_))) {
+                    gap(&mut lines);
+                }
+                lines.push(Line::Row(Box::new(Row { key, icon: Icon::File, title: title.clone(), open, ..Row::default() })));
+                if open {
+                    lines.push(Line::Body(String::new()));
+                    body(&mut lines, t.trim_matches('\n'));
+                }
             }
             Block::Think(_) if !how.full => {}
             Block::Think(t) => {
@@ -3904,9 +3914,20 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
     while lines.last().is_some_and(|l| matches!(l, Line::Body(t) if t.trim().is_empty())) && lines.len() > 1 {
         lines.pop();
     }
+    // 助手发给你的文件跟在话后面（你带的写在你的话前面）
+    lines.extend(m.files.iter().filter(|_| !m.user).map(|f| Line::File(f.clone())));
     MsgView { id: m.id.clone(), user: m.user, lines }
 }
 
+
+/// 一段 Markdown；单独一行的图画出来
+fn body(lines: &mut Vec<Line>, text: &str) {
+    let mut fenced = false;
+    lines.extend(text.lines().map(|l| {
+        fenced ^= l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
+        picture(l).filter(|_| !fenced).unwrap_or_else(|| Line::Body(l.to_string()))
+    }));
+}
 
 /// 画出来的图（结果里「文件：…」那几行）：不用等它在回答里贴，就画在那行下面
 fn drawn(t: &Tool) -> impl Iterator<Item = &str> {

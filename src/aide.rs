@@ -73,7 +73,11 @@ impl Entry {
     /// 那行前面放哪个图标
     fn icon(&self) -> Icon {
         match self.kind.as_str() {
-            "tool" => brain::icon_of(self.data["name"].as_str().unwrap_or("")),
+            "tool" => match self.data["name"].as_str().unwrap_or("") {
+                "post_detail" | "send_file" => Icon::File,
+                "send_voice" => Icon::Speaker,
+                name => brain::icon_of(name),
+            },
             // 会话的回执：现在怎么样了；闲着的看这一轮怎么结束的
             "receipt" => match (self.data["status"].as_str(), self.data["brief"]["status"].as_str()) {
                 (Some("approval" | "question"), _) | (_, Some("question")) => Icon::Chat,
@@ -86,9 +90,51 @@ impl Entry {
         }
     }
 
-    /// 画成对话里的一条；不给人看的（它自己说不用说的）是 None
-    fn msg(&self) -> Option<Msg> {
-        if self.data["silent"] == true {
+    /// 这个工具是哪条回复里用的
+    fn within(&self) -> Option<&str> {
+        self.data["reply"].as_str().filter(|_| self.kind == "tool")
+    }
+
+    /// 用的工具那一行；点开看参数和结果
+    fn tool(&self) -> Block {
+        // 写的是「转达 · 本机 #17f2 · …」：第一段是做了什么
+        let head = self.text.lines().next().unwrap_or("");
+        let (name, brief) = head.split_once(" · ").unwrap_or((head, ""));
+        // 对话里也有的工具叫一样的名字；会话那几样助手有自己的叫法
+        let (raw, shared) = (self.data["name"].as_str().unwrap_or(""), brain::tool_title(self.data["name"].as_str().unwrap_or("")));
+        let name = if shared == raw || raw.contains("_session") { name.to_string() } else { shared };
+        let status = if self.data["ok"] == false { "失败" } else { "用了工具" };
+        let result = self.data["result"].as_str().unwrap_or("").to_string();
+        Block::Tool(Box::new(Tool { id: self.id.clone(), name, brief: brief.into(), status, arguments: self.data["arguments"].clone(), result, icon: Some(self.icon()), ..Default::default() }))
+    }
+
+    /// 它说的话，用的工具插在说到那儿的地方（offset：UTF-16 的第几个，同 Friday）
+    fn told(&self, tools: &[&Entry]) -> Vec<Block> {
+        let (mut blocks, mut done) = (Vec::new(), 0);
+        for tool in tools {
+            let mut left = tool.data["offset"].as_u64().unwrap_or(0);
+            let at = self.text.char_indices().find(|(_, c)| {
+                let here = left == 0;
+                left = left.saturating_sub(c.len_utf16() as u64);
+                here
+            });
+            let at = at.map_or(self.text.len(), |(at, _)| at).max(done);
+            blocks.extend([Block::Text(self.text[done..at].trim().to_string()), tool.tool()]);
+            done = at;
+        }
+        blocks.push(Block::Text(self.text[done..].trim_start_matches(|c| done > 0 && c == '\n').to_string()));
+        blocks.retain(|b| !matches!(b, Block::Text(t) if t.trim().is_empty()));
+        blocks
+    }
+
+    /// 给不给人看：它自己说不用说的不给；在想、还没出字的由输入框上面那条说着（doing.rs）
+    fn shown(&self) -> bool {
+        self.data["silent"] != true && !(self.kind == "assistant" && self.text.is_empty() && self.streaming)
+    }
+
+    /// 画成对话里的一条，tools 是它用的工具；不给人看的是 None
+    fn msg(&self, tools: &[&Entry]) -> Option<Msg> {
+        if !self.shown() {
             return None;
         }
         // 你说的带的是一串路径，它发来的还写着名字
@@ -105,9 +151,8 @@ impl Entry {
                 m.from = Some(format!("{from}{}{}", if self.data["spoken"] == true { "语音 · " } else { "" }, self.time()));
                 return Some(m);
             }
-            // 在想：输入框上面那条说着（doing.rs）
-            "assistant" if self.text.is_empty() && self.streaming => return None,
-            "assistant" => vec![Block::Text(self.text.clone())],
+            "assistant" => self.told(tools),
+            "tool" => vec![self.tool()],
             "notice" => {
                 let mut all = vec![Block::Middle(self.text.trim().to_string(), false)];
                 // 声纹没认出来的那句：其实是你（嗓子哑了、换了麦克风），点一下记住
@@ -125,21 +170,18 @@ impl Entry {
                 if self.kind == "receipt" {
                     head = format!("{head} · {}", self.time());
                 }
-                let rest = lines.collect::<Vec<_>>().join("\n");
-                let tool = self.kind == "tool";
-                let result = if tool { [self.data["arguments"].to_string(), self.data["result"].as_str().unwrap_or("").to_string()].join("\n") } else { rest };
-                if result.trim().is_empty() {
+                let result = lines.collect::<Vec<_>>().join("\n");
+                if result.is_empty() {
                     vec![Block::Note(head)]
                 } else {
-                    // 工具写的是「转达 · 本机 #17f2 · …」：第一段是做了什么
-                    let (name, brief) = if tool { head.split_once(" · ").unwrap_or((&head, "")) } else { ("", &*head) };
-                    let status = if tool { "用了工具" } else { "点开看" };
-                    vec![Block::Tool(Box::new(Tool { id: self.id.clone(), name: name.into(), brief: brief.into(), status, result, icon: Some(self.icon()), ..Default::default() }))]
+                    vec![Block::Tool(Box::new(Tool { id: self.id.clone(), brief: head, status: "点开看", result, icon: Some(self.icon()), ..Default::default() }))]
                 }
             }
         };
         let settled = [&self.data["approval"]["text"], &self.data["question"]["answer"]];
         blocks.extend(settled.iter().filter_map(|v| v.as_str()).filter(|t| !t.is_empty()).map(|t| Block::Note(t.to_string())));
+        // 给看的长内容：收着，点开看（同 Friday）
+        blocks.extend(self.data["details"].as_str().filter(|t| !t.trim().is_empty()).map(|t| Block::Fold("给看的内容".into(), t.to_string())));
         // 念给你听的（发成语音了，正文里没有）
         blocks.extend(self.data["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(|v| Block::Note(format!("语音：{v}"))));
         if self.kind == "assistant" && !self.streaming {
@@ -158,6 +200,39 @@ impl Entry {
         let mut m = Msg::new(self.id.clone(), false, blocks);
         m.files = files.iter().map(|f| f.to_string()).collect();
         Some(m)
+    }
+}
+
+impl Aide {
+    /// 助手页上的一条条，和它还在写没有
+    fn talk(&self) -> Vec<(Msg, bool)> {
+        use std::collections::{HashMap, HashSet};
+        // 用的工具画在用它的那条回复里；那条不给看的、没拿到的，照旧自己一行
+        let shown: HashSet<&str> = self.entries.iter().filter(|e| e.kind == "assistant" && e.shown()).map(|e| e.id.as_str()).collect();
+        let within = |e: &'_ Entry| e.within().and_then(|id| shown.get(id).copied());
+        let mut used: HashMap<&str, Vec<&Entry>> = HashMap::new();
+        for e in &self.entries {
+            within(e).into_iter().for_each(|id| used.entry(id).or_default().push(e));
+        }
+        let mut msgs: Vec<(Msg, bool)> = Vec::new();
+        let (mut using, mut day, today) = (false, None, when::today());
+        for e in self.entries.iter().filter(|e| within(e).is_none()) {
+            let Some(m) = e.msg(used.get(&*e.id).map_or(&[], |t| t)) else { continue };
+            // 换了一天隔开；最上面那天的等前面的都来了再写（不然补上来的在它上面）
+            let on = when::date(brain::parse_iso(&e.at));
+            if day.map_or(!self.older, |day| day != on) {
+                msgs.push((Msg::new(format!("day:{}", e.id), false, vec![Block::Middle(when::named(on, today), true)]), false));
+                using = false;
+            }
+            day = Some(on);
+            // 连着用的几个工具算一条：收成一行
+            match msgs.last_mut().filter(|_| using && e.kind == "tool") {
+                Some((last, _)) => last.blocks.extend(m.blocks),
+                None => msgs.push((m, e.streaming)),
+            }
+            using = e.kind == "tool";
+        }
+        msgs
     }
 }
 
@@ -1200,24 +1275,7 @@ impl State {
             st.aide.board.linked(&mut view.lines);
             view
         };
-        let mut msgs: Vec<(Msg, bool)> = Vec::new();
-        let (mut using, mut day, today) = (false, None, when::today());
-        for e in &self.aide.entries {
-            let Some(m) = e.msg() else { continue };
-            // 换了一天隔开；最上面那天的等前面的都来了再写（不然补上来的在它上面）
-            let on = when::date(brain::parse_iso(&e.at));
-            if day.map_or(!self.aide.older, |day| day != on) {
-                msgs.push((Msg::new(format!("day:{}", e.id), false, vec![Block::Middle(when::named(on, today), true)]), false));
-                using = false;
-            }
-            day = Some(on);
-            // 连着用的几个工具算一条：收成一行
-            match msgs.last_mut().filter(|_| using && e.kind == "tool") {
-                Some((last, _)) => last.blocks.extend(m.blocks),
-                None => msgs.push((m, e.streaming)),
-            }
-            using = e.kind == "tool";
-        }
+        let msgs = self.aide.talk();
         let going = self.aide.reacting();
         let older = self.chat.msg_ids().first().and_then(|id| msgs.iter().position(|m| m.0.id == *id)).unwrap_or(0);
         if older > 0 {
@@ -1804,7 +1862,7 @@ for line in sys.stdin:
     #[test]
     fn a_loop_given_to_the_assistant_is_shown_short() {
         let shown = |source: &str, text: &str| {
-            let m = Entry::new(&json!({ "id": "e", "at": "2026-12-22T14:00:00Z", "kind": "user", "source": source, "text": text })).msg().unwrap();
+            let m = Entry::new(&json!({ "id": "e", "at": "2026-12-22T14:00:00Z", "kind": "user", "source": source, "text": text })).msg(&[]).unwrap();
             (m.blocks.iter().map(|b| if let Block::Text(t) = b { t.as_str() } else { "" }).collect::<String>(), m.from.unwrap().contains("来自"))
         };
         assert_eq!(shown("loop:telegram", "（定时任务 #1（每天 22:00）第 2 次到点，照下面的做。）\n\n提醒喝水"), ("定时任务 #1（每天 22:00）第 2 次到点\n提醒喝水".into(), false));
@@ -1847,10 +1905,46 @@ for line in sys.stdin:
         assert!(a.ticked().is_empty());
     }
 
+    /// 工具画在它用的那个地方：后台程序记的顺序不管（重开后工具在回复前面），位置按 UTF-16 算；那条回复不给看的自己一行。
+    /// 给看的长内容收着，发来的文件画在最后
+    #[test]
+    fn tools_sit_where_they_were_used() {
+        let entry = |id: &str, kind: &str, text: &str, data: Value| Entry::new(&json!({ "id": id, "at": "2026-12-22T14:00:00Z", "kind": kind, "text": text, "data": data }));
+        let tool = |id: &str, reply: &str, offset: usize| entry(id, "tool", "转达 · 发给 #17f2 了", json!({ "name": "send_to_session", "reply": reply, "offset": offset, "result": "发给 #17f2 了", "ok": id != "t3" }));
+        let look = |entries: Vec<Entry>| {
+            let mut a = Aide { older: true, ..Aide::default() };
+            a.entries = entries.into();
+            let words = |b: &Block| match b {
+                Block::Text(t) => t.clone(),
+                Block::Tool(t) => format!("[{} {} {}]", t.name, t.brief, t.status),
+                Block::Fold(title, t) => format!("<{title} {t}>"),
+                _ => "?".into(),
+            };
+            a.talk().iter().map(|(m, _)| format!("{}: {}", m.id, m.blocks.iter().map(words).collect::<Vec<_>>().join(" | "))).collect::<Vec<_>>()
+        };
+        let sent = "[转达 发给 #17f2 了 用了工具]";
+        let said = "好😀，我去说。\n\n说了，等它。";
+        let reply = || entry("a", "assistant", said, json!({ "details": "清单" }));
+        let first = "好😀，我去说。".encode_utf16().count();
+        assert_eq!(first, 8);
+        let want = format!("a: 好😀，我去说。 | {sent} | 说了，等它。 | [转达 发给 #17f2 了 失败] | <给看的内容 清单>");
+        assert_eq!(look(vec![tool("t1", "a", first), tool("t3", "a", 999), reply()]), [want.as_str()]);
+        assert_eq!(look(vec![reply(), tool("t1", "a", first), tool("t3", "a", 999)]), [want.as_str()]);
+        // 没说话先用的在最前面；还没出字、不给看的那条：工具自己一行
+        assert_eq!(look(vec![tool("t1", "a", 0), reply()])[0], format!("a: {sent} | {said} | <给看的内容 清单>"));
+        let quiet = entry("a", "assistant", "", json!({ "silent": true }));
+        assert_eq!(look(vec![tool("t1", "a", 0), tool("t2", "a", 0), quiet]), [format!("t1: {sent} | {sent}")]);
+
+        let sent = entry("f", "assistant", "给你", json!({ "attachments": [{ "path": "/w/图.png", "name": "图.png" }] })).msg(&[]).unwrap();
+        let open = std::collections::HashSet::new();
+        let view = brain::view(&sent, &[], false, &brain::How { open: &open, full: false, asks: Vec::new() });
+        assert!(matches!(view.lines.last(), Some(crate::doc::Line::File(path)) if path == "/w/图.png"));
+    }
+
     /// 声纹没认出来的那句能点「是我说的」；点过了的、别的说明没有按钮
     #[test]
     fn a_voice_it_did_not_know() {
-        let of = |data: Value| Entry::new(&json!({ "id": "n1", "kind": "notice", "text": "旁边的人说：跑一遍", "data": data })).msg().unwrap().blocks;
+        let of = |data: Value| Entry::new(&json!({ "id": "n1", "kind": "notice", "text": "旁边的人说：跑一遍", "data": data })).msg(&[]).unwrap().blocks;
         let kinds = |data: Value| of(data).iter().map(|b| match b { Block::Press(label, key) => format!("{label} {key}"), Block::Middle(t, _) => t.clone(), _ => "?".into() }).collect::<Vec<_>>();
         assert_eq!(kinds(json!({ "voiceprintVector": [0.1, 0.2], "heard": "跑一遍" })), ["旁边的人说：跑一遍", "是我说的 mine:n1"]);
         assert_eq!(kinds(json!({ "voiceConfirmed": true })), ["旁边的人说：跑一遍", "记住了：14 天内都认得这个声音"]);
@@ -1869,7 +1963,7 @@ for line in sys.stdin:
         until(&mut a, "连上", Aide::connected);
         assert!(a.enabled() && a.board.working() == (1, 0) && !a.older);
         // 不用说的那条不画；回执收成一行
-        let shown: Vec<Msg> = a.entries.iter().filter_map(Entry::msg).collect();
+        let shown: Vec<Msg> = a.entries.iter().filter_map(|e| e.msg(&[])).collect();
         assert_eq!(shown.iter().map(|m| (m.id.as_str(), m.user)).collect::<Vec<_>>(), [("1", true), ("2", false), ("4", false)]);
         assert!(matches!(&shown[2].blocks[0], Block::Tool(t) if t.brief.starts_with("等确认｜甲 · ") && t.result == "删掉 a.txt"));
         // 要你点头的：批了就不问了
