@@ -39,6 +39,39 @@ const STEADY: std::time::Duration = std::time::Duration::from_secs(60);
 /// 那台没装助手：换目录时隔这么久才再看一眼
 const LACKED: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// 交了几回都断在半路的不再交：说不定就是它把那头弄断的
+const TRIES: u8 = 3;
+
+/// 给它的一句，或者对它一张卡片的回答。应了才算到：断线时留着，连上了再交
+struct Word {
+    /// 打的字、附件；点的回答没有字能还给输入框
+    text: String,
+    files: Vec<Attachment>,
+    params: Value,
+    at: Instant,
+    /// 交过几回；正等着回话
+    tries: u8,
+    out: bool,
+}
+
+impl Word {
+    /// 是回答的话，哪张卡片
+    fn card(&self) -> Option<&str> {
+        self.params["id"].as_str()
+    }
+
+    /// 「连上就发」那行写什么
+    fn shown(&self) -> String {
+        if !self.text.is_empty() {
+            return self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        let files = self.files.iter().map(|f| f.name.as_str());
+        let picked = self.params["answer"]["answers"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let all = files.chain(picked).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("、");
+        if all.is_empty() { "跳过".into() } else { all }
+    }
+}
+
 /// 日志里的一条：你说的、它说的、会话的回执、用的工具、说明
 struct Entry {
     id: String,
@@ -339,7 +372,8 @@ pub enum Ask {
     Hello,
     Subscribe,
     History,
-    Say(String, Vec<Attachment>),
+    /// 排在最前面的那句
+    Word,
     Voice,
     Powers,
     Code(String),
@@ -401,9 +435,14 @@ pub struct Aide {
     pub powered: bool,
     /// 查过了：没有给那种机器的本地语音（Windows arm64、Intel Mac……）
     pub voiceless: bool,
-    /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）
+    /// 要交给它的，一句应了再交下一句；那头认不认得同一句说过没有；连上过
+    words: std::collections::VecDeque<Word>,
+    once: bool,
+    met: bool,
+    /// 没发成、要还给输入框的；输入框里写着的（离开这页再回来还在）；上回留下的拿来了
     returned: Option<(String, Vec<Attachment>)>,
     pub draft: String,
+    pub drafted: bool,
     /// 助手的状态、设置，聊天工具，本地能力
     pub state: Value,
     pub channels: Vec<Value>,
@@ -533,6 +572,16 @@ impl Aide {
         self.conn.is_some() && self.status.is_empty()
     }
 
+    /// 断着，也没在连
+    fn cold(&self) -> bool {
+        self.conn.is_none() && self.installing.is_none()
+    }
+
+    /// 连着，或者连过、这会儿断了：前面的话照看，接着写，连上了发
+    pub fn usable(&self) -> bool {
+        self.connected() || self.met
+    }
+
     pub fn enabled(&self) -> bool {
         self.state["enabled"] == true
     }
@@ -563,8 +612,13 @@ impl Aide {
 
     /// 等着你点头的：最近的先；已经摆出来的一张先答完，别在手按下去时换掉
     fn waiting(&self) -> Option<&Entry> {
-        let all = || self.entries.iter().rev().take(200).filter(|e| e.waiting() && !self.later.contains(&e.id));
+        let all = || self.entries.iter().rev().take(200).filter(|e| e.waiting() && !self.later.contains(&e.id) && !self.settled(e));
         all().find(|e| e.id == self.showing).or_else(|| all().next())
+    }
+
+    /// 答了，还没送到：先收起来，撤回了再摆出来
+    fn settled(&self, e: &Entry) -> bool {
+        self.words.iter().any(|w| w.card().is_some_and(|id| e.data["question"]["id"] == id))
     }
 
     /// 它看过这段会话以后说可以接着做的那张，还没点的
@@ -583,6 +637,11 @@ impl Aide {
     /// 挂着的问题（要批准的不算）
     pub fn asked(&self) -> Option<&Value> {
         self.waiting().map(|e| &e.data["question"]).filter(|q| q.is_object())
+    }
+
+    /// 输入框里写的是在回答哪张：问你的才算，「可以接着做」的不算（那就是跟它说一句，卡片还在）
+    fn asks(&self) -> Option<&Value> {
+        self.asked().filter(|q| !q["proposal"].is_string())
     }
 
     /// 点了这一题的第几个；None 是多选的勾好了。都答完了回：哪张卡片、每题答的
@@ -652,8 +711,103 @@ impl Aide {
         }
     }
 
+    /// 跟它说一句
+    fn put(&mut self, text: String, files: Vec<Attachment>) {
+        let paths: Vec<&str> = files.iter().filter_map(|f| f.path.as_deref()).collect();
+        let params = json!({ "text": text, "attachments": paths, "once": crate::proto::new_id() });
+        self.line_up(text, files, params);
+    }
+
+    /// 回答一张卡片（text：打的字）。会话里那张送到了才收：又点了的按后来的
+    pub fn answer(&mut self, params: Value, text: String) {
+        self.words.retain(|w| w.out || w.card() != params["id"].as_str());
+        self.line_up(text, Vec::new(), params);
+    }
+
+    fn line_up(&mut self, text: String, files: Vec<Attachment>, params: Value) {
+        self.words.push_back(Word { text, files, params, at: Instant::now(), tries: 0, out: false });
+        if self.conn.is_none() {
+            self.again = Some(Instant::now()); // 断着的：马上去连
+        }
+        self.pump();
+    }
+
+    fn pump(&mut self) {
+        let ready = self.connected();
+        let Some(word) = self.words.front_mut().filter(|w| ready && !w.out) else { return };
+        (word.out, word.tries) = (true, word.tries + 1);
+        let method = if word.card().is_some() { "assistant.answerQuestion" } else { "assistant.say" };
+        let params = word.params.clone();
+        self.ask(method, params, Ask::Word);
+    }
+
+    /// 断开了：没应的留着，连上了再交
+    fn hold_words(&mut self) {
+        self.words.iter_mut().for_each(|w| w.out = false);
+        if self.words.front().is_some_and(|w| w.tries >= TRIES) {
+            self.doubt();
+        }
+        if !self.words.is_empty() && self.again.is_none() {
+            self.again = Some(Instant::now() + crate::fleet::later(self.words[0].tries.into()));
+        }
+    }
+
+    /// 又连上了：交过的，那头认得就再交一遍；卡片已经答过的不用了
+    fn resume(&mut self) {
+        for word in std::mem::take(&mut self.words) {
+            let card = |id: &str| self.entries.iter().rev().map(|e| &e.data["question"]).find(|q| q["id"] == id);
+            let done = word.card().and_then(card).is_some_and(|q| q["state"] != "pending");
+            if word.tries == 0 || word.card().is_some() && !done || word.card().is_none() && self.once {
+                self.words.push_back(word);
+            } else if !done {
+                self.words.push_front(word);
+                self.doubt();
+            }
+        }
+        self.pump();
+    }
+
+    /// 最前面那句说不准到没到，不替人再说一遍
+    fn doubt(&mut self) {
+        if let Some(word) = self.words.pop_front() {
+            self.give_back(word.text, word.files);
+            self.note = Some("和助手断开了，刚才那句不一定送到了，放回输入框里".into());
+        }
+    }
+
+    /// 没交成的几句，断着的马上写出来，连着的等好一会儿没应才写。空的带着还要等到什么时候
+    pub fn unsent(&self) -> Result<String, Option<Instant>> {
+        let Some(first) = self.words.front() else { return Err(None) };
+        let due = first.at + brain::LATE;
+        if self.connected() && due > Instant::now() {
+            return Err(Some(due));
+        }
+        Ok(self.words.iter().map(Word::shown).collect::<Vec<_>>().join("  "))
+    }
+
+    /// 不等了：还给输入框
+    pub fn recall(&mut self) {
+        for word in std::mem::take(&mut self.words) {
+            self.give_back(word.text, word.files);
+        }
+    }
+
+    /// 要走了：没交成的、写着的都拿走。刚交出去的多半到了，不留第二份
+    pub fn leave(&mut self) -> (String, Vec<Attachment>) {
+        self.words.retain(|w| !w.out || w.at.elapsed() >= brain::LATE);
+        self.recall();
+        let (mut text, files) = self.returned.take().unwrap_or_default();
+        if !text.is_empty() && !self.draft.is_empty() {
+            text.push('\n');
+        }
+        (text + &std::mem::take(&mut self.draft), files)
+    }
+
     /// 没送成的一句：还给输入框
     fn give_back(&mut self, text: String, files: Vec<Attachment>) {
+        if text.is_empty() && files.is_empty() {
+            return;
+        }
         let (had, kept) = self.returned.get_or_insert_default();
         if !had.is_empty() && !text.is_empty() {
             had.push('\n');
@@ -737,15 +891,12 @@ impl Aide {
                     let gone = || Some(Err((0, "后台程序断开了，再试一次".into())));
                     for (_, what) in lost {
                         match what {
-                            Ask::Say(text, files) => {
-                                self.give_back(text, files);
-                                self.note = Some("和助手断开了，刚才那句不一定送到了，放回输入框里".into());
-                            }
                             Ask::Bring => self.bring = gone(),
                             Ask::Brought => self.brought = gone(),
                             _ => {}
                         }
                     }
+                    self.hold_words();
                     self.added = Some(Err("后台程序断开了，再试一次".into()));
                     self.trying = None;
                     self.read = Some((self.tries, Err((0, "后台程序断开了，再试一次".into()))));
@@ -765,7 +916,7 @@ impl Aide {
                     } else if crate::install::turned_away(&why) {
                         "那台嫌连得太快、太多，没让它进去：过一会儿自己再连".into()
                     } else {
-                        format!("后台程序断开了：{}", if why.is_empty() { "那头没说原因" } else { &why })
+                        Some(&why).filter(|w| !w.is_empty() && !w.starts_with("hello：")).map_or("后台程序断开了".into(), |w| format!("后台程序断开了：{w}"))
                     };
                     return;
                 }
@@ -802,6 +953,8 @@ impl Aide {
                 self.state = v["state"].clone();
                 self.board.set(&v["board"]);
                 self.changed = Changed::Reset;
+                (self.once, self.met) = (v["once"] == true, true);
+                self.resume();
             }
             (Ask::History, Ok(v)) => {
                 self.older = v["hasOlder"] == true;
@@ -859,7 +1012,13 @@ impl Aide {
                     self.powers = v;
                 }
             }
-            (Ask::Say(..), Ok(_)) => {}
+            (Ask::Word, r) => {
+                if let (Some(word), Err((_, e))) = (self.words.pop_front(), r) {
+                    self.note = Some(format!("{}：{e}", if word.card().is_some() { "没回答成" } else { "没发出去" }));
+                    self.give_back(word.text, word.files);
+                }
+                self.pump();
+            }
             // 都是助手这里的：不用写从哪来
             (Ask::Commands, Ok(v)) => self.commands = v["commands"].as_array().into_iter().flatten().map(|c| Command { from: String::new(), ..Command::of(c) }).collect(),
             // 旧的网关没有：不弹单子
@@ -884,10 +1043,6 @@ impl Aide {
             }
             (Ask::Loop(_), Err((_, e))) => self.note = Some(format!("没建成：{e}")),
             (Ask::Hello | Ask::Subscribe, Err((_, e))) => self.status = format!("连不上助手：{e}"),
-            (Ask::Say(text, files), Err((_, e))) => {
-                self.give_back(text, files);
-                self.note = Some(format!("没发出去：{e}"));
-            }
             (Ask::Voice, Err((_, e))) => {
                 self.stop_talk();
                 self.refused = Some(e);
@@ -1097,6 +1252,7 @@ impl State {
     }
 
     pub fn open_aide(&mut self, o: &Opts) {
+        self.unpark_aide();
         let mut field = Composer::new(&mut self.text.fs, chat::FONT);
         field.wide = Some(600.0);
         field.set(&self.aide.draft.clone());
@@ -1382,7 +1538,7 @@ impl State {
     /// 回车：发给它；正问着你的，就是回答
     pub fn say_to_aide(&mut self) {
         let Some(text) = self.page.as_ref().map(|p| p.fields[0].text.trim().to_string()).filter(|t| !t.is_empty() || !self.brain.aside.is_empty()) else { return };
-        if !self.aide.connected() {
+        if !self.aide.usable() {
             return self.say("还没连上助手".into());
         }
         if !self.aide_takes() {
@@ -1393,17 +1549,13 @@ impl State {
         }
         // 写明直接发给哪段的、带着附件的，不是回答
         let direct = self.told_directly().is_some() || !self.brain.aside.is_empty();
-        let asked = self.aide.asked().filter(|_| !direct).and_then(|q| q["id"].as_str()).filter(|id| self.aide.answers.as_deref() == Some(id)).map(str::to_string);
+        let asked = self.aide.asks().filter(|_| !direct).and_then(|q| q["id"].as_str()).filter(|id| self.aide.answers.as_deref() == Some(id)).map(str::to_string);
         match asked {
             Some(id) => {
                 let reply = [self.aide.ticked(), vec![&text]].concat().join("、");
-                self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": [], "reply": reply } }));
+                self.aide.answer(json!({ "id": id, "answer": { "answers": [], "reply": reply } }), text);
             }
-            None => {
-                let files = std::mem::take(&mut self.brain.aside);
-                let paths: Vec<&str> = files.iter().filter_map(|f| f.path.as_deref()).collect();
-                self.aide.ask("assistant.say", json!({ "text": text, "attachments": paths }), Ask::Say(text.clone(), files));
-            }
+            None => self.aide.put(text, std::mem::take(&mut self.brain.aside)),
         }
         if let Some(p) = self.page.as_mut() {
             p.fields[0].take();
@@ -1418,6 +1570,9 @@ impl State {
             return self.aide.hang_up();
         }
         self.finish_dictation(); // 不然两边一起听
+        if !self.aide.connected() {
+            return self.say("还没连上助手".into());
+        }
         if !self.aide.enabled() {
             return self.say("助手关着：先打开它".into());
         }
@@ -1469,7 +1624,7 @@ impl State {
                     _ => self.aide.pick(None),
                 };
                 if let Some((id, answers)) = answered {
-                    self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": id, "answer": { "answers": answers } }));
+                    self.aide.answer(json!({ "id": id, "answer": { "answers": answers } }), String::new());
                 }
             }
             Hit::AideLater => {
@@ -1499,7 +1654,7 @@ impl State {
     pub fn aide_list(&mut self, area: [f32; 4]) -> [f32; 4] {
         let area = self.split_aide(area).0;
         let mut r = self.aide_field(area);
-        r[1] -= self.files_h(r[2], true);
+        r[1] -= self.files_h(r[2], true) + if self.aide.unsent().is_ok() { crate::UNSENT } else { 0.0 };
         let top = area[1] + 44.0;
         [area[0], top, area[2], (r[1] - self.aide_bar_h(r[2]) - 8.0 - top).max(0.0)]
     }
@@ -1654,7 +1809,7 @@ impl State {
         let r = self.aide_field(area);
         let (x, right) = (r[0], r[0] + r[2]);
         let y = area[1] + 10.0;
-        let connected = self.aide.connected();
+        let (connected, usable) = (self.aide.connected(), self.aide.usable());
         let reacting = connected && self.aide.reacting();
         let mut left = self.corner(right, y, "关闭", Hit::ClosePicker, look::SOFT, quads);
         if connected {
@@ -1667,10 +1822,15 @@ impl State {
         let off = connected && !self.aide.enabled() && !self.aide.entries.is_empty();
         if off {
             left = self.buttons(left - 6.0, y, &[("打开助手", look::TINT, Hit::AideSwitch("enabled"))], NO_CLIP, quads);
+        } else if usable && self.aide.cold() {
+            let next = if self.aide.missing { ("装上", look::TINT, Hit::AideInstall) } else { ("再连一次", look::TINT, Hit::AideRetry) };
+            left = self.buttons(left - 6.0, y, &[next], NO_CLIP, quads);
         }
         let w = self.words("助手", 15.0, true, x, y + 4.0, 80.0, NO_CLIP, look::INK);
         let note = match (connected && self.aide.enabled(), self.aide.board.working()) {
             (false, _) if off => "现在关着，不盯会话、也不回话".into(),
+            // 断了：前面的话照看，写着哪里断了
+            (false, _) if usable && !connected => if self.aide.status.is_empty() { "正在连助手…".into() } else { self.aide.status.clone() },
             (false, _) => String::new(),
             (_, (0, 0)) => "没有会话在干活".into(),
             (_, (n, 0)) => format!("{n} 段会话在干活"),
@@ -1681,10 +1841,10 @@ impl State {
 
         // 还用不了：说清楚为什么、下一步点什么
         let mid = area[1] + area[3] * 0.36;
-        let stuck: Option<(String, Option<(&str, Hit)>)> = if !connected {
+        let stuck: Option<(String, Option<(&str, Hit)>)> = if !usable {
             let next = if self.aide.absent() {
                 Some(("装上", Hit::AideInstall))
-            } else if self.aide.conn.is_none() && self.aide.installing.is_none() {
+            } else if self.aide.cold() {
                 Some(("再连一次", Hit::AideRetry))
             } else {
                 None
@@ -1713,11 +1873,15 @@ impl State {
                 self.button(area[0] + (area[2] - lw) / 2.0, mid + lines.len() as f32 * 23.0 + 12.0, label, look::TINT, look::INK, hit, quads);
             }
         }
-        if !connected {
+        if !usable {
             return;
         }
 
-        let top = self.draw_chosen(r, true, quads);
+        let mut top = self.draw_chosen(r, true, quads);
+        match self.aide.unsent() {
+            Ok(text) => top = self.draw_unsent(r, top, &text, !connected, quads),
+            Err(at) => at.into_iter().for_each(|at| self.wake_by(at)),
+        }
         self.draw_aide_bar([x, top - 6.0, r[2]], quads);
         quads.push(Quad::fill(r, look::FILL1, 16.0, NO_CLIP));
         // 字从哪开始和 draw_field 的一样：点哪、输入法的框都按它算
@@ -1728,7 +1892,7 @@ impl State {
         let clip = [r[0], r[1] + 6.0, r[0] + r[2] - keys, r[1] + r[3] - 6.0];
         let source = self.source(0);
         if self.page.as_ref().is_some_and(|p| p.fields[0].text.is_empty()) {
-            self.aide.answers = self.aide.asked().and_then(|q| q["id"].as_str()).map(str::to_string);
+            self.aide.answers = self.aide.asks().and_then(|q| q["id"].as_str()).map(str::to_string);
         }
         let takes = self.aide_takes();
         let State { page, text, aide, brain, .. } = self;
@@ -1736,7 +1900,7 @@ impl State {
         field.wide = Some(r[2] - TEXT_X - keys);
         let can = takes && field.preedit.is_none() && (!field.text.trim().is_empty() || !brain.aside.is_empty());
         aide.draft.clone_from(&field.text);
-        let hint = if aide.asked().is_some() { "在这里写你的回答" } else { "跟助手说…  / 用命令，@ 直接发给一段会话" };
+        let hint = if aide.asks().is_some() { "在这里写你的回答" } else { "跟助手说…  / 用命令，@ 直接发给一段会话" };
         field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, hint, on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
@@ -1759,7 +1923,7 @@ impl State {
             self.words(&self.aide.status.clone(), 13.0, false, x, y, w, NO_CLIP, look::DIM);
             if self.aide.absent() {
                 self.button(x, y + 30.0, "装上", look::TINT, look::INK, Hit::AideInstall, quads);
-            } else if self.aide.conn.is_none() && self.aide.installing.is_none() {
+            } else if self.aide.cold() {
                 self.button(x, y + 30.0, "再连一次", look::TINT, look::INK, Hit::AideRetry, quads);
             }
             return;
@@ -1995,6 +2159,110 @@ for line in sys.stdin:
         assert_eq!(kinds(json!({ "voiceprintVector": [] })).len() + kinds(json!({})).len(), 2);
     }
 
+    /// 收到一句就断开（cut 在的时候）；old：不认编号的旧网关
+    #[cfg(unix)]
+    const CUTS: &str = r#"
+import json, os, sys
+root = sys.argv[1]
+have = lambda name: os.path.exists(root + "/" + name)
+for line in sys.stdin:
+    m = json.loads(line); p = m["params"]
+    if m["method"] in ("assistant.say", "assistant.answerQuestion"):
+        with open(root + "/log", "a") as f:
+            f.write(json.dumps([p.get("once"), p.get("text") or p["answer"]["answers"][0]], ensure_ascii=False) + "\n")
+        if "id" in p: open(root + "/answered", "w").close()
+        if have("cut"): sys.exit()
+    card = {"id": "Q", "state": "answered" if have("answered") else "pending"}
+    result = {"once": not have("old"), "state": {"enabled": True}, "entries": [{"id": "1", "at": "2026-12-22T10:00:00Z", "kind": "receipt", "text": "问", "data": {"question": card}}]}
+    if "id" in m: print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+"#;
+
+    /// 断线时没应的几句：连上了照先后再交，编号不变；答过的卡片不再答；说不准的还给输入框
+    #[test]
+    #[cfg(unix)]
+    fn words_to_the_assistant_survive_a_break() {
+        let root = std::env::temp_dir().join(format!("edith-aide-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let on = |name: &str| std::fs::write(root.join(name), "").unwrap();
+        let off = |name: &str| std::fs::remove_file(root.join(name)).unwrap();
+        let args = ["-u", "-c", CUTS, &root.to_string_lossy()].map(str::to_string);
+        let log = || -> Vec<(Option<String>, String)> {
+            let all = std::fs::read_to_string(root.join("log")).unwrap_or_default();
+            let _ = std::fs::remove_file(root.join("log"));
+            all.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let mut a = Aide::default();
+        let join = |a: &mut Aide| {
+            a.attach(Conn::spawn("python3", &args, &[], "测试".into(), || {}));
+            until(a, "连上", |a| a.connected() || a.conn.is_none());
+        };
+        let say = |a: &mut Aide, text: &str| a.put(text.into(), Vec::new());
+        join(&mut a);
+        assert!(a.unsent() == Err(None));
+
+        on("cut");
+        say(&mut a, "头一句");
+        say(&mut a, "第二句");
+        assert!(matches!(a.unsent(), Err(Some(_))), "刚交出去的先不说");
+        until(&mut a, "断开", |a| a.conn.is_none());
+        assert_eq!((a.unsent(), a.usable(), a.again.is_some()), (Ok("头一句  第二句".into()), true, true));
+        off("cut");
+        join(&mut a);
+        until(&mut a, "都交了", |a| a.words.is_empty());
+        let got = log();
+        assert_eq!(got.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["头一句", "头一句", "第二句"]);
+        assert!(got[0].0.is_some() && got[0].0 == got[1].0 && got[1].0 != got[2].0 && a.returned.is_none());
+
+        // 断着的时候点的，改了主意按后来的；点的没有字还给输入框
+        let pick = |a: &mut Aide, one: &str| a.answer(json!({ "id": "Q", "answer": { "answers": [one] } }), String::new());
+        a.conn = None;
+        pick(&mut a, "甲");
+        pick(&mut a, "乙");
+        assert_eq!((a.unsent(), a.waiting().is_some()), (Ok("乙".into()), false));
+        a.recall();
+        assert!(a.unsent() == Err(None) && a.returned.is_none() && a.waiting().is_some());
+        // 答案那头收下了才断的
+        pick(&mut a, "丙");
+        on("cut");
+        join(&mut a);
+        until(&mut a, "断开", |a| a.conn.is_none());
+        off("cut");
+        join(&mut a);
+        assert!(a.words.is_empty() && a.returned.is_none());
+        assert_eq!(log().len(), 1);
+
+        // 每回都断在它上面的，三回就不交了；旧的网关一回就还
+        let mut cut = |old: bool| {
+            on("cut");
+            for _ in 0..5 {
+                join(&mut a);
+                if a.words.is_empty() && a.returned.is_none() {
+                    say(&mut a, "弄断它的");
+                }
+                until(&mut a, "断开或者还了", |a| a.conn.is_none() || a.words.is_empty());
+                if a.returned.is_some() {
+                    break;
+                }
+                if old {
+                    on("old");
+                }
+            }
+            assert_eq!((a.returned.take().map(|r| r.0), a.note.take().is_some()), (Some("弄断它的".into()), true));
+            log().len()
+        };
+        assert_eq!((cut(false), cut(true)), (3, 1));
+
+        // 要走了：刚交出去的多半到了，不留第二份
+        off("cut");
+        join(&mut a);
+        say(&mut a, "到了的");
+        say(&mut a, "没交的");
+        a.draft = "写一半".into();
+        assert_eq!(a.leave().0, "没交的\n写一半");
+        a.conn = None;
+        let _ = std::fs::remove_dir_all(&root); // 那头可能还在记最后一句
+    }
+
     #[test]
     #[cfg(unix)]
     fn talks_to_the_assistant() {
@@ -2021,7 +2289,7 @@ for line in sys.stdin:
         until(&mut a, "前面的", |a| a.entries.len() == 5);
         assert!(a.entries[0].id == "0" && !a.older && a.changed >= Changed::Older);
         // 没发成的话还回来
-        a.ask("assistant.say", json!({ "text": "坏的" }), Ask::Say("坏的".into(), Vec::new()));
+        a.put("坏的".into(), Vec::new());
         until(&mut a, "没发成", |a| a.returned.as_ref().is_some_and(|r| r.0 == "坏的") && a.note.as_deref() == Some("没发出去：没有模型"));
 
         // 定时任务：列、暂停、建一个（记进了哪段会话）、删

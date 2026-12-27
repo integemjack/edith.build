@@ -635,7 +635,7 @@ impl Live {
 const PAGE: usize = 24;
 
 /// 交过去这么久没应：线多半僵住了
-const LATE: Duration = Duration::from_secs(2);
+pub const LATE: Duration = Duration::from_secs(2);
 
 /// 图片最多读这么大
 const READ_MAX: usize = 40 << 20;

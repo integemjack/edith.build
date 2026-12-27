@@ -177,6 +177,8 @@ const ARROW: f32 = 13.0;
 const LONG: usize = 20_000;
 const KEY: f32 = 30.0;
 /// 输入框里的字从哪开始：左边是附件按钮
+/// 「连上就发」那行占多高
+const UNSENT: f32 = 34.0;
 const TEXT_X: f32 = 9.0 + KEY + 7.0;
 const WAIT_MS: u64 = 8;
 /// 模型菜单最后那项（不是模型的 id）
@@ -994,6 +996,7 @@ struct State {
     wake_at: Option<Instant>,
     /// 什么时候存一次草稿、按了发送还发不了的那句（kept.rs）
     keep_at: Option<Instant>,
+    mine: kept::Mine,
     eager: Option<kept::Eager>,
     /// 立体图标（shapes.rs）；在干什么那一条（doing.rs）
     shapes: shapes::Shapes,
@@ -1363,6 +1366,9 @@ impl State {
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
         let same = from.is_some() && from == to;
         let kept = same.then(|| self.unsaid());
+        if !same {
+            self.park_aide();
+        }
         // 列表先接着用，那边的到了再换上，不闪一下
         let here = self.here();
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
@@ -2282,6 +2288,18 @@ impl State {
         y
     }
 
+    /// 交出去没应的几句，写在 bottom 上面；断着的（holding）连上自己再交，不想等的拿回来。返回这行的顶
+    pub fn draw_unsent(&mut self, cr: [f32; 4], bottom: f32, text: &str, holding: bool, quads: &mut Vec<Quad>) -> f32 {
+        let y = bottom - UNSENT;
+        quads.push(Quad::new(cr[0], y, cr[2], 30.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
+        let lw = self.words(if holding { "连上就发" } else { "还没送到" }, 11.5, false, cr[0] + 14.0, y + 7.0, 80.0, NO_CLIP, look::AMBER);
+        self.words(text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - if holding { 110.0 } else { 40.0 }, NO_CLIP, look::SOFT);
+        if holding {
+            self.button(cr[0] + cr[2] - 34.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Recall, quads);
+        }
+        y
+    }
+
     /// 输入框上面：附件、正在改哪句
     fn draw_attached(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let mut y = self.draw_chosen(cr, false, quads);
@@ -2299,17 +2317,7 @@ impl State {
         }
         // 发出去那边没应的
         match self.brain.stuck().map(|says| says.join(" ")) {
-            Ok(text) => {
-                y -= 34.0;
-                quads.push(Quad::new(cr[0], y, cr[2], 30.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
-                // 新会话的第一句断了线：连上自己再交，不想等的拿回来
-                let holding = self.brain.holding();
-                let lw = self.words(if holding { "连上就发" } else { "还没送到" }, 11.5, false, cr[0] + 14.0, y + 7.0, 80.0, NO_CLIP, look::AMBER);
-                self.words(&text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - if holding { 110.0 } else { 40.0 }, NO_CLIP, look::SOFT);
-                if holding {
-                    self.button(cr[0] + cr[2] - 34.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Recall, quads);
-                }
-            }
+            Ok(text) => y = self.draw_unsent(cr, y, &text, self.brain.holding(), quads),
             Err(Some(at)) => self.wake_by(at),
             Err(None) => {}
         }
@@ -3914,6 +3922,7 @@ impl App {
             toast: None,
             wake_at: None,
             keep_at: None,
+            mine: kept::Mine::default(),
             eager: None,
             shapes,
             strip: Default::default(),
@@ -4497,6 +4506,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::NewTerminal) => st.open_terminal(),
                             Some(Hit::CloseTerminal) => st.close_terminal(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
+                            Some(Hit::Recall) if st.at_aide() => st.aide.recall(),
                             Some(Hit::Recall) => {
                                 st.brain.recall();
                                 st.put_back_said();
@@ -4928,6 +4938,7 @@ impl App {
     fn leaving(&mut self) {
         for st in &mut self.windows {
             st.put_back_held();
+            st.park_aide();
             st.keep(!self.o.sized && st.alone.is_none());
             st.leave_lists();
         }

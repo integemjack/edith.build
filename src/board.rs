@@ -266,7 +266,7 @@ impl State {
     /// 助手页分成两半：说话的、列会话的（没开是 None）
     pub fn split_aide(&self, area: [f32; 4]) -> ([f32; 4], Option<[f32; 4]>) {
         let b = &self.aide.board;
-        if !self.aide.connected() || b.rows.is_empty() || !b.open.unwrap_or(area[2] >= 900.0) {
+        if !self.aide.usable() || b.rows.is_empty() || !b.open.unwrap_or(area[2] >= 900.0) {
             return (area, None);
         }
         let w = (area[2] * 0.5).min(300.0);
@@ -327,7 +327,7 @@ impl State {
 
     /// 标题那行放不放开关
     pub fn has_board(&self) -> bool {
-        self.aide.connected() && !self.aide.board.rows.is_empty()
+        self.aide.usable() && !self.aide.board.rows.is_empty()
     }
 
     pub fn draw_board(&mut self, at: Option<[f32; 4]>, quads: &mut Vec<Quad>) {

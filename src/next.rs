@@ -261,7 +261,10 @@ impl State {
 
     fn answer_offer(&mut self, card: String, answer: &str) {
         let engine = self.fresh.take().unwrap_or_default();
-        self.aide.tell("回答", "assistant.answerQuestion", json!({ "id": card, "engine": engine, "answer": { "answers": [answer] } }));
+        if !self.aide.connected() {
+            self.say("还没连上助手，连上就交给它".into());
+        }
+        self.aide.answer(json!({ "id": card, "engine": engine, "answer": { "answers": [answer] } }), String::new());
     }
 }
 

@@ -470,6 +470,29 @@ impl Kept {
     }
 }
 
+/// 这个窗口最近一次存的、拿来的草稿：没变就不写。不然两个窗口开着同一段，空着的那个会把另一个写着的抹掉
+#[derive(Default)]
+pub struct Mine(HashMap<String, String>);
+
+impl Mine {
+    fn wrote(&self, kept: &Kept, key: &str, text: &str) -> bool {
+        let plain = |t: &str| if t.trim().is_empty() { String::new() } else { t.to_string() };
+        plain(self.0.get(key).map_or_else(|| kept.draft(key), String::as_str)) != plain(text)
+    }
+
+    fn put(&mut self, kept: &mut Kept, key: &str, text: &str) {
+        if self.wrote(kept, key, text) {
+            kept.put(key, text);
+            self.0.insert(key.into(), text.into());
+        }
+    }
+
+    fn take(&mut self, kept: &mut Kept, key: &str) -> (String, Vec<Attachment>) {
+        self.0.insert(key.into(), kept.draft(key).into());
+        (kept.draft(key).into(), kept.files.remove(key).unwrap_or_default())
+    }
+}
+
 impl State {
     /// 输入框里的字算谁的
     pub fn draft_key(&self) -> String {
@@ -531,6 +554,7 @@ impl State {
 
     /// 发出去了：存着的那份也去掉（新对话一发就有了自己的编号，不去掉就留给了下一段新对话）
     pub fn done_with(&mut self, key: &str) {
+        self.mine.0.insert(key.into(), String::new());
         let mut kept = self.kept.borrow_mut();
         if !kept.draft(key).is_empty() {
             kept.put(key, "");
@@ -538,11 +562,38 @@ impl State {
         }
     }
 
+    /// 跟这台的助手写了一半的记在哪
+    fn aide_key(&self) -> String {
+        format!("@{}", self.place.as_ref().and_then(|p| p.host.as_deref()).unwrap_or(""))
+    }
+
+    /// 要去别的机器、要退了：跟助手写了一半的、没交成的留着
+    pub fn park_aide(&mut self) {
+        if !std::mem::take(&mut self.aide.drafted) {
+            return;
+        }
+        let key = self.aide_key();
+        let (text, mut files) = self.aide.leave();
+        files.append(&mut self.brain.aside);
+        files.retain(|f| f.path.is_some());
+        let mut kept = self.kept.borrow_mut();
+        self.mine.put(&mut kept, &key, &text);
+        kept.files.insert(key, files);
+    }
+
+    /// 头一回打开它那页：上次写了一半的放回去
+    pub fn unpark_aide(&mut self) {
+        if std::mem::replace(&mut self.aide.drafted, true) {
+            return;
+        }
+        (self.aide.draft, self.brain.aside) = self.mine.take(&mut self.kept.borrow_mut(), &self.aide_key());
+    }
+
     /// 要换到别的会话：没发出去的话和附件留在这段
     pub fn park(&mut self) {
         self.cancel_edit();
         let (key, text) = (self.draft_key(), self.composer.take());
-        self.kept.borrow_mut().put(&key, &text);
+        self.mine.put(&mut self.kept.borrow_mut(), &key, &text);
         let mut files = std::mem::take(&mut self.brain.files);
         files.retain(|f| f.path.is_some()); // 没传完的接不上
         self.kept.borrow_mut().files.insert(key, files);
@@ -551,18 +602,18 @@ impl State {
     /// 换过来了：上次写了一半的放回去
     pub fn unpark(&mut self) {
         let key = self.draft_key();
-        let text = self.kept.borrow().draft(&key).to_string();
+        let (text, files) = self.mine.take(&mut self.kept.borrow_mut(), &key);
         if !text.is_empty() {
             self.composer.set(&text);
         }
-        self.brain.files = self.kept.borrow_mut().files.remove(&key).unwrap_or_default();
+        self.brain.files = files;
     }
 
     /// 写着的和记着的不一样：过两秒存一次，程序崩了、断电了也只丢最后一点
     pub fn keep_soon(&mut self) {
         let text = self.editing.as_ref().map_or(self.composer.text.as_str(), |e| &e.1);
-        let text = if text.trim().is_empty() { "" } else { text };
-        if self.kept.borrow().draft(&self.draft_key()) == text {
+        let wrote = |key: &str, text: &str| self.mine.wrote(&self.kept.borrow(), key, text);
+        if !wrote(&self.draft_key(), text) && !(self.aide.drafted && wrote(&self.aide_key(), &self.aide.draft)) {
             self.keep_at = None;
             return;
         }
@@ -584,12 +635,16 @@ impl State {
     pub fn keep(&mut self, whole: bool) {
         // 正在改以前的一句：草稿是改之前的那些字
         let text = self.editing.as_ref().map_or(&self.composer.text, |e| &e.1).clone();
-        let key = self.draft_key();
-        self.kept.borrow_mut().put(&key, &text);
-        if whole {
-            self.kept.borrow_mut().see(&self.window);
+        let (key, aide) = (self.draft_key(), self.aide_key());
+        let mut kept = self.kept.borrow_mut();
+        self.mine.put(&mut kept, &key, &text);
+        if self.aide.drafted {
+            self.mine.put(&mut kept, &aide, &self.aide.draft);
         }
-        self.kept.borrow_mut().save();
+        if whole {
+            kept.see(&self.window);
+        }
+        kept.save();
     }
 
     /// 放大（1）、缩小（-1）、原样（0）
@@ -627,6 +682,21 @@ mod tests {
         assert_eq!(fit(Some((1512.0, 950.0)), first, Some((1512.0, 982.0))), (1512.0, 950.0));
         assert_eq!(fit(Some((2560.0, 1300.0)), first, Some((1280.0, 720.0))), (1280.0, 720.0));
         assert_eq!((fit(None, first, None), fit(None, first, Some((640.0, 400.0)))), (first, LEAST));
+    }
+
+    #[test]
+    fn two_windows_on_one_conversation_keep_the_draft() {
+        let mut k = Kept::default();
+        let (mut full, mut empty) = (Mine::default(), Mine::default());
+        assert!(full.take(&mut k, "a").0.is_empty() && empty.take(&mut k, "a").0.is_empty());
+        full.put(&mut k, "a", "写着的");
+        assert!(!empty.wrote(&k, "a", "") && !full.wrote(&k, "a", "写着的"));
+        empty.put(&mut k, "a", "");
+        assert_eq!(k.draft("a"), "写着的");
+        // 自己清空的算数；后打开的拿得到
+        assert_eq!(empty.take(&mut k, "a").0, "写着的");
+        empty.put(&mut k, "a", " ");
+        assert_eq!(k.draft("a"), "");
     }
 
     #[test]
