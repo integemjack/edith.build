@@ -787,7 +787,7 @@ impl Chat {
                 draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, found, self.here.map(|h| h.1), text, quads);
                 for p in &seg.pieces {
                     if let Kind::Row(row) = &p.kind {
-                        let [spin, ring] = draw_row(row, [tx, body_y + p.y - doc::ROW_V, tw, p.h + 2.0 * doc::ROW_V], clip, self.mouse, text, quads);
+                        let [spin, ring] = draw_row(row, [tx, body_y + p.y - doc::ROW_V, tw, p.h + 2.0 * doc::ROW_V], clip, self.mouse, self.scale, text, quads);
                         self.spins.extend(spin);
                         self.ring = self.ring.or(ring);
                     }
@@ -1091,19 +1091,20 @@ fn cards(pieces: &[Piece], [x, y, w]: [f32; 3], open: [bool; 2], s: f32, clip: [
 }
 
 /// 一次操作的那行：除了字都在这里。回来的是转的圈、立体的环放在哪
-fn draw_row(row: &doc::Row, r: [f32; 4], clip: [f32; 4], mouse: (f32, f32), text: &mut TextSys, quads: &mut Vec<Quad>) -> [Option<[f32; 4]>; 2] {
+fn draw_row(row: &doc::Row, r: [f32; 4], clip: [f32; 4], mouse: (f32, f32), s: f32, text: &mut TextSys, quads: &mut Vec<Quad>) -> [Option<[f32; 4]>; 2] {
     let ([x, y, w, h], [mut spin, mut ring]) = (r, [None; 2]);
     if y > clip[3] || y + h < clip[1] {
         return [spin, ring];
     }
     let over = inside(r, mouse.0, mouse.1) && mouse.1 >= clip[1] && mouse.1 < clip[3];
-    // 平时不画底；没成的淡红，等你的淡橙；指着的亮一点
+    // 平时什么都不画；没成的红边，等你的橙边（已经圈在卡片里的不再套一圈）；指着的亮一点
     if let Some(color) = match row.state {
+        _ if row.open || row.joined => None,
         doc::State::Fail | doc::State::Denied => Some(look::RED),
         doc::State::Asks(_) => Some(look::AMBER),
         _ => None,
     } {
-        quads.push(Quad::new(x, y, w, h, tint(color, 0.10), 8.0, clip));
+        quads.push(Quad { line: crate::gfx::hair(s), ..Quad::new(x, y, w, h, rgba(color, 0.45), 8.0, clip) });
     }
     if over {
         quads.push(Quad::new(x, y, w, h, rgba(look::FILL2, 0.7), 8.0, clip));

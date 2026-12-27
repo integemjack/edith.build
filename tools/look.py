@@ -23,8 +23,8 @@ class Model(BaseHTTPRequestHandler):
     def do_GET(self):
         self.reply(json.dumps({"data": [{"id": "whisper-1"} if "/ear/" in self.path else {"id": "m1", "context_length": 200000}]}).encode(), "application/json")
 
-    def reply(self, body, kind):
-        self.send_response(200)
+    def reply(self, body, kind, code=200):
+        self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -57,8 +57,16 @@ class Model(BaseHTTPRequestHandler):
             steps = [call("ask_user", questions=[{"question": "库存存在哪里？", "options": place}, {"question": "先做哪几样？", "multiple": True, "options": first}])]
         elif "清一下" in said:
             steps = [call("run_shell", command="\n".join(f"{'Write-Output' if WIN else 'echo'} '第 {i} 行'" for i in range(1, 41)) + ("\nRemove-Item -Recurse -Force build" if WIN else "\nrm -rf build"))]
+        elif "还能接着" in said:
+            steps = [call("offer_next", text="做盘点：扫一遍货架，和库存对不上的列出来，能导出成表格")]
+        elif "别的事" in said:
+            steps = [call("offer_next", text="过会儿做：另一个项目「博客」首页的图没压缩，打开要 6 秒，转成 webp 降到 2 秒以内", apart=True)]
         elif "要密钥" in said:
             steps = [call("request_secret", name="SHOP_KEY", reason="要读商店后台今天的订单")]
+        elif "停在半路" in said:
+            steps = [call("run_shell", command="echo 先看看")]
+        if "接口坏了" in said or ("停在半路" in said and used):
+            return self.reply(json.dumps({"error": {"message": "upstream rejected the request", "type": "invalid_request_error"}}).encode(), "application/json", 400)
         done = used >= len(steps)
         delta = {"content": SAMPLE if "样子" in said else "好了，**都做完了**。"} if done else steps[used]
         self.send_response(200)
