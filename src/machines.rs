@@ -154,6 +154,8 @@ pub enum After {
     Files,
     /// 去选本机的目录
     Browse,
+    /// 选一个目录，另外加给这段会话（here.rs）
+    Add(String),
     /// 去这里；没有的是哪也不在了
     Go(Option<Place>),
     /// 看看配置还缺什么

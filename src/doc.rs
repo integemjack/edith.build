@@ -257,6 +257,13 @@ pub struct Piece {
     pub line_w: f32,
 }
 
+/// 空的一块，在哪、多高（测试用）
+#[cfg(test)]
+pub fn blank(kind: Kind, y: f32, h: f32) -> Piece {
+    let buffer = Buffer::new_empty(Metrics::new(14.0, 20.0));
+    Piece { buffer, kind, new_row: true, gap: 0.0, quote: 0, links: Vec::new(), action: None, marks: false, formulas: Vec::new(), maths: Vec::new(), x: 0.0, y, w: 0.0, h, line_w: 0.0 }
+}
+
 impl Piece {
     fn frame(&self, w: f32) -> (f32, f32) {
         let q = self.quote as f32 * 16.0;

@@ -1,4 +1,5 @@
-//! 对话最后面的卡片：另开出去的、等批准的、问你的、要密钥的、可以接着做的。跟着对话一起滚，不占输入框上面的地方。
+//! 对话最后面的卡片：另开出去的、等批准的、问你的、要密钥的、停在半路的、可以接着做的。跟着对话一起滚，不占输入框上面的地方。
+//! 都不填底色，只有一圈边。
 //! 助手页的也一样（aide.rs）。
 //!
 //! 多高要先知道（对话排版时给它留地方），所以每张卡片的函数都走两遍：没说摆在哪的只回多高，说了的才画。
@@ -12,14 +13,19 @@ const GAP: f32 = 4.0;
 /// 摆在哪：左上角、看得见的范围（左、上、右、下）。None 是在量高
 pub type Seat = Option<([f32; 2], [f32; 4])>;
 
-/// 卡片的底；在量高的回 None
-pub fn plate(seat: Seat, w: f32, h: f32, bg: u32, quads: &mut Vec<Quad>) -> Option<(f32, f32, [f32; 4])> {
-    let ([x, y], clip) = seat?;
-    quads.push(Quad::fill([x, y, w, h], bg, 16.0, clip));
-    Some((x, y, clip))
+/// 关掉的「停在半路」记成什么：第几条；改了重发、再试的是另一次
+fn stopped(at: usize, tries: usize) -> String {
+    format!("停在 {at}.{tries}")
 }
 
 impl State {
+    /// 卡片的边；在量高的回 None
+    pub fn plate(&self, seat: Seat, w: f32, h: f32, quads: &mut Vec<Quad>) -> Option<(f32, f32, [f32; 4])> {
+        let ([x, y], clip) = seat?;
+        quads.push(gfx::ring([x, y, w, h], self.scale(), 16.0, clip));
+        Some((x, y, clip))
+    }
+
     fn inset(&mut self, w: f32, seat: Seat, quads: &mut Vec<Quad>) -> f32 {
         // 从卡片另开出去的在上面，这会儿要你看的在下面
         let kids = self.draw_kids(w, seat, quads);
@@ -32,7 +38,44 @@ impl State {
         if self.at_aide() {
             return self.draw_aide_card(w, seat, quads);
         }
-        self.draw_approval(w, seat, quads).or_else(|| self.draw_quiz(w, seat, quads)).or_else(|| self.draw_next(w, seat, quads)).unwrap_or(0.0)
+        let card = self.draw_approval(w, seat, quads).or_else(|| self.draw_quiz(w, seat, quads));
+        card.or_else(|| self.draw_stopped(w, seat, quads)).or_else(|| self.draw_next(w, seat, quads)).unwrap_or(0.0)
+    }
+
+    /// 上一轮停在半路、没做成：第几句、记成什么、做了一些没有、该先去改的模型。正在改前面一句的、关掉了的没有
+    fn halted(&self) -> Option<(usize, String, bool, Option<usize>)> {
+        let (at, begun, model) = self.brain.failed().filter(|_| self.editing.is_none())?;
+        let key = stopped(at, self.brain.tries(at));
+        (!self.kept.borrow().closed(self.brain.current()?, &key)).then_some((at, key, begun, model))
+    }
+
+    /// 接着做、再试一次；密钥、地址不对的先去改模型
+    fn draw_stopped(&mut self, w: f32, seat: Seat, quads: &mut Vec<Quad>) -> Option<f32> {
+        let (at, _, begun, model) = self.halted()?;
+        let h = 109.0;
+        let Some((x, y, clip)) = self.plate(seat, w, h, quads) else { return Some(h) };
+        self.close_sign(x + w, y, Hit::StoppedDrop, clip, quads);
+        let (title, says) = if begun { ("停在半路了", "做过的都留着，从停下的地方接着做") } else { ("没做成", "这句还没开始做，再发一次") };
+        let says = if model.is_some() { "先改好模型的设置，再试才有用" } else { says };
+        self.words(title, 12.0, false, x + 14.0, y + 13.0, w - 60.0, clip, look::DIM);
+        self.words(says, 14.0, false, x + 14.0, y + 40.0, w - 28.0, clip, look::INK);
+        let again = if begun { ("接着做", Hit::GoOn) } else { ("再试一次", Hit::Retry(at)) };
+        let mut right = x + w - 14.0;
+        let first = model.map(|i| ("改模型", Hit::Serve(services::Do::Of(i))));
+        for (i, (label, hit)) in first.into_iter().chain([again]).enumerate() {
+            let (bg, fg) = if i == 0 { (look::ACCENT, look::BG) } else { (look::FILL2, look::INK) };
+            right -= self.button_w(label, hit, bg);
+            self.button_in(right, y + h - 38.0, label, bg, fg, hit, clip, quads);
+            right -= 8.0;
+        }
+        Some(h)
+    }
+
+    /// 先不接着做：记着，关了再开也不再弹
+    pub fn drop_stopped(&mut self) {
+        if let (Some((_, key, ..)), Some(id)) = (self.halted(), self.brain.current().map(str::to_string)) {
+            self.kept.borrow_mut().close(&id, &key);
+        }
     }
 
     /// 排版前：给它留多高

@@ -326,12 +326,15 @@ pub struct Prefs {
     pub thinking: String,
     pub engine: String,
     pub team: String,
+    /// 工作目录以外另外加的（全路径）；那边的 edith 还不会的是 None
+    pub dirs: Option<Vec<String>>,
 }
 
 impl Prefs {
     fn read(r: &Value) -> Prefs {
         let text = |key: &str| r[key].as_str().unwrap_or("").to_string();
-        Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team") }
+        let dirs = r["dirs"].as_array().map(|all| all.iter().filter_map(|d| d.as_str().map(str::to_string)).collect());
+        Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team"), dirs }
     }
 
     /// 那份里选了的盖上来
@@ -354,6 +357,8 @@ pub enum Pref {
     /// 在哪台机器（machines.rs）、哪个目录
     Machine,
     Dir,
+    /// 说过话的会话的目录：打开、复制、另外加一个（here.rs）
+    Here,
     /// 只看不选：上下文用了多少
     Context,
     /// 输入框里的加号：附件、权限、模式
@@ -786,6 +791,10 @@ enum Req {
     /// 同上，打开着模型菜单
     Look,
     Prefs { id: String },
+    /// 另外加、去掉目录
+    Dirs { id: String },
+    /// 工作目录在 git 的哪个分支
+    Git,
     Forks { id: String },
     /// 分好了接着发
     Branch { id: String, say: Say },
@@ -819,6 +828,8 @@ pub struct Brain {
     /// 握手走完了（之前发的会被拒）
     ready: bool,
     pub workspace: String,
+    /// 工作目录在 git 的哪个分支；不是仓库、那边的 edith 还不会说的是 None
+    pub branch: Option<String>,
     /// 连不上是因为那头没有 edith、跑不起来、太旧：装一个就好
     pub missing: bool,
     /// 连不上是因为那台不认密钥，但能用密码登录
@@ -999,6 +1010,7 @@ impl Brain {
             server: String::new(),
             ready: false,
             workspace: String::new(),
+            branch: None,
             missing: false,
             locked: false,
             why: String::new(),
@@ -1124,6 +1136,7 @@ impl Brain {
         self.hint.clear();
         self.waiting = false;
         self.missing = false;
+        self.branch = None;
         match conn {
             Ok(c) => {
                 self.status = format!("正在连 {}…", c.label);
@@ -1461,7 +1474,7 @@ impl Brain {
             Pref::Thinking => &mut conv.prefs.thinking,
             Pref::Engine => &mut conv.prefs.engine,
             Pref::Team => &mut conv.prefs.team,
-            Pref::Context | Pref::Plus | Pref::Machine | Pref::Dir | Pref::For(_) => return,
+            Pref::Context | Pref::Plus | Pref::Machine | Pref::Dir | Pref::Here | Pref::For(_) => return,
         };
         *slot = value.to_string();
         // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个
@@ -1489,6 +1502,28 @@ impl Brain {
             all.push(("模式", if flow(ran) { "工作流" } else { "需要时派" }.into()));
         }
         all
+    }
+
+    /// 打开着的会话另外加的目录；那边的 edith 还不会加的是 None
+    pub fn dirs(&self) -> Option<&[String]> {
+        self.conv.as_ref()?.prefs.dirs.as_deref()
+    }
+
+    /// 给一段会话另外加一个目录；选的时候可能已经换到别的会话了
+    pub fn add_dir(&mut self, id: &str, dir: String) {
+        let Some(mut all) = self.conv.as_ref().filter(|c| c.id == id).and_then(|c| c.prefs.dirs.clone()) else { return };
+        if !all.contains(&dir) {
+            all.push(dir);
+            self.request("sessions.prefs", json!({ "id": id, "dirs": all }), Req::Dirs { id: id.to_string() });
+        }
+    }
+
+    pub fn drop_dir(&mut self, i: usize) {
+        let Some(c) = self.conv.as_mut() else { return };
+        let Some(all) = c.prefs.dirs.as_mut().filter(|all| i < all.len()) else { return };
+        all.remove(i);
+        let (id, all) = (c.id.clone(), all.clone());
+        self.request("sessions.prefs", json!({ "id": id, "dirs": all }), Req::Dirs { id });
     }
 
     /// 没连上时改的先留着：连上了问来以前的，就会把它们送去
@@ -1600,6 +1635,9 @@ impl Brain {
                 prefs[key] = json!(value);
             }
         }
+        if let Some(dirs) = p.dirs.as_ref().filter(|dirs| !dirs.is_empty()) {
+            prefs["dirs"] = json!(dirs);
+        }
         let title = self.summaries.iter().find(|s| s.id == conv.id).map(|s| s.title.clone()).unwrap_or_default();
         let mut params = json!({ "id": conv.id });
         if let Some(keep) = keep {
@@ -1639,6 +1677,11 @@ impl Brain {
         let set = ["密钥", "没有这个模型", "接口地址"].iter().any(|w| why.contains(w));
         let model = self.model_of(&conv.prefs.engine).filter(|_| set && self.manage).and_then(|m| self.models.iter().position(|o| o.id == m.id));
         Some((at, begun, model))
+    }
+
+    /// 第 at 句说过几遍（改了重发、再试的都算）
+    pub fn tries(&self, at: usize) -> usize {
+        self.conv.iter().flat_map(|c| &c.forks).find(|f| f.at == at).map_or(1, Fork::count)
     }
 
     fn reload(&mut self, id: &str) {
@@ -2336,7 +2379,7 @@ impl Brain {
             return;
         }
         self.naming = (Some(query.to_string()), false, Instant::now());
-        self.request("files.find", json!({ "query": query }), Req::Named { query: query.to_string() });
+        self.request("files.find", json!({ "query": query, "session": self.current() }), Req::Named { query: query.to_string() });
     }
 
     pub fn looking(&self) -> bool {
@@ -2360,6 +2403,7 @@ impl Brain {
         self.list();
         self.look_models();
         self.look_commands();
+        self.request("workspace.branch", json!({}), Req::Git);
         // 没传完的附件接着传
         let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
         self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
@@ -2505,7 +2549,7 @@ impl Brain {
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
-            Err(_) if matches!(req, Req::Models | Req::Look | Req::News | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
+            Err(_) if matches!(req, Req::Git | Req::Models | Req::Look | Req::News | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
             Err(_) if matches!(req, Req::Search { .. } | Req::Commands | Req::Named { .. } | Req::Seek { .. }) => {
                 match req {
                     Req::Seek { name } => self.sought = Some((name, None)),
@@ -2515,6 +2559,7 @@ impl Brain {
                 }
                 return;
             }
+            Err((_, msg)) if matches!(req, Req::Dirs { .. }) => return self.refused = Some(msg),
             // 各写在自己那页上
             Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Own { new: true } | Req::Stops { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
@@ -2789,7 +2834,8 @@ impl Brain {
                 self.reask();
                 self.look_usual();
             }
-            Req::Prefs { id } => {
+            Req::Git => self.branch = r["branch"].as_str().map(str::to_string),
+            Req::Prefs { id } | Req::Dirs { id } => {
                 let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
                 // 这期间又改了：这份是旧的，把改的送去再说
                 if !c.unsaved.is_empty() {
@@ -3250,6 +3296,7 @@ impl Brain {
                 let (what, id) = (data["what"].as_str().unwrap_or(""), session.to_string());
                 match what {
                     "models" => return self.look_models(),
+                    "branch" => return self.branch = data["branch"].as_str().map(str::to_string),
                     "gone" => {
                         self.gone(&id);
                         return self.removed.push(id);
@@ -3635,6 +3682,10 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
                     // 没有结果的是做到一半被停下的
                     m.blocks.push(tool(s(&c["id"]), s(&c["function"]["name"]), &c["function"]["arguments"], "没做完"));
+                }
+                // 交付完大脑另外问出来的「可以接着做」：历史里没有这次调用，单独记着
+                if item["x_edith_next"].is_object() {
+                    m.blocks.push(tool(String::new(), crate::next::TOOL.into(), &item["x_edith_next"], "完成"));
                 }
             }
             "tool" => {
@@ -4475,6 +4526,14 @@ mod tests {
     }
 
     #[test]
+    fn a_card_asked_for_afterwards_is_still_there() {
+        let one = json!({ "role": "assistant", "content": "好了，要接着做说一声。", "x_edith_next": { "text": "做登录", "apart": true } });
+        let blocks = &history(&[one], 0)[0].blocks;
+        let Some(Block::Tool(t)) = blocks.last() else { panic!("没有卡片") };
+        assert_eq!((t.name.as_str(), t.status, &t.arguments["text"], &t.arguments["apart"]), (crate::next::TOOL, "完成", &json!("做登录"), &json!(true)));
+    }
+
+    #[test]
     fn history_groups_a_turn_and_hides_notes_for_the_model() {
         let items = [
             json!({ "role": "user", "content": "（能力「x」（command）在你工作时补充了下面这段：）\n看看\n\n（发出时间：2026年12月22日 周二 15:00）" }),
@@ -4759,7 +4818,7 @@ mod tests {
         say(&mut b, "只聊天");
         let top = b.current().unwrap().to_string();
         let id = b.spawn(&top, "原样回答：图压好了", &other);
-        until(&mut [&mut b], "做完了", |b| b[0].unseen.contains(&id));
+        until(&mut [&mut b], "做完了", |b| b[0].unseen.contains(&id) && b[0].summaries.iter().any(|s| s.id == id));
         let kid = b.summaries.iter().find(|s| s.id == id).unwrap();
         assert_eq!((kid.parent.as_deref(), b.current(), b.lost.len()), (Some(top.as_str()), Some(top.as_str()), 0));
         assert!(!shows(&b).join("\n").contains("图压好了"), "跟原来那段没关系，不送回去");
@@ -4772,6 +4831,42 @@ mod tests {
         let id = b.spawn("00000000-0000-4000-8000-000000000000", "只聊天", "");
         until(&mut [&mut b], "没开成", |b| !b[0].lost.is_empty());
         assert!(b.lost == [id.clone()] && b.refused.is_some() && !b.summaries.iter().any(|s| s.id == id));
+    }
+
+    /// 目录旁边的分支换了跟着换；给这段会话另外加一个目录，@ 找得到，另开一段带过去，再去掉
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn knows_the_branch_and_takes_more_directories() {
+        let w = World::new("dirs");
+        let (git, other) = (w.root.join("work/.git"), w.root.join("另一个"));
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(other.join("logo.svg"), "").unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "分支", |b| b[0].branch.as_deref() == Some("main"));
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/登录\n").unwrap();
+        until(&mut [&mut b], "换了分支", |b| b[0].branch.as_deref() == Some("登录"));
+        say(&mut b, "只聊天");
+        until(&mut [&mut b], "会不会加", |b| b[0].dirs().is_some());
+        let (id, dir) = (b.current().unwrap().to_string(), other.to_string_lossy().into_owned());
+        b.add_dir(&id, dir.clone());
+        until(&mut [&mut b], "加上了", |b| b[0].dirs() == Some(std::slice::from_ref(&dir)));
+        b.add_dir(&id, w.root.join("没有").to_string_lossy().into_owned());
+        until(&mut [&mut b], "没有的加不上", |b| b[0].refused.as_ref().is_some_and(|why| why.contains("没有这个目录")));
+        b.find_files("logo");
+        until(&mut [&mut b], "找到了", |b| b[0].named.iter().any(|name| name.ends_with("另一个/logo.svg")));
+        until(&mut [&mut b], "存好了", |b| idle(b[0]) && b[0].conv.as_ref().is_some_and(|c| !c.history.is_empty()));
+        let last = b.conv.as_ref().unwrap().history.len() - 1;
+        b.part(last);
+        until(&mut [&mut b], "另开一段", |b| b[0].parted.is_some());
+        let new = b.parted.take().unwrap();
+        b.open(&new);
+        until(&mut [&mut b], "带过去了", |b| b[0].current() == Some(new.as_str()) && b[0].dirs().is_some_and(|all| all.len() == 1));
+        b.drop_dir(0);
+        until(&mut [&mut b], "去掉了", |b| b[0].dirs().is_some_and(<[String]>::is_empty) && b[0].pending.is_empty());
+        b.open(&id);
+        until(&mut [&mut b], "原来那段还在", |b| b[0].dirs().is_some_and(|all| all.len() == 1));
     }
 
     /// 会话里开一段子会话：列在它下面，两边都看得出是谁说的；自己也能在它下面开
@@ -5634,7 +5729,7 @@ mod tests {
         let sent = requests(&w).pop().unwrap();
         assert_eq!((sent["model"].as_str(), sent["reasoning_effort"].as_str()), (Some("other"), Some("high")), "{sent}");
         assert!(sent["messages"][0]["content"].as_str().unwrap().contains("工作方式：工作流"));
-        let want = Prefs { mode: "full".into(), thinking: "high".into(), engine: "E2".into(), team: "workflow".into() };
+        let want = Prefs { mode: "full".into(), thinking: "high".into(), engine: "E2".into(), team: "workflow".into(), dirs: Some(Vec::new()) };
         // 在干的时候换：说得出还用着的是哪个，换回来、做完了就不说
         b.send(r#"调用工具 run_shell 参数 {"command":"sleep 2"}"#.into(), false);
         until(&mut [&mut b], "在干", |b| b[0].generating());

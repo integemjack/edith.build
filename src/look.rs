@@ -18,9 +18,9 @@ roles!(
     BG, SIDE, INK, ACCENT, // 底、侧边栏、正文、强调
     SOFT, DIM, FAINT, // 次一等的字，越来越淡
     FILL1, FILL2, FILL3, // 块、按钮、按钮选着 / 边框
-    TINT1, TINT2, TINT, SELECT, HEAD, // 掺了强调色的：卡片、卡片里的行、主要按钮、选中的字、工具行的字
+    TINT2, TINT, SELECT, HEAD, // 掺了强调色的：改动过的行、主要按钮、选中的字、工具行的字
     GREEN, RED, AMBER, BLUE, VIOLET, YELLOW, CYAN, MAIN, // 信号色、代码着色、时间线
-    GREEN_LINE, RED_LINE, AMBER_BG, GREEN_BG, RED_BG // 改动的行、提醒的卡片、按钮
+    GREEN_LINE, RED_LINE, AMBER_BG, GREEN_BG, RED_BG // 改动的行、找到的字、按钮
 );
 const COUNT: usize = Index::Count as usize;
 
@@ -59,7 +59,7 @@ fn table(scheme: &Scheme, dark: bool) -> [u32; COUNT] {
         bg, side, ink, accent,
         ink_on(0.82), ink_on(0.64), ink_on(0.5),
         fill(0.07), fill(0.11), fill(0.18),
-        on(accent, 0.1), on(accent, 0.18), on(accent, 0.32), on(accent, 0.45), mix(ink_on(0.64), accent, 0.4),
+        on(accent, 0.18), on(accent, 0.32), on(accent, 0.45), mix(ink_on(0.64), accent, 0.4),
         green, red, amber, blue, violet, yellow, cyan, main,
         on(green, 0.16), on(red, 0.16), on(amber, 0.12), on(green, 0.35), on(red, 0.35),
     ]
@@ -139,7 +139,7 @@ mod tests {
                     let c = contrast(at(&t, fg), at(&t, bg));
                     assert!(c >= least, "{} 深色={dark} 角色 {} 在 {} 上只有 {c:.2}", scheme.0, fg - ROLE, bg - ROLE);
                 };
-                for bg in [BG, SIDE, FILL1, FILL2, TINT1, AMBER_BG] {
+                for bg in [BG, SIDE, FILL1, FILL2, AMBER_BG] {
                     check(INK, bg, 7.0);
                     check(SOFT, bg, 6.0);
                 }

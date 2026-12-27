@@ -40,7 +40,7 @@ impl Menu {
 
     /// 不挨着输入框的：画在最上面，窗口里哪都放得下
     pub fn roams(&self) -> bool {
-        matches!(self.pref, Pref::Machine | Pref::Dir)
+        matches!(self.pref, Pref::Machine | Pref::Dir | Pref::Here)
     }
 
     /// 走在哪一块里：最靠外的、走到了某一行的
@@ -299,12 +299,14 @@ impl State {
             Pref::Plus if i == 0 => Some((Icon::Clip, look::SOFT)),
             _ if on => Some((Icon::Check, look::ACCENT)),
             Pref::Machine => Some((State::machine_icon(value), look::SOFT)),
+            Pref::Here => Some((crate::here::sign(value), look::SOFT)),
             Pref::Dir => Some((if value == machines::ADD { Icon::Plus } else { Icon::Folder }, look::SOFT)),
             _ => None,
         };
         let drop = match pref {
             Pref::Machine => machines::all().iter().position(|m| m.host == *value).map(|n| Hit::Machine(Do::Drop(n))),
             Pref::Dir if !on => self.places.recent.iter().position(|p| p.dir == *value && p.host.as_deref().unwrap_or("") == self.host()).map(Hit::Forget),
+            Pref::Here => self.brain.dirs().and_then(|all| all.iter().position(|dir| dir == value)).map(Hit::DropDir),
             _ => None,
         };
         let warn = pref == Pref::Dir && self.gone.contains(value);
@@ -350,9 +352,9 @@ impl State {
         (list, now.map_or(usize::MAX, |n| n + 2))
     }
 
-    /// 弹出换目录的菜单：从输入框下面的按钮上弹；正说着话没有这个按钮，从左上角弹
+    /// 弹出换目录的菜单：从输入框下面的目录上弹；没有画它的时候从左上角弹
     pub fn open_dirs(&mut self) {
-        let from = self.hits.iter().find(|h| h.1 == Hit::Menu(Pref::Dir)).map_or([12.0, 0.0, 0.0, HEADER_H], |h| h.0);
+        let from = self.hits.iter().find(|h| matches!(h.1, Hit::Menu(Pref::Dir | Pref::Here))).map_or([12.0, 0.0, 0.0, HEADER_H], |h| h.0);
         self.open_menu(Pref::Dir, from);
     }
 
@@ -509,7 +511,12 @@ impl State {
             if let Some(hit) = l.drop.filter(|_| l.lit) {
                 let r = [x + w - 32.0, ry + (row - 22.0) / 2.0, 22.0, 22.0];
                 self.text.push(Src::Icon(Icon::Close, 12), r[0] + 5.0, r[1] + 5.0, clip, look::BG);
-                self.explain(if matches!(hit, Hit::Forget(_)) { "从最近里去掉" } else { "从列表移除；那台上的 EDITH 和会话都还在" }, r, clip);
+                let what = match hit {
+                    Hit::Forget(_) => "从最近里去掉",
+                    Hit::DropDir(_) => "这段会话不再用它，里面的东西不动",
+                    _ => "从列表移除；那台上的 EDITH 和会话都还在",
+                };
+                self.explain(what, r, clip);
                 self.hit_in(r, clip, hit);
             }
         }
@@ -584,6 +591,10 @@ impl State {
             // 去掉一个：菜单还开着
             Some(Hit::Forget(i)) => {
                 self.places.forget(i);
+                self.menu_go(0);
+            }
+            Some(Hit::DropDir(i)) => {
+                self.brain.drop_dir(i);
                 self.menu_go(0);
             }
             Some(Hit::Machine(Do::Drop(i))) => {

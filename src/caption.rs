@@ -193,6 +193,19 @@ fn system(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
             return upper_edge(h, x, y).or_else(|| knob(h, x, y)).map(|hit| LRESULT(hit as isize));
         }
+        // 三个按钮在哪：贴靠布局照着它摆。系统答的是它自己的标题栏，只有三十来高，布局会盖住我们按钮的下边
+        WM_GETTITLEBARINFOEX => unsafe {
+            let done = DefWindowProcW(h, m, w, l);
+            if let (Some(all), info) = (row(h), l.0 as *mut TITLEBARINFOEX) && !info.is_null() {
+                let wide = seat_of(h, |s| s.knob.0);
+                (*info).rcTitleBar.bottom = all.bottom;
+                for (i, at) in [5, 3, 2].into_iter().enumerate() {
+                    let right = all.right - wide * i as i32;
+                    (*info).rgrect[at] = RECT { left: right - wide, right, ..all };
+                }
+            }
+            return Some(done);
+        },
         WM_NCMOUSEMOVE => hover(h),
         // 离开的那一声不可靠（从画布上过来时会先报一声假的），另有定时器盯着
         WM_NCMOUSELEAVE | WM_MOUSEMOVE if seat_of(h, |s| s.over.is_some() || s.down.is_some()) => hover(h),
@@ -232,14 +245,20 @@ fn system(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     None
 }
 
-/// 屏幕上这一点是哪个按钮
-fn knob(h: HWND, x: i32, y: i32) -> Option<u32> {
+/// 按钮的那一行，在屏幕上的哪儿。没有画按钮的是 None
+fn row(h: HWND) -> Option<RECT> {
     let ((wide, high), mut all, mut at) = (seat_of(h, |s| s.knob), RECT::default(), POINT::default());
     if wide == 0 || unsafe { GetClientRect(h, &mut all).is_err() || !ClientToScreen(h, &mut at).as_bool() } {
         return None;
     }
-    let (from_right, down) = (at.x + all.right - 1 - x, y - at.y);
-    (from_right >= 0 && (0..deep_top(h) + high).contains(&down)).then(|| BUTTONS.get((from_right / wide) as usize).copied()).flatten()
+    Some(RECT { left: at.x, top: at.y, right: at.x + all.right, bottom: at.y + deep_top(h) + high })
+}
+
+/// 屏幕上这一点是哪个按钮
+fn knob(h: HWND, x: i32, y: i32) -> Option<u32> {
+    let (all, wide) = (row(h)?, seat_of(h, |s| s.knob.0));
+    let from_right = all.right - 1 - x;
+    (from_right >= 0 && (all.top..all.bottom).contains(&y)).then(|| BUTTONS.get((from_right / wide) as usize).copied()).flatten()
 }
 
 /// 鼠标这会儿在哪个按钮上；在的时候一直盯着，走了才停

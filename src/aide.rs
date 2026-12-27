@@ -17,7 +17,7 @@ use crate::composer::Composer;
 use crate::dictate::Wave;
 use crate::gfx::{Quad, NO_CLIP};
 use crate::icon::Icon;
-use crate::inset::{Seat, plate};
+use crate::inset::Seat;
 use crate::pages::{Kind, Page};
 use crate::parley::{self, In, Parley};
 use crate::proto::{Answer, Conn, Incoming};
@@ -1541,7 +1541,7 @@ impl State {
         let Some((lines, close)) = self.aide_bar(w) else { return };
         let h = lines.len() as f32 * 21.0 + 22.0;
         let y = bottom - h;
-        quads.push(Quad::fill([x, y, w, h], look::FILL2, 16.0, NO_CLIP));
+        quads.push(crate::gfx::ring([x, y, w, h], self.scale(), 16.0, NO_CLIP));
         // 说着话：前面是在听 / 在想 / 在说的样子
         let side = if self.aide.talk.is_some() { TALK } else { 0.0 };
         if side > 0.0 {
@@ -1565,7 +1565,7 @@ impl State {
         if e.data["approval"]["state"] == "resolving" {
             text = "正在转达…".into();
         } else if e.data["approvalEventID"].is_string() {
-            out.keys = vec![("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL3, Hit::AideDecide(false))];
+            out.keys = vec![("批准".into(), look::GREEN_BG, Hit::AideDecide(true)), ("拒绝".into(), look::FILL2, Hit::AideDecide(false))];
             // 光看这几行定不了的：去那边看它在干什么
             if let Some(i) = a.board.at_row(e.data["conversationID"].as_str().unwrap_or("")) {
                 out.keys.push(("去会话里看".into(), look::FILL3, Hit::BoardOpen(i)));
@@ -1582,13 +1582,13 @@ impl State {
             let one = |(i, (label, detail)): (usize, (String, String))| crate::quiz::Choice::new(&label, &detail, best == Some(i as u64), out.many && picks.on.contains(&i), w - 28.0);
             out.options = options.into_iter().enumerate().map(one).collect();
             if out.many {
-                out.keys.push(("确定".into(), if picks.on.is_empty() { look::FILL3 } else { look::TINT }, Hit::AideChosen));
+                out.keys.push(("确定".into(), if picks.on.is_empty() { look::FILL2 } else { look::TINT }, Hit::AideChosen));
             }
             // 会话停在那儿问的：也能去那边答
             if card["call"].is_string() && let Some(i) = a.board.at_row(card["conversationID"].as_str().unwrap_or("")) {
-                out.keys.push(("去会话里答".into(), look::FILL3, Hit::BoardOpen(i)));
+                out.keys.push(("去会话里答".into(), look::FILL2, Hit::BoardOpen(i)));
             }
-            out.keys.push(("跳过".into(), look::FILL3, Hit::AideSkip));
+            out.keys.push(("跳过".into(), look::FILL2, Hit::AideSkip));
         }
         out.text = wrap(&text, 13.5, w - 66.0);
         Some(out)
@@ -1630,7 +1630,7 @@ impl State {
         let from = 16.0 + card.text.len() as f32 * 21.0;
         let foot = from + card.options.iter().map(|o| o.tall() + 6.0).sum::<f32>();
         let h = foot + if rows == 0 { 6.0 } else { 24.0 + rows as f32 * 34.0 };
-        let Some((x, y, clip)) = plate(seat, w, h, look::AMBER_BG, quads) else { return h };
+        let Some((x, y, clip)) = self.plate(seat, w, h, quads) else { return h };
         self.aide.showing = self.aide.waiting().map(|e| e.id.clone()).unwrap_or_default();
         // 关掉只是先不答，它还等着
         self.close_sign(x + w, y, Hit::AideLater, clip, quads);

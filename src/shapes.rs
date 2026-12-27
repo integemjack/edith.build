@@ -76,6 +76,9 @@ const TURN: f32 = 0.6;
 const SPINNER: f32 = 99.0;
 /// 占位的灰条（着色器里也是）；内容来了多久淡掉（秒）
 const BONE: f32 = 98.0;
+/// 闪的点（着色器里也是）；亮一下暗一下多久（秒，着色器里也是）
+const DOT: f32 = 97.0;
+const BLINK: f32 = 1.2;
 const FADE: f32 = 0.18;
 /// 列表里停着的：换过一次，这么久以后才再换（秒）
 const REST: f32 = 1.4;
@@ -149,6 +152,8 @@ pub struct Shapes {
     /// 到这时候为止还有没变完、没停稳的
     busy_until: f32,
     running: bool,
+    /// 有点在闪
+    blinking: bool,
     /// 有一个变完了还要接着变
     next: bool,
     /// 停着的什么时候该再换
@@ -178,6 +183,7 @@ impl Shapes {
             frame: 0,
             busy_until: 0.0,
             running: false,
+            blinking: false,
             next: false,
             again: None,
             drawn: [1.0, 1.0, 1.0],
@@ -198,13 +204,13 @@ impl Shapes {
             self.poses.clear();
         }
         // 没有在动的：时间从头数，开几天也不会因为数太大而一顿一顿
-        if self.poses.is_empty() && !self.running && self.bones.is_empty() {
+        if self.poses.is_empty() && !self.running && !self.blinking && self.bones.is_empty() {
             self.t0 = Instant::now();
         }
         self.frame += 1;
         self.now = self.t0.elapsed().as_secs_f32();
         self.bones = self.all.drain(..).filter(|i| i.shape[0] == BONE).collect();
-        (self.running, self.busy_until, self.next, self.again) = (false, 0.0, false, None);
+        (self.running, self.blinking, self.busy_until, self.next, self.again) = (false, false, 0.0, false, None);
     }
 
     /// 放一个。key：哪个地方的（换了形状就从原来那个变过去）；solid：多不透明
@@ -272,6 +278,16 @@ impl Shapes {
         self.all.push(Inst { rect: r, clip, shape: [SPINNER, 0.0, 0.0, 0.0], look: [0.0, 1.0, 0.0, 0.0], speed: [rgb[0], rgb[1], rgb[2], 0.0] });
     }
 
+    /// 一个小圆点；blink：一亮一暗地闪，不然一直亮着
+    pub fn dot(&mut self, r: [f32; 4], clip: [f32; 4], color: u32, blink: bool) {
+        let blink = blink && !self.calm;
+        self.blinking |= blink;
+        let [red, green, blue, _] = crate::gfx::rgba(color, 1.0);
+        // 靠 CPU 画的只有亮、暗两下，不慢慢变
+        let how = if !blink { 0.0 } else if self.soft { 1.0 } else { 2.0 };
+        self.all.push(Inst { rect: r, clip, shape: [DOT, how, 0.0, 0.0], look: [0.0, 1.0, 0.0, 0.0], speed: [red, green, blue, 0.0] });
+    }
+
     /// 占位的灰条，一道光从左往右扫过去。span：光从哪扫到哪；colors：条、光
     pub fn bone(&mut self, r: [f32; 4], radius: f32, clip: [f32; 4], span: [f32; 2], colors: [u32; 2]) {
         self.running |= !self.soft && !self.calm;
@@ -321,7 +337,17 @@ impl Shapes {
 
     /// 还有在动的
     pub fn moving(&self) -> bool {
-        !self.all.is_empty() && (self.running || self.changing())
+        !self.all.is_empty() && (self.running || self.blinking || self.changing())
+    }
+
+    /// 隔多久画下一帧：正在变的要顺，平时慢慢转的不用；别的窗口在前面时更不用
+    pub fn pace(&self, front: bool) -> Duration {
+        if !self.running && !self.changing() {
+            // 只有点在闪；靠 CPU 画的等到该亮、该暗的时候才画
+            let half = BLINK / 2.0;
+            return if self.soft { Duration::from_secs_f32(half - self.now % half + 0.02) } else { Duration::from_millis(100) };
+        }
+        Duration::from_millis(if self.soft { 80 } else if self.changing() { 16 } else if front { 42 } else { 100 })
     }
 
     /// 有正在变、正在停下来的
@@ -465,6 +491,13 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
 
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
   if (o.p.x < o.clip.x || o.p.y < o.clip.y || o.p.x > o.clip.z || o.p.y > o.clip.w) { discard; }
+  if (o.shape.x > 96.0 && o.shape.x < 98.0) { // 闪的点
+    let d = length(o.p - o.rect.xy - o.rect.zw * 0.5) - 0.5 * o.rect.z;
+    let t = fract(u.time / 1.2);
+    let wave = select(1.0, select(0.5 + 0.5 * cos(TAU * t), step(t, 0.5), o.shape.y < 1.5), o.shape.y > 0.5);
+    let a = clamp(0.5 - d * u.scale, 0.0, 1.0) * mix(0.18, 1.0, wave);
+    return vec4<f32>(o.speed.xyz * a, a);
+  }
   if (o.shape.x > 97.0 && o.shape.x < 99.0) { // 占位的灰条：扫过去的光照窗口的横向位置算，几条是同一道
     let half = o.rect.zw * 0.5; let r = min(o.shape.z, min(half.x, half.y));
     let q = abs(o.p - o.rect.xy - half) - half + vec2<f32>(r);
@@ -589,6 +622,31 @@ mod tests {
                 assert!(solid > least, "第 {i} 个形体第 {col} 格只有 {solid} 个点");
             }
         }
+    }
+
+    /// 闪的点：亮的时候看得清，暗的时候也还在；不闪的一直亮着。只有点在闪时隔久一点才画
+    #[test]
+    fn a_dot_blinks_and_stays_cheap() {
+        let Some((_alone, device, queue)) = crate::gfx::alone() else { return };
+        let mut s = Shapes::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        s.begin();
+        s.calm = false;
+        assert!(!s.moving());
+        s.dot([4.0, 4.0, 8.0, 8.0], crate::gfx::NO_CLIP, 0x3366FF, false);
+        assert!(!s.moving(), "不闪的不用重画");
+        s.dot([20.0, 4.0, 8.0, 8.0], crate::gfx::NO_CLIP, 0x3366FF, true);
+        assert!(s.moving() && s.pace(true) == Duration::from_millis(100));
+        s.upload(&device, &queue, [32.0, 16.0], 1.0);
+        let seen = |t: f32| {
+            queue.write_buffer(&s.uniform, 0, bytemuck::cast_slice(&[32.0, 16.0, 1.0, t]));
+            let rgba = crate::gfx::offscreen(&device, &queue, (32, 16), wgpu::Color::TRANSPARENT, |pass| s.draw(pass));
+            [8, 24].map(|x: usize| rgba[(8 * 32 + x) * 4 + 3])
+        };
+        let ([still, bright], [same, dim]) = (seen(BLINK), seen(BLINK * 1.5));
+        assert!(still == 255 && same == 255 && bright > 250 && (30..90).contains(&dim), "{still} {bright} {same} {dim}");
+        // 靠 CPU 画的：下一次正好在该换的时候
+        (s.soft, s.now) = (true, BLINK * 0.25);
+        assert!((0.3..0.35).contains(&s.pace(true).as_secs_f32()));
     }
 
     #[test]

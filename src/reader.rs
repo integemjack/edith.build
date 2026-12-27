@@ -176,6 +176,7 @@ fn plain(hit: Hit) -> &'static str {
         Hit::ClosePicker | Hit::CloseFind => "关掉",
         Hit::DropFile(_) => "去掉这个附件",
         Hit::Forget(_) => "从最近里去掉",
+        Hit::DropDir(_) => "去掉这个目录",
         Hit::Machine(crate::machines::Do::Drop(_)) => "从列表移除",
         Hit::Composer => "给 EDITH 的话",
         Hit::Field(crate::pages::RENAME) => "新名字",

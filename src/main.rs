@@ -50,6 +50,7 @@ mod fonts;
 mod frame;
 mod gfx;
 mod give;
+mod here;
 mod icon;
 mod kin;
 mod improve;
@@ -162,7 +163,7 @@ const MODES: [(&str, &str, &str); 3] =
 const HOLD: Duration = Duration::from_millis(400);
 const HEADER_H: f32 = match () {
     _ if cfg!(target_os = "macos") => 52.0,
-    _ if cfg!(windows) => 36.0,
+    _ if cfg!(windows) => 42.0,
     _ => 46.0,
 };
 /// 标题行里的按钮从哪开始（高 28，居中）
@@ -195,6 +196,8 @@ enum UserEvent {
     Reconnect,
     /// 系统的选文件夹窗口选好了
     Picked(String),
+    /// 选好了另外加给哪段会话的目录（here.rs）
+    Also(String, String),
     /// 选好了要附上的文件
     Files(Vec<PathBuf>),
     /// 要传到别的机器去的照片转好了：名字、内容
@@ -403,6 +406,8 @@ enum Hit {
     /// 最近的第几个、忘掉第几个、第几台机器、第几个输入框
     Recent(usize),
     Forget(usize),
+    /// 去掉这段会话另外加的第几个目录
+    DropDir(usize),
     Host(usize),
     Field(usize),
     /// Agent 树：开关、停掉选中的
@@ -430,6 +435,8 @@ enum Hit {
     Retry(usize),
     /// 出错停下的接着做
     GoOn,
+    /// 那张卡片关掉
+    StoppedDrop,
     CopyMsg(usize),
     /// 到这条回答为止另开一段
     Part(usize),
@@ -1142,17 +1149,15 @@ fn open_url(url: &str) {
 fn open_with_system(what: &str) {
     // 测试用：换个程序开（EDITH_OPEN），不动用户的浏览器
     let given = std::env::var("EDITH_OPEN").unwrap_or_default();
-    let (program, args): (&str, &[&str]) = if !given.is_empty() {
-        (&given, &[])
-    } else if cfg!(target_os = "macos") {
-        ("open", &[])
-    } else if cfg!(windows) {
-        ("rundll32", &["url.dll,FileProtocolHandler"])
-    } else {
-        ("xdg-open", &[])
-    };
+    #[cfg(windows)]
+    if given.is_empty() {
+        // 目录末尾带上斜杠：旁边有同名的 .exe 时不会当成它
+        let dir = !what.contains("://") && !what.ends_with('\\') && std::path::Path::new(what).is_dir();
+        return here::shell(&format!("{what}{}", if dir { "\\" } else { "" }), "", "");
+    }
+    let program = if !given.is_empty() { &given } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let mut command = net::command(program);
-    command.args(args).arg(what);
+    command.arg(what);
     launch(command, what);
 }
 
@@ -1340,6 +1345,7 @@ impl State {
             machines::After::Nothing => {}
             machines::After::Files => self.pick_files(proxy),
             machines::After::Browse => self.browse(proxy),
+            machines::After::Add(id) => self.pick_more(id, proxy),
             machines::After::Go(place) => self.go_to(place, o, proxy),
             machines::After::Carry => _ = self.press_bring(Hit::Carry, o),
         }
@@ -1851,6 +1857,7 @@ impl State {
             }
             Pref::Machine => return self.machine_choices(),
             Pref::Dir => return self.dir_choices(),
+            Pref::Here => return self.here_choices(),
             Pref::Context => return (Vec::new(), usize::MAX), // 自己画（menus.rs）
         };
         let at = list.iter().position(|c| c.0 == now).unwrap_or(if matches!(pref, Pref::Thinking) { usize::MAX } else { 0 });
@@ -1863,6 +1870,7 @@ impl State {
         match menu.pref {
             Pref::Machine => return self.choices(menu.pref).0.get(i).map_or(machines::After::Nothing, |c| self.choose_machine(&c.0)),
             Pref::Dir => return self.choices(menu.pref).0.get(i).map_or(machines::After::Nothing, |c| self.choose_dir(&c.0)),
+            Pref::Here => return self.choices(menu.pref).0.get(i).map_or(machines::After::Nothing, |c| self.choose_here(&c.0)),
             Pref::Plus => match self.plus(i) {
                 Some(at) => (menu.pref, i) = at,
                 None => return if i == 0 { machines::After::Files } else { machines::After::Nothing },
@@ -1884,7 +1892,7 @@ impl State {
         }
         let Some((value, ..)) = list.get(i).filter(|_| i != now) else { return };
         match pref {
-            Pref::Context | Pref::Machine | Pref::Dir => {}
+            Pref::Context | Pref::Machine | Pref::Dir | Pref::Here => {}
             Pref::For(job) => self.assign(job, value),
             _ => self.brain.choose(pref, value),
         }
@@ -1973,10 +1981,14 @@ impl State {
             r[2] + 2.0
         };
         let mut x = cr[0] + 6.0;
-        // 还没说话：在哪个目录里干（同 Friday）；说了话就不能换了
-        if let Some(place) = self.place.as_ref().filter(|_| self.brain.fresh() && self.brain.parent().is_none() && self.alone.is_none()) {
-            let (dir, whole, hit) = (place.name(), place.short(), Hit::Menu(Pref::Dir));
-            let (k, lw, lh) = self.text.label(&format!("{dir} ▾"), 12.5, false, Some(150.0));
+        // 在哪个目录里干。还没说话的点了换一个（同 Friday）；说了话就不能换了，点了是打开、复制、另外加一个
+        if let Some(place) = self.place.as_ref() {
+            let free = self.brain.fresh() && self.brain.parent().is_none() && self.alone.is_none();
+            let more = self.brain.dirs().filter(|_| !free).unwrap_or_default();
+            let (dir, hit) = (place.name(), Hit::Menu(if free { Pref::Dir } else { Pref::Here }));
+            let whole = [place.short()].into_iter().chain(more.iter().cloned()).collect::<Vec<_>>().join("\n");
+            let plus = if more.is_empty() { String::new() } else { format!(" +{}", more.len()) };
+            let (k, lw, lh) = self.text.label(&format!("{dir}{plus} ▾"), 12.5, false, Some(150.0));
             let r = [x, y, lw + 36.0, 26.0];
             under(self, r, hit, quads);
             self.text.push(Src::Icon(icon::Icon::Folder, 14), x + 8.0, y + 6.0, NO_CLIP, look::DIM);
@@ -1997,6 +2009,20 @@ impl State {
         let think = thinking.as_ref().map_or(0.0, |t| self.text.label(t, 12.5, false, Some(120.0)).1 + 16.0);
         let mut right = cr[0] + cr[2] - 6.0;
         let edge = right - think - whole.min(110.0) - ARROW - 27.0;
+        // 目录旁边：在 git 的哪个分支。后面那几样先占着，剩下的写不全、又看不出是哪个的就不写
+        let marks = [Pref::Mode, Pref::Team].map(|pref| self.choices(pref)).into_iter().filter(|(_, at)| *at > 0).filter_map(|(list, at)| list.get(at).map(|c| c.1.clone()));
+        let part = self.brain.conv.as_ref().and_then(|c| c.usage.as_ref()).map(|u| u.percent());
+        let after: Vec<String> = marks.chain((!self.brain.next_turn().is_empty()).then(|| "下一轮生效".into())).chain(part).collect();
+        let room = (edge - x - after.iter().map(|label| self.text.label(label, 12.5, false, Some(120.0)).1 + 22.0).sum::<f32>()).min(180.0);
+        let whole = self.brain.branch.as_ref().map(|branch| self.text.label(branch, 12.5, false, None).1 + 22.0);
+        if let Some(branch) = self.brain.branch.clone().filter(|_| self.place.is_some() && (room > 90.0 || whole.is_some_and(|w| w <= room))) {
+            let (k, lw, lh) = self.text.label(&branch, 12.5, false, Some(room - 22.0));
+            let r = [x, y, lw + 22.0, 26.0];
+            self.text.push(Src::Icon(icon::Icon::Branch, 13), x + 2.0, y + 6.5, NO_CLIP, look::DIM);
+            self.text.push(Src::Label(k), x + 18.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
+            self.explain(&format!("git 分支：{branch}"), r, NO_CLIP);
+            x += r[2] + 6.0;
+        }
         // 权限、模式收在加号里；不是平常那样的写出来，免得忘了开着「完全」
         for pref in [Pref::Mode, Pref::Team] {
             let (list, at) = self.choices(pref);
@@ -2269,16 +2295,6 @@ impl State {
             let (k, lw, lh) = self.text.label(text, 12.5, false, Some(cr[2] - 120.0));
             self.text.push(Src::Label(k), cr[0] + 16.0, y + (28.0 - lh) / 2.0, NO_CLIP, look::AMBER);
             self.button(cr[0] + 16.0 + lw + 10.0, y, label, look::FILL2, look::SOFT, hit, quads);
-        }
-        // 上一轮出错停下了：该改的去改，改好再试
-        if let Some((at, begun, model)) = self.brain.failed().filter(|_| self.editing.is_none()) {
-            y -= 34.0;
-            let mut x = cr[0] + 16.0;
-            if let Some(i) = model {
-                x += self.button(x, y, "改模型", look::TINT, look::INK, Hit::Serve(services::Do::Of(i)), quads)[2] + 8.0;
-            }
-            let (word, hit) = if begun { ("接着做", Hit::GoOn) } else { ("再试一次", Hit::Retry(at)) };
-            self.button(x, y, word, if model.is_some() { look::FILL2 } else { look::TINT }, look::INK, hit, quads);
         }
         // 发出去那边没应的
         match self.brain.stuck().map(|says| says.join(" ")) {
@@ -2633,7 +2649,10 @@ impl State {
         if cut {
             let (k, lw, lh) = self.text.label("没连着，点这里再连", 12.5, false, Some(wide - 44.0));
             let r = [8.0, h - 78.0, wide - 17.0, 34.0];
-            quads.push(Quad::fill(r, look::AMBER_BG, 10.0, clip));
+            if self.over(r) {
+                quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, clip));
+            }
+            quads.push(gfx::ring(r, self.scale(), 10.0, clip));
             self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] - lh) / 2.0, clip, look::INK);
             self.hint(&self.state_line().0, r, clip);
             self.hits.push((r, Hit::Connect));
@@ -2832,6 +2851,7 @@ impl State {
             self.chat.apply(d);
         }
         self.chat.mouse = if self.hold == Hold::None && self.menu.is_none() && self.popup.is_none() { self.mouse } else { (-1.0, -1.0) };
+        self.chat.scale = self.scale();
         let t_layout = Instant::now();
         self.refind();
         self.chat.stats.sync_shaped = 0;
@@ -4040,6 +4060,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 Some(UserEvent::Installed(host, want, done)) => st.installed(host, want, done, &o, &post),
                 Some(UserEvent::Picked(dir)) if st.picked_store(&dir) || st.picked_plugin(&dir) || st.picked_key(&dir) => {}
                 Some(UserEvent::Picked(dir)) => st.choose_place(local(&dir), &o, &post),
+                Some(UserEvent::Also(id, dir)) => st.brain.add_dir(&id, dir),
                 _ => {}
             }
             st.poll(&o, &post);
@@ -4471,6 +4492,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::CloseTerminal) => st.close_terminal(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
                             Some(Hit::Edit(at)) => st.edit(at),
+                            Some(Hit::StoppedDrop) => st.drop_stopped(),
                             Some(Hit::GoOn) => {
                                 st.chat.at_bottom = true;
                                 st.brain.send("接着做".into(), false);

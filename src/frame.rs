@@ -68,22 +68,65 @@ pub fn bare(attrs: WindowAttributes) -> WindowAttributes {
 /// 挂一条空的工具栏：系统的三个按钮就往下挪到标题行中间。全屏时摘掉，不然顶上多一条灰的
 #[cfg(target_os = "macos")]
 pub fn seat(window: &Window) {
-    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSView, NSWindowToolbarStyle};
+    use objc2_app_kit::NSView;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if own() {
         return;
     }
-    let Some(main) = objc2::MainThreadMarker::new() else { return };
     let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
     // 视图是这个窗口的，这会儿一定在
     let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
     let Some(ns) = view.window() else { return };
-    let want = window.fullscreen().is_none();
+    watch_full();
+    let key = &*ns as *const _ as usize;
+    let full = FULL.with_borrow_mut(|all| {
+        if window.fullscreen().is_none() {
+            all.remove(&key);
+        }
+        all.contains(&key)
+    });
+    hang(&ns, !full);
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// 全屏着、正在进出全屏的窗口：动画放完了才算不是
+    static FULL: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default();
+}
+
+#[cfg(target_os = "macos")]
+fn hang(ns: &objc2_app_kit::NSWindow, want: bool) {
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSWindowToolbarStyle};
+    let Some(main) = objc2::MainThreadMarker::new() else { return };
     if ns.toolbar().is_some() != want {
         ns.setToolbar(want.then(|| NSToolbar::new(main)).as_deref());
         ns.setToolbarStyle(NSWindowToolbarStyle::Unified);
         ns.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
     }
+}
+
+/// 听着窗口进出全屏：退完了把工具栏挂回去，三个按钮才回到原处。winit 说「不是全屏了」以后窗口不再变大小，没人再来叫 seat。
+/// 不能趁动画还在放就挂：系统收尾时把它藏起来，看着还挂着、按钮却停在上面（GitHub 的 macOS 26 上量过，FINDINGS-225）
+#[cfg(target_os = "macos")]
+fn watch_full() {
+    use objc2_app_kit::{NSWindow, NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWindowWillEnterFullScreenNotification};
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let names = unsafe { [(NSWindowWillEnterFullScreenNotification, true), (NSWindowDidEnterFullScreenNotification, true), (NSWindowDidExitFullScreenNotification, false)] };
+        for (name, full) in names {
+            let told = block2::RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
+                let Some(ns) = unsafe { note.as_ref() }.object().and_then(|o| o.downcast::<NSWindow>().ok()) else { return };
+                let key = &*ns as *const _ as usize;
+                FULL.with_borrow_mut(|all| if full { all.insert(key) } else { all.remove(&key) });
+                if !full {
+                    hang(&ns, true);
+                }
+            });
+            // 一直听着，不用留下来取消
+            unsafe { NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(name), None, None, &told) };
+        }
+    });
 }
 
 /// 换到放大比例更大的屏幕上、把比例改大了：窗口照旧那么多点，像素多了，可能比屏幕还大，输入框掉到外面去。

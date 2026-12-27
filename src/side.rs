@@ -749,19 +749,27 @@ impl State {
             return;
         }
         let (mark, cell) = (self.mark(k), [14.0 + inset, y + 5.0, 18.0, 18.0]);
+        let dot = [cell[0] + 5.5, cell[1] + 5.5, 7.0, 7.0];
         if let Some(n) = digit {
             let b = cell;
             quads.push(self.tint(b, look::FILL3, 6.0, list));
             let (key, lw, lh) = self.text.label(&n.to_string(), 11.5, true, None);
             self.text.push(Src::Label(key), b[0] + (b[2] - lw) / 2.0, b[1] + (b[3] - lh) / 2.0, list, look::SOFT);
         } else if let Some(shape) = mark.shape {
-            self.shapes.keep(&format!("side:{}", s.id), shape, cell, list);
+            // 在跑的是闪着的点；等你的、等额度的没在动，不闪
+            let (color, blink, says) = match (mark.asks, shape) {
+                (Some(answer), _) => (asked(answer).1, false, asked(answer).2),
+                (_, Shape::Wait | Shape::Clock) => (look::ACCENT, false, "额度用完了，在等，到点接着做"),
+                _ => (look::ACCENT, true, "在跑"),
+            };
+            self.shapes.dot(dot, list, color, blink);
+            self.hint(says, cell, list);
         } else if let Some(host) = self.place_of(k.at).host {
             // 远程的前面是朵云；做完了还没看的是绿的
             self.text.push(Src::Icon(Icon::Cloud, 14), cell[0] + 2.0, cell[1] + 2.0, list, if mark.done { look::GREEN } else { look::FAINT });
             self.hint(&format!("{} 上的会话{}", machines::title(&host), if mark.done { "，做完了，还没看" } else { "" }), cell, list);
         } else if mark.done {
-            quads.push(Quad::new(cell[0] + 6.0, cell[1] + 6.0, 6.0, 6.0, rgba(look::GREEN, 1.0), 3.0, list));
+            quads.push(Quad::fill(dot, look::GREEN, 3.5, list));
             self.hint("做完了，还没看", cell, list);
         }
         // 右边：等人的 > 鼠标在上面时的菜单 > 多久前

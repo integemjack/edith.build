@@ -51,6 +51,8 @@ pub struct Folders {
     waiting: bool,
     /// 正在写新目录的名字
     pub making: bool,
+    /// 选好了是另外加给哪段会话的；不是换过去
+    pub adds: Option<String>,
     child: Child,
     to: ChildStdin,
     rx: Receiver<Said>,
@@ -95,7 +97,7 @@ impl Folders {
             }
         });
         let to = child.stdin.take().unwrap();
-        let mut folders = Folders { host: host.into(), at: String::new(), dirs: Vec::new(), note: String::new(), closed: false, locked: false, waiting: false, making: false, child, to, rx };
+        let mut folders = Folders { host: host.into(), at: String::new(), dirs: Vec::new(), note: String::new(), closed: false, locked: false, waiting: false, making: false, adds: None, child, to, rx };
         folders.go(dir);
         Ok(folders)
     }
@@ -197,11 +199,15 @@ impl State {
             Do::Take => {
                 let typed = fields[0].text.trim();
                 let dir = if typed.is_empty() { f.at.clone() } else { typed.to_string() };
-                let host = f.host.clone();
+                let (host, adds) = (f.host.clone(), f.adds.take());
                 if dir.is_empty() {
                     return None;
                 }
                 self.close_page();
+                if let Some(id) = adds {
+                    self.brain.add_dir(&id, dir);
+                    return None;
+                }
                 return Some(Place { host: Some(host), dir });
             }
             _ => {}
@@ -227,7 +233,8 @@ impl State {
         let Some(f) = self.folders() else { return };
         let moved = f.listen();
         let (at, dirs, waiting, locked, making) = (f.at.clone(), f.dirs.clone(), f.waiting, f.locked, f.making);
-        let title = format!("选 {} 上的目录", machines::title(&f.host));
+        let (does, take) = if f.adds.is_some() { ("添加", "添加这个目录") } else { ("选", "选这个目录") };
+        let title = format!("{does} {} 上的目录", machines::title(&f.host));
         let (note, color) = if !f.note.is_empty() {
             (f.note.clone(), look::AMBER)
         } else if waiting {
@@ -292,7 +299,7 @@ impl State {
         self.seat_rails(x + inner);
         self.end_page();
         y += list + 20.0;
-        self.buttons(x + inner, y, &[("取消", look::FILL2, Hit::ClosePicker), ("选这个目录", look::TINT, Hit::Folders(Do::Take))], NO_CLIP, quads);
+        self.buttons(x + inner, y, &[("取消", look::FILL2, Hit::ClosePicker), (take, look::TINT, Hit::Folders(Do::Take))], NO_CLIP, quads);
     }
 }
 

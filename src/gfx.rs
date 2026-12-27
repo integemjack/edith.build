@@ -218,6 +218,11 @@ pub fn hair(s: f32) -> f32 {
     (s + 0.501).floor().max(1.0) / s
 }
 
+/// 只有一圈细边，里面不填颜色：卡片都这样
+pub fn ring(r: [f32; 4], s: f32, radius: f32, clip: [f32; 4]) -> Quad {
+    Quad { line: hair(s), ..Quad::fill(r, crate::look::FILL3, radius, clip) }
+}
+
 /// 垫在下面当边框的，比 r 大一圈
 pub fn rim(r: [f32; 4], s: f32, radius: f32, clip: [f32; 4]) -> Quad {
     let e = hair(s);

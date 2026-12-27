@@ -1,7 +1,7 @@
 //! 等批准的事、智能体问你的题、要的密钥：对话最后面的卡片（inset.rs；样子同 Friday 工具卡片里的那几种）。
 //! 题点一下选项就答，一次一题，答完最后一题一起交；在输入框里打的字算这一题的回答，多选的和勾着的一起交。
 
-use crate::inset::{Seat, plate};
+use crate::inset::Seat;
 use crate::look;
 use super::*;
 use crate::pages::KEY;
@@ -150,7 +150,7 @@ impl State {
         }
         let block = self.quiz.asked.2.len() as f32 * 18.0 + 16.0;
         let h = 40.0 + block + if at.is_empty() { 0.0 } else { 22.0 } + 48.0;
-        let Some((x, y, clip)) = plate(seat, w, h, look::AMBER_BG, under) else { return Some(h) };
+        let Some((x, y, clip)) = self.plate(seat, w, h, under) else { return Some(h) };
         let (right, x) = (x + w, x + 14.0);
         self.text.push(Src::Icon(icon, 16), x, y + 12.0, clip, look::DIM);
         // 关掉就是不许
@@ -163,7 +163,7 @@ impl State {
         if !note.is_empty() && room - tw > 60.0 {
             self.words(&note, 12.5, false, x + 34.0 + tw, y + 12.0, room - tw - 10.0, clip, look::DIM);
         }
-        under.push(Quad::fill([x, y + 40.0, w - 28.0, block], look::BG, 10.0, clip));
+        under.push(Quad::fill([x, y + 40.0, w - 28.0, block], look::FILL1, 10.0, clip));
         let lines = std::mem::take(&mut self.quiz.asked.2);
         for (i, (line, color)) in lines.iter().enumerate() {
             let oy = y + 48.0 + i as f32 * 18.0;
@@ -177,7 +177,7 @@ impl State {
             self.words(&at, 12.0, false, x, y + 47.0 + block, w - 28.0, clip, look::DIM);
         }
         let mut right = right - 14.0;
-        for (label, decision, bg, fg) in [("允许执行", "allow", look::AMBER, look::BG), ("这个会话里都行", "always", look::FILL3, look::INK), ("拒绝", "deny", look::FILL3, look::INK)] {
+        for (label, decision, bg, fg) in [("允许执行", "allow", look::AMBER, look::BG), ("这个会话里都行", "always", look::FILL2, look::INK), ("拒绝", "deny", look::FILL2, look::INK)] {
             let hit = Hit::Answer(decision);
             right -= self.button_w(label, hit, bg);
             self.button_in(right, y + h - 38.0, label, bg, fg, hit, clip, under);
@@ -228,14 +228,14 @@ impl State {
         let rows: Vec<Choice> = ask.options.iter().enumerate().map(|(i, (label, detail))| Choice::new(label, detail, ask.recommended == Some(i), self.quiz.picked.contains(&i), room)).collect();
         let top = if all > 1 { 38.0 } else { 12.0 };
         let h = top + title.len() as f32 * 21.0 + 8.0 + rows.iter().map(|r| r.tall() + 6.0).sum::<f32>() + 44.0;
-        let Some((x, y, clip)) = plate(seat, w, h, look::TINT1, under) else { return Some(h) };
+        let Some((x, y, clip)) = self.plate(seat, w, h, under) else { return Some(h) };
         // 关掉就是跳过
         let left = self.close_sign(x + w, y, Hit::SkipAsk, clip, under) - 6.0;
         let x = x + 14.0;
         if all > 1 {
             self.words(&format!("第 {} / {all} 题", at + 1), 12.0, false, x, y + 13.0, 200.0, clip, look::DIM);
             if at > 0 {
-                self.buttons(left, y + 6.0, &[("上一题", look::TINT2, Hit::BackAsk)], clip, under);
+                self.buttons(left, y + 6.0, &[("上一题", look::FILL2, Hit::BackAsk)], clip, under);
             }
         }
         let mut oy = y + top;
@@ -257,7 +257,7 @@ impl State {
             self.button_in(right, foot, label, bg, fg, hit, clip, under);
             right -= 8.0;
         }
-        self.buttons(right, foot, &[("跳过", look::TINT2, Hit::SkipAsk)], clip, under);
+        self.buttons(right, foot, &[("跳过", look::FILL2, Hit::SkipAsk)], clip, under);
         Some(h)
     }
 
@@ -267,7 +267,7 @@ impl State {
         let lines = wrap(reason, 13.0, room);
         let body = lines.len() as f32 * 20.0;
         let h = 38.0 + body + 118.0;
-        let Some((x, y, clip)) = plate(seat, w, h, look::TINT1, under) else { return h };
+        let Some((x, y, clip)) = self.plate(seat, w, h, under) else { return h };
         self.close_sign(x + w, y, Hit::SkipAsk, clip, under);
         let x = x + 14.0;
         self.text.push(Src::Icon(icon::Icon::Key, 16), x, y + 12.0, clip, look::HEAD);
@@ -282,7 +282,7 @@ impl State {
         let (bg, fg, hit) = if ready { (look::ACCENT, look::BG, Hit::Chosen) } else { (look::FILL2, look::FAINT, Hit::Field(KEY)) };
         let right = x + room - self.button_w("保存并继续", hit, bg);
         self.button_in(right, foot + 66.0, "保存并继续", bg, fg, hit, clip, under);
-        self.buttons(right - 8.0, foot + 66.0, &[("拒绝", look::TINT2, Hit::SkipAsk)], clip, under);
+        self.buttons(right - 8.0, foot + 66.0, &[("拒绝", look::FILL2, Hit::SkipAsk)], clip, under);
         h
     }
 }

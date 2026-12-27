@@ -492,7 +492,10 @@ impl State {
             _ => lasted(a.took(now)),
         };
         let over = self.over(r) && self.mouse.1 > clip[1] && self.mouse.1 < clip[3];
-        quads.push(Quad::fill(r, if over { look::FILL2 } else { look::FILL1 }, 10.0, clip));
+        if over {
+            quads.push(Quad::fill(r, look::FILL1, 10.0, clip));
+        }
+        quads.push(crate::gfx::ring(r, self.scale(), 10.0, clip));
         if asks || state == "failed" {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], tint(color, 0.08), 10.0, clip));
         }
@@ -598,7 +601,10 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn draw_task(&mut self, r: [f32; 4], state: Option<&str>, name: &str, mono: bool, note: &str, key: Option<((Icon, &str), Hit)>, hit: Option<Hit>, clip: [f32; 4], quads: &mut Vec<Quad>) {
         let over = hit.is_some() && self.over(r) && self.mouse.1 > clip[1] && self.mouse.1 < clip[3];
-        quads.push(Quad::fill(r, if over { look::FILL2 } else { look::FILL1 }, 10.0, clip));
+        if over {
+            quads.push(Quad::fill(r, look::FILL1, 10.0, clip));
+        }
+        quads.push(crate::gfx::ring(r, self.scale(), 10.0, clip));
         if let Some(hit) = hit {
             self.hit_in(r, clip, hit);
         }

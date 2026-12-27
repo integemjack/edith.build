@@ -146,16 +146,20 @@ impl Drop for Terminal {
     }
 }
 
-/// 起什么：本机是默认的登录 shell；远程 ssh -t 过去（要密码就在这里打，所以不加 BatchMode）
+/// 别的机器上的目录：ssh -t 过去，进到目录里开登录 shell（要密码就在这里打，所以不加 BatchMode）
+pub fn far_shell(place: &Place) -> Option<(String, Vec<String>)> {
+    let host = place.host.as_ref()?;
+    let there = format!("cd {} 2>/dev/null || echo 工作目录找不到了，现在在家目录; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
+    let mut args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"].map(str::to_string).to_vec();
+    args.extend(crate::machines::find(host).to());
+    args.push(there);
+    Some((crate::install::program(), args))
+}
+
+/// 起什么：本机是默认的登录 shell；远程 ssh 过去
 fn shell_for(place: &Place) -> (Option<Shell>, Option<std::path::PathBuf>) {
-    match &place.host {
-        Some(host) => {
-            let there = format!("cd {} 2>/dev/null || echo 工作目录找不到了，现在在家目录; exec \"${{SHELL:-/bin/sh}}\" -l", crate::quoted(&place.dir));
-            let mut args = ["-t", "-C", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"].map(str::to_string).to_vec();
-            args.extend(crate::machines::find(host).to());
-            args.push(there);
-            (Some(Shell::new(crate::install::program(), args)), None)
-        }
+    match far_shell(place) {
+        Some((program, args)) => (Some(Shell::new(program, args)), None),
         None => {
             let given = std::env::var("EDITH_SHELL").ok().map(|s| Shell::new(s, Vec::new()));
             (given, Some(place.dir.clone().into()))

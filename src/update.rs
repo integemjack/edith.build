@@ -511,7 +511,7 @@ impl State {
         let r = [8.0, y, self.side() - 17.0, self.update_high()];
         let (failed, loading) = (matches!(self.update, Step::Failed(_)), self.update.busy());
         let over = !loading && self.over(r);
-        quads.push(Quad::fill(r, if failed { look::AMBER_BG } else { look::TINT2 }, 10.0, NO_CLIP));
+        quads.push(crate::gfx::ring(r, self.scale(), 10.0, NO_CLIP));
         if over {
             quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 0.4), 10.0, NO_CLIP));
         }

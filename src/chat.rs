@@ -149,6 +149,8 @@ pub struct Chat {
     pub low: f32,
     /// 鼠标在哪（指着的那行亮一点）
     pub mouse: (f32, f32),
+    /// 屏幕放大几倍：细边要对到像素上
+    pub scale: f32,
     /// 选中的：按下的那头、现在的那头
     pub sel: Option<(Pos, Pos)>,
     /// 上次查找之后内容动过
@@ -187,6 +189,7 @@ impl Chat {
             end: None,
             foot: 24.0,
             low: 0.0,
+            scale: 1.0,
             mouse: (-1.0, -1.0),
             sel: None,
             edited: false,
@@ -768,7 +771,11 @@ impl Chat {
             }
             if ready {
                 self.shown.push((i, tx, body_y));
-                cards(&seg.pieces, tx, body_y, tw, clip, quads);
+                // 太长分在几段里的：接着上一段、下面还有的那头不封口
+                let joined = |p: Option<&Piece>| p.is_some_and(|p| p.carded() == Some(true));
+                let more = joined(seg.pieces.first());
+                let on = joined(self.segs.get(i + 1).and_then(|s| s.pieces.first()));
+                cards(&seg.pieces, [tx, body_y, tw], [more, on], self.scale, clip, quads);
                 for p in seg.pieces.iter().filter(|p| matches!(p.kind, Kind::Press)) {
                     let [x, y, w, h] = press(p, self.text_w(seg));
                     let r = [tx + x, body_y + y, w, h];
@@ -1063,23 +1070,22 @@ fn press(p: &Piece, w: f32) -> [f32; 4] {
     [x, p.y - 5.0, w, p.h + 10.0]
 }
 
-/// 点开的那几行连同里面的内容：一张圆角的底，中间接起来
-fn cards(pieces: &[Piece], x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
-    const R: f32 = 8.0;
+/// 点开的那几行连同里面的内容：圈成一张卡片。open：头一张接着上一段、最后一张下一段还有
+fn cards(pieces: &[Piece], [x, y, w]: [f32; 3], open: [bool; 2], s: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    let mut from = None;
     for (k, p) in pieces.iter().enumerate() {
         let Some(joins) = p.carded() else { continue };
-        let ((top, bottom), below) = (p.pads(), pieces.get(k + 1).is_some_and(|n| n.carded() == Some(true)));
-        let (py, h) = (y + p.y - top, top + p.h + bottom);
-        if py > clip[3] || py + h < clip[1] {
+        let start = from.filter(|_| joins).unwrap_or(k);
+        from = Some(start);
+        if pieces.get(k + 1).is_some_and(|n| n.carded() == Some(true)) {
             continue;
         }
-        let mut put = |y: f32, h: f32, r: f32| quads.push(Quad::new(x, y, w, h, rgba(look::FILL1, 1.0), r, clip));
-        put(py, h, R);
-        if joins {
-            put(py, R, 0.0);
-        }
-        if below {
-            put(py + h - R, R, 0.0);
+        let (a, b) = (y + pieces[start].y - pieces[start].pads().0, y + p.y + p.h + p.pads().1);
+        // 不封口的那头画到外面去，切掉
+        let [up, down] = [open[0] && start == 0, open[1] && k + 1 == pieces.len()].map(|o| if o { 20.0 } else { 0.0 });
+        let cut = [clip[0], if up > 0.0 { clip[1].max(a) } else { clip[1] }, clip[2], if down > 0.0 { clip[3].min(b) } else { clip[3] }];
+        if cut[1] < cut[3] && a < clip[3] && b > clip[1] {
+            quads.push(crate::gfx::ring([x, a - up, w, b - a + up + down], s, 8.0, cut));
         }
     }
 }
@@ -1274,6 +1280,23 @@ pub fn mark_dirty(b: &mut cosmic_text::Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 点开的那行和里面的内容圈成一张；太长分在两段里的，接头那里不封口
+    #[test]
+    fn an_opened_step_is_one_card() {
+        let piece = |kind: Kind, y: f32| doc::blank(kind, y, 20.0);
+        let of = |open: [bool; 2], pieces: &[Piece]| {
+            let mut quads = Vec::new();
+            cards(pieces, [10.0, 100.0, 300.0], open, 2.0, [0.0, 0.0, 400.0, 900.0], &mut quads);
+            quads.iter().map(|q| (q.rect[1], q.rect[1] + q.rect[3], q.clip[1], q.clip[3], q.line)).collect::<Vec<_>>()
+        };
+        let two = [piece(Kind::Detail, 10.0), piece(Kind::Detail, 40.0)];
+        // 一张：从头一块的上边到最后一块的下边
+        assert_eq!(of([false; 2], &two), [(108.0, 168.0, 0.0, 900.0, 1.0)]);
+        assert_eq!(of([true, false], &two), [(88.0, 168.0, 108.0, 900.0, 1.0)]);
+        assert_eq!(of([false, true], &two), [(108.0, 188.0, 0.0, 168.0, 1.0)]);
+        assert!(of([false; 2], &[piece(Kind::Rule, 0.0)]).is_empty());
+    }
 
     /// 最后面放着卡片：到底时整张露出来，往上翻时跟着内容一起往下走
     #[test]

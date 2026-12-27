@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::brain::Job;
 use crate::fleet::raw;
-use crate::inset::{Seat, plate};
+use crate::inset::Seat;
 use crate::kept::Started;
 use crate::look;
 use crate::shapes::{Shape, Sign};
@@ -100,11 +100,14 @@ impl State {
     pub fn draw_kids(&mut self, w: f32, seat: Seat, under: &mut Vec<Quad>) -> f32 {
         let kids = self.sent_out();
         let h = kids.len() as f32 * KID;
-        let Some((x, y, clip)) = (if h > 0.0 { plate(seat, w, h, look::TINT1, under) } else { None }) else { return h };
+        let Some((x, y, clip)) = (if h > 0.0 { self.plate(seat, w, h, under) } else { None }) else { return h };
         let now = self.brain.now();
         for (i, kid) in kids.into_iter().enumerate() {
             let y = y + i as f32 * KID;
             let r = [x, y, w, KID];
+            if i > 0 {
+                under.push(Quad::fill([x + 14.0, y, w - 28.0, 1.0], look::FILL2, 0.0, clip));
+            }
             let over = self.over(r) && (clip[1]..clip[3]).contains(&self.mouse.1);
             let mut right = x + w - 14.0;
             let word = kid.run.map_or("跑完了", |r| r.1);
@@ -135,7 +138,7 @@ impl State {
         let room = w - 28.0;
         let lines = wrap(&offer.text, 14.0, room);
         let h = 40.0 + lines.len() as f32 * 21.0 + 48.0;
-        let Some((x, y, clip)) = plate(seat, w, h, look::TINT1, under) else { return Some(h) };
+        let Some((x, y, clip)) = self.plate(seat, w, h, under) else { return Some(h) };
         let left = self.close_sign(x + w, y, Hit::NextDrop, clip, under);
         if !offer.apart {
             self.gear(left, y, clip, under);

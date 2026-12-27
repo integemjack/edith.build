@@ -184,8 +184,6 @@ impl State {
 
     pub fn keep_spinning(&mut self) {
         self.spinning = self.shapes.moving();
-        // 正在变的要顺，平时慢慢转的不用；别的窗口在前面时更不用
-        let ms = if self.shapes.soft { 80 } else if self.shapes.changing() { 16 } else if self.focused { 42 } else { 100 };
-        self.spin_at = self.spinning.then(|| Instant::now() + Duration::from_millis(ms));
+        self.spin_at = self.spinning.then(|| Instant::now() + self.shapes.pace(self.focused));
     }
 }

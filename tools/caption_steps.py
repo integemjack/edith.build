@@ -3,6 +3,7 @@ import ctypes
 import winreg
 
 NEW = sys.getwindowsversion().build >= 22000
+HIGH = 41  # 标题行除掉下面那条线
 bad = []
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # 放大以后也按真的点数量
 alive = lambda: app.poll() is None
@@ -17,7 +18,7 @@ def right(what, ok, *more):
 def spot(n, s=1.0):
     """第几个按钮（0 关闭、1 最大化、2 最小化）的中间。系统的边框在右边外面还有 8 个点；铺满时四边都伸到屏幕外面"""
     r, t, box = win()
-    return int(r - (8 + 23 + 46 * n) * s), int(max(t, 0) + (18 if NEW else 14) * s)
+    return int(r - (8 + 23 + 46 * n) * s), int(max(t, 0) + (21 if NEW else 14) * s)
 
 
 def grab(w, h):
@@ -43,8 +44,8 @@ def grab(w, h):
 
 def seen():
     """三个按钮真画出来了没有：那一块里，哪几个的位置有东西"""
-    px = grab(146, 29)
-    return "".join(name for i, name in enumerate("小大关") if len({px[y][x] for y in range(7, 25) for x in range(i * 46 + 26, i * 46 + 36)}) > 1)
+    px = grab(146, 36)
+    return "".join(name for i, name in enumerate("小大关") if len({px[y][x] for y in (range(11, 31) if NEW else range(7, 25)) for x in range(i * 46 + 26, i * 46 + 36)}) > 1)
 
 
 def size(n, s=1.0):
@@ -53,7 +54,7 @@ def size(n, s=1.0):
     px = [row[-wide * (n + 1):][:wide] for row in grab(wide * 3, round(60 * s))]
     back = px[round(6 * s)][round(4 * s)]
     high = next((y for y in range(round(6 * s), len(px)) if px[y][round(4 * s)] != back), 0)
-    ink = [(x, y) for y in range(round(5 * s), round(30 * s)) for x in range(round(10 * s), wide - round(10 * s)) if px[y][x] != back]
+    ink = [(x, y) for y in range(round(5 * s), round((HIGH - 5) * s)) for x in range(round(10 * s), wide - round(10 * s)) if px[y][x] != back]
     xs, ys = [p[0] for p in ink] or [0], [p[1] for p in ink] or [0]
     return high, (min(ys), max(ys) + 1), (min(xs), max(xs) + 1)
 
@@ -62,7 +63,7 @@ def fits(what, n, s=1.0):
     """亮着时和标题行一样高（下面那条线是标题行的），图标上下左右都在正中"""
     high, (top, low), (left, over) = got = size(n, s)
     # 最大化的：布局一弹出来就盖住最下面几个点
-    right(what, (30 if n == 1 else 35 * s - 1) <= high <= 35 * s + 1 and abs((top + low) / 2 - (1 + 35 * s) / 2) <= 0.6 and abs((left + over) / 2 - 23 * s) <= 1, "底高", high, "图标", got[1:])
+    right(what, (HIGH - 5 if n == 1 else HIGH * s - 1) <= high <= HIGH * s + 1 and abs((top + low) / 2 - (1 + HIGH * s) / 2) <= 0.6 and abs((left + over) / 2 - 23 * s) <= 1, "底高", high, "图标", got[1:])
 
 
 def menus():
@@ -151,7 +152,7 @@ do("move:500,400", "sleep:600", f"move:{x + 46},{y}", "sleep:400")
 NEW and fits("铺满时也一样高、在正中", 0)
 # 甩到屏幕最右上角也是关闭
 do("move:500,400", "sleep:300", f"move:{big[0] + big[2] - 9},0", "sleep:400")
-NEW and right("铺满时最右上角那一点是关闭", size(0)[0] >= 34 and grab(146, 40)[6][-4] == 0xC42B1C, hex(grab(146, 40)[6][-4]))
+NEW and right("铺满时最右上角那一点是关闭", size(0)[0] >= HIGH - 1 and grab(146, 40)[6][-4] == 0xC42B1C, hex(grab(146, 40)[6][-4]))
 do("move:500,400", "sleep:700")
 # 铺满时最上面几行在屏幕外面：按的地方要对得上
 for name in ("设置", "加号", "文件"):
