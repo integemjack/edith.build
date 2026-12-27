@@ -1784,7 +1784,12 @@ impl State {
         if self.aide.has_speech() || parley::usual() {
             let on = self.kept.borrow().listens();
             let about = "你说完了、新的回答来了才换过去。觉得它声音变小了就关掉（关了要先点「停下」再说）";
-            ry = self.switches(&[(on, "它念的时候也听着你", about, Hit::Listens)], [x, ry, w], clip, quads) + 10.0;
+            let mut all = vec![(on, "它念的时候也听着你", about, Hit::Listens)];
+            // 旧的后台程序不会挑空当念，不列
+            if let Some(on) = config["speakNotices"].as_bool() {
+                all.push((on, "说着话时，它主动说的也念", "会话做完了这类：等你没在说、静下来再念开头几句", Hit::AideSwitch("speakNotices")));
+            }
+            ry = self.switches(&all, [x, ry, w], clip, quads) + 10.0;
         }
         ry = self.draw_print([x, ry, w], clip, quads);
         ry = self.draw_channels([x, ry, w], clip, quads) + 14.0;
