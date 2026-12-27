@@ -17,11 +17,11 @@ pub const TOP: u8 = 20;
 
 fn icon(word: &str, hit: Hit) -> Option<Icon> {
     // 弹窗里的、填完一张表、空页中间的那一个：是这页的主要按钮，写字；它问你的选项叫什么就写什么
-    if matches!(hit, Hit::Sure(_) | Hit::AideChoose(_) | Hit::AideInstall | Hit::AideRetry) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
+    if matches!(hit, Hit::Sure(_) | Hit::AideChoose(_) | Hit::AideInstall | Hit::AideRetry | Hit::Files(crate::files::Do::Keep)) || matches!((word, hit), ("装上" | "看看有什么", Hit::SavePage)) {
         return None;
     }
     Some(match word {
-        "打开" if matches!(hit, Hit::OpenFile) => Icon::Out,
+        "打开" if matches!(hit, Hit::OpenFile | Hit::Web(_)) => Icon::Out,
         "打开" | "关掉" => Icon::Power,
         "关闭" | "×" => Icon::Close,
         "返回" | "上一页" => Icon::Back,
@@ -46,7 +46,7 @@ fn icon(word: &str, hit: Hit) -> Option<Icon> {
         "‹" => Icon::Left,
         "›" => Icon::Right,
         "更新" | "看有没有新版本" | "重新载入" | "再试" | "再连一次" | "连一下" | "重发" | "重开" | "换掉" | "换密钥" | "换一个" | "重新登记" => Icon::Refresh,
-        "下载" | "下载模型" | "装上" | "从 GitHub 装" => Icon::Download,
+        "下载" | "下载模型" | "装上" | "从 GitHub 装" | "存到这台" => Icon::Download,
         "停下" | "停掉" => Icon::Stop,
         "启动" => Icon::Play,
         "暂停" => Icon::Pause,

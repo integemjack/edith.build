@@ -3104,6 +3104,7 @@ impl State {
         for path in self.pictures.wanted() {
             self.brain.read_file(&path);
         }
+        self.watch_web();
 
         // ---- 性能读数 ----
         if o.hud {

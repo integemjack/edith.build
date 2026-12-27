@@ -841,7 +841,7 @@ pub struct Brain {
     /// 看着的视频、文档多大（没读内容）；正在取回来的、取回来放在哪了（opener.rs）
     pub sized: u64,
     pub fetch: Option<crate::opener::Fetch>,
-    pub fetched: Option<Result<std::path::PathBuf, String>>,
+    pub fetched: Option<Result<crate::opener::Got, String>>,
     /// 这台机器上别的目录里的会话：（目录，会话）。没问过是 None
     pub others: Option<Lists>,
     /// 别的机器上的（第几版，fleet.rs）

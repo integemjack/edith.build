@@ -1,5 +1,5 @@
 //! 这里看不了的（视频、声音、PDF、Office 文档）交给系统的程序打开。
-//! 只认这几类：文件多半是模型写的，程序、脚本一打开就会跑。远程的先取回来。
+//! 只认这几类：文件多半是模型写的，程序、脚本一打开就会跑。远程的先取回来；什么文件都能取回来存着。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,11 +27,20 @@ pub struct Fetch {
     pub got: u64,
     pub size: u64,
     from: crate::Instant,
+    /// 取回来是存着，不是打开看看
+    keep: bool,
+}
+
+/// 取回来了：放在哪、是那台的哪个文件、是不是要存着
+pub struct Got {
+    at: PathBuf,
+    path: String,
+    keep: bool,
 }
 
 impl Fetch {
     /// dir：放在哪（一天前取的顺手清掉）
-    pub fn new(path: &str, dir: &Path) -> std::io::Result<Fetch> {
+    pub fn new(path: &str, dir: &Path, keep: bool) -> std::io::Result<Fetch> {
         std::fs::create_dir_all(dir)?;
         for old in std::fs::read_dir(dir)?.flatten() {
             let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -42,7 +51,7 @@ impl Fetch {
         let name: String = leaf(path).chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
         let to = dir.join(format!("{stamp}-{name}"));
-        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now() })
+        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now(), keep })
     }
 
     /// 又来一截；取完了回放在哪
@@ -60,6 +69,46 @@ impl Fetch {
     pub fn drop_it(self) {
         let _ = std::fs::remove_file(&self.to);
     }
+}
+
+/// 平时下载的东西放哪
+fn downloads() -> PathBuf {
+    // 能挪到别的盘
+    #[cfg(windows)]
+    if let Some(at) = crate::setup::windows::folder(&windows::Win32::UI::Shell::FOLDERID_Downloads) {
+        return at;
+    }
+    // 中文的系统上叫「下载」
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Ok(said) = crate::net::command("xdg-user-dir").arg("DOWNLOAD").output() {
+        let path = PathBuf::from(String::from_utf8_lossy(&said.stdout).trim());
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    std::env::home_dir().unwrap_or_default().join("Downloads")
+}
+
+/// 挪到 dir 里；有同名的在后面加个数，不盖掉
+fn put(at: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    // 取的时候前面加了时间
+    let name = Path::new(name.split_once('-').map_or(&*name, |n| n.1));
+    let (stem, ext) = (name.file_stem().unwrap_or_default().to_string_lossy(), name.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())));
+    let mut to = dir.join(name);
+    for n in 1.. {
+        if !to.exists() {
+            break;
+        }
+        to = dir.join(format!("{stem} ({n}){ext}"));
+    }
+    // 不在一个盘上挪不动
+    if std::fs::rename(at, &to).is_err() {
+        std::fs::copy(at, &to)?;
+        let _ = std::fs::remove_file(at);
+    }
+    Ok(to)
 }
 
 /// 链接指到别处的，看真正的那个是什么
@@ -125,27 +174,40 @@ impl State {
             if let Err(why) = open_file(Path::new(&path)) {
                 self.say(why);
             }
-        } else if let Some(fetch) = self.brain.fetch.take() {
-            // 再点一下是停下（双击的第二下不算）；在取别的就先等它
-            if fetch.path == path && fetch.from.elapsed().as_millis() > 600 {
-                fetch.drop_it();
-            } else if fetch.path == path {
-                self.brain.fetch = Some(fetch);
-            } else {
-                self.say(format!("还在取「{}」，取完再开这个", leaf(&fetch.path)));
-                self.brain.fetch = Some(fetch);
-            }
-        } else if let Err(why) = self.brain.fetch_file(&path, &self.places.dir().join("opened")) {
-            self.say(why);
+        } else {
+            self.fetch_there(&path, false);
         }
         true
     }
 
-    /// 取回来了：打开
+    /// 那台机器上的取回来：打开看看，或者存着
+    pub fn fetch_there(&mut self, path: &str, keep: bool) {
+        if let Some(fetch) = self.brain.fetch.take() {
+            // 再点一下是停下（双击的第二下不算）；在取别的就先等它
+            if fetch.path == path && fetch.from.elapsed().as_millis() > 600 {
+                return fetch.drop_it();
+            }
+            if fetch.path != path {
+                self.say(format!("还在取「{}」，取完再取这个", leaf(&fetch.path)));
+            }
+            self.brain.fetch = Some(fetch);
+        } else if let Err(why) = self.brain.fetch_file(path, &self.places.dir().join("opened"), keep) {
+            self.say(why);
+        }
+    }
+
+    /// 取回来了：打开；要存着的放进「下载」
     pub fn follow_fetch(&mut self) {
         match self.brain.fetched.take() {
-            Some(Ok(at)) => {
-                if let Err(why) = open_file(&at) {
+            Some(Ok(got)) if got.keep => match put(&got.at, &downloads()) {
+                Ok(to) => {
+                    self.say(format!("存在这台的「下载」里了：{}", leaf(&to.to_string_lossy())));
+                    self.brought(&got.path, to);
+                }
+                Err(e) => self.say(format!("存不下：{e}")),
+            },
+            Some(Ok(got)) => {
+                if let Err(why) = open_file(&got.at) {
                     self.say(why);
                 }
             }
@@ -154,21 +216,27 @@ impl State {
         }
     }
 
+    /// 存到这台：按钮上写什么
+    pub fn keep_label(&self, full: &str) -> String {
+        self.fetched_part(full).unwrap_or_else(|| "存到这台".into())
+    }
+
+    fn fetched_part(&self, full: &str) -> Option<String> {
+        let f = self.brain.fetch.as_ref().filter(|f| f.path == full)?;
+        Some(format!("停下 · 取了 {:.0}%", f.got as f64 / f.size.max(1) as f64 * 100.0))
+    }
+
     /// 按钮上写什么
     pub fn open_label(&self, path: &str) -> Option<String> {
         let what = kind(path)?;
-        let full = self.brain.full(path);
-        Some(match &self.brain.fetch {
-            Some(f) if f.path == full => format!("停下 · 取了 {:.0}%", f.got as f64 / f.size.max(1) as f64 * 100.0),
-            _ if matches!(what, "视频" | "声音") => "播放".into(),
-            _ => "打开".into(),
-        })
+        let plain = if matches!(what, "视频" | "声音") { "播放" } else { "打开" };
+        Some(self.fetched_part(&self.brain.full(path)).unwrap_or_else(|| plain.into()))
     }
 }
 
 impl brain::Brain {
-    pub fn fetch_file(&mut self, path: &str, dir: &Path) -> Result<(), String> {
-        self.fetch = Some(Fetch::new(path, dir).map_err(|e| format!("存不下：{e}"))?);
+    pub fn fetch_file(&mut self, path: &str, dir: &Path, keep: bool) -> Result<(), String> {
+        self.fetch = Some(Fetch::new(path, dir, keep).map_err(|e| format!("存不下：{e}"))?);
         self.fetch_on();
         Ok(())
     }
@@ -185,10 +253,11 @@ impl brain::Brain {
             Ok(None) => self.fetch_on(),
             done => {
                 let fetch = self.fetch.take().unwrap();
+                let (path, keep) = (fetch.path.clone(), fetch.keep);
                 if done.is_err() {
                     fetch.drop_it();
                 }
-                self.fetched = done.transpose();
+                self.fetched = done.transpose().map(|got| got.map(|at| Got { at, path, keep }));
             }
         }
     }
@@ -224,11 +293,18 @@ mod tests {
             assert_eq!(outside(&dir), Err("这不是一个文件".into()));
         }
         // 一截一截取；断在半路的删掉
-        let mut f = Fetch::new("/那边/演:示.mp4", &dir.join("got")).unwrap();
+        let mut f = Fetch::new("/那边/演:示.mp4", &dir.join("got"), false).unwrap();
         assert_eq!(f.take(b"abc", 5), Ok(None));
         let at = f.take(b"de", 5).unwrap().unwrap();
         assert!(at.to_string_lossy().ends_with("-演示.mp4") && std::fs::read(&at).unwrap() == b"abcde");
         assert!(f.take(b"", 9).is_err());
+        // 存着的：名字照原来的，有同名的不盖
+        let home = dir.join("下载");
+        let first = put(&at, &home).unwrap();
+        std::fs::write(&at, b"new").unwrap();
+        let second = put(&at, &home).unwrap();
+        assert_eq!((first, std::fs::read(&second).unwrap()), (home.join("演示.mp4"), b"new".to_vec()));
+        assert_eq!(second, home.join("演示 (1).mp4"));
         f.drop_it();
         assert!(!at.exists());
         let _ = std::fs::remove_dir_all(&dir);

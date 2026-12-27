@@ -10,6 +10,7 @@ use winit::keyboard::{Key, ModifiersState, PhysicalKey};
 use crate::aide::Ask;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::cards::Card;
+use crate::files::bytes;
 use crate::proto::text;
 use crate::icon::Icon;
 use crate::pages::{REPLY, URL};
@@ -18,6 +19,8 @@ use crate::{Composer, Hit, Hold, State, inside, look};
 
 /// 鼠标动、滚轮多久递一次
 const EACH: Duration = Duration::from_millis(25);
+/// 下载最多列几个
+const MOST: usize = 3;
 const MAC: bool = cfg!(target_os = "macos");
 /// 键盘归谁：网页，或者卡片上的哪个框（地址栏、网页问你一句时填的）
 #[derive(Clone, Copy, PartialEq)]
@@ -42,6 +45,60 @@ pub enum Do {
     Done,
     /// 网页弹的框：确定、取消
     Answer(bool),
+    /// 第几个下载：停下、打开、看它在哪、存到这台、不看了
+    Halt(usize),
+    Open(usize),
+    Find(usize),
+    Keep(usize),
+    Drop(usize),
+}
+
+/// 网页里下的一个文件（文件在大脑那台机器上）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Load {
+    id: String,
+    session: String,
+    name: String,
+    path: String,
+    /// progress、done、failed
+    state: String,
+    part: f32,
+    got: u64,
+    /// 用户叫停了：等 Chrome 说停了就没了
+    halted: bool,
+    /// 说过下好了、没下成
+    told: bool,
+    /// 存到这台的哪了
+    here: Option<String>,
+}
+
+/// 后台说下到哪了
+pub fn heard(loads: &mut Vec<Load>, p: &Value) {
+    let Some(id) = p["id"].as_str() else { return };
+    let i = loads.iter().position(|l| l.id == id).unwrap_or_else(|| {
+        loads.push(Load { id: id.into(), session: text(p, "conversationID").into(), name: String::new(), path: String::new(), state: String::new(), part: 0.0, got: 0, halted: false, told: false, here: None });
+        loads.len() - 1
+    });
+    let l = &mut loads[i];
+    (l.name, l.path, l.state) = (text(p, "name").into(), text(p, "path").into(), text(p, "state").into());
+    (l.part, l.got) = (p["fraction"].as_f64().unwrap_or(0.0) as f32, p["received"].as_f64().unwrap_or(0.0) as u64);
+    if l.halted && l.state != "progress" {
+        loads.remove(i);
+    }
+}
+
+impl Load {
+    /// 名字后面写什么
+    fn says(&self) -> String {
+        match self.state.as_str() {
+            "done" if self.here.is_some() => "存在这台的「下载」里了".into(),
+            "done" => "下好了".into(),
+            "failed" => "没下成".into(),
+            _ if self.part > 0.0 => format!("{:.0}%", self.part * 100.0),
+            _ if self.got > 0 => bytes(self.got),
+            _ => "正在下".into(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +232,27 @@ impl State {
     }
 
     pub fn follow_web(&mut self) {
+        self.watch_web();
+        if let Some(mut f) = self.aide.frame.take()
+            && self.aide.watching.as_ref().is_some_and(|w| f["tab"] == w.0.as_str())
+            && let Value::String(data) = f["data"].take()
+        {
+            self.pictures.live(data);
+        }
+        if let Some((picked, cut)) = self.aide.picked.take().filter(|p| !p.0.is_empty()) {
+            self.copy(picked);
+            if cut {
+                for press in [true, false] {
+                    self.input(json!({ "kind": "key", "press": press, "key": "Backspace", "code": "Backspace", "modifiers": 0 }));
+                }
+            }
+        }
+        self.tell_loads();
+        self.flush_web(false);
+    }
+
+    /// 要正看着的那页的画面。卡片开了没有、多大，画的时候才定：画完再对一遍，不然要等后台随便来个消息才去要
+    pub fn watch_web(&mut self) {
         let (w, h) = self.web.room;
         // 窗口收起了、全被挡住了：网页动着也不要画面，上一张留着
         let unseen = self.covered || self.hidden;
@@ -197,21 +275,28 @@ impl State {
                 _ => {}
             }
         }
-        if let Some(mut f) = self.aide.frame.take()
-            && self.aide.watching.as_ref().is_some_and(|w| f["tab"] == w.0.as_str())
-            && let Value::String(data) = f["data"].take()
-        {
-            self.pictures.live(data);
-        }
-        if let Some((picked, cut)) = self.aide.picked.take().filter(|p| !p.0.is_empty()) {
-            self.copy(picked);
-            if cut {
-                for press in [true, false] {
-                    self.input(json!({ "kind": "key", "press": press, "key": "Backspace", "code": "Backspace", "modifiers": 0 }));
-                }
+    }
+
+    /// 没看着网页时下好了、没下成：说一声
+    fn tell_loads(&mut self) {
+        let (now, seen) = (self.brain.current().map(str::to_string), self.at_web());
+        let mut says = None;
+        for l in self.aide.loads.iter_mut().filter(|l| l.state != "progress" && !l.told) {
+            l.told = true;
+            if !seen && now.as_ref().is_some_and(|id| l.session.eq_ignore_ascii_case(id)) {
+                says = Some(format!("网页里的「{}」{}", l.name, l.says()));
             }
         }
-        self.flush_web(false);
+        if let Some(says) = says {
+            self.say(says);
+        }
+    }
+
+    /// 那台的这个文件存到这台了
+    pub fn brought(&mut self, path: &str, to: std::path::PathBuf) {
+        for l in self.aide.loads.iter_mut().filter(|l| l.path == path) {
+            l.here = Some(to.to_string_lossy().into_owned());
+        }
     }
 
     /// 键盘交给网页
@@ -284,6 +369,23 @@ impl State {
                 self.web.keys = None;
                 self.chat.at_bottom = true;
             }
+            Do::Halt(i) => {
+                let Some(l) = self.aide.loads.get_mut(i) else { return };
+                l.halted = true;
+                let id = l.id.clone();
+                self.aide.tell("停下这个下载", "browser.cancelDownload", json!({ "id": id }));
+            }
+            Do::Open(i) | Do::Find(i) => {
+                let Some(l) = self.aide.loads.get(i) else { return };
+                let at = l.here.clone().unwrap_or_else(|| l.path.clone());
+                if matches!(what, Do::Open(_)) { self.open_outside(&at) } else { crate::reveal(&at) }
+            }
+            Do::Keep(i) => {
+                let Some(path) = self.aide.loads.get(i).map(|l| l.path.clone()) else { return };
+                self.fetch_there(&path, true);
+            }
+            Do::Drop(i) if i < self.aide.loads.len() => drop(self.aide.loads.remove(i)),
+            Do::Drop(_) => {}
             Do::Answer(yes) => {
                 let Some(tab) = self.web_tab() else { return };
                 let said = self.web.fields.get(REPLY - URL).map_or("", |f| &f.text);
@@ -430,6 +532,39 @@ impl State {
         self.words(reason, 13.0, false, x, r[1] + 11.0, right - x - 8.0, NO_CLIP, look::INK);
     }
 
+    /// 网页里下的文件，一个一行；画完到哪了
+    fn draw_loads(&mut self, [x, mut y, w]: [f32; 3], quads: &mut Vec<Quad>) -> f32 {
+        let Some(now) = self.brain.current().map(str::to_string) else { return y };
+        let near = self.place.as_ref().is_some_and(|p| p.host.is_none());
+        let mine: Vec<(usize, Load)> = self.aide.loads.iter().cloned().enumerate().filter(|(_, l)| !l.halted && l.session.eq_ignore_ascii_case(&now)).collect();
+        for (i, l) in mine.into_iter().rev().take(MOST) {
+            quads.push(Quad::fill([x, y, w, 40.0], look::FILL1, 10.0, NO_CLIP));
+            let find = if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" };
+            let keep = self.keep_label(&l.path);
+            let all = match l.state.as_str() {
+                "progress" => vec![("停下", Do::Halt(i))],
+                "done" if near || l.here.is_some() => vec![("关闭", Do::Drop(i)), (find, Do::Find(i)), ("打开", Do::Open(i))],
+                "done" => vec![("关闭", Do::Drop(i)), (keep.as_str(), Do::Keep(i))],
+                _ => vec![("关闭", Do::Drop(i))],
+            };
+            let mut right = x + w - 6.0;
+            for (label, what) in all {
+                right -= self.button_w(label, Hit::Web(what), look::FILL2);
+                self.button(right, y + 6.0, label, look::FILL2, look::SOFT, Hit::Web(what), quads);
+                right -= 6.0;
+            }
+            let says = l.says();
+            let (key, sw, _) = self.text.label(&says, 12.0, false, None);
+            let used = self.words(&l.name, 13.0, false, x + 14.0, y + 11.0, (right - x - 34.0 - sw).max(40.0), NO_CLIP, look::INK);
+            self.text.push(crate::text::Src::Label(key), x + 24.0 + used, y + 12.0, NO_CLIP, if l.state == "failed" { look::AMBER } else { look::DIM });
+            if l.state == "progress" && l.part > 0.0 {
+                quads.push(Quad::fill([x + 14.0, y + 35.0, ((w - 28.0) * l.part).max(2.0), 2.0], look::ACCENT, 1.0, NO_CLIP));
+            }
+            y += 46.0;
+        }
+        y
+    }
+
     /// 标题栏：一页一个标签
     fn draw_web_tabs(&mut self, r: [f32; 4], right: f32, now: &Value, quads: &mut Vec<Quad>) {
         let tabs: Vec<(String, bool)> = self.web_tabs().iter().map(|t| (text(t, "title").to_string(), t["id"] == now["id"])).collect();
@@ -483,6 +618,7 @@ impl State {
             self.hand_bar([x, y, w, 40.0], &reason, false, quads);
             y += 46.0;
         }
+        y = self.draw_loads([x, y, w], quads);
         let asks_words = text(&tab["dialog"], "type") == "prompt";
         let asked = asks_words.then(|| tab["dialog"].to_string());
         if asked != self.web.asked {
@@ -546,6 +682,25 @@ impl State {
 mod tests {
     use super::*;
     use winit::keyboard::{KeyCode, NamedKey};
+
+    #[test]
+    fn follows_what_a_page_downloads() {
+        let mut all = Vec::new();
+        let said = |state: &str, part: f32, got: u64| json!({ "id": "a", "conversationID": "X", "name": "报告.csv", "path": "/d/报告.csv", "state": state, "fraction": part, "received": got });
+        for (p, says) in [(said("progress", 0.0, 0), "正在下"), (said("progress", 0.0, 2048), "2 KB"), (said("progress", 0.456, 9), "46%"), (said("done", 1.0, 9), "下好了"), (said("failed", 0.5, 9), "没下成")] {
+            heard(&mut all, &p);
+            assert_eq!((all.len(), all[0].says()), (1, says.to_string()));
+        }
+        // 叫停了的：停下来就没了，中间来的不再冒出来
+        heard(&mut all, &said("progress", 0.5, 9));
+        all[0].halted = true;
+        heard(&mut all, &said("progress", 0.6, 9));
+        assert!(all[0].halted);
+        heard(&mut all, &said("failed", 0.6, 9));
+        // 旧的后台程序不说是哪一个
+        heard(&mut all, &json!({ "name": "x" }));
+        assert_eq!(all, []);
+    }
 
     #[test]
     fn names_keys_the_way_pages_do() {

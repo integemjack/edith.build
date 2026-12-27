@@ -380,6 +380,8 @@ pub struct Aide {
     pub frame: Option<Value>,
     pub watching: Option<(String, u32, u32)>,
     pub picked: Option<(String, bool)>,
+    /// 网页里下的文件，后来的在后面
+    pub loads: Vec<crate::web::Load>,
     streams: Vec<(String, Value)>,
     /// 不在这页时，它的对话停在这里；在这页时停的是会话的那份
     chat: Option<Chat>,
@@ -947,6 +949,7 @@ impl Aide {
             "terminals" => self.terminals = params["terminals"].as_array().cloned().unwrap_or_default(),
             "browser" => self.browser = params,
             "browser.frame" => self.frame = Some(params),
+            "browser.download" => crate::web::heard(&mut self.loads, &params),
             // 要人去网页里做点什么
             "browser.handOver" => self.alerts.push((params["conversationID"].as_str().unwrap_or("").to_string(), "请你去网页里操作一下".into())),
             "term.output" => self.streams.push((String::new(), params)),

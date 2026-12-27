@@ -32,6 +32,8 @@ pub enum Do {
     Reveal,
     /// 用平时开它的那个程序打开
     Outside,
+    /// 那台机器上的存到这台来
+    Keep,
     /// 指着的代码块
     Code(usize, usize),
     /// 会话单独开窗口
@@ -225,7 +227,7 @@ impl State {
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none());
         let reveal = if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" };
         let short = self.brain.short(&path) != path;
-        all.extend([(true, "写进话里", Do::Quote), (true, "复制路径", Do::Link), (short, "复制相对路径", Do::Short), (here && !gone && !dir, "用默认程序打开", Do::Outside), (here && !gone, reveal, Do::Reveal)].map(|(on, label, what)| (on, label, Hit::Context(what))));
+        all.extend([(true, "写进话里", Do::Quote), (true, "复制路径", Do::Link), (short, "复制相对路径", Do::Short), (here && !gone && !dir, "用默认程序打开", Do::Outside), (!here && !gone && !dir, "存到这台", Do::Keep), (here && !gone, reveal, Do::Reveal)].map(|(on, label, what)| (on, label, Hit::Context(what))));
         self.pop_with(all.into_iter().filter(|i| i.0).map(|i| (i.1, i.2)).collect(), path, None);
     }
 
@@ -310,6 +312,11 @@ impl State {
             Do::Quote => self.quote_path(&p.link),
             Do::Reveal => self.show_file(p.link),
             Do::Outside => self.open_outside(&p.link),
+            Do::Keep => {
+                self.say(format!("正在取「{}」…", crate::places::leaf(&p.link)));
+                let path = self.brain.full(&p.link);
+                self.fetch_there(&path, true);
+            }
             Do::Code(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);
                 self.copy(code);

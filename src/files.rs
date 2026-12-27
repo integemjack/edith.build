@@ -52,6 +52,8 @@ pub enum Do {
     ShowRoot,
     /// 图放大看
     Zoom,
+    /// 那台机器上的存到这台来
+    Keep,
 }
 
 /// 目录里的一项
@@ -482,6 +484,11 @@ impl State {
             Do::CopyRoot => self.copy(self.brain.root()),
             Do::ShowRoot => self.show_file(self.brain.root()),
             Do::Zoom => self.viewing = path,
+            Do::Keep => {
+                if let Some(path) = path {
+                    self.fetch_there(&path, true);
+                }
+            }
         }
     }
 
@@ -895,7 +902,8 @@ impl State {
 
     fn draw_file_text(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
         let v = self.files.file.as_ref().unwrap();
-        let (note, opens, path, n) = (v.note.clone(), v.opens, v.path().to_string(), v.count());
+        let (note, opens, path, n, size) = (v.note.clone(), v.opens, v.path().to_string(), v.count(), v.size());
+        let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
         if !note.is_empty() {
             let y = r[1] + (r[3] * 0.36).max(20.0);
             let (k, lw, _) = self.text.label(&note, 13.0, false, Some(r[2] - 30.0));
@@ -903,10 +911,14 @@ impl State {
             if let Some(label) = opens.then(|| self.open_label(&path)).flatten() {
                 let w = self.button_w(&label, Hit::OpenFile, look::TINT);
                 self.button(r[0] + (r[2] - w) / 2.0, y + 32.0, &label, look::TINT, look::INK, Hit::OpenFile, quads);
+            } else if far && (size > 0 || note == crate::brain::TOO_BIG) {
+                // 这里看不了、也开不了的，拿回来自己用
+                let (label, hit) = (self.keep_label(&self.brain.full(&path)), Hit::Files(Do::Keep));
+                let w = self.button_w(&label, hit, look::TINT);
+                self.button(r[0] + (r[2] - w) / 2.0, y + 32.0, &label, look::TINT, look::INK, hit, quads);
             }
             return;
         }
-        let size = self.files.file.as_ref().unwrap().size();
         self.draw_code([r[0], r[1], r[2], r[3] - FOOT], quads);
         self.words(&format!("{n} 行 · {}", bytes(size)), 12.0, false, r[0] + 12.0, r[1] + r[3] - FOOT + 5.0, r[2] - 24.0, NO_CLIP, look::DIM);
     }

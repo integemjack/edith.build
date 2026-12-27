@@ -134,7 +134,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 /// 系统的目录在哪（桌面可能挪到了 OneDrive 里）
-fn folder(id: &GUID) -> Option<PathBuf> {
+pub fn folder(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let text: PWSTR = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = text.to_string().ok();
@@ -479,7 +479,7 @@ fn clear(root: &Path) -> Result<(), String> {
         let done = match () {
             _ if name.starts_with(".update-") => std::fs::remove_dir_all(e.path()),
             // 正在跑的删不掉，能挪走
-            _ if ours(&name) => std::fs::remove_file(e.path()).or_else(|_| std::fs::rename(e.path(), gone(&name)).or_else(|_| std::fs::rename(e.path(), root.join(format!("{name}.gone"))))),
+            _ if ours(&name) => update::patient(|| std::fs::remove_file(e.path()).or_else(|_| std::fs::rename(e.path(), gone(&name)).or_else(|_| std::fs::rename(e.path(), root.join(format!("{name}.gone")))))),
             _ => Ok(()),
         };
         if let Err(e) = done {

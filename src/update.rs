@@ -424,16 +424,20 @@ fn sweep(dir: &Path, age: Duration, which: impl Fn(&str) -> bool) {
     }
 }
 
-/// 改名。Windows 上刚写好的、刚退的程序常被杀毒软件扫着一两秒，这时改不了：等一会儿再试
-fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Windows 上刚写好的、刚退的程序常被杀毒软件扫着一两秒，这时改不了名、删不掉：等一会儿再试
+pub fn patient(mut act: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let until = Instant::now() + Duration::from_secs(8);
     loop {
-        match std::fs::rename(from, to) {
+        match act() {
             // 拒绝访问、别的程序正用着
             Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
             done => return done,
         }
     }
+}
+
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    patient(|| std::fs::rename(from, to))
 }
 
 /// to 换成 new；原来的挪到 aside，没换成就挪回来
