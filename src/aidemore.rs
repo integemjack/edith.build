@@ -100,7 +100,7 @@ impl State {
         ];
         if !self.aide.channels.is_empty() {
             all.extend([
-                (on("approveFromChannels"), "在手机上也能批准", "绑着的人在聊天工具里点头就算数", Hit::AideSwitch("approveFromChannels")),
+                (on("approveFromChannels"), "在手机上也能批准", "绑着的人在聊天工具里点一下，或者回一句「可以」就算数", Hit::AideSwitch("approveFromChannels")),
                 (on("fullFromChannels"), "在手机上能开「完全」权限的会话", "那段会话做什么都不问", Hit::AideSwitch("fullFromChannels")),
             ]);
         }
