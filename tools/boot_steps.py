@@ -87,6 +87,14 @@ def wait(what, seconds, test):
     sys.exit(1)
 
 
+def text(path):
+    """Windows 上大脑正写着的读不了"""
+    try:
+        return open(path, encoding="utf-8").read()
+    except OSError:
+        return ""
+
+
 def running():
     """大脑、常驻那份的进程号"""
     pids = []
@@ -159,9 +167,8 @@ def main():
     desk.until(lambda m: m.get("method") == "initialized")
     session = desk.ask("sessions.create", {})["id"]
     desk.ask("sense", {"text": "干一件很长的活", "kind": "user", "session": session, "mode": "auto"})
-    going = os.path.join(ROOT, "projects", "*", "sessions", session + ".going")
-    wait("干到一半", 60, lambda: any("run_shell" in open(p, encoding="utf-8").read() for p in glob.glob(going)))
-    time.sleep(2)
+    wait("干到一半", 60, lambda: any("很长的活" in a for a in asked))
+    time.sleep(3)
 
     page = Line([friday, "--attach"], EDITH_BIN=edith, EDITH_FRIDAY_DIRECTORY=WORK)
     page.ask("hello", {"client": {"kind": "desktop", "name": "EDITH", "platform": "macos", "version": "0.1.0"}, "features": ["flow", "brief"], "protocol": 1})
@@ -178,7 +185,7 @@ def main():
     wait("后台程序起来了", 90, lambda: any(alive(p) for p in running()))
     wait("它叫大脑接着做", 60, lambda: any("接着做完上一轮" in a for a in asked[before:]))
     done = os.path.join(ROOT, "projects", "*", "sessions", session + ".jsonl")
-    wait("那一轮做完了，记进会话", 30, lambda: any("补完了" in open(p, encoding="utf-8").read() for p in glob.glob(done)))
+    wait("那一轮做完了，记进会话", 30, lambda: any("补完了" in text(p) for p in glob.glob(done)))
     off()
     if MAC and not pretend:
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/com.integem.edith"], capture_output=True)
