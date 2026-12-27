@@ -127,6 +127,28 @@ impl fmt::Display for Combo {
     }
 }
 
+/// Friday 里定的快捷键：这边的写法、给人看的。Mac 版记成「修饰键:键码:F」，Qt 版记成「Ctrl+Shift+F」（在 mac 上 Ctrl 是 ⌘、Meta 是 ⌃）
+pub fn friday(text: &str) -> Option<(String, String)> {
+    let mut c = Combo::default();
+    let mut parts = text.splitn(3, ':');
+    if let (true, Some(held), Some(_), Some(key)) = (MAC, parts.next().and_then(|n| n.parse::<u64>().ok()), parts.next(), parts.next()) {
+        (c.shift, c.ctrl, c.alt, c.cmd) = (held >> 17 & 1 == 1, held >> 18 & 1 == 1, held >> 19 & 1 == 1, held >> 20 & 1 == 1);
+        c.key = key.to_lowercase();
+    } else {
+        for part in text.split('+') {
+            match part {
+                "Ctrl" => c.cmd = true,
+                "Alt" => c.alt = true,
+                "Shift" => c.shift = true,
+                "Meta" if MAC => c.ctrl = true,
+                key => c.key = key.to_lowercase(),
+            }
+        }
+    }
+    let known = c.key.chars().count() == 1 || c.key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
+    (known && c.allowed().is_ok()).then(|| (c.stored(), c.to_string()))
+}
+
 /// 按着说话：从什么时候起、按的是哪个键
 pub struct Talking {
     since: Instant,
@@ -239,6 +261,11 @@ impl State {
         true
     }
 
+    /// 有哪样在用这个键
+    pub fn has_key(&self, stored: &str) -> bool {
+        (0..ACTS.len()).any(|i| self.combo(i) == Combo::parse(stored))
+    }
+
     /// 改成这个；没给就是本来的
     fn set_key(&self, i: usize, combo: Option<Combo>) {
         let text = combo.map(|c| c.stored()).filter(|t| t != ACTS[i].3);
@@ -295,6 +322,17 @@ mod tests {
         assert_eq!(own.len(), ACTS.len());
         assert_eq!(Combo::parse("cmd+alt+shift+k").to_string(), if MAC { "⌥⇧⌘K" } else { "Ctrl+Shift+Alt+K" });
         assert_eq!(Combo::parse("f5").to_string(), "F5");
+    }
+
+    #[test]
+    fn knows_what_friday_wrote() {
+        let one = |text: &str| friday(text).map(|c| c.0);
+        let (mac, meta) = if MAC { (Some("cmd+alt+d".to_string()), Some("ctrl+k".to_string())) } else { (None, None) };
+        assert_eq!((one("1572864:2:D"), one("Meta+K")), (mac, meta));
+        assert_eq!((one("Ctrl+Shift+J"), one("Alt+F5"), one("Alt+F")), (Some("cmd+shift+j".into()), Some("alt+f5".into()), Some("alt+f".into())));
+        for bad in ["", "K", "Shift+K", "Ctrl+C", "Ctrl+Space", "Ctrl++", "1048576:49:Space", "131072:2:D"] {
+            assert_eq!(one(bad), None, "{bad}");
+        }
     }
 
     #[test]

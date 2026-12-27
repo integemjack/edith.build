@@ -100,6 +100,7 @@ mod shade;
 mod signin;
 mod side;
 mod signs;
+mod taste;
 mod term;
 mod shaper;
 mod shapes;

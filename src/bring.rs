@@ -1,7 +1,7 @@
 //! 设置 › 通用 › 从别的工具导入：Friday 里的对话、模型、记忆这些，Claude Code、Codex、Xcode、Hermes 里的记忆、MCP 服务、技能，按哪来的、哪一类、哪个项目分成几组，
 //! 默认全选，能展开一条条挑。找和拷都在大脑那台（`import.list` / `import.take`）。
 //! Friday 的还有两份接在后面：定时任务、助手、聊天工具、脚本工具、钩子、声纹归助手那头管（`bring.list` / `bring.take`，两个目录是大脑说的），
-//! 等大脑搬完再搬——定时任务要认得那段对话，助手的设置要认得那个模型；远程机器记在这个窗口的配置里，看着本机时自己读来加上。
+//! 等大脑搬完再搬——定时任务要认得那段对话，助手的设置要认得那个模型；远程机器、配色这些（taste.rs）记在这个窗口的配置里，看着本机时自己加上。
 //! 看着远程时还能把这台电脑上的配置带过去：同一张单子，本机的 `edith --pack` 接到那台的 `edith --unpack` 上，密钥不经过这里。
 
 use std::collections::HashSet;
@@ -20,6 +20,7 @@ use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::pages::{Kind, Page};
 use crate::machines::{self, Machine};
 use crate::places::leaf;
+use crate::taste::Taste;
 use crate::{Hit, Opts, State, UserEvent, install, look, net};
 
 const GROUP: f32 = 52.0;
@@ -39,6 +40,16 @@ pub struct Bring {
     theirs: HashSet<String>,
     /// 远程机器：编号就是地址
     machines: Vec<Machine>,
+    /// 归这个窗口管的设置
+    own: Vec<(String, Taste)>,
+}
+
+/// 勾着的，各归各的搬
+struct Picked {
+    brain: Vec<String>,
+    aide: Vec<String>,
+    machines: Vec<Machine>,
+    own: Vec<Taste>,
 }
 
 #[derive(Default, PartialEq)]
@@ -82,6 +93,8 @@ fn groups(found: &Value) -> Vec<Group> {
         } else if ["assistant", "voiceprint"].contains(&&*kind) && !flat.is_empty() {
             // 名字标题里有了：写里面是什么
             (s("id"), flat, String::new())
+        } else if kind == "setting" && v["careful"] == true {
+            (s("id"), s("name"), format!("{flat} · 这里也改过，勾上就换掉"))
         } else {
             (s("id"), s("name"), flat)
         };
@@ -108,6 +121,7 @@ fn groups(found: &Value) -> Vec<Group> {
                 "channel" => "聊天工具 · 搬过来先关着",
                 "voiceprint" => "声纹",
                 "machine" => "远程机器",
+                "setting" => "设置",
                 _ => "技能",
             };
             let of = if key.2.is_empty() { String::new() } else { format!(" · 只在 {}", leaf(&key.2)) };
@@ -117,7 +131,7 @@ fn groups(found: &Value) -> Vec<Group> {
         });
         all[at].1.items.push(one);
     }
-    all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), match kind.as_str() { "memory" => "条", "session" => "段", "machine" => "台", "assistant" | "journal" => "份", _ => "个" }), ..g }).collect()
+    all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), match kind.as_str() { "memory" => "条", "session" => "段", "machine" => "台", "setting" => "样", "assistant" | "journal" => "份", _ => "个" }), ..g }).collect()
 }
 
 fn ids(found: &Value) -> HashSet<String> {
@@ -148,7 +162,7 @@ fn sum(mut a: Value, b: &Value) -> Value {
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
     let all = [("session", "段对话"), ("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("secret", "个密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体"),
-        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器")];
+        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器"), ("setting", "样设置")];
     // 只有一份的不数
     let whole = [("assistant", "助手的设置"), ("journal", "助手聊过的"), ("voiceprint", "声纹")];
     let did = if carry { "带过去了" } else { "导入了" };
@@ -165,18 +179,33 @@ fn done(v: &Value, carry: bool) -> (String, String) {
 }
 
 impl Bring {
-    /// 归助手管的、远程机器：接在大脑找到的 Friday 那几组后面
+    /// 归助手管的、归这个窗口的：接在大脑找到的 Friday 那几组后面；已经有那一组的（设置三处都有）并进去
     fn add(&mut self, found: &Value) {
-        let at = self.groups.iter().rposition(|g| g.title.starts_with("Friday 的")).map_or(0, |i| i + 1);
-        self.groups.splice(at..at, groups(found));
+        let mut at = self.groups.iter().rposition(|g| g.title.starts_with("Friday 的")).map_or(0, |i| i + 1);
+        for g in groups(found) {
+            if let Some(had) = self.groups.iter_mut().find(|had| had.title == g.title) {
+                had.items.extend(g.items);
+                had.count = format!("{} {}", had.items.len(), g.count.split(' ').next_back().unwrap_or(""));
+            } else {
+                self.groups.insert(at, g);
+                at += 1;
+            }
+        }
         self.off.extend(changed(found));
     }
 
-    /// 勾着的分三份：大脑搬的、助手搬的、这里自己记的
-    fn split(&self) -> (Vec<&str>, Vec<&str>, Vec<Machine>) {
-        let (theirs, rest): (Vec<_>, Vec<_>) = self.ids().into_iter().partition(|id| self.theirs.contains(*id));
-        let (machines, mine): (Vec<_>, Vec<_>) = rest.into_iter().partition(|id| self.machines.iter().any(|m| m.host == *id));
-        (mine, theirs, self.machines.iter().filter(|m| machines.contains(&&*m.host)).cloned().collect())
+    fn split(&self) -> Picked {
+        let mut picked = Picked { brain: Vec::new(), aide: Vec::new(), machines: Vec::new(), own: Vec::new() };
+        for id in self.ids() {
+            if let Some(m) = self.machines.iter().find(|m| m.host == id) {
+                picked.machines.push(m.clone());
+            } else if let Some((_, taste)) = self.own.iter().find(|one| one.0 == id) {
+                picked.own.push(taste.clone());
+            } else {
+                if self.theirs.contains(id) { &mut picked.aide } else { &mut picked.brain }.push(id.into());
+            }
+        }
+        picked
     }
 
     fn ids(&self) -> Vec<&str> {
@@ -210,7 +239,7 @@ fn fresh(found: &Value, offered: impl Fn(&str) -> bool) -> Option<News> {
     let from = new.first()?["from"].as_str()?;
     let more = if new.iter().any(|v| v["from"] != from) { "等" } else { "" };
     let models: Vec<_> = new.iter().filter(|v| v["kind"] == "model").collect();
-    let models = models.first().map_or(String::new(), |v| format!("这台上的 {} 里接好了 {} 个模型，连同对话、记忆都能搬过来", v["from"].as_str().unwrap_or(""), models.len()));
+    let models = models.first().map_or(String::new(), |v| format!("这台上的 {} 里接好了 {} 个模型，连同对话、记忆、设置都能搬过来", v["from"].as_str().unwrap_or(""), models.len()));
     Some(News { host: None, models, label: format!("{from} {more}有 {} 样能导入", new.len()), ids: new.iter().filter_map(|v| v["id"].as_str()).map(str::to_string).collect() })
 }
 
@@ -336,15 +365,16 @@ impl State {
     /// 勾好的搬过来：大脑先搬，搬完了 `follow_rest` 再叫助手搬
     fn take_bring(&mut self) {
         let Some(Kind::Bring { found: Some(b), .. }) = self.page.as_ref().map(|p| &p.kind) else { return };
-        let (mine, theirs, boxes) = b.split();
+        let picked = b.split();
         let mut take = Value::Null;
-        if !theirs.is_empty() {
+        if !picked.aide.is_empty() {
             take = b.friday.clone();
-            take["ids"] = json!(theirs);
+            take["ids"] = json!(picked.aide);
         }
-        let had = json!({ "machine": boxes.len() });
-        let mine = (!mine.is_empty()).then(|| json!(mine));
-        boxes.into_iter().for_each(machines::keep);
+        let had = json!({ "machine": picked.machines.len(), "setting": picked.own.len() });
+        let mine = (!picked.brain.is_empty()).then(|| json!(picked.brain));
+        picked.machines.into_iter().for_each(machines::keep);
+        picked.own.into_iter().for_each(|taste| self.take_taste(taste));
         self.rest = Some(Rest { take, had, sent: false });
         match mine {
             Some(ids) => self.brain.take_bring(ids),
@@ -489,6 +519,10 @@ impl State {
                 b.machines = machines::theirs(friday["data"].as_str().unwrap_or("").as_ref());
                 let one = |m: &Machine| json!({ "id": m.host, "from": "Friday", "kind": "machine", "name": m.title(), "text": if m.name.is_empty() { "" } else { &m.host } });
                 b.add(&json!({ "items": b.machines.iter().map(one).collect::<Vec<_>>() }));
+                for (id, taste, item) in self.tastes(&friday["prefs"]) {
+                    b.own.push((id, taste));
+                    b.add(&json!({ "items": [item] }));
+                }
             }
             b.friday = friday;
             self.page.as_mut().unwrap().kind = Kind::Bring { carry, found: Some(b) };
@@ -701,7 +735,7 @@ mod tests {
         assert_eq!(news(&["1", "2", "3"]), Some(("Codex 有 1 样能导入".into(), 1)));
         assert_eq!(fresh(&found, |_| false).unwrap().models, "");
         let friday = json!({ "items": [{ "id": "1", "from": "Friday", "kind": "session" }, { "id": "2", "from": "Friday", "kind": "model" }] });
-        assert_eq!(fresh(&friday, |_| false).unwrap().models, "这台上的 Friday 里接好了 1 个模型，连同对话、记忆都能搬过来");
+        assert_eq!(fresh(&friday, |_| false).unwrap().models, "这台上的 Friday 里接好了 1 个模型，连同对话、记忆、设置都能搬过来");
         assert_eq!((news(&["1", "2", "3", "4"]), fresh(&json!({}), |_| false).is_none()), (None, true));
         let mut b = Bring { groups: groups(&found), ..Bring::default() };
         let titles: Vec<_> = b.groups.iter().map(|g| (g.title.as_str(), g.count.as_str())).collect();
@@ -737,10 +771,20 @@ mod tests {
         b.add(&rest);
         let titles: Vec<_> = b.groups.iter().map(|g| (g.title.as_str(), g.count.as_str())).collect();
         assert_eq!(titles, [("Friday 的对话", "1 段"), ("Friday 的远程机器", "1 台"), ("Friday 的定时任务 · 搬过来先停着", "1 个"), ("Friday 的助手 · 勾上就换掉这里改过的设置", "1 份"), ("Codex 的 MCP 服务", "1 个")]);
-        assert_eq!((b.split().0, b.split().1, b.split().2.len()), (vec!["1", "2"], vec!["3"], 1));
+        let split = |b: &Bring| (b.split().brain.join(" "), b.split().aide.join(" "), b.split().machines.len(), b.split().own);
+        assert_eq!(split(&b), ("1 2".into(), "3".into(), 1, vec![]));
         b.turn(vec!["4".into(), "u@h".into()], true);
         b.turn(vec!["u@h".into()], false);
-        assert_eq!((b.split().1, b.split().2.len()), (vec!["3", "4"], 0));
+        assert_eq!(split(&b), ("1 2".into(), "3 4".into(), 0, vec![]));
+        // 设置三处都有，列成一组
+        b.add(&json!({ "items": [one("5", "Friday", "setting", false)] }));
+        b.add(&json!({ "items": [one("6", "Friday", "setting", true)] }));
+        b.own.push(("6".into(), Taste::ByTime));
+        assert_eq!((b.groups[4].title.as_str(), b.groups[4].count.as_str()), ("Friday 的设置", "2 样"));
+        assert_eq!(split(&b), ("1 5 2".into(), "3 4".into(), 0, vec![]));
+        assert_eq!((b.groups[4].items[0].2.as_str(), b.groups[4].items[1].2.as_str()), ("", " · 这里也改过，勾上就换掉"));
+        b.turn(vec!["6".into()], true);
+        assert_eq!(b.split().own, [Taste::ByTime]);
         let both = sum(json!({ "session": 2, "failed": ["甲"] }), &json!({ "loop": 1, "session": 1, "failed": ["乙"] }));
         assert_eq!(both, json!({ "session": 3, "loop": 1, "failed": ["甲", "乙"] }));
         assert_eq!(sum(json!({ "machine": 1 }), &json!({ "failed": ["丙"] })), json!({ "machine": 1, "failed": ["丙"] }));
