@@ -339,6 +339,24 @@ fn whole(text: &str) -> usize {
     end
 }
 
+/// 头一句不等写完：说够五个字、有个停顿就先念到那里（同本地语音的切法）。代码、公式、表格、标题这些照旧等整个的
+fn start(text: &str) -> usize {
+    if text.trim_start().starts_with(['`', '$', '|', '#', '>', '-', '*']) {
+        return 0;
+    }
+    let mut words = 0;
+    for (i, c) in text.char_indices() {
+        if words >= 5 && "，、：".contains(c) {
+            return i + c.len_utf8();
+        }
+        if "`$|[*\n".contains(c) {
+            return 0;
+        }
+        words += c.is_alphanumeric() as usize;
+    }
+    0
+}
+
 /// 边写边念：写好一句念一句，念着的时候又写好的几句下一回一起念
 fn speaks(from: Receiver<Words>, cut: &AtomicU32, tell: &Tell, give: &Give) {
     // 还没念的；这一轮念过的（看说的是哪种话）
@@ -357,7 +375,11 @@ fn speaks(from: Receiver<Words>, cut: &AtomicU32, tell: &Tell, give: &Give) {
                 continue;
             }
         }
-        let end = if flush { text.len() } else { whole(&text) };
+        let end = match whole(&text) {
+            _ if flush => text.len(),
+            0 if said.is_empty() => start(&text),
+            end => end,
+        };
         let ready = mouth::words(&text.drain(..end).collect::<String>());
         said += &ready;
         for part in mouth::parts(&ready) {
@@ -506,6 +528,13 @@ mod tests {
     fn finds_whole_sentences() {
         for (text, ready) in [("好。再", "好。"), ("他说「好。」然后", "他说「好。」"), ("还没说完，", ""), ("Done. Next", "Done. "), ("1. 先装", ""), ("v1.2", ""), ("一\n二", "一\n"), ("好吗?我看看", "好吗?"), ("看 https://a.cn/b?c=d 这页", ""), ("Ok? Yes", "Ok? "), ("这样：\n```sh\nls; pwd\n好。\n", "这样：\n"), ("```\nls\n```\n好", "```\nls\n```\n"), ("$$\nx。\n", ""), ("```\nkill $$\n```\n。", "```\nkill $$\n```\n。"), ("|a|b|\n|-|-|\n|好。|2|\n", ""), ("|a|\n|-|\n|好。|\n完了", "|a|\n|-|\n|好。|\n")] {
             assert_eq!(&text[..whole(text)], ready, "{text}");
+        }
+    }
+
+    #[test]
+    fn starts_at_the_first_pause() {
+        for (text, ready) in [("昨晚的备份做完了，一共", "昨晚的备份做完了，"), ("好，我先看看日志，再", "好，我先看看日志，"), ("好，先看", ""), ("- 昨晚的备份做完了，", ""), ("看 `ls` 出来的，", ""), ("一共 1,000 个文件，", "一共 1,000 个文件，"), ("见[这一页的说明，", ""), ("昨晚的**备份做完了，", "")] {
+            assert_eq!(&text[..start(text)], ready, "{text}");
         }
     }
 
