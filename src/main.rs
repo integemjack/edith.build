@@ -4527,10 +4527,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             }
                             Some(Hit::Edit(at)) => st.edit(at),
                             Some(Hit::StoppedDrop) => st.drop_stopped(),
-                            Some(Hit::GoOn) => {
-                                st.chat.at_bottom = true;
-                                st.brain.send("接着做".into(), false);
-                            }
+                            Some(Hit::GoOn) => st.pick_up(),
                             Some(Hit::Retry(at)) => {
                                 st.chat.at_bottom = true;
                                 st.brain.retry(at);

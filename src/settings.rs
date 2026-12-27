@@ -805,7 +805,7 @@ impl State {
             self.words("做完一块", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
             self.text_right("关着时弹一张卡片，你点了才做", x + w, ry + 15.0, clip, look::FAINT);
             ry += PART;
-            self.switches(&[(on, "自动继续", "还有能接着做的，不问你、直接做下一块；连着做五轮停下来问一次", Hit::AutoNext(!on))], [x, ry, w], clip, quads);
+            self.switches(&[(on, "自动继续", "做完一块直接做下一块，断在半路的自己接上；连着做五轮停下来问一次", Hit::AutoNext(!on))], [x, ry, w], clip, quads);
             ry += ROW;
         }
         if let Some(own) = own {

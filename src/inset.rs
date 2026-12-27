@@ -54,10 +54,13 @@ impl State {
         let (at, _, begun, model) = self.halted()?;
         let h = 109.0;
         let Some((x, y, clip)) = self.plate(seat, w, h, quads) else { return Some(h) };
-        self.close_sign(x + w, y, Hit::StoppedDrop, clip, quads);
+        let left = self.close_sign(x + w, y, Hit::StoppedDrop, clip, quads);
+        if begun && self.brain.broke_off() {
+            self.gear(left, y, clip, quads);
+        }
         let (title, says) = if begun { ("停在半路了", "做过的都留着，从停下的地方接着做") } else { ("没做成", "这句还没开始做，再发一次") };
         let says = if model.is_some() { "先改好模型的设置，再试才有用" } else { says };
-        self.words(title, 12.0, false, x + 14.0, y + 13.0, w - 60.0, clip, look::DIM);
+        self.words(title, 12.0, false, x + 14.0, y + 13.0, w - 90.0, clip, look::DIM);
         self.words(says, 14.0, false, x + 14.0, y + 40.0, w - 28.0, clip, look::INK);
         let again = if begun { ("接着做", Hit::GoOn) } else { ("再试一次", Hit::Retry(at)) };
         let mut right = x + w - 14.0;
@@ -69,6 +72,17 @@ impl State {
             right -= 8.0;
         }
         Some(h)
+    }
+
+    /// 从停下的地方接着做
+    pub fn pick_up(&mut self) {
+        self.chat.at_bottom = true;
+        self.brain.send("接着做".into(), false);
+    }
+
+    /// 停在半路的那张还开着、是 EDITH 没了断的
+    pub fn torn(&self) -> bool {
+        self.brain.broke_off() && self.halted().is_some_and(|(_, _, begun, _)| begun)
     }
 
     /// 先不接着做：记着，关了再开也不再弹

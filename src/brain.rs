@@ -1835,6 +1835,12 @@ impl Brain {
         Some((at, begun, model))
     }
 
+    /// 上一轮不是做不成，是 EDITH 半路没了：开着「自动继续」的自己接上
+    pub fn broke_off(&self) -> bool {
+        let last = self.conv.as_ref().and_then(|c| c.history.last()?.blocks.last());
+        self.auto.is_some() && matches!(last, Some(Block::Note(why)) if why.trim_start_matches(FAILED).starts_with("EDITH 中途退出"))
+    }
+
     /// 第 at 句说过几遍（改了重发、再试的都算）
     pub fn tries(&self, at: usize) -> usize {
         self.conv.iter().flat_map(|c| &c.forks).find(|f| f.at == at).map_or(1, Fork::count)
@@ -3093,7 +3099,11 @@ impl Brain {
                         && live.turn == turn
                         && live.msgs[0].id != format!("{turn}-0")
                     {
-                        live.msgs.insert(0, first(turn, s["turn"]["text"].as_str().unwrap_or(""), 0));
+                        let mut said = first(turn, s["turn"]["text"].as_str().unwrap_or(""), 0);
+                        if s["turn"]["kind"] == "next" {
+                            said.from = Some(WENT_ON.into());
+                        }
+                        live.msgs.insert(0, said);
                         if self.conv.as_ref().is_some_and(|c| c.id == id) {
                             self.mark(Changed::All);
                         }
@@ -6260,6 +6270,38 @@ mod tests {
             assert!(file.exists() && b.agents[n].reply.contains("子任务做完了") && b.refused.is_none(), "{how}：{:?}", b.agents[n].reply);
             std::fs::remove_file(&file).unwrap();
         }
+        same_after_reopen(&mut b);
+    }
+
+    /// 做到一半大脑没了：没开「自动继续」的停在那儿、弹「停在半路」；开着的再起来自己接着做完，那句写明是自己接上的，做完了不弹
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_broken_turn_goes_on_by_itself() {
+        let w = World::new("goes-on");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        let again = |b: &mut Brain| {
+            w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+            until(&mut [&mut *b], "断开", |b| !b[0].has_conn());
+            b.attach(w.conn());
+        };
+        let broke = |b: &Brain| b.failed().is_some() && b.broke_off();
+        b.send("慢 甲".into(), false);
+        let half = |b: &[&mut Brain], n: usize| b[0].generating() && b[0].pending.is_empty() && shows(b[0]).len() == n && shows(b[0]).last().is_some_and(|t| t.contains("3 "));
+        until(&mut [&mut b], "说着", |b| half(b, 2));
+        again(&mut b);
+        until(&mut [&mut b], "停在半路", |b| idle(b[0]) && !b[0].generating() && broke(b[0]));
+        assert_eq!(b.messages().0.iter().filter(|m| m.user).count(), 1);
+
+        b.set_auto(true);
+        until(&mut [&mut b], "开了", |b| idle(b[0]) && b[0].auto == Some(true));
+        b.send("慢 乙".into(), false);
+        until(&mut [&mut b], "说着", |b| half(b, 4));
+        again(&mut b);
+        let own = |b: &Brain| b.messages().0.iter().filter(|m| m.user && m.from.as_deref() == Some(WENT_ON)).map(|m| m.text().to_string()).collect::<Vec<_>>();
+        until(&mut [&mut b], "自己接着做", |b| own(b[0]) == ["接着做完上一轮"]);
+        until(&mut [&mut b], "做完", |b| idle(b[0]) && !b[0].generating() && b[0].failed().is_none());
+        assert!(!b.broke_off() && own(&b) == ["接着做完上一轮"] && b.messages().0.len() == 6, "{:?}", shows(&b));
         same_after_reopen(&mut b);
     }
 

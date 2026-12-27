@@ -2,7 +2,7 @@
 //! 谁说的：大脑里的智能体做完一轮说的（工具 offer_next）；没有的话，助手看过这段以后说的（那张卡片在助手页也能点）。
 //! 跟这段会话无关的：卡片是「新建会话」，挑好模型另开一段做，算这段的子会话。点了「开始」人还在这段，卡片变成那段的标题和
 //! 「运行中」：在跑的时候关不掉，点一下过去看；跑完了才能关。
-//! 卡片上的齿轮：以后自动继续——不再问，做完一块直接做下一块（大脑记着，连着最多五轮）。
+//! 卡片上的齿轮：以后自动继续——不再问，做完一块直接做下一块（大脑记着，连着最多五轮）；做到一半 EDITH 没了的，再起来自己接上。
 
 use serde_json::{Value, json};
 
@@ -187,7 +187,7 @@ impl State {
     }
 
     /// 关闭左边的齿轮；旧的大脑不会自己接着做，没有
-    fn gear(&mut self, right: f32, y: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
+    pub fn gear(&mut self, right: f32, y: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
         if self.brain.auto.is_some() {
             self.corner_in(right, y + 6.0, "选项", Hit::NextMore, look::DIM, clip, quads);
         }
@@ -221,8 +221,9 @@ impl State {
                 if on && self.aide.connected() && self.aide.state["config"]["autoContinue"] == false {
                     self.aide.tell("改设置", "assistant.settings.update", json!({ "autoContinue": true }));
                 }
-                if on && self.offer().is_some_and(|o| !o.apart) {
-                    self.go_on();
+                let torn = on && self.torn();
+                if torn || on && self.offer().is_some_and(|o| !o.apart) {
+                    if torn { self.pick_up() } else { self.go_on() }
                     self.say("以后有能接着做的就直接做。要关：设置 › 智能体".into());
                 }
             }
