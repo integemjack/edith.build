@@ -325,7 +325,7 @@ impl State {
             let row = (0..i).rev().find(|&j| holds(stops[j].0))?;
             // 改动那几行前面写的是「改了」：说是哪个文件
             if let Hit::File(at) = stops[row].1 {
-                return self.brain.changes.get(at).map(|c| self.brain.short(&c.path).to_string());
+                return self.brain.changes.get(at).map(|c| self.brain.named(&c.path).to_string());
             }
             words[row].iter().min().map(|w: &(_, _, String)| clean(&w.2))
         };

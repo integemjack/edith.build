@@ -1993,7 +1993,8 @@ impl State {
             under(self, r, hit, quads);
             self.text.push(Src::Icon(icon::Icon::Folder, 14), x + 8.0, y + 6.0, NO_CLIP, look::DIM);
             self.text.push(Src::Label(k), x + 28.0, y + (26.0 - lh) / 2.0, NO_CLIP, look::DIM);
-            self.name(&format!("工作目录：{dir}"), r, None);
+            let more = if more.is_empty() { String::new() } else { format!("，另外加了 {} 个", more.len()) };
+            self.name(&format!("工作目录：{dir}{more}"), r, None);
             self.hint(&whole, r, NO_CLIP);
             self.hits.push((r, hit));
             x += r[2] + 2.0;

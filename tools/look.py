@@ -63,6 +63,8 @@ class Model(BaseHTTPRequestHandler):
             steps = [call("offer_next", text="过会儿做：另一个项目「博客」首页的图没压缩，打开要 6 秒，转成 webp 降到 2 秒以内", apart=True)]
         elif "要密钥" in said:
             steps = [call("request_secret", name="SHOP_KEY", reason="要读商店后台今天的订单")]
+        elif "改设计" in said:
+            steps = [call("run_shell", command="powershell -NoProfile -ExecutionPolicy Bypass -File sync.ps1" if WIN else "sh sync.sh")]
         elif "停在半路" in said:
             steps = [call("run_shell", command="echo 先看看")]
         if "接口坏了" in said or ("停在半路" in said and used):

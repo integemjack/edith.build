@@ -1436,7 +1436,11 @@ impl Brain {
         if !self.modern {
             return; // 还没报、或者不会：报了再要（Req::Models）
         }
-        self.request("sessions.prefs", json!({ "id": id }), Req::Prefs { id: id.to_string() });
+        let mut params = json!({ "id": id });
+        if let Some(parent) = self.conv.as_ref().filter(|c| c.id == id).and_then(|c| c.under.as_ref()) {
+            params["parent"] = json!(parent); // 还没建出来也看得到会照上级带哪些目录
+        }
+        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string() });
         if self.conv.as_ref().is_some_and(|c| !c.blank) {
             self.request("sessions.branches", json!({ "id": id }), Req::Forks { id: id.to_string() });
         }
@@ -1690,8 +1694,12 @@ impl Brain {
     }
 
     pub fn new_conversation(&mut self) {
+        self.start_blank(None);
+    }
+
+    fn start_blank(&mut self, under: Option<String>) {
         let id = proto::new_id();
-        self.conv = Some(Conv::new(id.clone(), true));
+        self.conv = Some(Conv { under, ..Conv::new(id.clone(), true) });
         self.hint.clear();
         self.agents.clear();
         self.changes.clear();
@@ -1703,8 +1711,7 @@ impl Brain {
 
     /// 在这段会话下面新开一段
     pub fn new_under(&mut self, parent: &str) {
-        self.new_conversation();
-        self.conv.as_mut().unwrap().under = Some(parent.to_string());
+        self.start_blank(Some(parent.to_string()));
     }
 
     /// 在 parent 下面另开一段做这件事，打开着的还是原来那段。模型空着是默认的；没开成的报在 lost
@@ -2224,7 +2231,40 @@ impl Brain {
 
     /// 在这个目录里的写相对的
     pub fn short<'a>(&self, path: &'a str) -> &'a str {
-        path.strip_prefix(self.workspace.as_str()).and_then(|rest| rest.strip_prefix(['/', '\\'])).unwrap_or(path)
+        let own = self.native(path); // 长短不变
+        let rest = own.strip_prefix(self.workspace.as_str()).and_then(|rest| rest.strip_prefix(['/', '\\']));
+        rest.map_or(path, |rest| &path[path.len() - rest.len()..])
+    }
+
+    /// 那台机器是 Windows
+    fn windows(&self) -> bool {
+        self.workspace.as_bytes().get(1) == Some(&b':') || self.workspace.starts_with("\\\\")
+    }
+
+    /// 照那台机器的写法：Windows 上大脑给的有「/」有「\」，统一了才比得上
+    pub fn native(&self, path: &str) -> String {
+        if self.windows() { path.replace('/', "\\") } else { path.to_string() }
+    }
+
+    /// 问大脑改动时的写法：它按「/」记的
+    fn noted(&self, path: &str) -> String {
+        if self.windows() { path.replace('\\', "/") } else { path.to_string() }
+    }
+
+    /// 给人看的：工作目录里的写相对的，另外加的目录里的从那个目录的名字写起
+    pub fn named<'a>(&self, path: &'a str) -> &'a str {
+        let short = self.short(path);
+        let flat = |s: &str| s.replace('\\', "/"); // 长短不变
+        let whole = flat(path);
+        let inside = |dir: &String| {
+            let dir = flat(dir);
+            let rest = whole.strip_prefix(dir.trim_end_matches('/'))?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| dir.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1))
+        };
+        match self.dirs().into_iter().flatten().find_map(inside) {
+            Some(at) if short == path => &path[at..],
+            _ => short,
+        }
     }
 
     /// 打开着的会话在哪个目录干活
@@ -2263,7 +2303,7 @@ impl Brain {
     pub fn look_diff(&mut self, path: &str) {
         self.diff = None;
         if let Some(id) = self.current().map(str::to_string) {
-            self.request("changes.diff", json!({ "session": id, "path": path }), Req::Diff { id, path: path.to_string() });
+            self.request("changes.diff", json!({ "session": id, "path": self.noted(path) }), Req::Diff { id, path: path.to_string() });
         }
     }
 
@@ -2272,7 +2312,7 @@ impl Brain {
         if let Some(id) = self.current().map(str::to_string) {
             let force = path.is_some_and(|path| self.is_mixed(path));
             self.mixed.retain(|(_, had)| path != Some(had));
-            self.request("changes.revert", json!({ "session": id, "path": path, "force": force }), Req::Revert { id });
+            self.request("changes.revert", json!({ "session": id, "path": path.map(|path| self.noted(path)), "force": force }), Req::Revert { id });
         }
     }
 
@@ -2389,7 +2429,7 @@ impl Brain {
     /// 在大脑那台上的全路径（回答里的图多半写相对的）
     pub fn full(&self, path: &str) -> String {
         let absolute = path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':');
-        if absolute { path.to_string() } else { format!("{}/{}", self.workspace.trim_end_matches(['/', '\\']), path.trim_start_matches("./")) }
+        self.native(&if absolute { path.to_string() } else { format!("{}/{}", self.workspace.trim_end_matches(['/', '\\']), path.trim_start_matches("./")) })
     }
 
     // ---------------- 大脑说的 ----------------
@@ -3086,7 +3126,7 @@ impl Brain {
                 if self.current() == Some(&id) {
                     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                     let change = |f: &Value| Change {
-                        path: text(&f["path"]),
+                        path: self.native(&text(&f["path"])),
                         status: text(&f["status"]),
                         known: f["known"] == true,
                         added: f["added"].as_u64().unwrap_or(0),
@@ -3124,7 +3164,7 @@ impl Brain {
                     let path = f["path"].as_str().unwrap_or("");
                     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
                     if f["mixed"] == true {
-                        self.mixed.push((id.clone(), path.to_string()));
+                        self.mixed.push((id.clone(), self.native(path)));
                         failed.push(format!("{name} 没撤：你或别的会话后来也改了同一段。再撤一次就整份换回去"));
                     } else {
                         failed.push(format!("{name} 没撤成：{}", f["error"].as_str().unwrap_or("")));
@@ -4854,6 +4894,9 @@ mod tests {
         until(&mut [&mut b], "加上了", |b| b[0].dirs() == Some(std::slice::from_ref(&dir)));
         b.add_dir(&id, w.root.join("没有").to_string_lossy().into_owned());
         until(&mut [&mut b], "没有的加不上", |b| b[0].refused.as_ref().is_some_and(|why| why.contains("没有这个目录")));
+        let named = |b: &Brain, path: &std::path::Path| b.named(&path.to_string_lossy()).to_string();
+        assert_eq!((named(&b, &other), named(&b, &other.join("logo.svg")).replace('\\', "/")), ("另一个".into(), "另一个/logo.svg".into()));
+        assert_eq!((b.named(&format!("{}/a", b.workspace)), b.named("/别处/x")), ("a", "/别处/x"));
         b.find_files("logo");
         until(&mut [&mut b], "找到了", |b| b[0].named.iter().any(|name| name.ends_with("另一个/logo.svg")));
         until(&mut [&mut b], "存好了", |b| idle(b[0]) && b[0].conv.as_ref().is_some_and(|c| !c.history.is_empty()));
@@ -4867,6 +4910,28 @@ mod tests {
         until(&mut [&mut b], "去掉了", |b| b[0].dirs().is_some_and(<[String]>::is_empty) && b[0].pending.is_empty());
         b.open(&id);
         until(&mut [&mut b], "原来那段还在", |b| b[0].dirs().is_some_and(|all| all.len() == 1));
+        // 在它下面新开的：还没说话就带着；从卡片另开的也带着；去掉了的建好以后不会又回来
+        b.new_under(&id);
+        until(&mut [&mut b], "下面新开的带着", |b| b[0].dirs().is_some_and(|all| all.len() == 1));
+        say(&mut b, "只聊天");
+        until(&mut [&mut b], "建好了", |b| idle(b[0]) && b[0].conv.as_ref().is_some_and(|c| !c.history.is_empty()));
+        let own = b.current().unwrap().to_string();
+        let kid = b.spawn(&id, "只聊天", "");
+        for one in [&own, &kid] {
+            until(&mut [&mut b], "列出来", |b| b[0].summaries.iter().any(|s| s.id == *one));
+            b.open(one);
+            until(&mut [&mut b], "建好的也带着", |b| b[0].current() == Some(one.as_str()) && b[0].dirs().is_some_and(|all| all.len() == 1));
+        }
+        b.new_under(&id);
+        until(&mut [&mut b], "又带着", |b| b[0].dirs().is_some_and(|all| all.len() == 1));
+        b.drop_dir(0);
+        say(&mut b, "只聊天");
+        until(&mut [&mut b], "又建好了", |b| idle(b[0]) && b[0].conv.as_ref().is_some_and(|c| !c.history.is_empty()));
+        let bare = b.current().unwrap().to_string();
+        b.open(&id);
+        until(&mut [&mut b], "上级的没动", |b| b[0].dirs().is_some_and(|all| all.len() == 1));
+        b.open(&bare);
+        until(&mut [&mut b], "去掉了就没有", |b| b[0].current() == Some(bare.as_str()) && b[0].dirs().is_some_and(<[String]>::is_empty) && b[0].pending.is_empty());
     }
 
     /// 会话里开一段子会话：列在它下面，两边都看得出是谁说的；自己也能在它下面开
@@ -6196,5 +6261,15 @@ mod tests {
         b.tell_agent(&id, "再看看");
         until(&mut [&mut b], "交不到", |b| b[0].told.is_some());
         assert!(matches!(b.told.take(), Some(Err((text, _))) if text == "再看看"));
+    }
+
+    #[test]
+    fn writes_paths_the_way_that_machine_does() {
+        let mut b = Brain::new();
+        b.workspace = r"C:\w".into();
+        assert_eq!((b.full("src/a.rs"), b.full("C:/w/a"), b.noted(r"C:\w\a")), (r"C:\w\src\a.rs".into(), r"C:\w\a".into(), "C:/w/a".into()));
+        assert_eq!((b.short("C:/w/src/图.png"), b.short(r"C:\w\src\图.png"), b.short("C:/w2/a")), ("src/图.png", r"src\图.png", "C:/w2/a"));
+        b.workspace = "/w".into(); // 别处的「\\」是名字里的字
+        assert_eq!((b.full(r"a\b"), b.short(r"/w/a\b"), b.noted(r"/w/a\b")), (r"/w/a\b".into(), r"a\b", r"/w/a\b".into()));
     }
 }

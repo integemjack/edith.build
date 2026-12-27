@@ -129,7 +129,7 @@ type Laid = (char, usize, usize, String);
 struct Row {
     depth: usize,
     path: String,
-    /// 没有的是一句说明（path 是空的）
+    /// 没有的是一句说明（path 是空的；算目录的是一段的标题）
     item: Item,
 }
 
@@ -225,6 +225,20 @@ impl Files {
                     _ => "只有隐藏文件".into(),
                 };
                 self.rows.push(said(text));
+            }
+        }
+    }
+
+    /// 这段会话另外加的目录：接在下面，点开才列
+    fn lay_more(&mut self, dirs: &[String], brain: &brain::Brain, want: &mut Vec<String>) {
+        let row = |path: &str, name: &str| Row { depth: 0, path: path.into(), item: Item { name: name.into(), dir: true, size: 0, modified: 0 } };
+        if !dirs.is_empty() {
+            self.rows.push(row("", "另外加的目录"));
+        }
+        for dir in dirs {
+            self.rows.push(row(dir, leaf(dir)));
+            if self.open.contains(dir) {
+                self.lay(dir, 1, brain, want);
             }
         }
     }
@@ -623,6 +637,8 @@ impl State {
         let mut want = Vec::new();
         files.rows.clear();
         files.lay(&root, 0, &self.brain, &mut want);
+        let more: Vec<String> = self.brain.dirs().into_iter().flatten().map(|dir| self.brain.native(dir)).collect();
+        files.lay_more(&more, &self.brain, &mut want);
         self.files = files;
         if let Some(v) = &self.files.file {
             want.push(parent(&self.brain.full(v.path())).to_string());
@@ -783,7 +799,7 @@ impl State {
                 let folder = parent(&c.path);
                 let room = edge - left - lw - 14.0;
                 if folder != root && room > 30.0 {
-                    let folder = self.tail(self.brain.short(folder).to_string(), 12.0, room);
+                    let folder = self.tail(self.brain.named(folder).to_string(), 12.0, room);
                     self.words(&folder, 12.0, false, left + lw + 8.0, row[1] + 5.0, room, clip, look::FAINT);
                 }
             }
@@ -799,6 +815,11 @@ impl State {
                 continue;
             }
             let left = x + row.depth as f32 * INDENT;
+            if row.path.is_empty() && row.item.dir {
+                quads.push(Quad::fill([r[0], ry, r[2], ROW - 1.0], look::FILL1, 6.0, clip));
+                self.words(&row.item.name, 12.0, true, x + 16.0, ry + 5.0, right - x - 16.0, clip, look::DIM);
+                continue;
+            }
             if row.path.is_empty() {
                 self.words(&row.item.name, 12.5, false, left + 18.0, ry + 5.0, right - left - 18.0, clip, look::FAINT);
                 continue;
@@ -826,7 +847,13 @@ impl State {
                 None if row.item.name.starts_with('.') => look::DIM,
                 None => look::INK,
             };
-            self.words(&row.item.name, 13.0, false, left + 38.0, ry + 4.0, edge - left - 42.0, clip, color);
+            let lw = self.words(&row.item.name, 13.0, false, left + 38.0, ry + 4.0, edge - left - 42.0, clip, color);
+            // 另外加的目录：在哪
+            let room = edge - left - lw - 56.0;
+            if row.depth == 0 && row.item.dir && room > 30.0 && self.brain.dirs().is_some_and(|dirs| dirs.iter().any(|dir| self.brain.native(dir) == row.path)) {
+                let at = self.tail(parent(&row.path).to_string(), 12.0, room);
+                self.words(&at, 12.0, false, left + lw + 46.0, ry + 5.0, room, clip, look::FAINT);
+            }
         }
         self.files.rows = rows;
         self.end_zone(Place::Files);
@@ -838,8 +865,8 @@ impl State {
         let mut out = path.clone();
         while self.text.label(&out, size, false, None).1 > room {
             let Some(at) = rest.find(['/', '\\']) else { break };
+            out = format!("…{}", &rest[at..]); // 斜杠照原来的
             rest = &rest[at + 1..];
-            out = format!("…/{rest}");
         }
         out
     }
@@ -880,7 +907,7 @@ impl State {
                 right = b[0] - 6.0;
             }
         }
-        let short = self.brain.short(&full).to_string();
+        let short = self.brain.named(&full).to_string();
         let room = right - r[0] - 16.0;
         let short = self.tail(short, 12.0, room);
         self.words(&short, 12.0, false, r[0] + 12.0, y + 9.0, room, clip, look::FAINT);
@@ -1056,6 +1083,12 @@ mod tests {
         assert_eq!((rows, want), (vec!["src".to_string(), " 打不开".into(), "a.txt".into(), "还有 3 个没列".into()], vec!["/w".to_string(), "/w/src".into()]));
         assert_eq!((join("C:\\w", "a"), join("/", "a"), bytes(2048), bytes(5 << 20)), ("C:\\w\\a".into(), "/a".into(), "2 KB".into(), "5.0 MB".into()));
         assert_eq!((parent("/w/a.txt"), parent("/a"), parent("C:\\w\\a"), parent("a")), ("/w", "/", "C:\\w", ""));
+        // 另外加的目录接在下面，点开的才列、才去问
+        (files.rows, want) = (Vec::new(), Vec::new());
+        files.open.insert("/别处/图".into());
+        files.lay_more(&["/别处/图".to_string(), "/别处/文".into()], &b, &mut want);
+        let rows: Vec<_> = files.rows.iter().map(|r| (r.depth, r.path.as_str(), r.item.name.as_str())).collect();
+        assert_eq!((rows, want), (vec![(0, "", "另外加的目录"), (0, "/别处/图", "图"), (1, "", "正在读…"), (0, "/别处/文", "文")], vec!["/别处/图".to_string()]));
         assert!(under("/w/src/a", "/w/src") && !under("/w/src2/a", "/w/src") && !under("/w/src", "/w/src"));
     }
 

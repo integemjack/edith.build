@@ -177,6 +177,12 @@ fn missed(done: &Value) -> Option<String> {
     (!all.is_empty()).then(|| all.join("；"))
 }
 
+/// 这边另外加的目录，那边没加的（只写名字）
+fn left_out(done: &Value) -> Vec<String> {
+    let name = |dir: &str| dir.rsplit(['/', '\\']).next().unwrap_or(dir).to_string();
+    done["missed"]["dirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(name)).collect()
+}
+
 impl State {
     fn giving(&mut self) -> Option<&mut Give> {
         match self.page.as_mut().map(|p| &mut p.kind) {
@@ -324,8 +330,9 @@ impl State {
         let kept = done.as_ref().map_or(0, |d| d["kept"].as_u64().unwrap_or(0) + if with && !newer { later } else { 0 });
         // 那边的旧文件换掉了几个、留在哪（以前的 edith 不说）
         let replaced = done.as_ref().map_or(0, |d| d["replaced"].as_u64().unwrap_or(0));
+        let dirs = done.as_ref().map_or(Vec::new(), left_out);
         let rows = match &done {
-            Some(_) => 2.0 + (kept.min(1) + replaced.min(1)) as f32,
+            Some(_) => 2.0 + (kept.min(1) + replaced.min(1) + dirs.len().min(1) as u64) as f32,
             None => 3.0 + later.min(1) as f32,
         };
         self.card([x, y, w, ROW * rows], ROW, NO_CLIP, quads);
@@ -337,6 +344,11 @@ impl State {
             let note = missed(&done).unwrap_or_else(|| "这边的还在；那边聊过的，用同样的办法带回来".into());
             self.draw_row(x, y, w, &said(&done), ("", look::DIM), (&note, look::FAINT), false, true, &[], NO_CLIP, quads);
             y += ROW;
+            if !dirs.is_empty() {
+                let what = format!("另外加的目录没带：{}", dirs.join("、"));
+                self.draw_row(x, y, w, &what, ("", look::DIM), ("那台的东西要你点头才给它看；要用，在那边点目录、「添加新目录」", look::FAINT), false, true, &[], NO_CLIP, quads);
+                y += ROW;
+            }
             if kept > 0 {
                 self.draw_row(x, y, w, &format!("那边改得更晚的 {kept} 个文件没动"), ("", look::DIM), ("要换成这边的，再带一次、打开那个开关", look::FAINT), false, true, &[], NO_CLIP, quads);
                 y += ROW;
@@ -422,6 +434,7 @@ mod tests {
         assert_eq!(said(&json!({ "state": "new", "written": 3 })), "带过去了：会话、3 个文件");
         assert_eq!(missed(&json!({ "missed": {} })), None);
         assert_eq!(missed(&json!({ "missed": { "mode": "full", "engine": "GLM" } })).unwrap(), "「完全」权限没带，那边照它默认的来；那边没有 GLM，用它默认的模型");
+        assert_eq!(left_out(&json!({ "missed": { "dirs": ["/家/设计 图", "C:\\活\\b"] } })), ["设计 图", "b"]);
         assert_eq!(said(&json!({ "state": "less", "written": 0 })), "那边都有了");
         assert_eq!(said(&json!({ "state": "same", "written": 0, "branches": 1 })), "带过去了：改之前的几支");
         assert_eq!(conversation(&json!({ "state": "new", "branches": 2, "count": { "attached": 1 } }), true), "那边还没有，放一份过去；子会话不跟着（两边的 edith 都更新了才带得了）；改之前的 2 支；提到的附件 1 个");
