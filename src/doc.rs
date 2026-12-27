@@ -109,6 +109,8 @@ impl Row {
         let state = match self.state {
             State::Quiet | State::Thinking => "",
             State::Going => " · 在跑",
+            // 等额度的，说明里已经写着
+            State::Queued if self.text.contains("等额度") => "",
             State::Queued => " · 排队中",
             State::Asks(what) => return format!("{} · {what}", self.words()),
             State::Done => " · 完成",

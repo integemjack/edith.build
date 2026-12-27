@@ -242,6 +242,9 @@ impl State {
         if let Some(what) = self.asking_for(r) {
             return (format!("等你批准：{what}"), look::AMBER);
         }
+        if let Some(words) = r.rests() {
+            return (words, look::DIM);
+        }
         match r.state.as_str() {
             "waiting" => ("排队等着".into(), look::FAINT),
             "running" => {
@@ -469,7 +472,7 @@ impl State {
         let Some(a) = self.brain.agents.get(i) else { return };
         let now = self.brain.now();
         let (what, color) = self.doing_now(a);
-        let (running, state) = (a.running(), a.state.clone());
+        let (running, state) = (a.running(), a.mood().to_string());
         let asks = color == look::AMBER;
         let name = a.name.clone();
         let about: Vec<String> = [
@@ -657,15 +660,20 @@ impl State {
 
         let a = &self.brain.agents[i];
         let (what, color) = self.doing_now(a);
-        let (name, state, running, line) = (a.name.clone(), a.state.clone(), a.running(), spent(a));
+        let (name, state, running, line) = (a.name.clone(), a.mood().to_string(), a.running(), spent(a));
+        let rests = a.rest.is_some();
         let (task, reply, inbox) = (a.task.clone(), a.reply.clone(), a.inbox.clone());
         let took = lasted(a.took(self.brain.now()));
         let asks = color == look::AMBER;
         self.draw_state(&state, asks, [x + 4.0, y + 2.0, 16.0, 16.0], clip);
-        let room = if running { w - 64.0 } else { w - 28.0 };
+        let room = w - if rests { 148.0 } else if running { 64.0 } else { 28.0 };
         self.words(&name, 15.0, true, x + 28.0, y, room, clip, look::INK);
         if running {
             self.button_in(x + w - 28.0, y - 4.0, "停掉", look::FILL2, look::INK, Hit::Agents(Do::Stop(i)), clip, quads);
+        }
+        if rests {
+            let wide = self.button_w("现在再试", Hit::RetryNow, look::FILL2);
+            self.button_in(x + w - 36.0 - wide, y - 4.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);
         }
         y += 24.0;
         // 一行放不下在两样之间折

@@ -204,6 +204,8 @@ pub struct Rec {
     pub usage: Value,
     /// 补给它、还没看的：id、说了什么
     pub inbox: Vec<(String, String)>,
+    /// 在等额度恢复：什么时候再试（秒）
+    pub rest: Option<i64>,
 }
 
 impl Rec {
@@ -234,6 +236,8 @@ impl Rec {
         (self.name, self.state, self.task, self.reply) = (text("name"), text("state"), text("task"), text("reply"));
         self.parent = v["parent"].as_str().map(str::to_string);
         (self.kind, self.call, self.slot, self.usage) = (text("kind"), text("call"), v["slot"].as_u64().unwrap_or(0) as usize, v["usage"].clone());
+        let rests = self.running() && v["activity"]["kind"] == "quota";
+        self.rest = v["activity"]["resumeAt"].as_str().filter(|_| rests).map(brain::parse_iso);
         self.inbox = v["inbox"].as_array().into_iter().flatten().filter_map(|w| Some((w["id"].as_str()?.into(), w["text"].as_str()?.into()))).collect();
         // 大脑记的开始、结束只到秒，运行记录到毫秒：取早的、晚的
         if self.started == 0 {
@@ -259,8 +263,8 @@ impl Rec {
         brain::Tool {
             id: format!("agent:{}", self.id),
             name: format!("子智能体「{}」", self.name),
-            brief: format!("{} 步", self.track.steps.len()),
-            status: match self.state.as_str() {
+            brief: format!("{} 步{}", self.track.steps.len(), self.rests().map_or(String::new(), |words| format!(" · {words}"))),
+            status: match self.mood() {
                 "waiting" => "等着",
                 "done" => "交回了",
                 "failed" => "没做成",
@@ -276,6 +280,16 @@ impl Rec {
 
     pub fn running(&self) -> bool {
         matches!(self.state.as_str(), "running" | "waiting")
+    }
+
+    /// 画成哪种状态：等额度的和排着队的一样，没在动
+    pub fn mood(&self) -> &str {
+        if self.rest.is_some() { "waiting" } else { &self.state }
+    }
+
+    /// 在等额度的话怎么说
+    pub fn rests(&self) -> Option<String> {
+        self.rest.map(|at| format!("等额度，{} 再试", crate::usage::clock(at)))
     }
 
     /// 到 now 干了多久（毫秒）
@@ -382,7 +396,7 @@ pub fn assemble(main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
             name: r.name.clone(),
             main: false,
             live: r.running(),
-            wait: r.state == "waiting",
+            wait: r.mood() == "waiting",
             fail: matches!(r.state.as_str(), "failed" | "stopped"),
             task: r.task.clone(),
             reply: r.reply.clone(),

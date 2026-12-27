@@ -2234,7 +2234,13 @@ impl Brain {
         self.live.get(self.current()?)?.resting
     }
 
-    /// 等额度的现在就再试
+    /// 打开着的这段派出去的，在等额度的有几个、最早什么时候再试
+    pub fn team_resting(&self) -> Option<(usize, i64)> {
+        let all = self.agents.iter().filter_map(|a| a.rest);
+        Some((all.clone().count(), all.min()?))
+    }
+
+    /// 等额度的现在就再试（派出去的也是）
     pub fn retry_now(&mut self) {
         if let Some(id) = self.current().map(str::to_string) {
             self.request("sessions.retry", json!({ "id": id }), Req::Other);
@@ -5173,7 +5179,6 @@ mod tests {
         assert_eq!(live, stored(b));
     }
 
-    /// 额度用完：换一个接着做；设成等的写着在等、等到几点，叫现在再试、半路打开都行
     /// 套餐出了新模型：胶囊上标「新」，新对话换成它，聊着的那段不动；打开菜单看过就不标了
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -5202,6 +5207,7 @@ mod tests {
         assert!(std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap().lines().last().unwrap().contains("glm-5.4"));
     }
 
+    /// 额度用完：换一个接着做；设成等的写着在等、等到几点，叫现在再试、半路打开都行
     #[test]
     #[ignore = "要 edith 的程序"]
     fn swaps_or_waits_when_a_model_runs_out() {
@@ -5239,6 +5245,54 @@ mod tests {
         assert!(b.resting().is_none() && !said(&b).is_empty());
         b.set_fallback("wait");
         until(&mut [&mut b, &mut late], "两边都知道", |b| b.iter().all(|b| b.fallback == "wait"));
+    }
+
+    /// 派出去的在等额度：写着在等、等到几点，不算在干；半路打开的、大脑重启了也认得；叫现在再试，等到了接着干完
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_helper_waiting_for_quota_shows() {
+        let mut w = World::new("helper-rests");
+        w.fresh = true;
+        let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://127.0.0.1:{}/v1", w.port), "model": name, "apiKeySecret": "none" });
+        let engines = [engine("main", "glm-5.4"), engine("other", "used-up")];
+        std::fs::write(w.root.join("home/config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "模型列表", |b| b[0].models.len() == 2 && b[0].staff.is_some());
+        b.set_fallback("wait");
+        b.set_staff("other");
+        until(&mut [&mut b], "存好了", |b| b[0].fallback == "wait" && b[0].staff.as_deref() == Some("other") && !b[0].waiting);
+        assert!(b.send(r#"按活派活 [{"task":"子任务一","name":"查的","work":"look"}]"#.into(), false));
+        let rests = |b: &Brain| !b.generating() && b.team_resting().is_some();
+        until(&mut [&mut b], "派出去的在等额度", |b| rests(b[0]) && idle(b[0]));
+        let look = |b: &Brain| {
+            let a = &b.agents[0];
+            (b.team_resting(), a.running(), a.mood().to_string(), a.row().status, a.row().brief)
+        };
+        let shown = look(&b);
+        let (n, at) = shown.0.unwrap();
+        assert!(n == 1 && (3500..3700).contains(&(at - b.now() / 1000)), "{shown:?}");
+        assert!(shown.1 && shown.2 == "waiting" && shown.3 == "等着" && shown.4.contains(&crate::usage::clock(at)), "{shown:?}");
+        assert!(b.resting().is_none(), "主智能体没在等");
+        // 半路打开的
+        let id = b.current().unwrap().to_string();
+        let mut late = w.client();
+        late.open(&id);
+        until(&mut [&mut late], "半路打开的也看得出", |b| rests(b[0]));
+        assert_eq!(look(&late), shown);
+        // 叫现在再试：还没有，又等
+        late.retry_now();
+        until(&mut [&mut b, &mut late], "又在等", |b| b.iter().all(|b| b.team_resting().is_some_and(|r| r.1 >= at)) && b[0].agents[0].track.steps.len() == b[1].agents[0].track.steps.len());
+        // 大脑重启了：照样写着；充了值，点现在再试接着干完
+        drop(late);
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+        until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+        b.attach(w.conn());
+        until(&mut [&mut b], "起来了还在等", |b| b[0].has_conn() && idle(b[0]) && rests(b[0]));
+        std::fs::write(w.root.join("requests.jsonl.charged"), "").unwrap();
+        b.retry_now();
+        until(&mut [&mut b], "收回来", |b| idle(b[0]) && !b[0].generating() && shows(b[0]).last().is_some_and(|t| t.contains("验收通过")));
+        let a = &b.agents[0];
+        assert!(b.team_resting().is_none() && a.mood() == "done" && !a.row().brief.contains("等额度"), "{:?}", look(&b));
     }
 
     /// 派出去的活用哪个模型：设置里挑，两个窗口都知道；按活挑的时候照它算哪一档

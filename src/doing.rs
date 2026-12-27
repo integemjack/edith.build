@@ -47,7 +47,16 @@ const WRITING: &str = "写回答";
 impl State {
     fn doing(&mut self) -> Option<Doing> {
         let (stopping, away) = (self.brain.stopping(), !self.brain.connected());
-        let team = || format!("{} 个子智能体在干", self.brain.agents.iter().filter(|a| a.running()).count());
+        let rests = self.brain.team_resting();
+        let team = || {
+            let busy = self.brain.agents.iter().filter(|a| a.running()).count() - rests.map_or(0, |r| r.0);
+            match rests {
+                Some((n, at)) if busy == 0 => format!("{n} 个子智能体等额度，{} 再试", crate::usage::clock(at)),
+                Some((n, _)) => format!("{busy} 个子智能体在干，{n} 个等额度"),
+                None => format!("{busy} 个子智能体在干"),
+            }
+        };
+        let still = rests.is_some_and(|(n, _)| n == self.brain.agents.iter().filter(|a| a.running()).count());
         if !self.brain.generating() {
             if away {
                 return None;
@@ -59,7 +68,7 @@ impl State {
                 (_, 0) => return None,
                 (_, n) => (format!("{n} 段子会话在干"), 0.0),
             };
-            return Some(if stopping { Doing(Shape::Wait, "正在停止…".into(), 0.0) } else { Doing(Shape::Team, words, secs) });
+            return Some(if stopping { Doing(Shape::Wait, "正在停止…".into(), 0.0) } else { Doing(if still { Shape::Wait } else { Shape::Team }, words, secs) });
         }
         let (msgs, from) = self.brain.messages();
         let live = &msgs[from..];
@@ -165,7 +174,7 @@ impl State {
         // 自己闲着、只有子会话在干：下面没有停下的按钮，在这里一次都停
         if !self.at_aide() && !self.brain.moving() && self.kids_doing() > 0 && !self.brain.stopping() {
             self.buttons(at + lw + 84.0, y - 2.0, &[("都停下", look::FILL2, Hit::StopKids)], clip, quads);
-        } else if !self.at_aide() && self.brain.resting().is_some() && !self.brain.stopping() {
+        } else if !self.at_aide() && (self.brain.resting().is_some() || !self.brain.generating() && self.brain.team_resting().is_some()) && !self.brain.stopping() {
             let gone = self.text.label(&agents::fmt_t(secs), 12.0, false, None).1;
             self.button_in(at + lw + 10.0 + gone + 12.0, y - 2.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);
         }
