@@ -93,13 +93,13 @@ impl State {
         all.into_iter().filter_map(one).collect()
     }
 
-    /// 换地方、要退了，还没连上：没开成的几段，卡片放回去；没说成的第一句留着当草稿
+    /// 换地方、要退了，还没连上：没开成的几段，卡片放回去；没说成的几句留着当草稿
     pub fn put_back_held(&mut self) {
-        self.brain.recall();
+        let (kids, said, rest) = self.brain.drop_held();
         self.put_back_said();
-        let (kids, said) = self.brain.drop_held();
         let mut kept = self.kept.borrow_mut();
         kids.iter().for_each(|id| kept.unstart(id));
+        rest.iter().for_each(|(id, text)| kept.add(id, text));
         if let Some(p) = self.place.as_ref().filter(|_| !said.is_empty()) {
             kept.add(&format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir), &said.join("\n\n"));
         }
