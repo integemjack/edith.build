@@ -60,6 +60,9 @@ pub struct Summary {
     /// 别的目录的停在那儿等你：回答（真）、确认（假）。那边的大脑没开着，状态板不知道
     #[serde(skip)]
     pub asks: Option<bool>,
+    /// 别的目录的停在那儿等额度恢复
+    #[serde(skip)]
+    pub rests: bool,
     /// 收下了还没轮到的，先轮到的在前
     #[serde(skip)]
     pub waiting: Vec<Waiting>,
@@ -4345,6 +4348,7 @@ pub fn summary(s: &Value) -> Summary {
         team: s["team"].as_u64().is_some_and(|n| n > 0),
         pinned: s["pinned"] == true,
         asks: s["asks"].as_str().map(|what| what != "approval"),
+        rests: s["rests"].is_string(),
         waiting: [("adding", true), ("queue", false)]
             .into_iter()
             .flat_map(|(key, adding)| s[key].as_array().into_iter().flatten().map(move |w| Waiting { item: text(&w["turn"]), text: text(&w["text"]), adding }))
@@ -6421,6 +6425,17 @@ mod tests {
         assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
         b.on_event(&done);
         assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
+    }
+
+    /// 别的目录里停在那儿的：等你的、等额度的（那边的大脑没开着，只有列表里写着）
+    #[test]
+    fn what_waits_in_another_directory_is_listed() {
+        let mut b = Brain::new();
+        let one = |id: &str, key: &str, value: &str| json!({ "id": id, "title": id, "cwd": "/w", key: value });
+        let all = [one("a", "asks", "approval"), one("b", "rests", "2026-12-28T06:33:00+00:00"), one("c", "x", "")];
+        b.on_reply(Req::Others, Ok(json!([{ "dir": "/w", "sessions": all }])));
+        let told: Vec<_> = (0..3).map(|i| b.listed(i).map(|s| (s.asks, s.rests)).unwrap()).collect();
+        assert_eq!(told, [(Some(false), false), (None, true), (None, false)]);
     }
 
     #[test]

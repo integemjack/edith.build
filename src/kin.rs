@@ -195,6 +195,7 @@ mod tests {
                 working: false,
                 team: false,
                 asks: None,
+                rests: false,
                 pinned: id.ends_with('!'),
                 waiting: Vec::new(),
             })

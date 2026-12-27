@@ -254,9 +254,8 @@ impl State {
     /// 在忙：在干、在等人、派出去的还在干
     pub fn busy_row(&self, i: usize) -> bool {
         let Some(s) = self.brain.listed(i) else { return false };
-        let board = || self.said_of(&s.id).is_some_and(|r| r.busy());
         if i >= self.brain.summaries.len() {
-            return board();
+            return self.said_of(&s.id).map_or(s.rests, |r| r.busy());
         }
         self.brain.at_work(s) || s.team || self.asked_by(s).is_some() || self.brain.current() == Some(s.id.as_str()) && self.brain.moving()
     }
@@ -267,7 +266,7 @@ impl State {
 
     fn mark(&self, k: &Kin) -> Mark {
         let Some(s) = self.brain.listed(k.at) else { return Mark::default() };
-        let told = self.said_of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
+        let told = self.said_of(&s.id).map_or(s.rests.then_some(Shape::Clock), |r| r.shape().filter(|_| r.busy()));
         // 收着的几段有事，写在主会话上
         let below = |of: &dyn Fn(&Summary) -> bool| k.hidden.iter().filter_map(|i| self.brain.listed(*i)).any(of);
         let asks = self.asked_by(s).or_else(|| k.hidden.iter().filter_map(|i| self.asked_by(self.brain.listed(*i)?)).next());
@@ -289,9 +288,10 @@ impl State {
             // 等额度的状态板知道；别的自己看得更准（在写还是在想）
             return mark(told.filter(|t| *t == Shape::Clock).or(self.brain.shape(&s.id)).or(told).unwrap_or(Shape::Think));
         }
-        // 它自己说完了，派出去的还在干
-        if s.team || self.brain.current() == Some(s.id.as_str()) && self.brain.moving() || below(&|s| self.brain.at_work(s)) {
-            return mark(Shape::Team);
+        // 它自己说完了，派出去的还在干；都在等额度的状态板知道
+        let kids = below(&|s| self.brain.at_work(s));
+        if s.team || self.brain.current() == Some(s.id.as_str()) && self.brain.moving() || kids {
+            return mark(told.filter(|t| *t == Shape::Clock && !kids).unwrap_or(Shape::Team));
         }
         Mark { done: self.brain.unseen.contains(&s.id) || below(&|s| self.brain.unseen.contains(&s.id)), ..Mark::default() }
     }

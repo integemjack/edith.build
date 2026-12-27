@@ -22,8 +22,9 @@ pub struct Row {
     title: String,
     dir: String,
     status: String,
-    /// 自己停下了，派出去的还在干
+    /// 自己停下了，派出去的还在干；都在等额度
     team: bool,
+    rests: bool,
     /// 在用哪个工具
     tool: String,
     /// 在干什么：一行
@@ -54,6 +55,7 @@ impl Row {
             "approval" | "question" => Shape::Wait,
             "quota" => Shape::Clock,
             "error" => Shape::Fail,
+            _ if self.rests => Shape::Clock,
             _ if self.team => Shape::Team,
             _ => return None,
         })
@@ -103,7 +105,9 @@ impl Board {
                     line.push("助手派的".into());
                 }
                 let title = Some(text(e, "title")).filter(|t| !t.is_empty()).unwrap_or(UNNAMED.into());
-                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), team: e["team"].as_u64().is_some_and(|n| n > 0), tool: text(e, "tool"), line: line.join(" · ") }
+                let count = |key: &str| e[key].as_u64().unwrap_or(0);
+                let (team, rests) = (count("team") > 0, count("team") > 0 && count("resting") >= count("team"));
+                Row { id: text(e, "conversationID").to_lowercase(), short: text(e, "shortID"), title, dir: text(e, "workingDirectory"), status: text(e, "status"), team, rests, tool: text(e, "tool"), line: line.join(" · ") }
             })
             .collect();
         let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<HashSet<_>>();
@@ -460,8 +464,14 @@ mod tests {
         // 自己停下了、派出去的还在干：算在忙，交回了才算忙完
         let mut team = one("3F2A1111-2222", "idle");
         team["team"] = json!(2);
-        b.set(&json!({ "machines": [{ "entries": [team, one("3F2B1111-2222", "idle")] }] }));
+        b.set(&json!({ "machines": [{ "entries": [team.clone(), one("3F2B1111-2222", "idle")] }] }));
         assert!(b.working() == (1, 0) && b.rows[0].shape() == Some(Shape::Team) && !b.finished.contains("3f2a1111-2222"));
+        // 有一个在等额度还算在干，都在等的不算
+        for (resting, shape) in [(1, Shape::Team), (2, Shape::Clock)] {
+            team["resting"] = json!(resting);
+            b.set(&json!({ "machines": [{ "entries": [team.clone(), one("3F2B1111-2222", "idle")] }] }));
+            assert!(b.working() == (1, 0) && b.rows[0].shape() == Some(shape));
+        }
         b.set(&json!({ "machines": [{ "entries": [one("3F2A1111-2222", "idle"), one("3F2B1111-2222", "idle")] }] }));
         assert!(b.working() == (0, 0) && b.rows[0].shape().is_none() && b.finished.contains("3f2a1111-2222"));
         // 刚连上时已经在等的不叫；之后开始等你、忙完了各叫一次，正在等的换一句不再叫
