@@ -4094,6 +4094,10 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
             "user" => {
                 let text = content(item);
                 if let Some(note) = aside(&text, &format!("h{}", base + i)) {
+                    // 它带起的一轮（记着时间）另起一条，同边收边拼的
+                    if item["x_edith_at"].is_i64() {
+                        out.push(Msg::new(format!("h{}", base + i), false, Vec::new()));
+                    }
                     reply(&mut out, base + i).blocks.push(note);
                 } else {
                     let at = item["x_edith_at"].as_i64().unwrap_or(0);
@@ -5016,10 +5020,11 @@ mod tests {
             json!({ "role": "assistant", "content": "好了\n" }),
             json!({ "role": "user", "content": "用户用了命令 /发版……", "x_edith_typed": "/发版 1.2", "x_edith_at": 1 }),
             json!({ "role": "user", "content": "/loop 1h 看看\n\n［/loop 的回复］\n建好了" }),
+            json!({ "role": "user", "content": "子 Agent「甲」交回结果（运行记录 id：1a2b）：\n好", "x_edith_at": 2 }),
         ];
         let got: Vec<_> = history(&items, 0).iter().map(|m| (m.user, lines(m, &[]))).collect();
         let want = vec!["思考过程", "读文件  a.md · 没批准", "交付检查追了一条提醒", "", "好了"];
-        assert_eq!(got, vec![(true, vec![ADDED.to_string(), "看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()]), (true, vec!["/loop 1h 看看".to_string()]), (false, vec!["建好了".to_string()])]);
+        assert_eq!(got, vec![(true, vec![ADDED.to_string(), "看看".to_string()]), (false, want.into_iter().map(String::from).collect()), (true, vec!["/发版 1.2".to_string()]), (true, vec!["/loop 1h 看看".to_string()]), (false, vec!["建好了".to_string()]), (false, vec!["子智能体「甲」交回了".to_string()])]);
     }
 
     #[test]
@@ -6112,6 +6117,41 @@ mod tests {
             }
             until(&mut [&mut b], "都做完", |b| idle(b[0]) && !b[0].generating() && b[0].given.is_empty() && b[0].waiting().is_empty() && shows(b[0]).len() == 4 * n + 4);
             assert!(file(&name).exists() && !b.alerts.iter().any(|a| a.1.contains("等你确认")) && b.refused.is_none(), "{how}：{:?}", b.alerts);
+        }
+        same_after_reopen(&mut b);
+    }
+
+    /// 派出去的子智能体停在那儿等你时也一样：主智能体早说完了，大脑没了又起来，还是那张卡片、那个子智能体，批了接着做完、交回
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_a_helper_waits_for_outlives_the_brain() {
+        let w = World::new("outlive-helper");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        let file = w.root.join("work/sub.txt");
+        b.choose(Pref::Mode, "plan");
+        for (n, how) in ["连上了答", "没了的时候答"].into_iter().enumerate() {
+            b.send(r#"按活派活 [{"task":"子任务：写一个文件","name":"写的"}]"#.into(), false);
+            until(&mut [&mut b], "问", |b| b[0].asking().is_some() && idle(b[0]) && !b[0].generating() && b[0].agents.len() == n + 1);
+            let look = |b: &Brain| (shows(b), b.agents[n].id.clone(), b.agents[n].running(), b.approvals.len());
+            let shown = look(&b);
+            assert!(shown.2 && b.approvals[0].agent.as_deref() == Some(&shown.1));
+            b.alerts.clear();
+            w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+            until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+            if how == "没了的时候答" {
+                b.answer("allow");
+            }
+            b.attach(w.conn());
+            if how == "连上了答" {
+                until(&mut [&mut b], "又问起", |b| idle(b[0]) && b[0].asking().is_some_and(|a| !a.request.is_null()));
+                assert_eq!(look(&b), shown);
+                b.answer("allow");
+            }
+            let done = |b: &[&mut Brain]| idle(b[0]) && !b[0].generating() && b[0].given.is_empty() && !b[0].agents[n].running() && shows(b[0]).last().is_some_and(|t| t.contains("验收通过"));
+            until(&mut [&mut b], "交回、验收", done);
+            assert!(file.exists() && b.agents[n].reply.contains("子任务做完了") && b.refused.is_none(), "{how}：{:?}", b.agents[n].reply);
+            std::fs::remove_file(&file).unwrap();
         }
         same_after_reopen(&mut b);
     }
