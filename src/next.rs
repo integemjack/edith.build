@@ -93,10 +93,23 @@ impl State {
         all.into_iter().filter_map(one).collect()
     }
 
-    /// 换地方、要退了，还没连上：没开成的几段，卡片放回去
+    /// 换地方、要退了，还没连上：没开成的几段，卡片放回去；没说成的第一句留着当草稿
     pub fn put_back_held(&mut self) {
-        for id in self.brain.drop_held() {
-            self.kept.borrow_mut().unstart(&id);
+        self.brain.recall();
+        self.put_back_said();
+        let (kids, said) = self.brain.drop_held();
+        let mut kept = self.kept.borrow_mut();
+        kids.iter().for_each(|id| kept.unstart(id));
+        if let Some(p) = self.place.as_ref().filter(|_| !said.is_empty()) {
+            kept.add(&format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir), &said.join("\n\n"));
+        }
+    }
+
+    /// 没发成的放回输入框；已经又写了别的就接在前面
+    pub fn put_back_said(&mut self) {
+        if let Some(text) = self.brain.returned.take() {
+            let now = std::mem::take(&mut self.composer.text);
+            self.composer.set(&if now.is_empty() { text } else { format!("{text}\n\n{now}") });
         }
     }
 

@@ -247,6 +247,7 @@ impl App {
         }
         self.windows.retain_mut(|st| {
             if st.closing {
+                st.put_back_held();
                 st.keep(!sized && st.alone.is_none());
                 st.leave_lists();
             }

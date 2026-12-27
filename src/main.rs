@@ -393,6 +393,8 @@ enum Hit {
     AideSay,
     /// 撤回没轮到的第几句
     Unqueue(usize),
+    /// 等连上的那句拿回来
+    Recall,
     Answer(&'static str),
     Connect,
     /// 用密码登录一次：打开那个弹窗、登录
@@ -1354,6 +1356,7 @@ impl State {
     /// 换到另一个目录：断开这边的，从头来。没给的是哪也不在了：回到选目录那页
     fn go_to(&mut self, place: impl Into<Option<Place>>, o: &Opts, proxy: &Post) {
         let place = place.into();
+        self.put_back_held();
         self.park();
         self.wanted = None;
         // 同一台机器上助手还是那个：跟它说了一半的留着
@@ -1368,7 +1371,6 @@ impl State {
         if let Some(left) = self.brain.fetch.take() {
             self.say(format!("「{}」没取完，换了地方就停了", places::leaf(&left.path)));
         }
-        self.put_back_held();
         self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
@@ -1616,11 +1618,7 @@ impl State {
         if let Some(why) = self.brain.refused.take() {
             self.say(why);
         }
-        // 没发成的放回输入框；已经又写了别的就接在前面
-        if let Some(text) = self.brain.returned.take() {
-            let now = std::mem::take(&mut self.composer.text);
-            self.composer.set(&if now.is_empty() { text } else { format!("{text}\n\n{now}") });
-        }
+        self.put_back_said();
         for (id, text) in std::mem::take(&mut self.brain.unsaid) {
             self.kept.borrow_mut().add(&id, &text);
         }
@@ -2304,8 +2302,13 @@ impl State {
             Ok(text) => {
                 y -= 34.0;
                 quads.push(Quad::new(cr[0], y, cr[2], 30.0, rgba(look::FILL1, 1.0), 10.0, NO_CLIP));
-                let lw = self.words("还没送到", 11.5, false, cr[0] + 14.0, y + 7.0, 80.0, NO_CLIP, look::AMBER);
-                self.words(&text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - 40.0, NO_CLIP, look::SOFT);
+                // 新会话的第一句断了线：连上自己再交，不想等的拿回来
+                let holding = self.brain.holding();
+                let lw = self.words(if holding { "连上就发" } else { "还没送到" }, 11.5, false, cr[0] + 14.0, y + 7.0, 80.0, NO_CLIP, look::AMBER);
+                self.words(&text, 13.0, false, cr[0] + 24.0 + lw, y + 6.0, cr[2] - lw - if holding { 110.0 } else { 40.0 }, NO_CLIP, look::SOFT);
+                if holding {
+                    self.button(cr[0] + cr[2] - 34.0, y + 1.0, "撤回", look::FILL1, look::DIM, Hit::Recall, quads);
+                }
             }
             Err(Some(at)) => self.wake_by(at),
             Err(None) => {}
@@ -4494,6 +4497,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::NewTerminal) => st.open_terminal(),
                             Some(Hit::CloseTerminal) => st.close_terminal(),
                             Some(Hit::Unqueue(i)) => st.brain.unqueue(i),
+                            Some(Hit::Recall) => {
+                                st.brain.recall();
+                                st.put_back_said();
+                            }
                             Some(Hit::Edit(at)) => st.edit(at),
                             Some(Hit::StoppedDrop) => st.drop_stopped(),
                             Some(Hit::GoOn) => {
@@ -4920,8 +4927,8 @@ impl App {
     /// 要退了：草稿存下，有准备好的新版本就换上
     fn leaving(&mut self) {
         for st in &mut self.windows {
-            st.keep(!self.o.sized && st.alone.is_none());
             st.put_back_held();
+            st.keep(!self.o.sized && st.alone.is_none());
             st.leave_lists();
         }
         if let Some(dir) = &self.one {

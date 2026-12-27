@@ -720,12 +720,17 @@ pub struct Question {
     pub secret: Option<String>,
 }
 
-/// 在后台另开的一段：在哪段下面、交过去的话、用哪个模型（空的是默认）；again：断开过，又来一遍
-struct Errand {
+/// 一段新会话的第一句，和建会话一次交过去：断在哪都不会剩下一段空的，也不会说两遍
+struct First {
     id: String,
-    parent: String,
-    text: String,
-    engine: String,
+    /// 开在哪段下面
+    parent: Option<String>,
+    say: Say,
+    /// 选了什么；还没读来的先读
+    prefs: Option<Prefs>,
+    /// 从卡片在后台另开的（没打开它）
+    kid: bool,
+    /// 断开过，不知道到没到：拿同一个编号又来一遍
     again: bool,
 }
 
@@ -783,9 +788,10 @@ enum Req {
     /// 存档里更前面的：第 before 条之前
     Older { id: String, before: usize },
     Agents { id: String },
-    Create { id: String, say: Say },
     /// 在后台另开的一段（卡片上点的），连第一句一起；旧的大脑只建了，话另外交过去
-    Spawn(Errand),
+    First(First),
+    /// 先读选了什么，再交
+    Settle(First),
     Spawned { id: String },
     /// 只建出来，不说话：给它定时用
     Made { id: String, text: String },
@@ -898,7 +904,9 @@ pub struct Brain {
     pub auto: Option<bool>,
     /// 卡片上另开的、没开成的几段
     pub lost: Vec<String>,
-    held: Vec<Errand>,
+    held: Vec<First>,
+    /// 第一句还没交成又说的，在哪段：等它交成了再说，不抢在前面
+    after: Vec<(String, Say)>,
     /// 点了停、还没停下来的那段
     stopping: Option<String>,
     /// 停的是连下面的子会话一起
@@ -1061,6 +1069,7 @@ impl Brain {
             auto: None,
             lost: Vec::new(),
             held: Vec::new(),
+            after: Vec::new(),
             stopping: None,
             halting: false,
             own: None,
@@ -1738,26 +1747,57 @@ impl Brain {
     /// 在 parent 下面另开一段做这件事，打开着的还是原来那段。模型空着是默认的；没开成的报在 lost
     pub fn spawn(&mut self, parent: &str, text: &str, engine: &str) -> String {
         let id = proto::new_id();
-        self.send_off(Errand { id: id.clone(), parent: parent.into(), text: text.into(), engine: engine.into(), again: false });
+        let say = Say { text: text.into(), files: Vec::new(), later: true, at: Instant::now() };
+        let prefs = Some(Prefs { engine: engine.into(), ..Prefs::default() });
+        self.send_off(First { id: id.clone(), parent: Some(parent.into()), say, prefs, kid: true, again: false });
         id
     }
 
-    fn send_off(&mut self, e: Errand) {
-        let mut params = json!({ "id": e.id, "cwd": self.workspace, "parent": e.parent, "first": { "text": e.text, "kind": "user", "urgency": "queue" } });
-        if !e.engine.is_empty() {
-            params["first"]["engine"] = json!(e.engine);
+    fn send_off(&mut self, f: First) {
+        // 等着的时候又改了选的：照现在的
+        let now = self.conv.as_ref().filter(|c| c.id == f.id && c.known).map(|c| c.prefs.clone());
+        let Some(prefs) = now.or(f.prefs.clone()) else {
+            return self.request("sessions.prefs", json!({ "id": f.id }), Req::Settle(f));
+        };
+        let mut params = json!({ "id": f.id, "cwd": self.workspace, "first": self.spoken(&f.say, &prefs) });
+        if let Some(parent) = &f.parent {
+            params["parent"] = json!(parent);
         }
-        self.request("sessions.create", params, Req::Spawn(e));
+        if let Some(c) = self.conv.as_mut().filter(|c| c.id == f.id) {
+            c.ran = Some(prefs.clone());
+        }
+        self.request("sessions.create", params, Req::First(First { prefs: Some(prefs), ..f }));
     }
 
-    /// 点了「开始」正好断开，等连上了再开的
+    /// 这段的第一句交过去了没回音，或者等着连上再交
+    fn starting(&self, id: &str) -> bool {
+        let sent = self.pending.values().any(|req| matches!(req, Req::First(f) | Req::Settle(f) if f.id == id));
+        sent || self.held(id)
+    }
+
+    /// 点了「开始」、按了发送正好断开，等连上了再开的
     pub fn held(&self, id: &str) -> bool {
-        self.held.iter().any(|e| e.id == id)
+        self.held.iter().any(|f| f.id == id)
     }
 
-    /// 不等了（换了地方、要退了）：哪几段没开成
-    pub fn drop_held(&mut self) -> Vec<String> {
-        self.held.drain(..).map(|e| e.id).collect()
+    /// 打开着的这段的第一句在等连上
+    pub fn holding(&self) -> bool {
+        self.current().is_some_and(|id| self.held(id))
+    }
+
+    /// 不等了：打开着的这段的那几句还给输入框
+    pub fn recall(&mut self) {
+        let Some(id) = self.current().filter(|_| self.holding()).map(str::to_string) else { return };
+        let says = self.held.extract_if(.., |f| f.id == id).map(|f| f.say);
+        let says = says.chain(self.after.extract_if(.., |a| a.0 == id).map(|a| a.1)).collect();
+        self.give_all(says);
+    }
+
+    /// 不等了（换了地方、要退了）：哪几段没开成；打开过又走开了的，那几句话
+    pub fn drop_held(&mut self) -> (Vec<String>, Vec<String>) {
+        let (kids, own): (Vec<First>, Vec<First>) = self.held.drain(..).partition(|f| f.kid);
+        let said = own.into_iter().map(|f| f.say).chain(self.after.drain(..).map(|a| a.1));
+        (kids.into_iter().map(|f| f.id).collect(), said.map(|s| s.text).collect())
     }
 
     /// 打开着的会话在哪段下面
@@ -1792,18 +1832,22 @@ impl Brain {
     /// 发出去了、那边还没应的几句，先说的在前
     fn sending(&self) -> Vec<&Say> {
         let mut says: Vec<(&u64, &Say)> = self.pending.iter().filter_map(|(id, req)| match req {
-            Req::Create { say, .. } | Req::Branch { say, .. } | Req::Ready { say, .. } | Req::Sense { say } => Some((id, say)),
+            Req::First(f) | Req::Settle(f) if !f.kid => Some((id, &f.say)),
+            Req::Branch { say, .. } | Req::Ready { say, .. } | Req::Sense { say } => Some((id, say)),
             _ => None,
         }).collect();
         says.sort_by_key(|s| s.0);
-        says.into_iter().map(|s| s.1).collect()
+        // 等连上的只在它那段里看得到
+        let here = |id: &str| self.current() == Some(id);
+        let held = self.held.iter().filter(|f| here(&f.id)).map(|f| &f.say);
+        says.into_iter().map(|s| s.1).chain(held).chain(self.after.iter().filter(|a| here(&a.0)).map(|a| &a.1)).collect()
     }
 
     /// 发出去好一会儿没应的：线多半僵住了。空的带着还要等多久再看
     pub fn stuck(&self) -> Result<Vec<&str>, Option<Instant>> {
         let says = self.sending();
         let due = says.first().map(|s| s.at + Duration::from_secs(2));
-        if due.is_none_or(|at| at > Instant::now()) {
+        if due.is_none_or(|at| at > Instant::now() && !self.holding()) {
             return Err(due);
         }
         Ok(says.into_iter().map(|s| s.text.as_str()).collect())
@@ -1846,8 +1890,11 @@ impl Brain {
         self.status.clear();
         let conv = self.conv.as_ref().unwrap();
         let id = conv.id.clone();
-        if conv.blank {
-            self.create(Req::Create { id, say });
+        if conv.blank && self.starting(&id) {
+            self.after.push((id, say));
+        } else if conv.blank {
+            let parent = conv.under.clone();
+            self.send_off(First { id, parent, say, prefs: None, kid: false, again: false });
         } else {
             self.sense(&id, say);
         }
@@ -1888,8 +1935,15 @@ impl Brain {
         if let Some(c) = self.conv.as_mut().filter(|c| c.id == id && !going) {
             c.ran = Some(p.clone());
         }
+        let mut params = self.spoken(&say, p);
+        params["session"] = json!(id);
+        self.request("sense", params, Req::Sense { say });
+    }
+
+    /// 一句话怎么交
+    fn spoken(&self, say: &Say, p: &Prefs) -> Value {
         // interject：闲着就开始一轮，正在干就补充进这一轮
-        let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": if say.later { "queue" } else { "interject" }, "session": id });
+        let mut params = json!({ "text": with_files(&say.text, &say.files), "kind": "user", "urgency": if say.later { "queue" } else { "interject" } });
         let images: Vec<&String> = say.files.iter().filter(|f| is_image(f)).collect();
         if !images.is_empty() {
             params["images"] = json!(images);
@@ -1903,7 +1957,7 @@ impl Brain {
         if self.completes {
             params["commands"] = json!(true);
         }
-        self.request("sense", params, Req::Sense { say });
+        params
     }
 
     // ---------------- 模型设置 ----------------
@@ -2488,7 +2542,7 @@ impl Brain {
         // 正在重连时点了要取的
         self.fetch_on();
         // 断开时正在开的几段：到底开没开成，拿同一个编号再来一遍就知道，开过了的大脑不会开两遍
-        std::mem::take(&mut self.held).into_iter().for_each(|e| self.send_off(e));
+        std::mem::take(&mut self.held).into_iter().for_each(|f| self.send_off(f));
         // 断了重连的：打开着的那段重新取
         if let Some(id) = self.conv.as_ref().filter(|c| !c.blank).map(|c| c.id.clone()) {
             self.look_changes(&id);
@@ -2535,16 +2589,20 @@ impl Brain {
                 Incoming::Closed(why) => {
                     closed = true;
                     self.silent = why == crate::proto::SILENT;
-                    // 不知道到没到的话：还回来，免得丢了
-                    let unsent: Vec<Say> = self.sending().into_iter().cloned().collect();
-                    let timed = self.pending.values().find_map(|req| if let Req::Made { text, .. } = req { Some(text.clone()) } else { None });
-                    self.returned = timed.or(self.returned.take());
-                    let spawns = |(_, req)| if let Req::Spawn(e) = req { Some(Errand { again: true, ..e }) } else { None };
-                    self.held.extend(std::mem::take(&mut self.pending).into_iter().filter_map(spawns));
-                    if let Some(first) = unsent.first() {
-                        let text = unsent.iter().map(|s| s.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-                        self.give_back(Say { text, files: unsent.iter().flat_map(|s| s.files.clone()).collect(), ..*first });
+                    // 不知道到没到的话：还回来，免得丢了。新会话的第一句问得出来，连上了自己再交
+                    let mut unsent = Vec::new();
+                    let mut left: Vec<(u64, Req)> = std::mem::take(&mut self.pending).into_iter().collect();
+                    left.sort_by_key(|l| l.0);
+                    for (_, req) in left {
+                        match req {
+                            Req::First(f) => self.held.push(First { again: true, ..f }),
+                            Req::Settle(f) => self.held.push(f),
+                            Req::Branch { say, .. } | Req::Ready { say, .. } | Req::Sense { say } => unsent.push(say),
+                            Req::Made { text, .. } => self.returned = Some(text),
+                            _ => {}
+                        }
                     }
+                    self.give_all(unsent);
                     self.waiting = false;
                     self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
                     self.fetch_got(Err("断开了，没取完".into()));
@@ -2625,7 +2683,7 @@ impl Brain {
 
     fn on_reply(&mut self, req: Req, result: proto::Answer) {
         // 老的 edith 不会报选了什么：照发
-        let result = if matches!(req, Req::Ready { .. }) { Ok(result.unwrap_or_default()) } else { result };
+        let result = if matches!(req, Req::Ready { .. } | Req::Settle(_)) { Ok(result.unwrap_or_default()) } else { result };
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
@@ -2709,20 +2767,25 @@ impl Brain {
             }
             Err((code, msg)) => {
                 self.status = format!("出错：{msg}");
-                if matches!(req, Req::Create { .. } | Req::Spawn(_) | Req::Spawned { .. } | Req::Made { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
+                if matches!(req, Req::First(_) | Req::Spawned { .. } | Req::Made { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
                     let old = code == -32601 && matches!(req, Req::Put { .. });
                     self.refused = Some(if old { "那边的 edith 太旧，还不能传文件".into() } else { msg.clone() });
                 }
                 match req {
                     Req::List => self.listing = false,
                     Req::Made { text, .. } => self.returned = Some(text),
-                    Req::Spawn(e) => self.lost.push(e.id),
+                    Req::First(f) if f.kid => self.lost.push(f.id),
+                    Req::First(f) => {
+                        let rest = self.after.extract_if(.., |a| a.0 == f.id).map(|a| a.1);
+                        let says = std::iter::once(f.say).chain(rest).collect();
+                        self.give_all(says);
+                    }
                     // 空的那段别留着
                     Req::Spawned { id } => {
                         self.request("sessions.remove", json!({ "id": id }), Req::Remove { id: id.clone() });
                         self.lost.push(id);
                     }
-                    Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
+                    Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
                     Req::Put { file, .. } => {
                         self.files.retain(|f| f.id != file);
                         self.aside.retain(|f| f.id != file);
@@ -2844,22 +2907,46 @@ impl Brain {
                 }
                 self.timed = Some((id, text));
             }
-            // 没说 first 的是旧的大脑，不认；断开了再来的不知道话交过去没有，不冒险说两遍
-            Req::Spawn(Errand { id, text, engine, again, .. }) if r["first"].is_null() && !again => {
-                let mut params = json!({ "text": text, "kind": "user", "urgency": "queue", "session": id });
-                if !engine.is_empty() {
-                    params["engine"] = json!(engine);
-                    // 后面在那段里接着说也用它
-                    self.request("sessions.prefs", json!({ "id": id, "engine": engine }), Req::Prefs { id: id.clone() });
+            Req::Settle(mut f) => {
+                let mut prefs = Prefs::read(&r);
+                // 刚选的可能还在存
+                if let Some(c) = self.conv.as_ref().filter(|c| c.id == f.id) {
+                    prefs.over(&c.prefs);
                 }
-                self.request("sense", params, Req::Spawned { id });
+                f.prefs = Some(prefs);
+                self.send_off(f);
             }
-            Req::Spawn(_) | Req::Spawned { .. } => {}
-            Req::Create { id, say } => {
-                if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
-                    c.blank = false;
+            // first：这回交没交；没说的是旧的大脑，只建了，话要另外交
+            Req::First(f) if f.kid => {
+                // 断开了再来的不知道话交过去没有，不冒险说两遍
+                if r["first"].is_null() && !f.again {
+                    let prefs = f.prefs.unwrap_or_default();
+                    let mut params = self.spoken(&f.say, &prefs);
+                    params["session"] = json!(f.id);
+                    if !prefs.engine.is_empty() {
+                        // 后面在那段里接着说也用它
+                        self.request("sessions.prefs", json!({ "id": f.id, "engine": prefs.engine }), Req::Prefs { id: f.id.clone() });
+                    }
+                    self.request("sense", params, Req::Spawned { id: f.id });
                 }
-                self.sense(&id, say);
+            }
+            Req::Spawned { .. } => {}
+            Req::First(f) => {
+                let here = self.conv.as_mut().filter(|c| c.id == f.id);
+                let open = here.map(|c| c.blank = false).is_some();
+                match r["first"].as_bool() {
+                    Some(true) => self.tucked(&r),
+                    // 断开之前就到了：它可能已经在做，重新读
+                    Some(false) if f.again => {
+                        if open {
+                            self.reload(&f.id);
+                        }
+                    }
+                    None if f.again => self.give_back(f.say),
+                    _ => self.sense(&f.id, f.say),
+                }
+                let rest: Vec<Say> = self.after.extract_if(.., |a| a.0 == f.id).map(|a| a.1).collect();
+                rest.into_iter().for_each(|say| self.sense(&f.id, say));
             }
             Req::Models | Req::Look => {
                 self.glanced &= matches!(req, Req::Look);
@@ -3252,11 +3339,7 @@ impl Brain {
                 }
             }
             Req::Sense { say } => {
-                let kept: Vec<&str> = r["secrets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
-                if !kept.is_empty() {
-                    self.kept = Some(kept.join("、"));
-                }
-                self.hint.clear();
+                self.tucked(&r);
                 let adding = r["disposition"] == "interjected";
                 if adding || r["disposition"] == "queued" {
                     // 没轮到的画在输入框上面，从列表里拿；拿到之前先立着（列表先到了的就不用）
@@ -3302,6 +3385,23 @@ impl Brain {
     fn give_back(&mut self, say: Say) {
         self.returned = Some(say.text);
         self.hold_files(say.files);
+    }
+
+    /// 话交过去了：里面贴着的密钥收进库里叫什么
+    fn tucked(&mut self, r: &Value) {
+        let kept: Vec<&str> = r["secrets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+        if !kept.is_empty() {
+            self.kept = Some(kept.join("、"));
+        }
+        self.hint.clear();
+    }
+
+    /// 几句接在一起还
+    fn give_all(&mut self, says: Vec<Say>) {
+        if let Some(first) = says.first() {
+            let text = says.iter().map(|s| s.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+            self.give_back(Say { text, files: says.iter().flat_map(|s| s.files.clone()).collect(), ..*first });
+        }
     }
 
     /// 没轮到的几句拿回来了：接在一起还给输入框，附件接在已经挂着的后面
@@ -4908,6 +5008,78 @@ mod tests {
         assert!(b.strays.is_empty() && b.refused.is_none());
     }
 
+    /// 换成一条马上断的：原来那条管子里的回话就当丢了
+    fn cut_off(w: &World, b: &mut Brain) {
+        b.conn = w.conn().ok();
+        b.conn.as_ref().unwrap().cut();
+        until(&mut [b], "断开", |b| !b[0].has_conn());
+    }
+
+    /// 新对话的第一句和建会话一次交：正好断开的，连上自己再交，不留空的、不说两遍；拿得回来
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_first_line_survives_a_break() {
+        let w = World::new("first");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        let done = |b: &[&mut Brain], n: usize| idle(b[0]) && !b[0].blank() && shows(b[0]).len() == n;
+        // 大脑其实收到了；整个没到；选了什么还没读来就断了
+        for (n, how) in ["收到了", "没到", "没读来"].into_iter().enumerate() {
+            b.new_conversation();
+            until(&mut [&mut b], "新的", |b| idle(b[0]));
+            let (id, text) = (b.current().unwrap().to_string(), format!("原样回答：断过 {how}"));
+            b.conv.as_mut().unwrap().known = how != "没读来";
+            if how == "没到" {
+                w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+            }
+            assert!(b.send(text.clone(), false));
+            match how {
+                "收到了" => until(&mut [&mut w.client()], "到了", |c| c[0].summaries.iter().any(|s| s.id == id)),
+                "没到" => w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status())),
+                _ => {}
+            }
+            cut_off(&w, &mut b);
+            // 留在输入框上面等着，不还回去
+            assert!(b.holding() && b.returned.is_none() && b.stuck().is_ok_and(|says| says == [text.as_str()]), "{how}");
+            b.attach(w.conn());
+            until(&mut [&mut b], "接着说了", |b| done(b, 2));
+            until(&mut [&mut b], "列出来", |b| idle(b[0]) && b[0].summaries.len() == n + 1);
+            assert!(b.current() == Some(id.as_str()) && !b.holding() && b.returned.is_none());
+            assert!(shows(&b)[0].contains(how) && shows(&b)[1].contains(how), "{:?}", shows(&b));
+            same_after_reopen(&mut b);
+        }
+        // 第一句还没交成又说一句：排在它后面，不抢先
+        b.new_conversation();
+        until(&mut [&mut b], "新的", |b| idle(b[0]));
+        assert!(b.send("只聊天 甲".into(), false) && b.send("只聊天 乙".into(), true));
+        until(&mut [&mut b], "两句都说了", |b| done(b, 4));
+        assert_eq!(b.messages().0.iter().filter(|m| m.user).map(|m| m.text()).collect::<Vec<_>>(), ["只聊天 甲", "只聊天 乙"]);
+        // 不想等了：拿回来，连上了也不发；再发还是同一段
+        b.new_conversation();
+        until(&mut [&mut b], "新的", |b| idle(b[0]));
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+        assert!(b.send("只聊天 丙".into(), false) && b.send("只聊天 丁".into(), false));
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+        cut_off(&w, &mut b);
+        b.recall();
+        assert_eq!((b.returned.take().as_deref(), b.holding()), (Some("只聊天 丙\n只聊天 丁"), false));
+        b.attach(w.conn());
+        until(&mut [&mut b], "连上", |b| b[0].connected() && idle(b[0]));
+        assert!(b.blank() && b.summaries.len() == 4);
+        say(&mut b, "只聊天 丙");
+        // 走开了才断的：不在别的会话里显示，要退了还给草稿
+        b.new_conversation();
+        until(&mut [&mut b], "新的", |b| idle(b[0]));
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+        assert!(b.send("只聊天 戊".into(), false));
+        b.new_conversation();
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+        cut_off(&w, &mut b);
+        b.recall();
+        assert!(!b.holding() && b.returned.is_none() && b.stuck() == Err(None));
+        assert_eq!(b.drop_held(), (vec![], vec!["只聊天 戊".to_string()]));
+    }
+
     /// 卡片上点「开始」：在后台开一段子会话，人还在原来那段；用挑的模型，做完了提醒；没开成的说一声，不留空的
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -4945,10 +5117,7 @@ mod tests {
                 w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
                 id
             };
-            // 换成一条马上断的：原来那条管子里的回话就当丢了
-            b.conn = w.conn().ok();
-            b.conn.as_ref().unwrap().cut();
-            until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+            cut_off(&w, &mut b);
             assert!(b.held(&id), "记着，等连上");
             b.attach(w.conn());
             until(&mut [&mut b], "接着开了", |b| b[0].summaries.iter().any(|s| s.id == id && !s.working) && idle(b[0]));
