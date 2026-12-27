@@ -236,18 +236,19 @@ impl State {
     }
 
     /// 在问你、在等确认的
-    fn asked_by(&self, id: &str) -> Option<bool> {
-        if self.brain.questions.iter().any(|q| q.session == id) {
+    fn asked_by(&self, s: &Summary) -> Option<bool> {
+        if self.brain.questions.iter().any(|q| q.session == s.id) {
             return Some(true);
         }
-        self.brain.approvals.iter().any(|a| a.session == id).then_some(false).or_else(|| self.said_of(id)?.asks())
+        let said = || self.said_of(&s.id).map_or(s.asks, Row::asks);
+        self.brain.approvals.iter().any(|a| a.session == s.id).then_some(false).or_else(said)
     }
 
     /// 列表里的这一段（别的目录的也算）：名字；在忙的在干什么、是不是在等你（同 asked_by）
     pub fn standing(&self, id: &str) -> Option<(String, Option<Shape>, Option<bool>)> {
         let (i, s) = (0..).map_while(|i| Some((i, self.brain.listed(i)?))).find(|(_, s)| raw(&s.id).eq_ignore_ascii_case(id))?;
         let shape = self.busy_row(i).then(|| self.mark(&Kin::alone(i, s)).shape.unwrap_or(Shape::Think));
-        Some((s.title.clone(), shape, self.asked_by(&s.id)))
+        Some((s.title.clone(), shape, self.asked_by(s)))
     }
 
     /// 在忙：在干、在等人、派出去的还在干
@@ -257,7 +258,7 @@ impl State {
         if i >= self.brain.summaries.len() {
             return board();
         }
-        self.brain.at_work(s) || s.team || self.asked_by(&s.id).is_some() || self.brain.current() == Some(s.id.as_str()) && self.brain.moving()
+        self.brain.at_work(s) || s.team || self.asked_by(s).is_some() || self.brain.current() == Some(s.id.as_str()) && self.brain.moving()
     }
 
     fn busy_family(&self, f: &[Kin]) -> bool {
@@ -269,7 +270,7 @@ impl State {
         let told = self.said_of(&s.id).filter(|r| r.busy()).and_then(|r| r.shape());
         // 收着的几段有事，写在主会话上
         let below = |of: &dyn Fn(&Summary) -> bool| k.hidden.iter().filter_map(|i| self.brain.listed(*i)).any(of);
-        let asks = self.asked_by(&s.id).or_else(|| k.hidden.iter().filter_map(|i| self.asked_by(&self.brain.listed(*i)?.id)).next());
+        let asks = self.asked_by(s).or_else(|| k.hidden.iter().filter_map(|i| self.asked_by(self.brain.listed(*i)?)).next());
         let mark = |shape| Mark { shape: Some(shape), done: false, asks };
         if asks.is_some() {
             return mark(Shape::Wait);

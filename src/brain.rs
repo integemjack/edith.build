@@ -57,6 +57,9 @@ pub struct Summary {
     #[serde(skip)]
     pub team: bool,
     pub pinned: bool,
+    /// 别的目录的停在那儿等你：回答（真）、确认（假）。那边的大脑没开着，状态板不知道
+    #[serde(skip)]
+    pub asks: Option<bool>,
     /// 收下了还没轮到的，先轮到的在前
     #[serde(skip)]
     pub waiting: Vec<Waiting>,
@@ -4314,6 +4317,7 @@ pub fn summary(s: &Value) -> Summary {
         working: s["working"] == true,
         team: s["team"].as_u64().is_some_and(|n| n > 0),
         pinned: s["pinned"] == true,
+        asks: s["asks"].as_str().map(|what| what != "approval"),
         waiting: [("adding", true), ("queue", false)]
             .into_iter()
             .flat_map(|(key, adding)| s[key].as_array().into_iter().flatten().map(move |w| Waiting { item: text(&w["turn"]), text: text(&w["text"]), adding }))
@@ -6074,6 +6078,42 @@ mod tests {
         b.attach(w.conn());
         until(&mut [&mut b], "做完", |b| idle(b[0]) && !b[0].generating() && b[0].given.is_empty());
         assert!(shows(&b).join("\n").contains("哪种 → 乙"), "{:?}", shows(&b));
+    }
+
+    /// 停在那儿等你时大脑没了（被杀、断电）：连上新起的，还是那张卡片、那一轮，做过的不重做；排着的照旧排着。它没了的时候答的也算数
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_waits_for_you_outlives_the_brain() {
+        let w = World::new("outlive");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        let file = |n: &str| w.root.join("work").join(n);
+        b.choose(Pref::Mode, "plan");
+        for (n, how) in ["连上了答", "没了的时候答"].into_iter().enumerate() {
+            let name = format!("{n}.txt");
+            b.send(format!(r#"调用工具 write_file 参数 {{"path":"{name}","content":"x"}}"#), false);
+            until(&mut [&mut b], "问", |b| b[0].asking().is_some());
+            b.send(format!("只聊天 {n}"), true);
+            until(&mut [&mut b], "排着", |b| b[0].waiting().first().is_some_and(|w| !w.item.is_empty()));
+            let (shown, turn) = (shows(&b), b.live.values().next().unwrap().turn.clone());
+            b.alerts.clear();
+            w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+            until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+            assert_eq!(shows(&b), shown, "断着的时候还是那个样子");
+            if how == "没了的时候答" {
+                b.answer("allow");
+            }
+            b.attach(w.conn());
+            if how == "连上了答" {
+                until(&mut [&mut b], "又问起", |b| b[0].pending.is_empty() && b[0].asking().is_some_and(|a| !a.request.is_null()));
+                let now = (shows(&b), b.live.values().next().unwrap().turn.clone(), b.waiting().len(), b.approvals.len());
+                assert_eq!(now, (shown, turn, 1, 1));
+                b.answer("allow");
+            }
+            until(&mut [&mut b], "都做完", |b| idle(b[0]) && !b[0].generating() && b[0].given.is_empty() && b[0].waiting().is_empty() && shows(b[0]).len() == 4 * n + 4);
+            assert!(file(&name).exists() && !b.alerts.iter().any(|a| a.1.contains("等你确认")) && b.refused.is_none(), "{how}：{:?}", b.alerts);
+        }
+        same_after_reopen(&mut b);
     }
 
     /// 已经断着、还没连上过的时候按发送：排着，连上了按先后各说一遍

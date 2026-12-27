@@ -194,6 +194,7 @@ mod tests {
                 cwd: String::new(),
                 working: false,
                 team: false,
+                asks: None,
                 pinned: id.ends_with('!'),
                 waiting: Vec::new(),
             })
