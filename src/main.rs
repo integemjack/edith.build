@@ -495,6 +495,9 @@ enum Hit {
     BackAsk,
     /// 能接着做的那张卡片（next.rs）：开始、不做、选项；以后自动继续开关
     NextGo,
+    /// 从卡片开出去的第几段：去看、（做完了）关掉
+    KidOpen(usize),
+    KidShut(usize),
     NextDrop,
     NextMore,
     AutoNext(bool),
@@ -1598,6 +1601,9 @@ impl State {
         }
         if let Some(timed) = self.brain.timed.take() {
             self.aide.looping = Some(timed);
+        }
+        for id in std::mem::take(&mut self.brain.lost) {
+            self.kept.borrow_mut().unstart(&id);
         }
         if let Some(why) = self.brain.refused.take() {
             self.say(why);

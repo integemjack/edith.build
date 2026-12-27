@@ -573,6 +573,13 @@ impl Aide {
         all.into_iter().find(|q| q["proposal"].is_string() && q["conversationID"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(session)))
     }
 
+    /// 它「新建会话」的卡片开出去的（哪段会话的；空的是全部）：开出来的是哪段、卡片上写的、什么时候（毫秒），新的在前
+    pub fn begun(&self, session: Option<&str>) -> Vec<(String, String, i64)> {
+        let of = |q: &Value| session.is_none_or(|id| q["conversationID"].as_str().is_some_and(|of| of.eq_ignore_ascii_case(id)));
+        let all = self.entries.iter().rev().take(200).map(|e| &e.data["question"]).filter(|q| of(q));
+        all.filter_map(|q| Some((q["opened"].as_str()?.to_lowercase(), q["proposal"].as_str()?.to_string(), q["openedAt"].as_i64()?))).collect()
+    }
+
     /// 挂着的问题（要批准的不算）
     pub fn asked(&self) -> Option<&Value> {
         self.waiting().map(|e| &e.data["question"]).filter(|q| q.is_object())
@@ -1427,7 +1434,7 @@ impl State {
     /// 点了这页（和它的设置）上的什么；归这里管的回 true
     pub fn press_aide(&mut self, hit: Hit, o: &Opts) -> bool {
         let config = |st: &State, key: &str| st.aide.state["config"][key].clone();
-        if self.press_loop(hit) || self.press_plugin(hit) || self.press_hooks(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_hunt(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) || self.press_next(hit) {
+        if self.press_loop(hit) || self.press_plugin(hit) || self.press_hooks(hit) || self.press_script(hit) || self.press_servers(hit) || self.press_local(hit) || self.press_hunt(hit) || self.press_abilities(hit) || self.press_improve(hit) || self.press_prompts(hit) || self.press_store(hit) || self.press_sweep(hit) || self.press_timbre(hit) || self.press_print(hit) || self.press_board(hit, o) || self.press_side(hit, o) || self.press_bring(hit, o) || self.press_give(hit, o) || self.press_viewer(hit) || self.press_open(hit) || self.press_toolbox(hit) || self.press_next(hit, o) {
             return true;
         }
         match hit {

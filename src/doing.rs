@@ -51,7 +51,7 @@ impl State {
         if !self.brain.generating() {
             // 它自己说完了，派出去的、子会话还没完
             let began = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min();
-            let (words, secs) = match (began, self.brain.kids_busy()) {
+            let (words, secs) = match (began, self.kids_doing()) {
                 (Some(began), _) => (team(), (self.brain.now() - began).max(0) as f32 / 1000.0),
                 (_, 0) => return None,
                 (_, n) => (format!("{n} 段子会话在干"), 0.0),
@@ -117,6 +117,12 @@ impl State {
     }
 
     /// 看看在干什么。每帧摆对话之前一次
+    /// 几段子会话在干；从卡片开出去的不算，卡片自己写着
+    fn kids_doing(&self) -> usize {
+        let carded = self.sent_out();
+        self.brain.kids_at_work().filter(|id| !carded.iter().any(|kid| kid.id == *id)).count()
+    }
+
     pub fn follow_doing(&mut self, aide: bool) {
         let of = if aide { Some(String::new()) } else { self.brain.current().map(str::to_string) };
         let doing = if aide { self.aide_doing() } else { self.doing() };
@@ -149,7 +155,7 @@ impl State {
         }
         self.wake_by(Instant::now() + Duration::from_secs_f32(1.0 - secs.fract() + 0.01));
         // 自己闲着、只有子会话在干：下面没有停下的按钮，在这里一次都停
-        if !self.at_aide() && !self.brain.moving() && self.brain.kids_busy() > 0 && !self.brain.stopping() {
+        if !self.at_aide() && !self.brain.moving() && self.kids_doing() > 0 && !self.brain.stopping() {
             self.buttons(at + lw + 84.0, y - 2.0, &[("都停下", look::FILL2, Hit::StopKids)], clip, quads);
         } else if !self.at_aide() && self.brain.resting().is_some() && !self.brain.stopping() {
             let gone = self.text.label(&agents::fmt_t(secs), 12.0, false, None).1;

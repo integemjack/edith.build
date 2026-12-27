@@ -243,6 +243,13 @@ impl State {
         self.brain.approvals.iter().any(|a| a.session == id).then_some(false).or_else(|| self.said_of(id)?.asks())
     }
 
+    /// 列表里的这一段（别的目录的也算）：名字；在忙的在干什么、是不是在等你（同 asked_by）
+    pub fn standing(&self, id: &str) -> Option<(String, Option<Shape>, Option<bool>)> {
+        let (i, s) = (0..).map_while(|i| Some((i, self.brain.listed(i)?))).find(|(_, s)| raw(&s.id).eq_ignore_ascii_case(id))?;
+        let shape = self.busy_row(i).then(|| self.mark(&Kin::alone(i, s)).shape.unwrap_or(Shape::Think));
+        Some((s.title.clone(), shape, self.asked_by(&s.id)))
+    }
+
     /// 在忙：在干、在等人、派出去的还在干
     pub fn busy_row(&self, i: usize) -> bool {
         let Some(s) = self.brain.listed(i) else { return false };

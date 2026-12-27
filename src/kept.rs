@@ -104,6 +104,21 @@ struct Data {
     ears: BTreeSet<String>,
     /// 关掉了的「可以接着做」（next.rs）：哪段会话的、哪一块
     closed: Vec<(String, String)>,
+    /// 从「新建会话」的卡片开出去的；做完了、关掉了卡片的那几段
+    started: Vec<Started>,
+    done: Vec<String>,
+}
+
+/// 点了「新建会话」卡片上的「开始」
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Started {
+    /// 在哪段会话里点的、卡片上写的
+    pub from: String,
+    pub text: String,
+    /// 开出来的是哪段、什么时候（毫秒，那台机器的钟）
+    pub id: String,
+    pub at: i64,
 }
 
 /// 收着的展开、展开的收着
@@ -235,7 +250,40 @@ impl Kept {
     }
 
     pub fn closed(&self, session: &str, text: &str) -> bool {
-        self.data.closed.iter().any(|c| c.0 == session && c.1 == text)
+        self.data.closed.iter().any(|c| c.0 == session && c.1 == text) || self.data.started.iter().any(|s| s.from == session && s.text == text)
+    }
+
+    pub fn started(&self, session: &str) -> impl Iterator<Item = &Started> {
+        self.data.started.iter().filter(move |s| s.from == session)
+    }
+
+    pub fn has_started(&self, id: &str) -> bool {
+        self.data.started.iter().any(|s| s.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn start(&mut self, one: Started) {
+        self.data.started.push(one);
+        let extra = self.data.started.len().saturating_sub(MOST);
+        self.data.started.drain(..extra);
+        self.save();
+    }
+
+    /// 没开成：卡片放回去
+    pub fn unstart(&mut self, id: &str) {
+        self.data.started.retain(|s| s.id != id);
+        self.save();
+    }
+
+    /// 开出去的这段做完了，卡片关掉
+    pub fn put_away(&mut self, id: &str) {
+        self.data.done.push(id.into());
+        let extra = self.data.done.len().saturating_sub(MOST);
+        self.data.done.drain(..extra);
+        self.save();
+    }
+
+    pub fn is_away(&self, id: &str) -> bool {
+        self.data.done.iter().any(|d| d == id)
     }
 
     /// 一段会话只记最近关掉的那块

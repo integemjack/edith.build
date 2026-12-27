@@ -770,6 +770,9 @@ enum Req {
     Older { id: String, before: usize },
     Agents { id: String },
     Create { id: String, say: Say },
+    /// 在后台另开的一段（卡片上点的）：建好了把话交过去；交过去了
+    Spawn { id: String, text: String, engine: String },
+    Spawned { id: String },
     /// 只建出来，不说话：给它定时用
     Made { id: String, text: String },
     Sense { say: Say },
@@ -873,6 +876,8 @@ pub struct Brain {
     pub usual: String,
     /// 做完一块，有能接着做的就自己接着做（旧的大脑不会：None）
     pub auto: Option<bool>,
+    /// 卡片上另开的、没开成的几段
+    pub lost: Vec<String>,
     /// 点了停、还没停下来的那段
     stopping: Option<String>,
     /// 停的是连下面的子会话一起
@@ -1032,6 +1037,7 @@ impl Brain {
             defs: Vec::new(),
             usual: String::new(),
             auto: None,
+            lost: Vec::new(),
             stopping: None,
             halting: false,
             own: None,
@@ -1180,6 +1186,16 @@ impl Brain {
         self.live.contains_key(id) || self.summaries.iter().any(|s| s.id == id && s.working)
     }
 
+    /// 这一轮什么时候开始的（毫秒）；没在跑、还不知道是 0
+    pub fn began(&self, id: &str) -> i64 {
+        self.live.get(id).and_then(|live| live.msgs.iter().find(|m| m.at > 0)).map_or(0, |m| m.at)
+    }
+
+    /// 打开着的会话最后一次有人说话是什么时候（毫秒）
+    pub fn said_at(&self) -> i64 {
+        self.messages().0.iter().rev().find(|m| m.user).map_or(0, |m| m.at)
+    }
+
     /// 同上，列表里的这一段：手上有它就用这个，不必再从头找（几千段时每帧每段都问一次）
     pub fn at_work(&self, s: &Summary) -> bool {
         s.working || self.live.contains_key(&s.id)
@@ -1261,10 +1277,14 @@ impl Brain {
         }
     }
 
-    /// 打开着的会话下面有几段子会话在干
+    /// 打开着的会话下面在干的子会话
+    pub fn kids_at_work(&self) -> impl Iterator<Item = &str> {
+        let now = self.current().unwrap_or_default();
+        self.summaries.iter().filter(move |s| s.parent.is_some() && self.at_work(s) && self.below(&s.id, now)).map(|s| s.id.as_str())
+    }
+
     pub fn kids_busy(&self) -> usize {
-        let Some(now) = self.current() else { return 0 };
-        self.summaries.iter().filter(|s| s.parent.is_some() && (s.working || self.live.contains_key(&s.id)) && self.below(&s.id, now)).count()
+        self.kids_at_work().count()
     }
 
     /// kid 在 top 下面（隔几层也算）
@@ -1642,6 +1662,14 @@ impl Brain {
     pub fn new_under(&mut self, parent: &str) {
         self.new_conversation();
         self.conv.as_mut().unwrap().under = Some(parent.to_string());
+    }
+
+    /// 在 parent 下面另开一段做这件事，打开着的还是原来那段。模型空着是默认的；没开成的报在 lost
+    pub fn spawn(&mut self, parent: &str, text: &str, engine: &str) -> String {
+        let id = proto::new_id();
+        let req = Req::Spawn { id: id.clone(), text: text.into(), engine: engine.into() };
+        self.request("sessions.create", json!({ "id": id, "cwd": self.workspace, "parent": parent }), req);
+        id
     }
 
     /// 打开着的会话在哪段下面
@@ -2387,6 +2415,7 @@ impl Brain {
                     let unsent: Vec<Say> = self.sending().into_iter().cloned().collect();
                     let timed = self.pending.values().find_map(|req| if let Req::Made { text, .. } = req { Some(text.clone()) } else { None });
                     self.returned = timed.or(self.returned.take());
+                    self.lost.extend(self.pending.values().filter_map(|req| if let Req::Spawn { id, .. } = req { Some(id.clone()) } else { None }));
                     self.pending.clear();
                     if let Some(first) = unsent.first() {
                         let text = unsent.iter().map(|s| s.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
@@ -2555,13 +2584,19 @@ impl Brain {
             }
             Err((code, msg)) => {
                 self.status = format!("出错：{msg}");
-                if matches!(req, Req::Create { .. } | Req::Made { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
+                if matches!(req, Req::Create { .. } | Req::Spawn { .. } | Req::Spawned { .. } | Req::Made { .. } | Req::Branch { .. } | Req::Sense { .. } | Req::Put { .. }) {
                     let old = code == -32601 && matches!(req, Req::Put { .. });
                     self.refused = Some(if old { "那边的 edith 太旧，还不能传文件".into() } else { msg.clone() });
                 }
                 match req {
                     Req::List => self.listing = false,
                     Req::Made { text, .. } => self.returned = Some(text),
+                    Req::Spawn { id, .. } => self.lost.push(id),
+                    // 空的那段别留着
+                    Req::Spawned { id } => {
+                        self.request("sessions.remove", json!({ "id": id }), Req::Remove { id: id.clone() });
+                        self.lost.push(id);
+                    }
                     Req::Create { say, .. } | Req::Branch { say, .. } | Req::Sense { say } => self.give_back(say),
                     Req::Put { file, .. } => {
                         self.files.retain(|f| f.id != file);
@@ -2684,6 +2719,16 @@ impl Brain {
                 }
                 self.timed = Some((id, text));
             }
+            Req::Spawn { id, text, engine } => {
+                let mut params = json!({ "text": text, "kind": "user", "urgency": "queue", "session": id });
+                if !engine.is_empty() {
+                    params["engine"] = json!(engine);
+                    // 后面在那段里接着说也用它
+                    self.request("sessions.prefs", json!({ "id": id, "engine": engine }), Req::Prefs { id: id.clone() });
+                }
+                self.request("sense", params, Req::Spawned { id });
+            }
+            Req::Spawned { .. } => {}
             Req::Create { id, say } => {
                 if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
                     c.blank = false;
@@ -4698,6 +4743,35 @@ mod tests {
         b.adopt(0);
         until(&mut [&mut b], "接过来", |b| b[0].summaries.len() == 1);
         assert!(b.strays.is_empty() && b.refused.is_none());
+    }
+
+    /// 卡片上点「开始」：在后台开一段子会话，人还在原来那段；用挑的模型，做完了提醒；没开成的说一声，不留空的
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn starts_another_in_the_background() {
+        let w = World::new("spawn");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty());
+        let m = b.models[0].clone();
+        b.save_model(None, &m.url, "", "另一个", "other", "", json!({}));
+        until(&mut [&mut b], "加了模型", |b| b[0].models.len() == 2);
+        let other = b.models[1].id.clone();
+        say(&mut b, "只聊天");
+        let top = b.current().unwrap().to_string();
+        let id = b.spawn(&top, "原样回答：图压好了", &other);
+        until(&mut [&mut b], "做完了", |b| b[0].unseen.contains(&id));
+        let kid = b.summaries.iter().find(|s| s.id == id).unwrap();
+        assert_eq!((kid.parent.as_deref(), b.current(), b.lost.len()), (Some(top.as_str()), Some(top.as_str()), 0));
+        assert!(!shows(&b).join("\n").contains("图压好了"), "跟原来那段没关系，不送回去");
+        assert!(std::mem::take(&mut b.alerts).iter().any(|a| a.0 == id), "做完了没提醒");
+        assert!(requests(&w).iter().any(|r| r["model"] == "另一个" && r["messages"].to_string().contains("图压好了")));
+        b.open(&id);
+        until(&mut [&mut b], "过去看", |b| shows(b[0]).join("\n").contains("图压好了"));
+        assert_eq!((b.conv.as_ref().unwrap().prefs.engine.as_str(), b.parent()), (other.as_str(), Some(top.as_str())));
+        // 原来那段不在了：没开成
+        let id = b.spawn("00000000-0000-4000-8000-000000000000", "只聊天", "");
+        until(&mut [&mut b], "没开成", |b| !b[0].lost.is_empty());
+        assert!(b.lost == [id.clone()] && b.refused.is_some() && !b.summaries.iter().any(|s| s.id == id));
     }
 
     /// 会话里开一段子会话：列在它下面，两边都看得出是谁说的；自己也能在它下面开

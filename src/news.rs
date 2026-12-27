@@ -19,11 +19,12 @@ fn find<'a>(dirs: &'a Lists, id: &str) -> Option<(&'a str, &'a Summary)> {
     dirs.iter().find_map(|(dir, all)| Some((dir.as_str(), all.iter().find(|s| raw(&s.id).eq_ignore_ascii_case(id))?)))
 }
 
-/// 要不要叫：哪个目录的哪一段；还不知道（列表里没有）是 None。做完的子会话不叫：回话送回主会话，那边做完了再说
-fn rings<'a>(news: &News, dirs: &'a Lists) -> Option<Option<(&'a str, &'a Summary)>> {
+/// 要不要叫：哪个目录的哪一段；还不知道（列表里没有）是 None。做完的子会话不叫：回话送回主会话，那边做完了再说；
+/// 从「新建会话」卡片开的（apart）是单独的事，没人替它说，照叫
+fn rings<'a>(news: &News, dirs: &'a Lists, apart: bool) -> Option<Option<(&'a str, &'a Summary)>> {
     let (dir, s) = find(dirs, &news.id)?;
     let kids = s.parent.as_ref().is_some_and(|p| dirs.iter().any(|d| d.0 == dir && d.1.iter().any(|s| s.id == *p)));
-    Some((!(news.done && kids)).then_some((dir, s)))
+    Some((!news.done || !kids || apart).then_some((dir, s)))
 }
 
 impl State {
@@ -84,7 +85,8 @@ impl App {
             }
             let near = self.windows.iter().filter(own).filter_map(|s| s.brain.others.as_ref());
             let far = self.windows.iter().flat_map(|s| s.brain.afar.1.iter().filter(|t| t.host == host).map(|t| &*t.dirs));
-            match near.chain(far).find_map(|dirs| rings(&n, dirs)) {
+            let apart = self.windows.iter().any(|s| s.from_card(&n.id));
+            match near.chain(far).find_map(|dirs| rings(&n, dirs, apart)) {
                 Some(one) => ring.extend(one.map(|(dir, s)| (Place { host, dir: dir.into() }, raw(&s.id).to_string(), s.title.clone(), n.done))),
                 None if n.at.elapsed() < WAIT => self.news.push((host, n)),
                 None => {}
@@ -113,9 +115,11 @@ mod tests {
     fn rings_for_what_matters() {
         let one = |id: &str, parent: Option<&str>| summary(&json!({ "id": id, "title": id, "parent": parent }));
         let dirs: Lists = vec![("/a".into(), vec![one("AA@x", None), one("BB@x", Some("AA@x"))]), ("/b".into(), vec![one("CC@x", Some("AA@x"))])];
-        let say = |id: &str, done| rings(&News { id: id.into(), done, at: Instant::now() }, &dirs).map(|one| one.is_some());
+        let say = |id: &str, done| rings(&News { id: id.into(), done, at: Instant::now() }, &dirs, false).map(|one| one.is_some());
         // 做完的子会话不叫，在等你的还是叫；主会话不在一起的（带过来的）自己叫；没列出来的先等着
         assert_eq!([say("aa", true), say("bb", true), say("bb", false), say("cc", true), say("dd", true)], [Some(true), Some(false), Some(true), Some(true), None]);
+        let kid = News { id: "bb".into(), done: true, at: Instant::now() };
+        assert!(rings(&kid, &dirs, true).is_some_and(|one| one.is_some()), "卡片上开的做完了要叫");
         assert_eq!(find(&dirs, "cc").map(|f| f.0), Some("/b"));
     }
 }

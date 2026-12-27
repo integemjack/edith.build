@@ -1,4 +1,4 @@
-//! 对话最后面的卡片：等批准的、问你的、要密钥的、可以接着做的。跟着对话一起滚，不占输入框上面的地方。
+//! 对话最后面的卡片：另开出去的、等批准的、问你的、要密钥的、可以接着做的。跟着对话一起滚，不占输入框上面的地方。
 //! 助手页的也一样（aide.rs）。
 //!
 //! 多高要先知道（对话排版时给它留地方），所以每张卡片的函数都走两遍：没说摆在哪的只回多高，说了的才画。
@@ -21,6 +21,14 @@ pub fn plate(seat: Seat, w: f32, h: f32, bg: u32, quads: &mut Vec<Quad>) -> Opti
 
 impl State {
     fn inset(&mut self, w: f32, seat: Seat, quads: &mut Vec<Quad>) -> f32 {
+        // 从卡片另开出去的在上面，这会儿要你看的在下面
+        let kids = self.draw_kids(w, seat, quads);
+        let below = kids + if kids > 0.0 { 8.0 } else { 0.0 };
+        let card = self.last_card(w, seat.map(|([x, y], clip)| ([x, y + below], clip)), quads);
+        if card > 0.0 { below + card } else { kids }
+    }
+
+    fn last_card(&mut self, w: f32, seat: Seat, quads: &mut Vec<Quad>) -> f32 {
         if self.at_aide() {
             return self.draw_aide_card(w, seat, quads);
         }
