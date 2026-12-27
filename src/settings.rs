@@ -791,7 +791,8 @@ impl State {
         let usual = MODES.iter().position(|m| m.0 == self.brain.usual);
         let own = self.brain.own.clone();
         let parts = usize::from(usual.is_some()) + usize::from(self.brain.auto.is_some()) + usize::from(own.is_some()) + usize::from(!self.brain.stops.is_empty());
-        let mut ry = clip[1] - self.scrolled(clip[1], clip[3], parts as f32 * (PART + ROW) + 20.0);
+        let boot = self.aide.startup.filter(|_| self.brain.auto.is_some());
+        let mut ry = clip[1] - self.scrolled(clip[1], clip[3], parts as f32 * (PART + ROW) + boot.map_or(20.0, |_| ROW + 20.0));
         if let Some(now) = usual {
             self.words("新对话", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
             self.text_right("以前没选过权限的会话也跟着变", x + w, ry + 15.0, clip, look::FAINT);
@@ -802,11 +803,12 @@ impl State {
             ry += ROW;
         }
         if let Some(on) = self.brain.auto {
-            self.words("做完一块", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
+            self.words("接着做", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);
             self.text_right("关着时弹一张卡片，你点了才做", x + w, ry + 15.0, clip, look::FAINT);
             ry += PART;
-            self.switches(&[(on, "自动继续", "做完一块直接做下一块，断在半路的自己接上；连着做五轮停下来问一次", Hit::AutoNext(!on))], [x, ry, w], clip, quads);
-            ry += ROW;
+            let auto = (on, "自动继续", "做完一块直接做下一块，断在半路的自己接上；连着做五轮停下来问一次", Hit::AutoNext(!on));
+            let boot = boot.map(|on| (on, crate::loops::BOOT, "登录后它在后台自己起来，没有窗口；等额度的、要自动继续的接着做，定时任务照常到点", Hit::Startup));
+            ry = self.switches(&[auto].into_iter().chain(boot).collect::<Vec<_>>(), [x, ry, w], clip, quads);
         }
         if let Some(own) = own {
             self.words("系统提示", 13.0, true, x, ry + 14.0, w, clip, look::SOFT);

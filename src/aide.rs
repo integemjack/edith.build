@@ -407,6 +407,8 @@ pub enum Ask {
     /// 从 Friday 搬归它管的那几样（bring.rs）：列、搬
     Bring,
     Brought,
+    /// 开机后也自己起来（next.rs）
+    Boot,
     /// 只看成没成
     Do(&'static str),
     /// 装上要用的（fitting.rs）
@@ -534,9 +536,10 @@ pub struct Aide {
     pub fresh: bool,
     /// 定时任务（没问过、问不到的是 None）；打了「/loop …」等着送的：哪段会话、那句话
     pub loops: Option<Vec<Value>>,
-    /// 那台开机后自动开始（旧的网关不会：None，不画开关）
+    /// 那台开机后自己起来（旧的网关不会、还没问到：None，不画开关）
     pub startup: Option<bool>,
     looped: bool,
+    improved: bool,
     /// 自我改进（没问到的是空的）；那头太旧、不会这个
     pub improve: Value,
     pub improve_old: bool,
@@ -909,6 +912,7 @@ impl Aide {
         self.asked.clear();
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
+        (self.improved, self.startup) = (false, None);
         (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.voiceless, self.seen) = (false, false, false, false, false, false, None);
         (self.stored, self.sized, self.marked, self.watching) = (false, false, false, None);
         match conn {
@@ -1122,6 +1126,11 @@ impl Aide {
             // 刚好没了：列表马上会来
             (Ask::Attach(_), Err(_)) => {}
             (Ask::Loops, Ok(v)) => (self.loops, self.startup) = (v["tasks"].as_array().cloned(), v["startup"].as_bool()),
+            (Ask::Boot, Ok(v)) => {
+                self.startup = v["startup"].as_bool();
+                self.note = Some("好，重启、登录后也自己接着做。要关：设置 › 智能体".into());
+            }
+            (Ask::Boot, Err((_, e))) => self.note = Some(e),
             (Ask::Loop(id), Ok(_)) => {
                 self.noted = Some(id);
                 self.ask("loops.list", json!({}), Ask::Loops);
@@ -1593,8 +1602,11 @@ impl State {
             self.reach_aide(o);
         }
         if self.aide.connected() {
-            if looking && !std::mem::replace(&mut self.aide.looped, true) {
+            // 开机后自己起来没有：对话里等着额度、停在半路时也要知道
+            if !std::mem::replace(&mut self.aide.looped, true) {
                 self.aide.ask("loops.list", json!({}), Ask::Loops);
+            }
+            if looking && !std::mem::replace(&mut self.aide.improved, true) {
                 self.aide.ask("improve.get", json!({}), Ask::Improve);
                 self.aide.ask("prompts.get", json!({}), Ask::Prompts);
             }
@@ -2131,7 +2143,7 @@ for line in sys.stdin:
         event("assistant.entry", {"entry": {"id": "4", "at": "x", "kind": "receipt", "text": "等确认｜甲\n删掉 a.txt", "data": {"approvalEventID": "E1", "approval": {"state": "approved", "text": "已批准"}}}})
     elif method.startswith("loops."):
         tasks = [{"id": "L1", "content": "看邮件", "trigger": {"kind": "interval", "minutes": 60}, "paused": p.get("paused", False)}]
-        result = {"tasks": [] if method == "loops.remove" else tasks}
+        result = {"tasks": [] if method == "loops.remove" else tasks, "startup": method == "loops.setStartup"}
     elif method == "runner.submit":
         event("loops", {"tasks": [{"id": "L1"}, {"id": "L2"}]})
     elif method == "assistant.history":
@@ -2460,6 +2472,11 @@ for line in sys.stdin:
         let paused = |a: &Aide| a.loops.as_ref().and_then(|l| l.first()).map(|t| t["paused"] == true);
         a.ask("loops.list", json!({}), Ask::Loops);
         until(&mut a, "列出来", |a| paused(a) == Some(false));
+        // 开机后自己起来：没开的在对话里当场能开，开成了说一声
+        assert_eq!((a.startup, a.note.take().is_some()), (Some(false), true));
+        a.ask("loops.setStartup", json!({ "on": true }), Ask::Boot);
+        until(&mut a, "开上", |a| a.startup == Some(true));
+        assert!(a.note.take().is_some_and(|n| n.contains("重启")));
         a.ask("loops.setPaused", json!({ "id": "L1", "paused": true }), Ask::Loops);
         until(&mut a, "暂停", |a| paused(a) == Some(true));
         a.ask("runner.submit", json!({ "conversationID": "C", "text": "/loop 1h 看邮件" }), Ask::Loop("C".into()));

@@ -513,6 +513,8 @@ enum Hit {
     NextDrop,
     NextMore,
     AutoNext(bool),
+    /// 电脑重启后也接着做；真的是连「自动继续」一起开
+    AfterBoot(bool),
     /// 「/」「@」弹的单子里的第几个；查找：上 / 下一处、关掉
     Word(usize),
     Seek(isize),

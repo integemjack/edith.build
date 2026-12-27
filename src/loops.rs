@@ -93,6 +93,9 @@ fn detail(t: &Value) -> String {
     parts.join(" · ")
 }
 
+/// 开机后自己起来的开关叫什么；设置里「自动继续」下面也有一个，是同一个
+pub const BOOT: &str = "电脑重启后也照常";
+
 impl State {
     /// 打了「/loop …」：交给助手那头，等连上再送
     pub fn send_loop(&mut self, text: String) {
@@ -150,7 +153,7 @@ impl State {
     pub fn draw_loops(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, clip) = self.draw_top(area, "", "到点它自己做，做的在建它的那段对话里", &[], quads);
         if let Some(on) = self.aide.startup {
-            self.text_right("电脑重启后也照常到点", x + w - 46.0, area[1] + 16.0, NO_CLIP, look::FAINT);
+            self.text_right(BOOT, x + w - 46.0, area[1] + 16.0, NO_CLIP, look::FAINT);
             self.switch(x + w, area[1] + 14.0, on, Hit::Startup, NO_CLIP, quads);
         }
         let loops = self.aide.loops.clone().unwrap_or_default();

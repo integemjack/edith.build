@@ -176,7 +176,16 @@ impl State {
             self.buttons(at + lw + 84.0, y - 2.0, &[("都停下", look::FILL2, Hit::StopKids)], clip, quads);
         } else if !self.at_aide() && (self.brain.resting().is_some() || !self.brain.generating() && self.brain.team_resting().is_some()) && !self.brain.stopping() {
             let gone = self.text.label(&agents::fmt_t(secs), 12.0, false, None).1;
-            self.button_in(at + lw + 10.0 + gone + 12.0, y - 2.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);
+            let mut left = at + lw + 10.0 + gone + 12.0;
+            self.button_in(left, y - 2.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);
+            // 常常一等几个小时，电脑关了就没人接了
+            left += self.button_w("现在再试", Hit::RetryNow, look::FILL2) + 8.0;
+            let (label, hit) = ("重启后也接着做", Hit::AfterBoot(false));
+            let wide = self.button_w(label, hit, look::FILL2);
+            if self.lapses() && left + wide <= clip[2] - 20.0 {
+                self.button_in(left, y - 2.0, label, look::FILL2, look::INK, hit, clip, quads);
+                self.hint("电脑重启、登录后，它在后台自己起来接着做，没有窗口", [left, y - 2.0, wide, 28.0], clip);
+            }
         }
     }
 

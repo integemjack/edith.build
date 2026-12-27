@@ -3,10 +3,12 @@
 //! 跟这段会话无关的：卡片是「新建会话」，挑好模型另开一段做，算这段的子会话。点了「开始」人还在这段，卡片变成那段的标题和
 //! 「运行中」：在跑的时候关不掉，点一下过去看；跑完了才能关。
 //! 卡片上的齿轮：以后自动继续——不再问，做完一块直接做下一块（大脑记着，连着最多五轮）；做到一半 EDITH 没了的，再起来自己接上。
+//! 电脑重启的，要后台程序开机后自己起来才有人接（aide.rs 的 startup，默认关）：没开的在齿轮里、等额度的那行上当场能开。
 
 use serde_json::{Value, json};
 
 use super::*;
+use crate::aide::Ask;
 use crate::brain::Job;
 use crate::fleet::raw;
 use crate::inset::Seat;
@@ -46,6 +48,13 @@ fn proposed(card: &Value) -> Option<Offer> {
     let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_string);
     let by = Some((text(&card["id"])?, text(&card["questions"][0]["options"][0]["label"])?));
     Some(Offer { text: text(&card["proposal"])?, from: text(&card["session"]).unwrap_or_default(), apart: card["proposalApart"] == true, by })
+}
+
+/// 齿轮里的几样：开没开「自动继续」、电脑重启后是不是就没人接了
+fn gears(on: bool, lapses: bool) -> Vec<(&'static str, Hit)> {
+    let boot = lapses.then_some((if on { "电脑重启后也继续" } else { "以后自动继续，电脑重启后也是" }, Hit::AfterBoot(!on)));
+    let auto = (if on { "不再自动继续" } else { "以后自动继续" }, Hit::AutoNext(!on));
+    if on { boot.into_iter().chain([auto]).collect() } else { [auto].into_iter().chain(boot).collect() }
 }
 
 impl State {
@@ -193,6 +202,11 @@ impl State {
         }
     }
 
+    /// 电脑一重启就没人接着做了：后台程序不会自己起来
+    pub fn lapses(&self) -> bool {
+        self.aide.connected() && self.aide.startup == Some(false)
+    }
+
     pub fn press_next(&mut self, hit: Hit, o: &Opts) -> bool {
         match hit {
             Hit::KidOpen(i) => {
@@ -213,7 +227,13 @@ impl State {
             },
             Hit::NextMore => {
                 let on = self.brain.auto == Some(true);
-                self.pop_with(vec![(if on { "不再自动继续" } else { "以后自动继续" }, Hit::AutoNext(!on))], String::new(), None);
+                self.pop_with(gears(on, self.lapses()), String::new(), None);
+            }
+            Hit::AfterBoot(also) => {
+                self.aide.ask("loops.setStartup", json!({ "on": true }), Ask::Boot);
+                if also {
+                    self.press_next(Hit::AutoNext(true), o);
+                }
             }
             Hit::AutoNext(on) => {
                 self.brain.set_auto(on);
@@ -279,6 +299,17 @@ mod tests {
         other["proposalApart"] = json!(true);
         assert!(proposed(&other).unwrap().apart);
         assert!(proposed(&card(Value::Null)).is_none(), "问你怎么选的不算");
+    }
+
+    /// 齿轮里：没开的先是开；开机后没人接的多一样
+    #[test]
+    fn offers_to_go_on_after_a_reboot() {
+        let shows = |on, lapses| gears(on, lapses).into_iter().map(|g| g.0).collect::<Vec<_>>();
+        assert_eq!(shows(false, false), ["以后自动继续"]);
+        assert_eq!(shows(false, true), ["以后自动继续", "以后自动继续，电脑重启后也是"]);
+        assert_eq!(shows(true, true), ["电脑重启后也继续", "不再自动继续"]);
+        assert_eq!(shows(true, false), ["不再自动继续"]);
+        assert!(matches!(gears(false, true)[1].1, Hit::AfterBoot(true)) && matches!(gears(true, true)[0].1, Hit::AfterBoot(false)));
     }
 
     /// 点了「开始」那张卡片就不再出；没开成放回去；跑完的关掉就记住，关了再开也是
