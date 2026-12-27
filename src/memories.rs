@@ -106,7 +106,7 @@ impl State {
     }
 
     pub fn draw_memos(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
-        let (x, w, y) = self.draw_head(area, 640.0, "", "你让它记住的、它自己学到的，和 Friday 是同一份。常驻的每次都带着，别的用到时才查", quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", "你让它记住的、它自己学到的，和 Friday 是同一份。常驻的和你定的规矩（「不要」「别再」这样的）每次都带着，别的用到时才查", quads);
         let add_w = 28.0;
         self.draw_field(0, [x, y, w - add_w - 8.0, 36.0], "搜记忆", NO_CLIP, quads);
         self.button(x + w - add_w, y + 4.0, "记一条", look::TINT, look::INK, Hit::NewMemo, quads);

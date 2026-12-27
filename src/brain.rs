@@ -2846,7 +2846,9 @@ impl Brain {
                         let gone = (m["state"] == "archived").then(|| format!("{} 归档：{}", day("archived_at"), text(&m["archive_reason"])));
                         let of = Some(leaf(&project)).filter(|name| !name.is_empty()).map(|name| format!("只在 {name}"));
                         let own = text(&m["source"]).starts_with("auto:").then(|| "自己学到的".to_string());
-                        let note = [Some(memo_kind(&text(&m["kind"])).into()), Some(gone.unwrap_or_else(|| day("updated_at"))), of, used, own];
+                        // 你说过的禁令：每段对话都带着（常驻的另有图标）
+                        let rule = (m["rule"] == true && m["pinned"] != true && gone.is_none()).then(|| "规矩".to_string());
+                        let note = [Some(memo_kind(&text(&m["kind"])).into()), rule, Some(gone.unwrap_or_else(|| day("updated_at"))), of, used, own];
                         Memo { id: text(&m["id"]), text: text(&m["text"]), note: note.into_iter().flatten().collect::<Vec<_>>().join(" · "), pinned: m["pinned"] == true }
                     }).collect();
                 }
