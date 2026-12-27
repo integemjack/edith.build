@@ -1253,14 +1253,6 @@ impl Brain {
         live.sent().unwrap_or_else(|| self.relayed.contains(id))
     }
 
-    /// 这段派出去的（子智能体、下面的会话）还没回来
-    fn awaits(&self, id: &str) -> bool {
-        // 刚开的那段列表里还没有（正在取）：看它那句话是谁传来的
-        let by = format!("（{}）", id.get(..8).unwrap_or(id));
-        let told = |kid: &str, live: &Live| !self.summaries.iter().any(|s| s.id == kid) && live.msgs.iter().any(|m| m.from.as_ref().is_some_and(|from| from.ends_with(&by)));
-        self.summaries.iter().any(|s| s.id == id && s.team) || self.live.iter().any(|(kid, live)| self.sent(kid, live) && (self.below(kid, id) || told(kid, live)))
-    }
-
     /// 打开着的会话还有东西在动（主智能体或者后台的子智能体）
     pub fn moving(&self) -> bool {
         self.generating() || self.agents.iter().any(Rec::running)
@@ -3214,18 +3206,19 @@ impl Brain {
                     c.ran = None;
                 }
                 self.list();
-                // 别的会话派来的：回答自己送回去，那边做完了再说。派出去的还没回来：等它们回来再开的那一轮
+                // 别的会话派来的：回答自己送回去，那边做完了再说。派出去的还没回来（more）：等它们回来再开的那一轮
                 let sent = live.as_ref().is_some_and(|live| self.sent(session, live));
                 if sent {
                     self.relayed.insert(session.to_string());
                 } else {
                     self.relayed.remove(session);
                 }
-                if !sent && (data["error"].is_string() || !self.awaits(session)) {
+                let over = !sent && (data["error"].is_string() || data["more"] != true);
+                if over {
                     let how = if data["stopped"] == true { "已停止" } else { "做完了" };
                     self.alerts.push((session.to_string(), data["error"].as_str().map_or(how.into(), |e| format!("没做成：{e}"))));
                 }
-                if !sent && (!here || self.away) {
+                if over && (!here || self.away) {
                     self.unseen.insert(session.to_string());
                 }
                 if !here {

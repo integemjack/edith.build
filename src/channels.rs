@@ -38,6 +38,17 @@ fn speeds(config: &Value) -> (Vec<(i64, String)>, i64) {
     (all, now)
 }
 
+/// 自动语速最慢、最快各是百分之几
+fn paces(config: &Value) -> [i64; 2] {
+    [("autoSpeedMin", 0.9), ("autoSpeedMax", 1.3)].map(|(key, usual)| (config[key].as_f64().unwrap_or(usual) * 100.0).round() as i64)
+}
+
+/// 一头挪一格（0.05 倍，0.5–2 倍之间）；越过另一头就带着它走（同 Friday）
+fn paced([slow, fast]: [i64; 2], end: bool, step: i64) -> [i64; 2] {
+    let to = |at: i64| (at + step * 5).clamp(50, 200);
+    if end { [slow.min(to(fast)), to(fast)] } else { [to(slow), fast.max(to(slow))] }
+}
+
 /// 免打扰的一头往前、往后挪一小时；挪到和另一头一样就跳过去（一样是不设）
 fn moved(at: i64, step: i64, other: i64) -> i64 {
     let next = (at + step).rem_euclid(24);
@@ -77,6 +88,10 @@ impl State {
             Hit::AideSet(key, value) => set(self, json!({ key: value })),
             Hit::AideSpeed(0) => set(self, json!({ "autoSpeed": true })),
             Hit::AideSpeed(n) => set(self, json!({ "autoSpeed": false, "speechSpeed": n as f64 / 100.0 })),
+            Hit::AidePace(end, step) => {
+                let [slow, fast] = paced(paces(&config), end, step).map(|n| n as f64 / 100.0);
+                set(self, json!({ "autoSpeedMin": slow, "autoSpeedMax": fast }));
+            }
             Hit::AideQuiet(on) => set(self, if on { json!({ "quietStart": 22, "quietEnd": 8 }) } else { json!({ "quietStart": 0, "quietEnd": 0 }) }),
             Hit::AideHour(end, step) => {
                 let (key, other) = if end { ("quietEnd", "quietStart") } else { ("quietStart", "quietEnd") };
@@ -228,7 +243,29 @@ impl State {
         self.words("说话快慢", 12.5, false, x, y + 4.0, w, clip, look::DIM);
         let (all, now) = speeds(&self.aide.state["config"]);
         let all: Vec<_> = all.iter().map(|(n, label)| (label.as_str(), *n == now, Hit::AideSpeed(*n))).collect();
-        self.picks(&all, [x, y + 30.0, w], clip, quads)
+        let y = self.picks(&all, [x, y + 30.0, w], clip, quads);
+        if now != 0 {
+            return y;
+        }
+        self.card([x, y, w, 50.0], 50.0, clip, quads);
+        let ends = paces(&self.aide.state["config"]);
+        let all = [(1, "最快"), (0, "最慢")].map(|(i, name)| (format!("{name} {:.2} 倍", ends[i] as f64 / 100.0), Hit::AidePace(i == 1, -1), Hit::AidePace(i == 1, 1)));
+        let left = self.steps(x + w, y, &all, clip, quads);
+        self.words("自动在哪之间", 14.0, false, x + 14.0, y + 6.0, left - x - 20.0, clip, look::INK);
+        self.words("30 字以内用最慢的，400 字起用最快的", 11.5, false, x + 14.0, y + 27.0, left - x - 20.0, clip, look::FAINT);
+        y + 60.0
+    }
+
+    /// 一行右边的几个数，各带「−」「+」，从右往左排；返回左边到哪
+    fn steps(&mut self, right: f32, y: f32, all: &[(String, Hit, Hit)], clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        let mut right = right - 14.0;
+        for (line, less, more) in all {
+            right = self.buttons(right, y + 11.0, &[("−", look::FILL3, *less), ("+", look::FILL3, *more)], clip, quads) - 6.0;
+            let lw = self.text.label(line, 13.0, false, None).1;
+            self.words(line, 13.0, false, right - lw, y + 16.0, lw + 4.0, clip, look::INK);
+            right -= lw + 12.0;
+        }
+        right
     }
 
     /// 设置里它那页最下面：聊天工具一行一个，加上以后再问打电话的事；返回下面从哪开始
@@ -278,14 +315,8 @@ impl State {
         self.words("免打扰", 14.0, false, x + 14.0, y + 6.0, 200.0, clip, look::INK);
         self.words("这段时间不打，改发消息；你让它打的照打", 11.5, false, x + 14.0, y + 27.0, w - 330.0, clip, look::FAINT);
         if quiet {
-            let mut right = x + w - 66.0;
-            for (end, hour) in [(true, to), (false, from)] {
-                right = self.buttons(right, y + 11.0, &[("−", look::FILL3, Hit::AideHour(end, -1)), ("+", look::FILL3, Hit::AideHour(end, 1))], clip, quads) - 6.0;
-                let line = if end { format!("到 {hour} 点") } else { format!("{hour} 点") };
-                let lw = self.text.label(&line, 13.0, false, None).1;
-                self.words(&line, 13.0, false, right - lw, y + 16.0, lw + 4.0, clip, look::INK);
-                right -= lw + 12.0;
-            }
+            let all = [(true, format!("到 {to} 点")), (false, format!("{from} 点"))].map(|(end, line)| (line, Hit::AideHour(end, -1), Hit::AideHour(end, 1)));
+            self.steps(x + w - 52.0, y, &all, clip, quads);
         }
         y + 50.0
     }
@@ -430,6 +461,10 @@ mod tests {
         let (all, now) = speeds(&json!({ "speechSpeed": 1.35 }));
         assert_eq!((all.iter().map(|s| s.0).collect::<Vec<_>>(), now), (vec![80, 100, 125, 135, 150, 0], 135));
         assert_eq!(speeds(&json!({})).1, 100);
+        // 自动的两头：没设过的、越过另一头带着走、到头了不动
+        let ends = paces(&json!({ "autoSpeedMax": 1.35 }));
+        assert_eq!((ends, paced(ends, true, 1), paced([130, 130], true, -1), paced([130, 130], false, 1)), ([90, 135], [90, 140], [125, 125], [135, 135]));
+        assert_eq!((paced([50, 200], false, -1), paced([50, 200], true, 1)), ([50, 200], [50, 200]));
         // 过零点，碰上另一头跳过去
         assert_eq!((moved(23, 1, 8), moved(0, -1, 22), moved(7, 1, 8), moved(9, -1, 8)), (0, 23, 9, 7));
     }

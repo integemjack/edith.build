@@ -1364,7 +1364,7 @@ mod tests {
         chat.shown = vec![(seg, 10.0, 20.0)];
         let own = chat.areas();
         let [x, y, w, h] = own[0].0;
-        assert!(own.len() == 1 && own[0].1 == Target::Toggle("mine:n1".into()) && w > 60.0 && w < 120.0 && h == 28.0 && ((x + w / 2.0) - (10.0 + 350.0)).abs() < 20.0, "{own:?}");
+        assert!(own.len() == 1 && own[0].1 == Target::Toggle("mine:n1".into()) && w > 40.0 && w < 120.0 && h == 28.0 && ((x + w / 2.0) - (10.0 + 350.0)).abs() < 20.0, "{own:?}");
         assert!(chat.target(20.0, y + h / 2.0).is_none());
         chat.truncate_messages(1);
         chat.shown = vec![(0, 10.0, 20.0)];

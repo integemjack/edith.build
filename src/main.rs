@@ -648,6 +648,8 @@ enum Hit {
     /// 设置里挑一个的（哪一项、挑了什么）、说话快慢（百分之几，0 是自动）、免打扰开关、哪头（到几点那头）挪几小时
     AideSet(&'static str, &'static str),
     AideSpeed(i64),
+    /// 自动语速的一头（真是最快那头）快一点、慢一点
+    AidePace(bool, i64),
     AideQuiet(bool),
     AideHour(bool, i64),
     /// 更多（aidemore.rs）：打开、改一个数、清空说过的话
