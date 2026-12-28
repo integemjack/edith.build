@@ -51,8 +51,8 @@ impl State {
         let team = || {
             let busy = self.brain.agents.iter().filter(|a| a.running()).count() - rests.map_or(0, |r| r.0);
             match rests {
-                Some((n, at)) if busy == 0 => format!("{n} 个子智能体等额度，{} 再试", crate::usage::clock(at)),
-                Some((n, _)) => format!("{busy} 个子智能体在干，{n} 个等额度"),
+                Some((n, rest)) if busy == 0 => format!("{n} 个子智能体{}", rest.words()),
+                Some((n, rest)) => format!("{busy} 个子智能体在干，{n} 个{}", if rest.offline { "连不上模型服务" } else { "等额度" }),
                 None => format!("{busy} 个子智能体在干"),
             }
         };
@@ -86,8 +86,8 @@ impl State {
             (Shape::Wait, if q.secret.is_some() { "等你填密钥" } else { "等你回答" }.into())
         } else if away {
             return Some(Doing(Shape::Wait, "断开了，那边可能还在干".into(), 0.0));
-        } else if let Some(at) = self.brain.resting() {
-            (Shape::Wait, format!("等额度，{} 再试", crate::usage::clock(at)))
+        } else if let Some(rest) = self.brain.resting() {
+            (Shape::Wait, rest.words())
         } else if let Some(t) = tools().find(|t| t.status == "在跑") {
             let shape = of_tool(&t.name);
             (shape, if shape == Shape::Team && self.brain.agents.iter().any(|a| a.running()) { team() } else { WORKING.into() })

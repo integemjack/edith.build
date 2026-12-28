@@ -20,6 +20,7 @@ use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
 use crate::shapes::{self, Shape};
 use crate::timeline::{self, Rec, Track};
+use crate::usage::Rest;
 
 /// 大脑说没有这段会话
 const NO_SESSION: i64 = -32002;
@@ -585,8 +586,8 @@ struct Live {
     seen: u64,
     /// 前面的还没补上时来的事件：补的时候接在后面
     tail: Vec<Value>,
-    /// 在等额度恢复：什么时候再试（秒）
-    resting: Option<i64>,
+    /// 在等额度、等网
+    resting: Option<Rest>,
     /// 中间断开过：先照样画着，连上了重新取
     cut: bool,
 }
@@ -608,7 +609,7 @@ impl Live {
         let text = data["text"].as_str().unwrap_or("");
         // 派出去的、命令的进度说明不算：它自己还在等
         if data["agent"].is_null() && data["call"].is_null() {
-            self.resting = data["quota"]["resumeAt"].as_str().map(parse_iso);
+            self.resting = Rest::of(&data["quota"]["kind"], &data["quota"]["resumeAt"]);
         }
         match kind {
             "turn.started" => {
@@ -2238,18 +2239,18 @@ impl Brain {
         self.ask_models("models.fallback", json!({ "id": id, "auto": on }), Req::SetModel);
     }
 
-    /// 打开着的这段在等额度恢复：什么时候再试
-    pub fn resting(&self) -> Option<i64> {
+    /// 打开着的这段在等额度、等网
+    pub fn resting(&self) -> Option<Rest> {
         self.live.get(self.current()?)?.resting
     }
 
-    /// 打开着的这段派出去的，在等额度的有几个、最早什么时候再试
-    pub fn team_resting(&self) -> Option<(usize, i64)> {
+    /// 打开着的这段派出去的，在等额度、等网的有几个，最早什么时候再试（都在等网的才是等网）
+    pub fn team_resting(&self) -> Option<(usize, Rest)> {
         let all = self.agents.iter().filter_map(|a| a.rest);
-        Some((all.clone().count(), all.min()?))
+        Some((all.clone().count(), all.clone().filter(|r| !r.offline).min().or(all.min())?))
     }
 
-    /// 等额度的现在就再试（派出去的也是）
+    /// 等额度、等网的现在就再试（派出去的也是）
     pub fn retry_now(&mut self) {
         if let Some(id) = self.current().map(str::to_string) {
             self.request("sessions.retry", json!({ "id": id }), Req::Other);
@@ -3952,9 +3953,17 @@ fn reply_of(live: &mut Live) -> &mut Msg {
     live.msgs.last_mut().unwrap()
 }
 
+/// 断网时顺带说的几句（答到一半断了、在等网、通了、叫它现在再试）：只留最近的一条，接着做了就收掉——断开的那段回答也就接上了
+fn passing(note: &str) -> bool {
+    ["从断的地方接着写", "等连上了自己接着做"].iter().any(|end| note.ends_with(end)) || ["连上了，接着做", "现在再试一次"].iter().any(|w| note.starts_with(w))
+}
+
 /// 一个事件 → 回答里的内容
 fn apply(m: &mut Msg, kind: &str, d: &Value) {
     let s = |key: &str| d[key].as_str().unwrap_or("").to_string();
+    if matches!(kind, "text" | "thinking" | "tool") && matches!(m.blocks.last(), Some(Block::Note(t)) if passing(t)) {
+        m.blocks.pop();
+    }
     match kind {
         "text" => match m.blocks.last_mut() {
             Some(Block::Text(t)) => t.push_str(d["text"].as_str().unwrap_or("")),
@@ -3987,9 +3996,9 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
         // 动作进度、子智能体的说明不单列
         // 「收到 1 段补充」写在补充的那句上了
         "notice" if d["call"].is_null() && d["agent"].is_null() && !s("text").ends_with("段补充，接着做时一起考虑") => {
-            // 一次次重试、等额度只留最近的一条
+            // 一次次重试、等额度、等网只留最近的一条
             let again = |t: &str| {
-                let waits = ["额度用完了，", "余额不足或欠费，", "现在再试一次"].iter().any(|w| t.starts_with(w));
+                let waits = ["额度用完了，", "余额不足或欠费，"].iter().any(|w| t.starts_with(w)) || passing(t);
                 if t.contains("秒后重试（第") { 1 } else { waits as i32 * 2 }
             };
             let now = again(&s("text"));
@@ -4125,8 +4134,14 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
         }
         out.last_mut().unwrap()
     }
+    // 断在一半、被长度截断的：下面那条回答是接着写的
+    let mut torn = false;
     for (i, item) in items.iter().enumerate() {
         match item["role"].as_str().unwrap_or("") {
+            // 大脑追给模型的，不是谁说的话（「原来有图」那种是换在用户的话里的，照样是用户说的）
+            "user" if content(item).starts_with("（系统提示）") && !content(item).starts_with("（系统提示）这里原来的图片") => {
+                torn = content(item).contains("从断点处接着写");
+            }
             "user" => {
                 let text = content(item);
                 if let Some(note) = aside(&text, &format!("h{}", base + i)) {
@@ -4154,9 +4169,12 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     m.blocks.push(Block::Think(thought.to_string()));
                 }
                 let (text, mut from) = (content(item), 0);
-                let say = |m: &mut Msg, part: &str| {
+                let mut say = |m: &mut Msg, part: &str| {
                     if !part.trim().is_empty() {
-                        m.blocks.push(Block::Text(part.trim_matches('\n').to_string()));
+                        match m.blocks.last_mut() {
+                            Some(Block::Text(t)) if std::mem::take(&mut torn) => t.push_str(part.trim_end_matches('\n')),
+                            _ => m.blocks.push(Block::Text(part.trim_matches('\n').to_string())),
+                        }
                     }
                 };
                 // 别的工具自己跑的：记着是说到第几个字时跑的，插在那里
@@ -4167,6 +4185,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     apply(m, "external", t);
                 }
                 say(m, &text[from..]);
+                torn = false;
                 for c in item["tool_calls"].as_array().into_iter().flatten() {
                     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
                     // 没有结果的是做到一半被停下的
@@ -4927,7 +4946,7 @@ mod tests {
     fn keeps_waiting_while_others_speak() {
         let mut live = Live::new("t");
         live.step("notice", &json!({ "text": "额度用完了，等到 12:00", "quota": { "resumeAt": "2026-12-25T04:00:00Z" } }), 1);
-        assert_eq!(live.resting, Some(1_798_171_200));
+        assert_eq!(live.resting, Some(Rest { at: 1_798_171_200, offline: false }));
         // 派出去的、后台的命令说一句：它自己还在等
         live.step("notice", &json!({ "text": "甲：快好了", "agent": "a1" }), 2);
         live.step("notice", &json!({ "text": "编到一半", "call": "c1" }), 3);
@@ -5095,6 +5114,18 @@ mod tests {
         }
     }
 
+    /// 断网：模型那头没了，端口也没人听；back：又通了
+    impl World {
+        fn offline(&mut self) {
+            let _ = self.model.kill();
+            let _ = self.model.wait();
+        }
+
+        fn back(&mut self) {
+            self.model = Command::new("python3").args(["-u", &format!("{EDITH}/tests/fake/model.py"), &self.port]).arg(self.root.join("requests.jsonl")).stdout(Stdio::null()).spawn().unwrap();
+        }
+    }
+
     impl World {
         fn new(name: &str) -> World {
             use std::io::BufRead;
@@ -5240,7 +5271,7 @@ mod tests {
         until(&mut [&mut b], "不自动换上", |b| !b[0].models[1].auto);
         assert!(b.send("只聊天".into(), false));
         until(&mut [&mut b], "在等额度", |b| b[0].resting().is_some());
-        let at = b.resting().unwrap();
+        let at = b.resting().unwrap().at;
         assert!((3500..3700).contains(&(at - b.now() / 1000)) && b.shape(b.current().unwrap()) == Some(Shape::Wait), "{at}");
         let id = b.current().unwrap().to_string();
         // 又叫了一次还是没有：只留一行
@@ -5259,6 +5290,39 @@ mod tests {
         assert!(b.resting().is_none() && !said(&b).is_empty());
         b.set_fallback("wait");
         until(&mut [&mut b, &mut late], "两边都知道", |b| b.iter().all(|b| b.fallback == "wait"));
+    }
+
+    /// 没网了：写着连不上、通了接着做，半路打开的也认得；通了做完，只留一行。答到一半断开的接成一段，重新打开也是，不冒出框架说的话
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn waits_for_the_network_and_joins_a_torn_answer() {
+        let mut w = World::new("offline");
+        let mut b = w.client();
+        say(&mut b, "只聊天");
+        w.offline();
+        assert!(b.send("只聊天".into(), false));
+        until(&mut [&mut b], "在等网", |b| b[0].resting().is_some_and(|r| r.offline));
+        assert_eq!(b.resting().unwrap().words(), "连不上模型服务，通了接着做");
+        let id = b.current().unwrap().to_string();
+        assert_eq!(b.shape(&id), Some(Shape::Wait));
+        // 叫现在再试：还是没有，只留一行
+        b.retry_now();
+        std::thread::sleep(Duration::from_millis(1500));
+        until(&mut [&mut b], "又在等", |b| b[0].resting().is_some());
+        let last = |b: &Brain| shows(b).last().unwrap().clone();
+        assert_eq!((last(&b).matches("等连上了自己接着做").count(), last(&b).contains("现在再试一次")), (1, false), "{}", last(&b));
+        let mut late = w.client();
+        late.open(&id);
+        until(&mut [&mut late], "半路打开的也看得出", |b| b[0].resting().is_some_and(|r| r.offline));
+        w.back();
+        until(&mut [&mut b, &mut late], "做完", |b| b.iter().all(|b| idle(b)));
+        assert!(b.resting().is_none() && last(&b).contains("我是 EDITH") && !last(&b).contains("等连上了"), "{}", last(&b));
+        for how in ["断线测试", "断线测试 没标记"] {
+            let _ = std::fs::remove_file(w.root.join("requests.jsonl.cuts"));
+            say(&mut b, how);
+            assert!(last(&b).contains("前半句，后半句。") && !last(&b).contains("接着写"), "{how}：{}", last(&b));
+        }
+        same_after_reopen(&mut b);
     }
 
     /// 派出去的在等额度：写着在等、等到几点，不算在干；半路打开的、大脑重启了也认得；叫现在再试，等到了接着干完
@@ -5283,8 +5347,8 @@ mod tests {
             (b.team_resting(), a.running(), a.mood().to_string(), a.row().status, a.row().brief)
         };
         let shown = look(&b);
-        let (n, at) = shown.0.unwrap();
-        assert!(n == 1 && (3500..3700).contains(&(at - b.now() / 1000)), "{shown:?}");
+        let (n, Rest { at, offline }) = shown.0.unwrap();
+        assert!(n == 1 && !offline && (3500..3700).contains(&(at - b.now() / 1000)), "{shown:?}");
         assert!(shown.1 && shown.2 == "waiting" && shown.3 == "等着" && shown.4.contains(&crate::usage::clock(at)), "{shown:?}");
         assert!(b.resting().is_none(), "主智能体没在等");
         // 半路打开的
@@ -5295,7 +5359,7 @@ mod tests {
         assert_eq!(look(&late), shown);
         // 叫现在再试：还没有，又等
         late.retry_now();
-        until(&mut [&mut b, &mut late], "又在等", |b| b.iter().all(|b| b.team_resting().is_some_and(|r| r.1 >= at)) && b[0].agents[0].track.steps.len() == b[1].agents[0].track.steps.len());
+        until(&mut [&mut b, &mut late], "又在等", |b| b.iter().all(|b| b.team_resting().is_some_and(|r| r.1.at >= at)) && b[0].agents[0].track.steps.len() == b[1].agents[0].track.steps.len());
         // 大脑重启了：照样写着；充了值，点现在再试接着干完
         drop(late);
         w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));

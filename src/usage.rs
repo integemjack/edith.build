@@ -495,6 +495,27 @@ impl State {
     }
 }
 
+/// 停在那儿等恢复：什么时候再试（秒）。offline：是用成过的服务连不上了，没有「几点」，通了就接着做（at 是几时开始等的）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rest {
+    pub at: i64,
+    pub offline: bool,
+}
+
+/// 连不上时怎么说
+pub const OFFLINE: &str = "连不上模型服务，通了接着做";
+
+impl Rest {
+    /// 大脑报的等什么（usage / balance / network）、等到几点
+    pub fn of(kind: &Value, at: &Value) -> Option<Rest> {
+        Some(Rest { at: crate::brain::parse_iso(at.as_str()?), offline: kind == "network" })
+    }
+
+    pub fn words(self) -> String {
+        if self.offline { OFFLINE.into() } else { format!("等额度，{} 再试", clock(self.at)) }
+    }
+}
+
 /// 今天的只写几点
 pub fn clock(t: i64) -> String {
     when::clock(t, when::today()).trim_start_matches("今天 ").to_string()
