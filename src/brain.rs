@@ -5422,6 +5422,29 @@ pub mod tests {
         same_after_reopen(&mut b);
     }
 
+    /// 命令断网没做成：通了它自己再做一次；大脑补给模型的那句不露出来，重新打开也是
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_command_that_met_no_network_is_done_again() {
+        let mut w = World::new("command-offline");
+        let mut b = w.client();
+        say(&mut b, "只聊天");
+        let push = r#"一起做 [{"name":"run_shell","arguments":{"command":"until [ -e go ]; do sleep 0.1; done"}},{"name":"run_shell","arguments":{"command":"if [ -e online ]; then echo 推上去了; else echo 没连上; exit 128; fi"}}]"#;
+        b.choose(Pref::Mode, "full");
+        assert!(b.send(push.into(), false));
+        until(&mut [&mut b], "跑着命令", |b| shows(b[0]).last().is_some_and(|m| m.contains("再做第二个")));
+        w.offline();
+        std::fs::write(w.root.join("work/go"), "").unwrap();
+        until(&mut [&mut b], "推不上、在等", |b| b[0].resting().is_some());
+        std::fs::write(w.root.join("work/online"), "").unwrap();
+        w.back();
+        until(&mut [&mut b], "推上去了", |b| idle(b[0]));
+        let last = |b: &Brain| shows(b).last().unwrap().clone();
+        assert!(last(&b).contains("没连上") && last(&b).contains("推上去了") && !last(&b).contains("断网了"), "{}", last(&b));
+        assert!(b.messages().0.iter().all(|m| !lines(m, &[]).join("").contains("系统提示")), "{:?}", shows(&b));
+        same_after_reopen(&mut b);
+    }
+
     /// 服务说自己忙：写着在等它，一次次重试的提示不留下；派出去的也看得出；它缓过来了接着做完
     #[test]
     #[ignore = "要 edith 的程序"]
