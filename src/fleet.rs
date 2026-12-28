@@ -397,6 +397,13 @@ impl Fleet {
         self.lines.iter().filter_map(|l| Some((l.there.host.as_deref()?, &l.there.shells[..])))
     }
 
+    /// 跟那台的助手程序说一句（终端里的事），不等它回。没连着回 false
+    pub fn pass(&mut self, host: Option<&str>, method: &str, params: Value) -> bool {
+        let Some(conn) = self.lines.iter_mut().find(|l| l.there.host.as_deref() == host).and_then(|l| l.conn.as_mut()) else { return false };
+        conn.request(method, params);
+        true
+    }
+
     /// 在那台上办一件事（改名、置顶、删）：顺路把列表也问回来
     pub fn tell(&mut self, place: Place, method: &'static str, params: Value, o: &Opts, post: &Post) {
         let (o, post, tx) = (o.clone(), post.clone(), self.told().0.clone());
@@ -432,6 +439,12 @@ mod tests {
         let named = name_all(list("a", Some("b")), |id| tagged(id, Some("x")));
         assert_eq!((named[0].1[0].id.as_str(), named[0].1[0].parent.as_deref()), ("a@x", Some("b@x")));
         assert!(name_all(named, |id| raw(id).into()) == list("a", Some("b")));
+    }
+
+    #[test]
+    fn says_when_it_cannot_pass_a_word() {
+        let mut f = Fleet { lines: vec![on("甲")], ..Fleet::default() };
+        assert!(!f.pass(Some("甲"), "term.close", json!({})) && !f.pass(Some("没有"), "term.close", json!({})) && f.lines.len() == 1);
     }
 
     #[test]

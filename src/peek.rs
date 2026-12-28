@@ -412,8 +412,13 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     assert_eq!(woke.load(Ordering::Relaxed), had);
-                    keys.write_all(b"\x03").unwrap();
-                    until("停了", &over);
+                    // 正赶上 shell 换下一条时，这一下会丢：没停就再按
+                    let t = Instant::now();
+                    while !over() {
+                        assert!(t.elapsed().as_secs() < 60, "{shell} 停不下来");
+                        keys.write_all(b"\x03").unwrap();
+                        (0..150).take_while(|_| !over()).for_each(|_| std::thread::sleep(Duration::from_millis(20)));
+                    }
                     // 终端没了：不再看
                     let left = Arc::downgrade(&peek);
                     drop(peek);

@@ -18,9 +18,9 @@ use crate::proto::{Answer, Conn};
 use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::shapes::Shape;
-use crate::term::Afoot;
+use crate::term::{Afoot, halted};
 use crate::text::Src;
-use crate::{HEADER_H, Hit, Opts, State, UserEvent, look, machines, when, windows::Want};
+use crate::{Duration, HEADER_H, Hit, Instant, Opts, State, UserEvent, look, machines, when, windows::Want};
 
 const ROW_H: f32 = 28.0;
 /// 按内容搜到的：下面带着那一句
@@ -31,6 +31,8 @@ const TEXT: f32 = 36.0;
 /// 一组先列几段、点一次「更多」多列几段
 const FEW: usize = 5;
 const MORE: usize = 10;
+/// 让终端里的命令停下，过这么久还在跑就是没理会
+const STUBBORN: Duration = Duration::from_secs(5);
 /// 在忙的一家算这时候动过的：排最前面
 const NOW: i64 = i64::MAX;
 /// 不是目录的两组（目录里不会有 @）
@@ -552,6 +554,7 @@ impl State {
                 self.new_in(self.place_of(i), o);
             }
             Hit::RowMenu(i) => self.pop_row(i),
+            Hit::AfootMenu(n) => self.pop_afoot(n),
             Hit::Under(i) => {
                 if let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) {
                     self.new_conversation();
@@ -768,22 +771,51 @@ impl State {
         }
     }
 
-    /// 远程终端里在跑的、跑完了还没看的一件
+    pub fn afoot_at(&self, n: usize) -> Option<&Afoot> {
+        self.side.afoot.get(n)
+    }
+
+    /// 终端里在跑的、跑完了还没看的一件
     fn draw_afoot(&mut self, a: Afoot, y: f32, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
         let wide = self.side();
         let (right, r) = (wide - 19.0, [8.0, y + 1.0, wide - 17.0, ROW_H - 2.0]);
-        if self.over_in(r, list) {
+        let over = self.over_in(r, list) || self.popped_shell() == Some(a.id.as_str());
+        if over {
             quads.push(self.tint(r, look::FILL1, 6.0, list));
         }
         self.text.push(Src::Icon(Icon::Terminal, 14), 16.0, y + 7.0, list, if a.running { look::ACCENT } else { look::GREEN });
-        let (key, lw, lh) = self.text.label(&when::since(a.since, now), 11.0, false, None);
-        self.text.push(Src::Label(key), right - lw, y + (ROW_H - lh) / 2.0, list, look::FAINT);
-        self.words(&a.name, 13.5, false, TEXT, y + 4.0, right - lw - 8.0 - TEXT, list, look::SOFT);
-        let says = if a.running { "终端里在跑" } else { "终端里跑完了，还没看" };
+        // 让它停了的：过一阵还在跑，就是没理会
+        let halted = halted(&a).filter(|_| a.running);
+        let stopping = halted.and_then(|t| STUBBORN.checked_sub(t));
+        let (says, short) = match halted {
+            Some(_) if stopping.is_some() => ("正在停", Some("正在停")),
+            Some(_) => ("没停下来，还在跑", Some("没停下")),
+            None if a.running => ("终端里在跑", None),
+            None => ("终端里跑完了，还没看", None),
+        };
+        if let Some(left) = stopping {
+            self.wake_by(Instant::now() + left);
+        }
         let says = format!("{says}：{}\n{}", a.name, a.place.detail());
         self.name(&says, r, None);
         self.hint(&says, [14.0, y + 5.0, 18.0, 18.0], list);
-        self.hit_in(r, list, Hit::Afoot(self.side.afoot.len()));
+        let n = self.side.afoot.len();
+        self.hit_in(r, list, Hit::Afoot(n));
+        let menu = [right - 18.0, y + 4.0, 20.0, 20.0];
+        let left = if over && stopping.is_none() {
+            if self.over(menu) {
+                quads.push(self.tint(menu, look::FILL3, 6.0, list));
+            }
+            self.small_sign(Icon::Dots, "更多操作", menu, list, look::DIM);
+            self.hit_in(menu, list, Hit::AfootMenu(n));
+            menu[0]
+        } else {
+            let since = when::since(a.since, now);
+            let (key, lw, lh) = self.text.label(short.unwrap_or(&since), 11.0, false, None);
+            self.text.push(Src::Label(key), right - lw, y + (ROW_H - lh) / 2.0, list, look::FAINT);
+            right - lw
+        };
+        self.words(&a.name, 13.5, false, TEXT, y + 4.0, left - 8.0 - TEXT, list, look::SOFT);
         self.side.afoot.push(a);
     }
 

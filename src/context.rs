@@ -8,6 +8,7 @@ use crate::cards::Card;
 use crate::chat::Target;
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
+use crate::term::Afoot;
 use crate::text::Src;
 use crate::{Hit, Hold, State, TEXT_X, aloud, inside, look};
 
@@ -38,6 +39,9 @@ pub enum Do {
     Code(usize, usize),
     /// 会话单独开窗口
     Alone(usize),
+    /// 左边列着的终端：里面在跑的停掉、整个关掉
+    Halt,
+    End,
 }
 
 pub struct Popup {
@@ -46,6 +50,8 @@ pub struct Popup {
     items: Vec<(&'static str, Hit)>,
     /// 哪段会话的：菜单开着时列表可能动，点的时候再找它在第几
     who: Option<String>,
+    /// 左边列着的终端里的哪一件
+    shell: Option<Afoot>,
     /// 指着的链接、文件
     link: String,
     /// 画出来的每一项：第几项、在哪
@@ -115,6 +121,8 @@ impl State {
         } else if self.in_sheet() {
         } else if let Some(i) = on.iter().find_map(|h| if let Hit::Row(i) = h { Some(*i) } else { None }) {
             self.pop_row(i);
+        } else if let Some(n) = on.iter().find_map(|h| if let Hit::Afoot(n) = h { Some(*n) } else { None }) {
+            self.pop_afoot(n);
         } else if let Some(hit) = on.iter().copied().find(|h| matches!(h, Hit::File(_) | Hit::Leaf(_))) {
             self.pop_file(hit);
         } else if self.card_on(Card::Tree) && inside(self.panel.view_rect, x, y) {
@@ -145,7 +153,7 @@ impl State {
     fn pop(&mut self, items: Vec<(&'static str, Hit)>) {
         if !items.is_empty() {
             (self.menu, self.tipping) = (None, None);
-            self.popup = Some(Popup { at: self.mouse, items, who: None, link: String::new(), rows: Vec::new() });
+            self.popup = Some(Popup { at: self.mouse, items, who: None, shell: None, link: String::new(), rows: Vec::new() });
         }
     }
 
@@ -188,6 +196,21 @@ impl State {
         if let Some(p) = &mut self.popup {
             p.who = Some(s.id);
         }
+    }
+
+    /// 会话列表里列着的终端
+    pub fn pop_afoot(&mut self, n: usize) {
+        let Some(a) = self.afoot_at(n).cloned() else { return };
+        let halt = a.running.then_some(("停掉这个命令", Hit::Context(Do::Halt)));
+        self.pop(halt.into_iter().chain([("关掉这个终端", Hit::Context(Do::End))]).collect());
+        if let Some(p) = &mut self.popup {
+            p.shell = Some(a);
+        }
+    }
+
+    /// 菜单开着的是哪个终端的
+    pub fn popped_shell(&self) -> Option<&str> {
+        self.popup.as_ref()?.shell.as_ref().map(|a| a.id.as_str())
     }
 
     /// 会话列表怎么排
@@ -321,6 +344,8 @@ impl State {
                 self.copy(code);
             }
             Do::Alone(i) => self.stand_alone(i, None),
+            Do::Halt => p.shell.into_iter().for_each(|a| self.halt_afoot(a)),
+            Do::End => p.shell.into_iter().for_each(|a| self.shut_terminal(a.place, a.id)),
         }
         self.relayout_composer();
         Popped::Done

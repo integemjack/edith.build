@@ -58,6 +58,7 @@ impl Left {
         // 一打开就已经跑完的不说
         let Entry::Occupied(mut w) = was else { return None };
         let told = std::mem::replace(&mut w.get_mut().1, true);
+        let tell = tell && crate::term::halted(&a).is_none();
         (!told && tell).then(|| Over { took: a.since - w.get().0, place: a.place, id: a.id, name: a.name })
     }
 

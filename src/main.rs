@@ -616,6 +616,8 @@ enum Hit {
     /// 终端那条上：换到哪个、停掉看着的后台命令
     TerminalTab(usize),
     ShutTab(usize),
+    /// 问过了、要关的那个终端（term.rs 记着是哪个）
+    EndShell,
     NewTerminal,
     /// 智能体开的网页（web.rs）
     Web(web::Do),
@@ -708,8 +710,9 @@ enum Hit {
     Fold,
     Group(usize),
     MoreIn(usize, bool),
-    /// 列着的第几件远程终端里的事
+    /// 列着的第几件终端里的事、它的菜单
     Afoot(usize),
+    AfootMenu(usize),
     NewIn(usize),
     Sorts,
     ByTime(bool),

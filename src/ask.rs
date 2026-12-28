@@ -175,8 +175,8 @@ impl State {
                 let id = b.current().filter(|_| !b.generating() && n > 0)?;
                 question(id, format!("撤回这段会话改的 {n} 个文件？"), "都回到这段会话改之前的样子，别人后来改的留着。", "撤回")
             }
-            Hit::ShutTab(i) => {
-                let (id, name) = self.shell_running(i)?;
+            Hit::EndShell => {
+                let (id, name) = self.ending()?;
                 question(id, "关掉这个终端？".into(), stops("关掉", name.as_slice()), "关掉")
             }
             Hit::Quit(again) => {
@@ -238,12 +238,8 @@ impl State {
     /// 还问不问：那一项在别处删了、换了人就不问了
     pub fn still_asked(&mut self) -> bool {
         let Some((hit, who)) = self.asking.take() else { return false };
-        // 会话、标签的先后会变：还是那一个，看它现在在第几
-        let hit = match hit {
-            Hit::Remove(_) => self.brain.find_listed(&who).map(Hit::Remove),
-            Hit::ShutTab(_) => self.shell_tab(&who).map(Hit::ShutTab),
-            hit => Some(hit),
-        };
+        // 会话的先后会变：还是那一段，看它现在在第几
+        let hit = if let Hit::Remove(_) = hit { self.brain.find_listed(&who).map(Hit::Remove) } else { Some(hit) };
         self.asking = hit.filter(|hit| self.question(*hit).is_some_and(|q| q.who == who)).map(|hit| (hit, who));
         self.asking.is_some()
     }
@@ -255,7 +251,7 @@ impl State {
             Some(Hit::Sure(kids)) if self.still_asked() => match self.asking.take()? {
                 (Hit::Remove(_), id) => self.remove_session(&id, kids),
                 (Hit::Fit, _) if kids => self.go_other_way(),
-                (Hit::ShutTab(i), _) => self.shut_shell(i),
+                (Hit::EndShell, _) => self.end_asked(),
                 (Hit::Quit(again), _) => self.quits = Some((again, true)),
                 (hit, _) => return Some(hit),
             },

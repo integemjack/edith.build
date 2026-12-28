@@ -185,6 +185,11 @@ impl Terminal {
             env.insert("LC_CTYPE".into(), if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }.into());
         }
         let options = Options { shell, working_directory, env, ..Default::default() };
+        // 起它的那边不理会 Ctrl+C（单独成组起的），会一路传下去：里面的命令会停不掉
+        #[cfg(windows)]
+        unsafe {
+            _ = windows::Win32::System::Console::SetConsoleCtrlHandler(None, false);
+        }
         let pty = crate::net::alone(|| tty::new(&options, window(size), 0))?;
         let login = cfg!(target_os = "macos") && options.shell.is_none();
         let peek = if place.host.is_none() { Peek::start(&pty, login, place.name(), ears.wake.clone()) } else { None };
@@ -575,20 +580,21 @@ impl Mine {
         self.stay.as_ref().map(|s| &s.id).or(self.t.peek.as_ref().map(|p| &p.id)).map(String::as_str)
     }
 
-    /// 本机的：在跑、跑完了的那件，还没看过
+    /// 本机的：在跑、跑完了的那件，还没看过（让它停的不用看）
     fn doing(&self) -> Option<(Afoot, bool)> {
         let p = self.t.peek.as_ref().filter(|_| !self.t.ended)?;
         let d = p.now()?;
-        Some((Afoot { place: self.place.clone(), id: p.id.clone(), name: d.name, since: d.since, running: d.running }, d.due))
+        let a = Afoot { place: self.place.clone(), id: p.id.clone(), name: d.name, since: d.since, running: d.running };
+        let due = d.due && halted(&a).is_none();
+        Some((a, due))
     }
 
-    /// 里面在跑什么。there：那台说的各个终端，远程的看它
-    fn running(&self, there: &[Value]) -> Option<String> {
-        let a = match &self.stay {
-            Some(s) => there.iter().find(|t| t["id"] == s.id.as_str()).and_then(|t| Afoot::of(None, t)),
-            None => self.doing().map(|d| d.0),
-        };
-        a.filter(|a| a.running).map(|a| a.name)
+    /// 里面在跑的那件。there：那台说的各个终端，远程的看它
+    fn running(&self, there: &[Value]) -> Option<Afoot> {
+        match &self.stay {
+            Some(s) => busy(there, &s.id),
+            None => self.doing().map(|d| d.0).filter(|a| a.running),
+        }
     }
 
     /// 要关它了：在不在跑。本机的现看一眼
@@ -602,6 +608,24 @@ static OPEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 pub fn opened(id: &str) -> bool {
     OPEN.lock().unwrap().contains(id)
+}
+
+/// 从左边让它停的（哪个终端）：在跑的那件是什么时候起的、什么时候让它停的
+static HALTED: LazyLock<Mutex<HashMap<String, (i64, Instant)>>> = LazyLock::new(Default::default);
+
+fn note_halt(a: &Afoot) {
+    HALTED.lock().unwrap().insert(a.id.clone(), (a.since, Instant::now()));
+}
+
+/// 让它停了多久。没让它停、又跑起别的来了是 None
+pub fn halted(a: &Afoot) -> Option<Duration> {
+    let mut all = HALTED.lock().unwrap();
+    let (since, at) = *all.get(&a.id)?;
+    if a.running && a.since != since {
+        all.remove(&a.id);
+        return None;
+    }
+    Some(at.elapsed())
 }
 
 /// 终端里在跑的、跑完了的一件：没看着的列在左边（side.rs），跑完了叫一声（news.rs）
@@ -623,6 +647,11 @@ impl Afoot {
         let place = Place { host: host.map(str::to_string), dir: t["directory"].as_str()?.into() };
         Some(Afoot { place, id: t["id"].as_str()?.into(), name: name.into(), since: parse_iso(t["since"].as_str().unwrap_or("")), running: t["busy"] == true })
     }
+}
+
+/// 那台说的这个里面在跑的那件
+fn busy(there: &[Value], id: &str) -> Option<Afoot> {
+    there.iter().find(|t| t["id"] == id).and_then(|t| Afoot::of(None, t)).filter(|a| a.running)
 }
 
 /// 不归哪段会话的那些：人自己开的
@@ -670,6 +699,8 @@ enum Way {
 /// 等多久还没连上后台程序，就 ssh 过去开
 const PATIENCE: Duration = Duration::from_secs(8);
 
+const CTRL_C: &str = "\x03";
+
 /// 每次重新接，要最近多少输出：全要是 512 KB，慢线路上得等几秒
 const RECENT: usize = 96 << 10;
 
@@ -702,6 +733,8 @@ pub struct Terminals {
     waits: Option<(Place, Instant)>,
     /// 关掉了的那几个（哪台的、送到了没有）：断着时关的，连上了再告诉它
     shut: Vec<(Option<String>, String, bool)>,
+    /// 正问着关不关的那个：在哪、哪一个
+    ending: Option<(Place, String)>,
     /// 从别的窗口搬过来时看着的后台命令：连上助手之前先等着
     awaited: Option<Instant>,
     /// 后台命令是助手第几次接上时接的
@@ -829,7 +862,7 @@ impl Terminals {
             if mine.is_some_and(|m| shown == Some(m.0)) || mine.is_none() && !self.free(t, me) {
                 return None;
             }
-            let due = t["unseen"] == true || mine.is_some_and(|m| m.1.due);
+            let due = (t["unseen"] == true || mine.is_some_and(|m| m.1.due)) && halted(&a).is_none();
             (a.running || due).then_some(a)
         };
         list.iter().filter_map(one).collect()
@@ -851,6 +884,24 @@ impl Terminals {
     /// 本机的这几个里最近那条跑得久的，看没看过都算
     pub fn doing(&self) -> impl Iterator<Item = Afoot> {
         self.all.iter().filter_map(Mine::doing).map(|(a, _)| a)
+    }
+
+    fn find(&self, id: &str) -> Option<&Mine> {
+        self.all.iter().find(|m| m.id() == Some(id))
+    }
+
+    /// 这个终端（不一定在这个窗口手里）里面在跑的那件
+    fn running(&self, there: &[Value], id: &str) -> Option<Afoot> {
+        self.find(id).map_or_else(|| busy(there, id), |m| m.running(there))
+    }
+
+    /// 让左边列着的这件停下：在里面按一下 Ctrl+C。远程的回要跟那台说什么
+    fn halt(&self, a: &Afoot) -> Option<(&'static str, Value)> {
+        match self.find(&a.id).filter(|m| m.stay.is_none()) {
+            Some(m) => m.t.write(CTRL_C),
+            None => return Some(("term.write", json!({ "id": a.id, "data": BASE64_STANDARD.encode(CTRL_C) }))),
+        }
+        None
     }
 
     /// 那边没开成
@@ -917,8 +968,10 @@ impl State {
     pub fn shut_tab(&mut self, i: usize) {
         let mine = self.shells();
         match mine.get(i) {
-            Some(&at) if self.terms.all[at].check(&self.aide.terminals) => self.ask(Hit::ShutTab(i)),
-            Some(_) => self.shut_shell(i),
+            Some(&at) => match self.terms.all[at].id().map(str::to_string) {
+                Some(id) => self.shut_terminal(self.terms.all[at].place.clone(), id),
+                None => self.shut_shell(i),
+            },
             None => {
                 if let Some(id) = self.jobs().get(i - mine.len()).map(|j| j.id.clone()) {
                     self.end_job(&id);
@@ -927,18 +980,72 @@ impl State {
         }
     }
 
-    /// 自己的第几个标签：认哪个、里面在跑什么
-    pub fn shell_running(&self, i: usize) -> Option<(&str, Option<String>)> {
-        let m = &self.terms.all[*self.shells().get(i)?];
-        Some((m.id()?, m.running(&self.aide.terminals)))
+    /// host 那台上现在有哪些终端
+    fn shells_on(&self, host: &Option<String>) -> &[Value] {
+        if host.as_deref().unwrap_or("") == self.host() {
+            return &self.aide.terminals;
+        }
+        self.brain.afar.1.iter().find(|t| t.host == *host).map_or(&[], |t| &t.shells[..])
     }
 
-    pub fn shell_tab(&self, id: &str) -> Option<usize> {
-        self.shells().iter().position(|at| self.terms.all[*at].id() == Some(id))
+    /// 关掉这个终端（标签上的、左边列着的）：里面还在跑的先问一声
+    pub fn shut_terminal(&mut self, place: Place, id: String) {
+        let there = self.shells_on(&place.host);
+        if self.terms.find(&id).map_or_else(|| busy(there, &id).is_some(), |m| m.check(there)) {
+            self.terms.ending = Some((place, id));
+            self.ask(Hit::EndShell);
+        } else {
+            self.end_shell(&place, &id);
+        }
+    }
+
+    /// 正问着关不关的那个：认哪个、里面在跑什么。没有它了是 None
+    pub fn ending(&self) -> Option<(&str, Option<String>)> {
+        let (place, id) = self.terms.ending.as_ref()?;
+        let there = self.shells_on(&place.host);
+        let held = self.terms.find(id).is_some() || there.iter().any(|t| t["id"] == id.as_str());
+        held.then(|| (id.as_str(), self.terms.running(there, id).map(|a| a.name)))
+    }
+
+    pub fn end_asked(&mut self) {
+        if let Some((place, id)) = self.terms.ending.take() {
+            self.end_shell(&place, &id);
+        }
     }
 
     /// 真关：里面在跑的也停了
-    pub fn shut_shell(&mut self, i: usize) {
+    fn end_shell(&mut self, place: &Place, id: &str) {
+        if let Some(i) = self.shells().iter().position(|at| self.terms.all[*at].id() == Some(id)) {
+            return self.shut_shell(i);
+        }
+        self.terms.all.retain(|m| m.id() != Some(id));
+        if place.host.is_some() {
+            // 窗口连着的那台由 keep_up 去说；断着的等连上
+            let sent = place.host.as_deref() != Some(self.host()) && self.fleet.borrow_mut().pass(place.host.as_deref(), "term.close", json!({ "id": id }));
+            self.terms.shut.push((place.host.clone(), id.into(), sent));
+        }
+    }
+
+    /// 停掉左边列着的这一件；终端留着。菜单开着时它刚跑完、又跑起别的了：不动
+    pub fn halt_afoot(&mut self, a: Afoot) {
+        if self.terms.running(self.shells_on(&a.place.host), &a.id).is_none_or(|now| now.since != a.since) {
+            return;
+        }
+        if let Some((method, params)) = self.terms.halt(&a) {
+            let (host, here) = (a.place.host.as_deref(), a.place.host.as_deref() == Some(self.host()));
+            let sent = if here { self.aide.connected() } else { self.fleet.borrow_mut().pass(host, method, params.clone()) };
+            if !sent {
+                return self.say("和那台断着，没停成".into());
+            }
+            if here {
+                self.aide.ask(method, params, crate::aide::Ask::Nudge);
+            }
+        }
+        note_halt(&a);
+    }
+
+    /// 自己的第几个标签：真关
+    fn shut_shell(&mut self, i: usize) {
         let Some(&at) = self.shells().get(i) else { return };
         let seen = self.terms.tab.is_none() && self.shell_at() == Some(at);
         let m = self.terms.all.remove(at);
@@ -1037,7 +1144,7 @@ impl State {
 
     /// 这个终端在这个窗口手里：开在哪
     pub fn holding_shell(&self, id: &str) -> Option<&Place> {
-        self.terms.all.iter().find(|m| m.id() == Some(id)).map(|m| &m.place)
+        self.terms.find(id).map(|m| &m.place)
     }
 
     /// 换过来了，这里的终端是不是单独开着也知道了：打开它
@@ -1802,8 +1909,26 @@ mod tests {
         line = Some(connect());
         assert_eq!(terms.left(&line.as_ref().unwrap().list, "别人-", &dir), ["我-1"]);
         assert_eq!(terms.afoot(&host, &line.as_ref().unwrap().list, "别人-", None)[0].name, "sleep 300");
+        // 没有窗口开着它，也停得了；停了的不列。又跑起来的照样列，关得掉
+        let a = terms.afoot(&host, &line.as_ref().unwrap().list, "别人-", None).remove(0);
+        let (method, params) = terms.halt(&a).unwrap();
+        line.as_mut().unwrap().conn.request(method, params);
+        note_halt(&a);
+        until(&mut line, &mut terms, "停了", &|_, list| list[0]["busy"] == false);
+        let list = line.as_ref().unwrap().list.clone();
+        assert!(list[0]["running"] == true && list[0]["unseen"] == true && terms.running(&list, "我-1").is_none(), "{list:?}");
+        assert!(terms.afoot(&host, &list, "别人-", None).is_empty());
+        let conn = &mut line.as_mut().unwrap().conn;
+        conn.request("term.write", json!({ "id": "我-1", "data": BASE64_STANDARD.encode("sleep 200\r") }));
+        conn.request("term.open", json!({ "id": "我-3", "workingDirectory": dir, "cols": 80, "rows": 24 }));
+        until(&mut line, &mut terms, "又列着", &|t, list| list.len() == 2 && t.afoot(&host, list, "别人-", None).iter().any(|a| a.name == "sleep 200"));
+        let now = terms.running(&line.as_ref().unwrap().list, "我-1").unwrap();
+        assert!(now.name == "sleep 200" && now.since > a.since, "又跑起来的是另一件：{now:?} {a:?}");
+        terms.shut.push((host.clone(), "我-3".into(), false));
+        until(&mut line, &mut terms, "没开着的也关得掉", &|_, list| list.len() == 1 && list[0]["id"] == "我-1");
         terms.all.push(mine("我-1", false, Terminal::far()));
         until(&mut line, &mut terms, "接回来", &|t, _| shows(t, 0, "typed-5"));
+        assert_eq!(terms.halt(&a).map(|told| told.0), Some("term.write"), "开着的也跟那台说：窗口这会儿连着的可能是别的机器");
 
         // 那边的后台程序没了：说一声，看到它时再开；上面的字留着
         let entry: Value = serde_json::from_slice(&std::fs::read(w.root.join("home/friday/serve.json")).unwrap()).unwrap();
@@ -1966,10 +2091,20 @@ mod tests {
         assert!(over.len() == 1 && over[0].0 == id && over[0].1 == short && over[0].2 == place && (1..60).contains(&over[0].3), "{over:?}");
         terms.all[1].t.peek.as_ref().unwrap().seen();
         assert!(until(&terms, "看过了", &|l| l.is_empty()).is_empty());
-        // 正跑着就关了、退了
+        // 从左边让它停：停了就不列了，也不叫
+        terms.all[1].t.write(format!("{long}\r"));
+        until(&terms, "跑个久的", &|l| l.iter().any(|a| a.running && a.name == name));
+        let a = terms.afoot_here(None).remove(0);
+        assert!(halted(&a).is_none() && terms.halt(&a).is_none());
+        note_halt(&a);
+        assert!(halted(&a).is_some() && terms.afoot_here(None).len() == 1);
+        assert!(until(&terms, "停了", &|l| l.is_empty()).is_empty());
+        assert!(terms.doing().any(|a| !a.running) && terms.leave().is_empty() && !terms.all[1].check(&[]), "停了的还算没看过");
+        // 正跑着就关了、退了：又跑起来的是另一件
         terms.all[1].t.write(format!("{long}\r"));
         until(&terms, "又在跑", &|l| l.iter().any(|a| a.running && a.name == name));
-        assert_eq!((terms.all[1].running(&[]).as_deref(), terms.all[1].check(&[])), (Some(name), true));
+        let now = terms.running(&[], &id).unwrap();
+        assert!(halted(&now).is_none() && now.name == name && now.since > a.since && terms.all[1].check(&[]), "{now:?} {a:?}");
         assert_eq!((terms.all[0].running(&[]), terms.all[0].check(&[])), (None, false));
         // 窗口要关了：只交在跑的，接过去还是那一个
         let mut other = Terminals { all: terms.leave(), ..Default::default() };
@@ -1981,7 +2116,7 @@ mod tests {
         let mut far = Mine { stay: Some(Stay::new("t1".into(), true)), ..other.all.remove(0) };
         (far.t.ended, far.t.peek) = (false, None);
         let there = |busy: bool| json!({ "id": "t1", "conversationID": "", "running": true, "doing": "make", "directory": "/w", "busy": busy });
-        assert_eq!((far.running(&[there(true)]).as_deref(), far.check(&[there(true)])), (Some("make"), true));
+        assert!(far.running(&[there(true)]).is_some_and(|a| a.name == "make") && far.check(&[there(true)]));
         assert!(!far.check(&[there(false)]) && !far.check(&[]));
         other.all.push(far);
         assert!(other.leave().is_empty());

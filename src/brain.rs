@@ -577,6 +577,8 @@ pub fn tokens(n: u64) -> String {
 /// 正在干的一轮
 struct Live {
     turn: String,
+    /// 什么时候开始的（大脑那台的钟）；没看到开头的是 0
+    began: i64,
     msgs: Vec<Msg>,
     /// 这一轮到现在的每一步（时间线用）
     track: Track,
@@ -594,7 +596,7 @@ struct Live {
 
 impl Live {
     fn new(turn: &str) -> Live {
-        Live { turn: turn.to_string(), msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new(), resting: None, cut: false }
+        Live { turn: turn.to_string(), began: 0, msgs: Vec::new(), track: Track::default(), whole: true, seen: 0, tail: Vec::new(), resting: None, cut: false }
     }
 
     /// 整轮都是别的会话派来的（用户自己没说话）。没人说话、是派出去的交回来带起的：None，照上一轮
@@ -613,6 +615,7 @@ impl Live {
         }
         match kind {
             "turn.started" => {
+                self.began = at;
                 let mut said = first(&self.turn, text, at);
                 if data["origin"]["kind"] == "next" {
                     said.from = Some(WENT_ON.into());
@@ -3187,11 +3190,13 @@ impl Brain {
                 conv.loaded = true;
                 conv.refetch = false;
                 // 断开前在干的那一轮已经做完了；已经存好、「做完」还没到的也一样：都在存档里，不再画一遍
-                let saved = |turn: &str| r["live"].is_null() && items.iter().any(|m| m["x_edith_turn"] == turn);
-                if self.live.get(&id).is_some_and(|l| l.cut && r["working"] != l.turn.as_str() || saved(&l.turn)) {
+                // （存档里没有这一轮的编号：有它开始以后说的话，就是存好了）
+                let stored = |l: &&Live| l.began > 0 && r["live"].is_null() && items.iter().any(|m| m["x_edith_at"].as_i64().is_some_and(|at| at >= l.began));
+                let saved = self.live.get(&id).filter(stored).map(|l| l.turn.clone());
+                if saved.is_some() || self.live.get(&id).is_some_and(|l| l.cut && r["working"] != l.turn.as_str()) {
                     self.live.remove(&id);
                 }
-                if let Some(turn) = r["working"].as_str().filter(|turn| !saved(turn)) {
+                if let Some(turn) = r["working"].as_str().filter(|turn| saved.as_deref() != Some(turn)) {
                     if self.catch_up(&id, &r["live"]) {
                         self.list();
                     } else if self.join(&id, turn) {
@@ -6751,13 +6756,14 @@ pub mod tests {
     /// 要来的存档和「做完」谁先到都一样：不少一句，也不多一句
     #[test]
     fn the_archive_and_the_end_may_cross() {
-        let say = |turn: &str, text: &str| [json!({ "role": "user", "content": text, "x_edith_turn": turn }), json!({ "role": "assistant", "content": "好", "x_edith_turn": turn })];
-        let event = |kind: &str, data: Value| json!({ "session": "s", "turn": "2", "type": kind, "at": 5, "data": data });
+        // 照存档里真写的样子：第几轮是个数，和事件里那一轮的编号不是一回事
+        let say = |turn: i64, text: &str| [json!({ "role": "user", "content": text, "x_edith_turn": turn, "x_edith_at": turn * 10 }), json!({ "role": "assistant", "content": "好" })];
+        let event = |kind: &str, data: Value| json!({ "session": "s", "turn": "4c8e6b86d2f4", "type": kind, "at": 19, "data": data });
         let users = |b: &Brain| b.messages().0.iter().filter(|m| m.user).map(|m| m.text().to_string()).collect::<Vec<_>>();
         let begin = || {
             let mut b = Brain::new();
             b.conv = Some(Conv::new("s".into(), false));
-            b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": say("1", "甲"), "from": 0 })));
+            b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": say(1, "甲"), "from": 0 })));
             b.on_event(&event("turn.started", json!({ "text": "乙", "origin": { "kind": "user" } })));
             b.on_event(&event("text", json!({ "text": "好" })));
             assert_eq!(users(&b), ["甲", "乙"]);
@@ -6768,14 +6774,27 @@ pub mod tests {
         let mut b = begin();
         let t = Instant::now();
         b.on_event(&done);
-        b.on_reply(Req::Get { id: "s".into(), t }, Ok(json!({ "history": say("1", "甲"), "from": 0 })));
+        b.on_reply(Req::Get { id: "s".into(), t }, Ok(json!({ "history": say(1, "甲"), "from": 0 })));
         assert_eq!(users(&b), ["甲", "乙"]);
+        // 正要存、还没存上
+        let mut b = begin();
+        b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": say(1, "甲"), "from": 0, "working": "4c8e6b86d2f4" })));
+        assert_eq!(users(&b), ["甲", "乙"]);
+        b.on_event(&done);
+        assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
         // 已经存好了，「做完」还没到
         let mut b = begin();
-        b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": ([say("1", "甲"), say("2", "乙")].concat()), "from": 0, "working": "2" })));
+        b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": ([say(1, "甲"), say(2, "乙")].concat()), "from": 0, "working": "4c8e6b86d2f4" })));
         assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
         b.on_event(&done);
         assert_eq!((users(&b).len(), b.messages().0.len()), (2, 4));
+        // 半路打开的，没看到这一轮的开头：前面说过的话不能当成是它的
+        let mut b = Brain::new();
+        b.conv = Some(Conv::new("s".into(), false));
+        for _ in 0..2 {
+            b.on_reply(Req::Get { id: "s".into(), t: Instant::now() }, Ok(json!({ "history": say(1, "甲"), "from": 0, "working": "4c8e6b86d2f4" })));
+            assert!(b.live.contains_key("s") && b.conv.as_ref().unwrap().refetch, "做完了还要再取一次");
+        }
     }
 
     /// 别的目录里停在那儿的：等你的、等额度的（那边的大脑没开着，只有列表里写着）
