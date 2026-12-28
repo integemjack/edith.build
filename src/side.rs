@@ -236,7 +236,7 @@ impl State {
     }
 
     /// 在问你、在等确认的
-    fn asked_by(&self, s: &Summary) -> Option<bool> {
+    pub fn asked_by(&self, s: &Summary) -> Option<bool> {
         if self.brain.questions.iter().any(|q| q.session == s.id) {
             return Some(true);
         }

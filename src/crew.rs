@@ -139,11 +139,16 @@ impl State {
 
     /// 画成图的一段
     pub fn crew_session(&self) -> agents::Session {
-        if !self.crewed() {
-            return self.brain.session();
+        let mut s = if self.crewed() {
+            let mut s = timeline::assemble(self.aide.track(), &self.aide.crew.all, self.aide.reacting(), self.brain.now());
+            s.agents[0].name = "助手".into();
+            s
+        } else {
+            self.brain.session()
+        };
+        for a in s.agents.iter_mut().filter(|a| a.live) {
+            a.asks = if a.main { !self.crewed() && self.brain.asking().is_some_and(|a| a.agent.is_none()) } else { self.crew_asks(&a.key).is_some() };
         }
-        let mut s = timeline::assemble(self.aide.track(), &self.aide.crew.all, self.aide.reacting(), self.brain.now());
-        s.agents[0].name = "助手".into();
         s
     }
 

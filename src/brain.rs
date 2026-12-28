@@ -1376,10 +1376,29 @@ impl Brain {
         t.arguments["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|text| (text, t.arguments["apart"] == true))
     }
 
+    /// 打开着的会话停在那儿等你：等你做什么、从什么时候起（毫秒，不知道是 0）。主智能体说完了、派出去的在等也算
+    pub fn your_turn(&self) -> Option<(&'static str, i64)> {
+        let (words, call, agent) = match (self.asking(), self.questioned()) {
+            (Some(a), _) => ("等你确认", &a.call, a.agent.as_ref()),
+            (_, Some(q)) => (if q.secret.is_some() { "等你填密钥" } else { "等你回答" }, &q.call, None),
+            _ => return None,
+        };
+        let track = match agent {
+            Some(id) => self.agents.iter().find(|r| r.id == *id).map(|r| &r.track),
+            None => self.live.get(self.current()?).map(|live| &live.track),
+        };
+        Some((words, track.and_then(|t| t.began(call)).unwrap_or(0)))
+    }
+
     /// 打开着的会话里哪几步在等你：调用的编号、等你做什么
     pub fn asks(&self) -> Vec<(String, &'static str)> {
         let Some(id) = self.current() else { return Vec::new() };
-        let nods = self.approvals.iter().filter(|a| a.session == id && a.agent.is_none()).map(|a| (a.call.clone(), "待确认"));
+        // 派出去的在等：写在派它的那行；又往下派的写在上面那行
+        let row = |a: &Approval| match &a.agent {
+            Some(agent) => timeline::top(&self.agents, agent).map(|r| r.row().id),
+            None => Some(a.call.clone()),
+        };
+        let nods = self.approvals.iter().filter(|a| a.session == id).filter_map(|a| Some((row(a)?, "待确认")));
         nods.chain(self.questions.iter().filter(|q| q.session == id).map(|q| (q.call.clone(), if q.secret.is_some() { "等你填" } else { "等你回答" }))).collect()
     }
 
@@ -1426,10 +1445,10 @@ impl Brain {
         }
     }
 
-    /// 打开着的会话下面在干的子会话
-    pub fn kids_at_work(&self) -> impl Iterator<Item = &str> {
+    /// 打开着的会话下面在干的子会话（它派出去的还在干也算）
+    pub fn kids_at_work(&self) -> impl Iterator<Item = &Summary> {
         let now = self.current().unwrap_or_default();
-        self.summaries.iter().filter(move |s| s.parent.is_some() && self.at_work(s) && self.below(&s.id, now)).map(|s| s.id.as_str())
+        self.summaries.iter().filter(move |s| s.parent.is_some() && (self.at_work(s) || s.team) && self.below(&s.id, now))
     }
 
     pub fn kids_busy(&self) -> usize {
@@ -6437,6 +6456,10 @@ pub mod tests {
             let look = |b: &Brain| (shows(b), b.agents[n].id.clone(), b.agents[n].running(), b.approvals.len());
             let shown = look(&b);
             assert!(shown.2 && b.approvals[0].agent.as_deref() == Some(&shown.1));
+            // 那一行写着在等你、等了多久，不写它在干
+            assert_eq!(b.asks(), [(format!("agent:{}", shown.1), "待确认")]);
+            let turn = |b: &Brain| b.your_turn().map(|(words, at)| (words, (0..20_000).contains(&(b.now() - at))));
+            assert_eq!(turn(&b), Some(("等你确认", true)));
             b.alerts.clear();
             w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
             until(&mut [&mut b], "断开", |b| !b[0].has_conn());
@@ -6446,8 +6469,9 @@ pub mod tests {
             b.attach(w.conn());
             if how == "连上了答" {
                 until(&mut [&mut b], "又问起", |b| idle(b[0]) && b[0].asking().is_some_and(|a| !a.request.is_null()));
-                assert_eq!(look(&b), shown);
+                assert_eq!((look(&b), turn(&b)), (shown, Some(("等你确认", true))));
                 b.answer("allow");
+                assert!(b.your_turn().is_none() && b.asks().is_empty());
             }
             let done = |b: &[&mut Brain]| idle(b[0]) && !b[0].generating() && b[0].given.is_empty() && !b[0].agents[n].running() && shows(b[0]).last().is_some_and(|t| t.contains("验收通过"));
             until(&mut [&mut b], "交回、验收", done);
@@ -6455,6 +6479,37 @@ pub mod tests {
             std::fs::remove_file(&file).unwrap();
         }
         same_after_reopen(&mut b);
+    }
+
+    /// 又往下派的那个在等你：写在上面那行；子会话派出去的在等你，主会话知道是哪段
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn who_waits_below_is_told_on_the_row_above() {
+        let w = World::new("waits-below");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        b.choose(Pref::Mode, "plan");
+        let below = json!([{ "name": "delegate_task", "arguments": { "tasks": [{ "task": "子任务：写一个文件", "name": "下面的" }] } }]);
+        b.send(format!("按活派活 {}", json!([{ "task": format!("带头：一起做 {below}"), "name": "上面的" }])), false);
+        until(&mut [&mut b], "问", |b| b[0].asking().is_some() && idle(b[0]) && !b[0].generating() && b[0].agents.len() == 2);
+        let above = b.agents.iter().find(|a| !a.nested()).unwrap().id.clone();
+        assert!(b.asking().unwrap().agent.as_ref() != Some(&above) && b.hands() == 1);
+        assert_eq!((b.asks(), b.your_turn().map(|t| t.0)), (vec![(format!("agent:{above}"), "待确认")], Some("等你确认")));
+        b.answer("allow");
+        until(&mut [&mut b], "交回", |b| idle(b[0]) && !b[0].moving() && shows(b[0]).last().is_some_and(|t| t.contains("验收通过")));
+        assert!(b.asks().is_empty() && b.your_turn().is_none());
+
+        let top = b.current().unwrap().to_string();
+        b.new_under(&top);
+        b.choose(Pref::Mode, "plan");
+        b.send(r#"按活派活 [{"task":"子任务：写一个文件","name":"写的"}]"#.into(), false);
+        until(&mut [&mut b], "子会话里的在问", |b| b[0].asking().is_some() && idle(b[0]) && !b[0].generating() && b[0].summaries.iter().any(|s| s.team && !s.working));
+        let kid = b.current().unwrap().to_string();
+        b.open(&top);
+        until(&mut [&mut b], "回到主会话", |b| idle(b[0]) && b[0].conv.as_ref().is_some_and(|c| c.loaded));
+        assert_eq!(b.kids_at_work().map(|s| s.id.clone()).collect::<Vec<_>>(), [kid]);
+        assert!(b.approvals.len() == 1 && !b.moving());
+        assert!(b.your_turn().is_none() && b.asks().is_empty(), "不是这段的");
     }
 
     /// 做到一半大脑没了：没开「自动继续」的停在那儿、弹「停在半路」；开着的再起来自己接着做完，那句写明是自己接上的，做完了不弹

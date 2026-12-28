@@ -152,6 +152,11 @@ impl Track {
         self.steps.push(Entry { kind: "tool", call: call.to_string(), at, ms: None, label, cut: true, name: name.to_string(), ok: true, input, said: String::new() });
     }
 
+    /// 这次调用从什么时候起；做完了的没有
+    pub fn began(&self, call: &str) -> Option<i64> {
+        self.steps.iter().rev().find(|s| s.call == call && s.ms.is_none()).map(|s| s.at)
+    }
+
     /// 这会儿在干什么
     pub fn shape(&self) -> Shape {
         match self.steps.last() {
@@ -317,6 +322,12 @@ impl Rec {
     }
 }
 
+/// 对话里有自己一行的那个：主智能体派的就是它自己，再往下派的往上数
+pub fn top<'a>(all: &'a [Rec], id: &str) -> Option<&'a Rec> {
+    let of = |id: &str| all.iter().find(|r| r.id == id);
+    std::iter::successors(of(id), |r| of(r.parent.as_deref()?)).take(8).last()
+}
+
 /// 派子智能体的工具
 pub fn spawns(tool: &str) -> bool {
     ["delegate_task", "run_parallel_tasks", "run_workflow"].contains(&tool)
@@ -400,6 +411,7 @@ pub fn assemble(main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
         main: true,
         live,
         wait: false,
+        asks: false,
         fail: false,
         task: main.turns.last().map(|t| t.1.clone()).unwrap_or_default(),
         reply: String::new(),
@@ -416,6 +428,7 @@ pub fn assemble(main: Track, recs: &[Rec], live: bool, now: i64) -> Session {
             main: false,
             live: r.running(),
             wait: r.mood() == "waiting",
+            asks: false,
             fail: matches!(r.state.as_str(), "failed" | "stopped"),
             task: r.task.clone(),
             reply: r.reply.clone(),
@@ -451,6 +464,23 @@ mod tests {
         let again = json!([{ "type": "text", "text": "没人补话", "at": 1000, "ms": 1 }, { "type": "text", "text": "看到了", "apart": true, "at": 1002, "ms": 1 }]);
         assert_eq!(said(&all[0]), [("text", "没人补话".into(), "没人补话".into()), ("text", "看到了".into(), "看到了".into())]);
         assert_eq!(said(&all[0]), said(&Rec::new(&agent(again), 0)));
+    }
+
+    #[test]
+    fn finds_whose_row_it_is_and_since_when() {
+        let rec = |id: &str, parent: Option<&str>| Rec::new(&json!({ "id": id, "parent": parent, "state": "running" }), 0);
+        let all = [rec("a", None), rec("b", Some("a")), rec("c", Some("b")), rec("d", None)];
+        let of = |id: &str| top(&all, id).map(|r| r.id.as_str());
+        assert_eq!(["a", "b", "c", "d", "没有"].map(of), [Some("a"), Some("a"), Some("a"), Some("d"), None]);
+        let mut track = Track::default();
+        for (call, at) in [("x", 1000), ("y", 2000)] {
+            track.event("tool", &json!({ "id": call, "name": "write_file" }), at);
+        }
+        track.event("result", &json!({ "id": "x", "ok": true }), 3000);
+        assert_eq!((track.began("x"), track.began("y"), track.began("z")), (None, Some(2000), None));
+        // 有的服务每一轮从头编号：说的是这一次
+        track.event("tool", &json!({ "id": "x", "name": "write_file" }), 4000);
+        assert_eq!(track.began("x"), Some(4000));
     }
 
     #[test]

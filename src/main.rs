@@ -424,6 +424,8 @@ enum Hit {
     StopAgent,
     /// 连下面的子会话都停下
     StopKids,
+    /// 去看在等你的那段子会话
+    KidWaits,
     RetryNow,
     /// 设置 › 通用 › 对话内容：完整 / 精简
     Full(bool),
@@ -2581,6 +2583,7 @@ impl State {
         let Some(a) = r.s.agents.get(r.sel) else { return };
         let st = a.state(r.now);
         let state = match st {
+            agents::St::Run if a.asks => "等你确认",
             agents::St::Run => "在跑",
             agents::St::Fail => "没做成",
             agents::St::Idle | agents::St::Pending => "等着",

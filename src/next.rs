@@ -214,6 +214,11 @@ impl State {
                     self.visit(&raw(&kid.id).to_lowercase(), o);
                 }
             }
+            Hit::KidWaits => {
+                if let Some(id) = self.kids_doing().into_iter().find(|k| k.1).map(|k| raw(k.0).to_lowercase()) {
+                    self.visit(&id, o);
+                }
+            }
             Hit::KidShut(i) => {
                 if let Some(kid) = self.sent_out().into_iter().nth(i).filter(|k| k.run.is_none()) {
                     self.kept.borrow_mut().put_away(&kid.id);

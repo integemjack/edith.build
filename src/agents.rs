@@ -36,6 +36,8 @@ pub struct Agent {
     pub live: bool,
     /// 派出去了，还在排队
     pub wait: bool,
+    /// 要做的事在等你点头
+    pub asks: bool,
     pub fail: bool,
     pub task: String,
     pub reply: String,
@@ -71,6 +73,7 @@ impl Agent {
     /// 那时候在干什么；没轮到、干完了的没有
     fn shape(&self, t: f32, st: St) -> Option<Shape> {
         match st {
+            St::Run if self.asks => Some(Shape::Wait),
             St::Run => Some(self.step_at(t).map_or(Shape::Think, |s| s.shape)),
             St::Idle if self.wait => Some(Shape::Clock),
             _ => None,
@@ -112,7 +115,9 @@ pub fn step_color(s: &Step) -> u32 {
 }
 
 pub fn agent_color(a: &Agent, st: St) -> u32 {
-    if a.main {
+    if a.asks && st == St::Run {
+        look::AMBER
+    } else if a.main {
         C_MAIN
     } else {
         match st {
@@ -508,6 +513,7 @@ impl Overview3d {
                 continue;
             }
             let what = match (a.step_at(now), st) {
+                _ if a.asks && st == St::Run => format!("{} · 等你确认", a.name),
                 (Some(sp), _) => format!("{} · {}", a.name, sp.label),
                 (None, St::Idle) => format!("{} · 等着", a.name),
                 (None, St::Fail) => format!("{} · 没做成", a.name),

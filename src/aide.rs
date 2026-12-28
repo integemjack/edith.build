@@ -24,7 +24,7 @@ use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
 use crate::shapes::{self, Shape, Sign};
 use crate::text::Src;
-use crate::timeline::Track;
+use crate::timeline::{self, Track};
 use crate::usage::Rest;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
@@ -692,8 +692,10 @@ impl Aide {
     fn mark(&self, t: &mut Tool) {
         let Some(all) = t.id.strip_prefix(crate::crew::SENT).map(|id| self.sent(id)).filter(|all| !all.is_empty()) else { return };
         let of = |mood: &str| all.iter().filter(|r| r.mood() == mood).count();
+        // 又往下派的在等，也写在这一行
+        let below = |r: &timeline::Rec| timeline::top(&self.crew.all, &r.id).is_some_and(|top| all.iter().any(|r| r.id == top.id));
         t.status = match () {
-            _ if all.iter().any(|r| r.running() && self.asking_for(&r.id).is_some()) => "等你确认",
+            _ if self.crew.all.iter().any(|r| r.running() && below(r) && self.asking_for(&r.id).is_some()) => "等你确认",
             _ if of("running") > 0 => "在跑",
             _ if of("waiting") > 0 => "等着",
             _ if of("failed") > 0 => "没做成",
@@ -2451,6 +2453,14 @@ for line in sys.stdin:
         assert!(said.starts_with("等着 甲、乙 · ") && fresh, "{said}");
         a.event("assistant.entry", json!({ "entry": { "id": "要", "at": "2026-12-28T10:00:09Z", "kind": "receipt", "text": "等确认｜本机｜乙\nrm -rf old", "data": { "approvalEventID": "e1", "approvalAgent": "乙", "needsReply": true } } }));
         assert!(row(&a).starts_with("等你确认 甲、乙"));
+        // 乙又往下派的那个在等：写在乙这一行
+        a.entries.last_mut().unwrap().data["approvalAgent"] = json!("丙");
+        assert!(row(&a).starts_with("等着 甲、乙"));
+        let mut below = agent("丙", "running");
+        (below["parent"], below["call"]) = (json!("乙"), json!("c2"));
+        assert!(hears(&mut a, below.clone()).0.starts_with("等你确认 甲、乙"));
+        below["state"] = json!("done");
+        assert!(hears(&mut a, below).0.starts_with("等着 甲、乙"), "它完了，那条还没收掉");
         a.entries.pop();
         assert_eq!(hears(&mut a, agent("乙", "done")).0, "没做成 甲、乙 · 1 个没做成");
         assert_eq!(hears(&mut a, agent("乙", "failed")).0, "没做成 甲、乙");
