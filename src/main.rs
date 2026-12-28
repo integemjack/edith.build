@@ -705,6 +705,8 @@ enum Hit {
     Fold,
     Group(usize),
     MoreIn(usize, bool),
+    /// 列着的第几件远程终端里的事
+    Afoot(usize),
     NewIn(usize),
     Sorts,
     ByTime(bool),
@@ -1382,6 +1384,7 @@ impl State {
         // 列表先接着用，那边的到了再换上，不闪一下
         let here = self.here();
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
+        let shells = self.aide.terminals.iter().filter(|t| t["conversationID"] == "").cloned().collect();
         self.drop_aide(same);
         self.line = self.brain.leave().filter(|_| same);
         if let Some(left) = self.brain.fetch.take() {
@@ -1393,8 +1396,9 @@ impl State {
         } else if self.alone.is_none() {
             let mut fleet = self.fleet.borrow_mut();
             if let Some(from) = from {
-                fleet.keep(from.as_deref(), lists, board);
+                fleet.keep(from.as_deref(), lists, board, shells);
             }
+            self.aide.terminals = to.as_ref().map_or_else(Vec::new, |to| fleet.shells(to.as_deref()));
             (lists, board) = to.map_or_else(Default::default, |to| fleet.take(to.as_deref()));
         }
         self.aide.board = board;

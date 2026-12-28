@@ -48,6 +48,8 @@ pub struct There {
     /// 里面的编号都带着是哪台的（`tagged`）
     pub dirs: Rc<Lists>,
     pub board: Rc<Board>,
+    /// 人自己在那里开的终端（term.rs 的 own）
+    pub shells: Rc<Vec<Value>>,
 }
 
 /// 别的机器上的会话编号后面写上是哪台：带到别的机器去的那段两边编号一样
@@ -174,8 +176,11 @@ impl Line {
                     self.tries = 0;
                 }
                 Incoming::Event { method, params } if method == "assistant.board" => board(&params["board"], false),
+                Incoming::Reply { result: Ok(v), .. } if v["state"]["terminals"].is_object() => changed |= self.shells(crate::term::own(&v["state"]["terminals"])),
+                Incoming::Event { method, params } if method == "terminals" => changed |= self.shells(crate::term::own(&params)),
                 Incoming::Closed(why) => {
                     self.conn = None;
+                    self.shells(Vec::new());
                     Rc::make_mut(&mut self.there.board).clear();
                     changed = true;
                     self.bare = why.contains("没装 edith-friday") || why.contains("[install <工具>");
@@ -187,6 +192,14 @@ impl Line {
             }
         }
         changed
+    }
+
+    fn shells(&mut self, now: Vec<Value>) -> bool {
+        let new = *self.there.shells != now;
+        if new {
+            self.there.shells = Rc::new(now);
+        }
+        new
     }
 
     fn fail(&mut self) {
@@ -355,9 +368,10 @@ impl Fleet {
     }
 
     /// 窗口离开了这台：它手上的列表先接着用
-    pub fn keep(&mut self, host: Option<&str>, lists: Lists, board: Board) {
+    pub fn keep(&mut self, host: Option<&str>, lists: Lists, board: Board, shells: Vec<Value>) {
         self.know(host, lists);
-        self.line(host).there.board = Rc::new(board);
+        let line = self.line(host);
+        (line.there.board, line.there.shells) = (Rc::new(board), Rc::new(shells));
         self.rev += 1;
     }
 
@@ -371,6 +385,11 @@ impl Fleet {
         host.map(|h| self.away.remove(h));
         let there = &self.line(host).there;
         (name_all((*there.dirs).clone(), |id| raw(id).to_string()), (*there.board).clone())
+    }
+
+    /// 那台上人自己开的终端：窗口过去时先给它用
+    pub fn shells(&self, host: Option<&str>) -> Vec<Value> {
+        self.lines.iter().find(|l| l.there.host.as_deref() == host).map(|l| (*l.there.shells).clone()).unwrap_or_default()
     }
 
     /// 在那台上办一件事（改名、置顶、删）：顺路把列表也问回来
@@ -468,8 +487,9 @@ mod tests {
         let mut busy = list("a", Some("b"));
         busy[0].1[0].working = true;
         busy[0].1.extend((0..90).map(|n| Summary { id: format!("n{n}"), ..Summary::default() }));
-        f.keep(Some("x"), busy, Board::default());
-        f.keep(None, list("本机的", None), Board::default());
+        f.keep(Some("x"), busy, Board::default(), vec![json!(1)]);
+        f.keep(None, list("本机的", None), Board::default(), Vec::new());
+        assert_eq!((f.shells(Some("x")), f.shells(None)), (vec![json!(1)], Vec::new()));
         f.remember(&dir);
         let mut g = Fleet::default();
         g.recall(&dir);
@@ -483,6 +503,37 @@ mod tests {
         h.recall(&dir);
         assert!(h.lines.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 那台的终端里在跑什么：一连上就知道，变了跟着变；会话的后台命令不算
+    #[cfg(unix)]
+    #[test]
+    fn hears_what_runs_there() {
+        let list = |ids: &[&str]| {
+            let one = |id: &&str| json!({ "id": id, "conversationID": if id.starts_with('S') { "S" } else { "" } });
+            json!({ "terminals": ids.iter().map(one).collect::<Vec<_>>() })
+        };
+        let hello = json!({ "jsonrpc": "2.0", "id": 1, "result": { "state": { "terminals": list(&["甲", "S1"]) } } });
+        let then = json!({ "jsonrpc": "2.0", "method": "terminals", "params": list(&["S1", "甲", "乙"]) });
+        let mut line = on("x");
+        let mut conn = Conn::spawn("sh", &["-c".into(), format!("read a; echo '{hello}'; read a; echo '{then}'; read a")], &[], "那台".into(), || {}).unwrap();
+        assert_eq!(conn.request("hello", json!({})), 1);
+        line.conn = Some(conn);
+        let until = |line: &mut Line, count: usize| {
+            let t = Instant::now();
+            while line.there.shells.len() != count {
+                assert!(t.elapsed().as_secs() < 10, "{:?}", line.there.shells);
+                std::thread::sleep(Duration::from_millis(5));
+                assert_eq!(line.hear(), line.there.shells.len() == count);
+            }
+        };
+        until(&mut line, 1);
+        line.conn.as_mut().unwrap().request("x", json!({}));
+        until(&mut line, 2);
+        assert_eq!(line.there.shells[1]["id"], "乙");
+        // 断了：不知道了
+        line.conn.as_mut().unwrap().request("x", json!({}));
+        until(&mut line, 0);
     }
 
     /// 窗口在那台时装好了助手程序：走开以后重新问一遍，不当它还没装

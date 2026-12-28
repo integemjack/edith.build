@@ -565,6 +565,23 @@ pub struct Mine {
 /// 这个程序里（哪个窗口都算）正开着的那几个：别的窗口不去接
 static OPEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
+/// 远程的终端里在跑的、跑完了还没看的一件：没看着的列在左边（side.rs）
+#[derive(Clone, PartialEq, Debug)]
+pub struct Afoot {
+    pub place: Place,
+    pub id: String,
+    /// 命令
+    pub name: String,
+    /// 从什么时候起在跑、什么时候跑完的
+    pub since: i64,
+    pub running: bool,
+}
+
+/// 不归哪段会话的那些：人自己开的
+pub fn own(list: &Value) -> Vec<Value> {
+    list["terminals"].as_array().into_iter().flatten().filter(|t| t["conversationID"] == "").cloned().collect()
+}
+
 struct Stay {
     id: String,
     /// 正往这儿送；断过的要重新接
@@ -573,12 +590,15 @@ struct Stay {
     known: bool,
     /// 重新接的：以前的输出来了再换上，不闪
     next: Option<Terminal>,
+    /// 里面在跑；没看着的时候跑完了
+    busy: bool,
+    due: bool,
 }
 
 impl Stay {
     fn new(id: String, linked: bool) -> Stay {
         OPEN.lock().unwrap().insert(id.clone());
-        Stay { id, linked, known: !linked, next: None }
+        Stay { id, linked, known: !linked, next: None, busy: false, due: false }
     }
 }
 
@@ -641,6 +661,8 @@ pub struct Terminals {
     /// 看着第几个标签；标签往左滚了多少
     nth: Option<usize>,
     slide: f32,
+    /// 从左边点过来要看的那个：接上了就看它
+    eager: Option<String>,
     /// 哪段会话的后台命令见过哪些
     met: (Option<String>, HashSet<String>),
     /// 这一帧画在哪
@@ -712,8 +734,10 @@ impl Terminals {
                     (m.t.ended, m.brief) = (true, m.born.elapsed().as_secs() < 3);
                     self.shut.push((host.clone(), s.id.clone(), false));
                 }
-                Some(_) => {
+                Some(v) => {
                     s.known = true;
+                    s.due |= v["unseen"] == true || s.busy && v["busy"] != true;
+                    s.busy = v["busy"] == true;
                     if !s.linked {
                         (s.linked, s.next) = (true, Some(Terminal::far()));
                         asks.push(("term.attach", json!({ "id": s.id, "most": RECENT }), s.id.clone()));
@@ -737,11 +761,30 @@ impl Terminals {
     /// 上次留在那边的：dir 这个目录的、还在跑的、没有别人看着的，先开的在前。
     /// 编号以 me 开头的是这台电脑留下的：那边还没发觉线断了（以为有人看着）也接得回来
     fn left(&self, list: &[Value], me: &str, dir: &str) -> Vec<String> {
-        let open = OPEN.lock().unwrap();
         let here = |t: &&Value| t["conversationID"] == "" && t["running"] == true && t["directory"] == dir;
-        let free = |id: &&str| !open.contains(*id) && !self.shut.iter().any(|s| s.1 == *id);
-        let ours = |t: &&Value| t["watched"] == false || t["id"].as_str().is_some_and(|id| id.starts_with(me));
-        list.iter().filter(here).filter(ours).filter_map(|t| t["id"].as_str()).filter(free).map(str::to_string).collect()
+        list.iter().filter(here).filter(|t| self.free(t, me)).filter_map(|t| t["id"].as_str()).map(str::to_string).collect()
+    }
+
+    /// 没有哪个窗口开着、没有别人看着：接得过来
+    fn free(&self, t: &Value, me: &str) -> bool {
+        let id = t["id"].as_str().unwrap_or("");
+        (t["watched"] == false || id.starts_with(me)) && !self.shut.iter().any(|s| s.1 == id) && !OPEN.lock().unwrap().contains(id)
+    }
+
+    /// host 那台上在跑的、跑完了还没看的（旧的后台程序不说在跑什么，没有）。shown：终端那张卡片正开着哪个目录的，那几个不用列
+    fn afoot(&self, host: &Option<String>, list: &[Value], me: &str, shown: Option<&Place>) -> Vec<Afoot> {
+        let one = |t: &Value| {
+            let name = t["doing"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true)?;
+            let (id, dir) = (t["id"].as_str()?, t["directory"].as_str()?);
+            let mine = self.all.iter().find_map(|m| Some((&m.place, m.stay.as_ref().filter(|s| s.id == id)?)));
+            if mine.is_some_and(|m| shown == Some(m.0)) || mine.is_none() && !self.free(t, me) {
+                return None;
+            }
+            let (running, due) = (t["busy"] == true, t["unseen"] == true || mine.is_some_and(|m| m.1.due));
+            let since = parse_iso(t["since"].as_str().unwrap_or(""));
+            (running || due).then(|| Afoot { place: Place { host: host.clone(), dir: dir.into() }, id: id.into(), name: name.into(), since, running })
+        };
+        list.iter().filter_map(one).collect()
     }
 
     /// 那边没开成
@@ -797,6 +840,7 @@ impl State {
     pub fn pick_terminal(&mut self, i: usize) {
         let mine = self.shells();
         self.terms.tab = i.checked_sub(mine.len()).and_then(|i| self.jobs().get(i).map(|j| j.id.clone()));
+        self.terms.eager = None;
         if let Some(at) = mine.get(i) {
             self.terms.all[*at].seen = self.next_seen();
         }
@@ -861,13 +905,68 @@ impl State {
         self.aide.ask("term.close", json!({ "id": id }), crate::aide::Ask::Do("停掉"));
     }
 
-    /// 到终端那张卡片里看这个后台命令
-    pub fn see_job(&mut self, id: String) {
-        self.terms.tab = Some(id);
+    /// 终端那张卡片打开；单独开着的叫到前面
+    pub fn see_terminals(&mut self) {
         match self.cards.out.contains(&Card::Term) {
             true => self.toggle_card(Card::Term),
             false => self.show_card(Card::Term),
         }
+    }
+
+    /// 左边要列的：远程的终端里在跑的、跑完了还没看的
+    pub fn afoot(&self) -> Vec<Afoot> {
+        let me = self.kept.borrow_mut().me();
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        let shown = self.place.as_ref().filter(|_| self.card_on(Card::Term));
+        let near = host.is_some().then_some((&host, &self.aide.terminals[..]));
+        let far = self.brain.afar.1.iter().filter(|t| t.host.is_some()).map(|t| (&t.host, &t.shells[..]));
+        near.into_iter().chain(far).flat_map(|(host, list)| self.terms.afoot(host, list, &me, shown)).collect()
+    }
+
+    /// 点了左边列着的这一件：到它那里接着看
+    pub fn see_afoot(&mut self, a: Afoot) {
+        self.terms.eager = Some(a.id);
+        if a.place.dir == self.here() && a.place.host.as_deref().unwrap_or("") == self.host() {
+            (self.page, self.back) = (None, None);
+            self.see_terminals();
+        } else {
+            self.side.going = Some((a.place, None));
+        }
+    }
+
+    /// 换过来了：打开终端
+    pub fn came_for(&mut self) {
+        if self.terms.eager.is_some() {
+            self.see_terminals();
+        }
+    }
+
+    /// 要看的那个：接来了就看它
+    fn pick_eager(&mut self) {
+        let Some(id) = self.terms.eager.clone().filter(|_| self.terms.shown) else { return };
+        let Some(place) = self.place.clone() else { return };
+        let at = |st: &State| st.terms.all.iter().position(|m| m.stay.as_ref().is_some_and(|s| s.id == id));
+        if at(self).is_none() {
+            if self.way(&place) != Way::There {
+                return;
+            }
+            // 这里已经开着别的：它也接来
+            let left = self.terms.left(&self.aide.terminals, &self.kept.borrow_mut().me(), &self.brain.workspace);
+            self.take_in(left.into_iter().filter(|i| *i == id).collect());
+        }
+        self.terms.eager = None;
+        if let Some(at) = at(self) {
+            let seen = self.next_seen();
+            let m = &mut self.terms.all[at];
+            // 以前用别的写法（~、软链）打开过这个目录的
+            (m.place, m.seen, self.terms.tab) = (place, seen, None);
+        }
+    }
+
+    /// 到终端那张卡片里看这个后台命令
+    pub fn see_job(&mut self, id: String) {
+        self.terms.tab = Some(id);
+        self.see_terminals();
     }
 
     /// 每帧：没了的收起来，看着的没接上就接
@@ -972,19 +1071,27 @@ impl State {
         if coming && !late && !aide.refused() { Way::Wait } else { Way::Here }
     }
 
+    fn stay_in(&self, place: Place, id: String, linked: bool, seen: u64, t: Terminal) -> Mine {
+        let win = Arc::new(AtomicU32::new(self.proxy.win));
+        Mine { place, win, seen, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: Some(Stay::new(id, linked)) }
+    }
+
+    /// 上次留在那边的这几个接到这个目录来
+    fn take_in(&mut self, ids: Vec<String>) {
+        let Some(place) = self.place.clone() else { return };
+        let all: Vec<Mine> = ids.into_iter().zip(self.next_seen()..).map(|(id, seen)| self.stay_in(place.clone(), id, false, seen, Terminal::far())).collect();
+        self.terms.all.extend(all);
+        // 下一帧才去接：单独的终端窗口平时不画
+        self.window.request_redraw();
+    }
+
     /// 在那台的后台程序里开：上次留下的接着，没有才开新的
     fn open_stay(&mut self, place: Place) {
-        let mine = |id: String, linked: bool, seen: u64, t: Terminal| {
-            let win = Arc::new(AtomicU32::new(self.proxy.win));
-            Mine { place: place.clone(), win, seen, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: Some(Stay::new(id, linked)) }
-        };
         let (seen, at) = (self.next_seen(), self.shell_at());
         if at.is_none() {
             let left = self.terms.left(&self.aide.terminals, &self.kept.borrow_mut().me(), &self.brain.workspace);
             if !left.is_empty() {
-                let all: Vec<Mine> = left.into_iter().zip(seen..).map(|(id, seen)| mine(id, false, seen, Terminal::far())).collect();
-                self.terms.all.extend(all);
-                return;
+                return self.take_in(left);
             }
         }
         let id = format!("{}{}", self.kept.borrow_mut().me(), crate::proto::new_id());
@@ -1001,7 +1108,7 @@ impl State {
             _ => Terminal::fresh((body[2] / cw) as usize, (body[3] / CELL_H) as usize),
         };
         let size = t.size;
-        let new = mine(id.clone(), true, seen, t);
+        let new = self.stay_in(place, id.clone(), true, seen, t);
         match gone {
             Some(at) => self.terms.all[at] = new,
             None => self.terms.all.push(new),
@@ -1016,6 +1123,13 @@ impl State {
         let on = self.aide.connected() && self.aide.shells;
         for (method, params, id) in self.terms.keep_up(&host, on, &self.aide.terminals) {
             self.aide.ask(method, params, crate::aide::Ask::Attach(id));
+        }
+        // 看着的这个：跑完了看得到
+        if self.card_on(Card::Term)
+            && self.terms.tab.is_none()
+            && let Some(s) = self.shell_at().and_then(|at| self.terms.all[at].stay.as_mut())
+        {
+            s.due = false;
         }
     }
 
@@ -1075,6 +1189,18 @@ impl State {
         (go, self.terms.tab.clone())
     }
 
+    /// 终端单独开着：点了要看的那个（后台命令、左边列着的）交给那个窗口
+    pub fn hand_look(&mut self) -> (Option<String>, Option<String>) {
+        (self.terms.tab.take(), self.terms.eager.take())
+    }
+
+    pub fn take_look(&mut self, (tab, eager): (Option<String>, Option<String>)) {
+        if tab.is_some() {
+            (self.terms.awaited, self.terms.tab) = (Some(Instant::now()), tab);
+        }
+        self.terms.eager = eager.or(self.terms.eager.take());
+    }
+
     pub fn take_terminals(&mut self, (all, tab): (Vec<Mine>, Option<String>)) {
         all.iter().for_each(|m| m.win.store(self.proxy.win, Ordering::Relaxed));
         self.terms.all.extend(all);
@@ -1116,6 +1242,7 @@ impl State {
             self.open_terminal();
             self.terms.focused &= focused;
         }
+        self.pick_eager();
     }
 
     /// 标签（同 Friday）：一个终端一个，自己的在前，智能体开的在后；放不下横着滚，「+」总在右边
@@ -1498,15 +1625,21 @@ mod tests {
             line.as_mut().unwrap().conn.request("term.open", json!({ "id": id, "workingDirectory": dir, "cols": 80, "rows": 24 }));
         }
         until(&mut line, &mut terms, "开好", &|_, list| list.len() == 2);
-        terms.all[0].t.write("i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo tick$i; sleep 0.1; done; echo all-$((40+2))\r");
+        terms.all[0].t.write("i=0; while [ $i -lt 70 ]; do i=$((i+1)); echo tick$i; sleep 0.1; done; echo all-$((40+2))\r");
         until(&mut line, &mut terms, "跑起来", &|t, _| shows(t, 0, "tick5\r") || shows(t, 0, "tick5"));
         // 正开着的，别的窗口不去接
         assert!(terms.left(&line.as_ref().unwrap().list, "我-", &dir).is_empty());
+        // 卡片收着时左边列着它；停在提示符上的不列
+        until(&mut line, &mut terms, "说得出在跑什么", &|t, list| !t.afoot(&host, list, "我-", None).is_empty());
+        let seen = terms.afoot(&host, &line.as_ref().unwrap().list, "我-", None);
+        assert_eq!((seen.len(), seen[0].id.as_str(), seen[0].name.as_str(), seen[0].running, &seen[0].place), (1, "我-1", "sleep 0.1", true, &place), "{seen:?}");
+        assert!((crate::usage::now() - seen[0].since).abs() < 20, "{seen:?}");
+        assert!(terms.afoot(&host, &line.as_ref().unwrap().list, "我-", Some(&place)).is_empty());
 
         // 线断了：看得见以前的；这时打的不算，连上了也不补
         line = None;
         turn(&mut line, &mut terms);
-        assert!(shows(&terms, 0, "tick5") && !terms.all[0].stay.as_ref().unwrap().linked);
+        assert!(shows(&terms, 0, "tick") && !terms.all[0].stay.as_ref().unwrap().linked);
         terms.all[0].t.write("echo lost-$((1+1))\r");
         // 断着时关掉一个：先记着
         let closed = terms.all.remove(1);
@@ -1518,22 +1651,33 @@ mod tests {
         line = Some(connect());
         until(&mut line, &mut terms, "接着看到跑完", &|t, _| shows(t, 0, "all-42"));
         until(&mut line, &mut terms, "关了的也关了", &|_, list| list.len() == 1);
+        // 没看着时跑完的：看过了才不列
+        until(&mut line, &mut terms, "跑完了还没看", &|t, list| t.afoot(&host, list, "我-", None).iter().any(|a| !a.running));
+        terms.all[0].stay.as_mut().unwrap().due = false;
+        until(&mut line, &mut terms, "看过了", &|t, list| t.afoot(&host, list, "我-", None).is_empty());
+        assert!(!terms.all[0].stay.as_ref().unwrap().due);
         terms.all[0].t.write("echo typed-$((2+3))\r");
         until(&mut line, &mut terms, "照样能打字", &|t, _| shows(t, 0, "typed-5"));
         assert!(!shows(&terms, 0, "lost"), "{}", terms.all[0].t.screen());
 
         // 程序关了再开：自己留下的认得出来；别人的要没人看着才接，别的目录的不接
+        terms.all[0].t.write("sleep 300\r");
+        until(&mut line, &mut terms, "又跑起来", &|t, list| t.afoot(&host, list, "我-", None).iter().any(|a| a.running && a.name == "sleep 300"));
+        // 别的窗口开着的不列
+        assert!(Terminals::default().afoot(&host, &line.as_ref().unwrap().list, "我-", None).is_empty());
         drop(terms);
         let mut terms = Terminals::default();
         let list = line.as_ref().unwrap().list.clone();
         assert_eq!(list[0]["watched"], true, "{list:?}");
         assert_eq!(terms.left(&list, "我-", &dir), ["我-1"]);
         assert!(terms.left(&list, "别人-", &dir).is_empty() && terms.left(&list, "我-", "/别处").is_empty());
+        assert_eq!((terms.afoot(&host, &list, "我-", None).len(), terms.afoot(&host, &list, "别人-", None).len()), (1, 0));
         line = None;
         until(&mut line, &mut terms, "", &|_, _| true);
         std::thread::sleep(Duration::from_millis(500));
         line = Some(connect());
         assert_eq!(terms.left(&line.as_ref().unwrap().list, "别人-", &dir), ["我-1"]);
+        assert_eq!(terms.afoot(&host, &line.as_ref().unwrap().list, "别人-", None)[0].name, "sleep 300");
         terms.all.push(mine("我-1", false, Terminal::far()));
         until(&mut line, &mut terms, "接回来", &|t, _| shows(t, 0, "typed-5"));
 

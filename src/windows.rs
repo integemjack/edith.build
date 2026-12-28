@@ -294,7 +294,13 @@ impl App {
                 }
                 Some(Want::Visit(_)) => {}
                 Some(Want::Card(c)) => match self.popped(i, c) {
-                    Some(at) => self.windows[at].come_back(),
+                    Some(at) => {
+                        if c == Card::Term {
+                            let look = self.windows[i].hand_look();
+                            self.windows[at].take_look(look);
+                        }
+                        self.windows[at].come_back();
+                    }
                     None => {
                         let st = &mut self.windows[i];
                         let had = (c == Card::Term).then(|| st.hand_terminals());

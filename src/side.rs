@@ -18,6 +18,7 @@ use crate::proto::{Answer, Conn};
 use crate::rail::Of;
 use crate::ring::{self, Zone};
 use crate::shapes::Shape;
+use crate::term::Afoot;
 use crate::text::Src;
 use crate::{HEADER_H, Hit, Opts, State, UserEvent, look, machines, when, windows::Want};
 
@@ -48,6 +49,8 @@ pub struct Side {
     more: HashMap<String, usize>,
     /// 画着的几组
     heads: Vec<Head>,
+    /// 画着的几件远程终端里的事
+    afoot: Vec<Afoot>,
     /// 要换到哪、打开那里的哪段
     pub going: Option<(Place, Option<String>)>,
     /// 要去别处说的：哪里、说什么；别的机器上的
@@ -58,7 +61,7 @@ impl Side {
     pub fn new(fs: &mut glyphon::FontSystem) -> Side {
         let mut key = Composer::new(fs, 14.0);
         key.secret = true;
-        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, more: HashMap::new(), heads: Vec::new(), going: None, errands: Vec::new() }
+        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, more: HashMap::new(), heads: Vec::new(), afoot: Vec::new(), going: None, errands: Vec::new() }
     }
 
     /// 不在这边打字了
@@ -73,6 +76,8 @@ struct Group {
     /// 「+」在哪新建
     place: Option<Place>,
     families: Vec<Vec<Kin>>,
+    /// 那里的终端里在跑的、跑完了还没看的：排在前面
+    afoot: Vec<Afoot>,
 }
 
 /// 画出来的一组的标题
@@ -88,6 +93,7 @@ struct Head {
 enum Line {
     Head(usize),
     Row(Kin),
+    Afoot(Afoot),
     /// 第几组的「更多」；都列出来了是「收起」
     More(usize, bool),
 }
@@ -311,14 +317,22 @@ impl State {
     /// 分好的组，各台机器的混在一起：置顶的在最上面。按目录：最近动过的目录在前；按日子：在跑的、今天、昨天……。
     /// 组里在忙的在前，其余新的在前。在搜的时候按目录列搜到的
     fn groups(&self) -> Vec<Group> {
-        let (q, kept, here) = (self.query(), self.kept.borrow(), self.here());
+        // 先问好终端：它也要借 kept
+        let q = self.query();
+        let mut afoot = if q.is_empty() { self.afoot() } else { Vec::new() };
+        let (kept, here) = (self.kept.borrow(), self.here());
         let by_time = kept.by_time() && q.is_empty();
+        let of_place = |place: Place, families, afoot| {
+            // 远程的目录名后面写上是哪台。收起的组分机器记
+            let machine = place.host.as_ref().map_or(String::new(), |h| format!(" · {}", machines::title(h)));
+            let key = place.host.as_ref().map_or(place.dir.clone(), |h| format!("{h}:{}", place.dir));
+            Group { key, title: format!("{}{machine}", place.name()), place: Some(place), families, afoot }
+        };
         let (mut out, mut pins, mut loose) = (Vec::new(), Vec::new(), Vec::new());
         let mut base = 0;
         let host = self.place.as_ref().and_then(|p| p.host.clone());
         let own = std::iter::once((true, None, here.as_str(), &self.brain.summaries[..]));
         for (own, there, dir, all) in own.chain(self.brain.beyond().map(|(there, dir, all)| (false, there, dir, all))) {
-            // 远程的目录名后面写上是哪台
             let place = Place { host: there.map_or(host.clone(), |t| t.host.clone()), dir: dir.into() };
             let machine = place.host.as_ref().map_or(String::new(), |h| format!(" · {}", machines::title(h)));
             let mut families = if q.is_empty() { kin::families(all, kept.shut(), self.opened()) } else { self.hits_in(&format!("{dir}{machine}"), all, &q, own) };
@@ -336,28 +350,43 @@ impl State {
             pins.extend(pinned);
             if by_time {
                 loose.extend(rest);
-            } else if !rest.is_empty() {
-                // 收起的组分机器记
-                let key = place.host.as_ref().map_or(dir.to_string(), |h| format!("{h}:{dir}"));
-                out.push(Group { key, title: format!("{}{machine}", place.name()), place: Some(place), families: rest });
+            } else {
+                let here: Vec<Afoot> = afoot.extract_if(.., |a| a.place == place).collect();
+                if !rest.is_empty() || !here.is_empty() {
+                    out.push(of_place(place, rest, here));
+                }
+            }
+        }
+        // 还没有会话的目录
+        for a in afoot.extract_if(.., |_| !by_time) {
+            match out.iter_mut().find(|g| g.place.as_ref() == Some(&a.place)) {
+                Some(g) => g.afoot.push(a),
+                None => out.push(of_place(a.place.clone(), Vec::new(), vec![a])),
             }
         }
         let latest = |f: &Vec<Kin>| std::cmp::Reverse(f[0].latest);
-        out.sort_by_key(|g| g.families.iter().map(latest).min());
-        let named = |key: &str, title: String, families| Group { key: key.into(), title, place: None, families };
+        // 终端里的事不挪动有会话的组：开关一下卡片，整个列表不跳
+        let since = |g: &Group| g.afoot.iter().map(|a| std::cmp::Reverse(a.since)).min();
+        out.sort_by_key(|g| g.families.iter().map(latest).min().or_else(|| since(g)));
+        let named = |key: &str, title: String, (families, afoot)| Group { key: key.into(), title, place: None, families, afoot };
         if by_time {
             let today = when::today();
-            let mut days: BTreeMap<_, Vec<Vec<Kin>>> = BTreeMap::new();
+            let mut days: BTreeMap<_, (Vec<Vec<Kin>>, Vec<Afoot>)> = BTreeMap::new();
             let (running, rest): (Vec<_>, Vec<_>) = loose.into_iter().partition(|f| f[0].latest == NOW);
+            // 那台的钟快一点的：算今天
+            let day = |at: i64| when::date(at).min(today);
             for f in rest {
-                // 那台的钟快一点的：算今天
-                days.entry(when::date(f[0].latest).min(today)).or_default().push(f);
+                days.entry(day(f[0].latest)).or_default().0.push(f);
             }
-            out.extend(Some(running).filter(|f| !f.is_empty()).map(|f| named(RUNNING, "运行中".into(), f)));
+            let (on, done): (Vec<_>, Vec<_>) = afoot.into_iter().partition(|a| a.running);
+            for a in done {
+                days.entry(day(a.since)).or_default().1.push(a);
+            }
+            out.extend(Some((running, on)).filter(|f| !f.0.is_empty() || !f.1.is_empty()).map(|f| named(RUNNING, "运行中".into(), f)));
             out.extend(days.into_iter().rev().map(|(day, f)| named(&format!("@{day}"), when::named(day, today), f)));
         }
         if !pins.is_empty() {
-            out.insert(0, named(PINNED, "置顶".into(), pins));
+            out.insert(0, named(PINNED, "置顶".into(), (pins, Vec::new())));
         }
         if q.is_empty() {
             for g in &mut out {
@@ -372,12 +401,13 @@ impl State {
         let (mut heads, mut lines) = (Vec::new(), Vec::new());
         let (searching, now) = (!self.query().is_empty(), self.opened());
         let is_now = |k: &Kin| now.is_some() && self.brain.listed(k.at).map(|s| s.id.as_str()) == now;
-        for Group { key, title, place, families } in self.groups() {
+        for Group { key, title, place, families, afoot } in self.groups() {
             let n = heads.len();
             let shut = !searching && self.kept.borrow().shut_groups().contains(&key);
             let asks = families.iter().flatten().filter(|_| shut).find_map(|k| self.mark(k).asks);
             lines.push(Line::Head(n));
             if !shut {
+                lines.extend(afoot.into_iter().map(Line::Afoot));
                 let whole = searching || key == PINNED || key == RUNNING;
                 let more = self.side.more.get(&key).copied().unwrap_or(0);
                 let (total, mut hidden) = (families.len(), 0);
@@ -468,6 +498,7 @@ impl State {
         }
         if let Some((place, id)) = self.side.going.take() {
             self.go_there(place, id, o);
+            self.came_for();
         }
     }
 
@@ -501,6 +532,11 @@ impl State {
                     } else {
                         *self.side.more.entry(key).or_default() += MORE;
                     }
+                }
+            }
+            Hit::Afoot(n) => {
+                if let Some(a) = self.side.afoot.get(n).cloned() {
+                    self.see_afoot(a);
                 }
             }
             Hit::Sorts => self.pop_sorts(),
@@ -605,7 +641,7 @@ impl State {
         let list = [0.0, top, wide, bottom];
         self.brain.look_inside(&self.query());
         let (heads, lines) = self.side_lines();
-        self.side.heads = heads;
+        (self.side.heads, self.side.afoot) = (heads, Vec::new());
         if lines.is_empty() && !self.query().is_empty() {
             self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, wide - 36.0, list, look::FAINT);
         } else if lines.is_empty() && !self.brain.listed && self.brain.has_conn() {
@@ -639,6 +675,7 @@ impl State {
                     self.hint(&if shut { format!("只列最近的 {FEW} 段") } else { format!("再列 {MORE} 段") }, r, list);
                     self.hit_in(r, list, Hit::MoreIn(n, shut));
                 }
+                Line::Afoot(a) => self.draw_afoot(a, y, now, list, quads),
                 Line::Row(k) => self.draw_session(&k, y, (numbered && nth < 10).then_some(nth), now, list, quads),
             }
         }
@@ -730,6 +767,25 @@ impl State {
             let (icon, color, _) = asked(answer);
             self.text.push(Src::Icon(icon, 15), right - 15.0, y + 11.5, list, color);
         }
+    }
+
+    /// 远程终端里在跑的、跑完了还没看的一件
+    fn draw_afoot(&mut self, a: Afoot, y: f32, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
+        let wide = self.side();
+        let (right, r) = (wide - 19.0, [8.0, y + 1.0, wide - 17.0, ROW_H - 2.0]);
+        if self.over_in(r, list) {
+            quads.push(self.tint(r, look::FILL1, 6.0, list));
+        }
+        self.text.push(Src::Icon(Icon::Terminal, 14), 16.0, y + 7.0, list, if a.running { look::ACCENT } else { look::GREEN });
+        let (key, lw, lh) = self.text.label(&when::since(a.since, now), 11.0, false, None);
+        self.text.push(Src::Label(key), right - lw, y + (ROW_H - lh) / 2.0, list, look::FAINT);
+        self.words(&a.name, 13.5, false, TEXT, y + 4.0, right - lw - 8.0 - TEXT, list, look::SOFT);
+        let says = if a.running { "终端里在跑" } else { "终端里跑完了，还没看" };
+        let says = format!("{says}：{}\n{}", a.name, a.place.detail());
+        self.name(&says, r, None);
+        self.hint(&says, [14.0, y + 5.0, 18.0, 18.0], list);
+        self.hit_in(r, list, Hit::Afoot(self.side.afoot.len()));
+        self.side.afoot.push(a);
     }
 
     fn draw_session(&mut self, k: &Kin, y: f32, digit: Option<usize>, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
