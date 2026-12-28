@@ -62,10 +62,10 @@ impl Left {
         (!told && tell).then(|| Over { took: a.since - w.get().0, place: a.place, id: a.id, name: a.name })
     }
 
-    /// host 那台现在有哪些；ours：这个程序自己开着的
+    /// host 那台现在有哪些；ours：这个程序自己开着的。别的电脑上停掉的（stopped）不说
     pub fn hear(&mut self, host: &str, list: &[Value], ours: impl Fn(&str) -> bool) -> Vec<Over> {
         list.iter().filter_map(|t| Afoot::of(Some(host), t).and_then(|a| {
-            let tell = t["watched"] == false || ours(&a.id);
+            let tell = t["stopped"] != true && (t["watched"] == false || ours(&a.id));
             self.note(a, tell)
         })).collect()
     }
@@ -214,6 +214,9 @@ mod tests {
         let watched = |t: Value| with(t, "watched", json!(true));
         assert_eq!(hear(&[one("丙", true, 1), one("我", true, 1)]), none);
         assert_eq!(hear(&[watched(one("丙", false, 9)), watched(one("我", false, 9))]), [("我".into(), 8)]);
+        // 从别的电脑上停掉的不说；下一件照说
+        assert_eq!([hear(&[one("庚", true, 1)]), hear(&[with(one("庚", false, 9), "stopped", json!(true))])], [none.clone(), none.clone()]);
+        assert_eq!([hear(&[one("庚", true, 20)]), hear(&[one("庚", false, 29)])], [none.clone(), vec![("庚".into(), 9)]]);
         // 会话的后台命令、旧的后台程序（没说在跑什么）、退掉了的不算
         let odd = |busy: bool, since: i64| [with(one("丁", busy, since), "conversationID", json!("S")), with(one("戊", busy, since), "doing", Value::Null), with(one("己", busy, since), "running", json!(busy))];
         assert_eq!([hear(&odd(true, 1)), hear(&odd(false, 9))], [none.clone(), none]);

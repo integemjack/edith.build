@@ -1913,10 +1913,15 @@ mod tests {
         let a = terms.afoot(&host, &line.as_ref().unwrap().list, "别人-", None).remove(0);
         let (method, params) = terms.halt(&a).unwrap();
         line.as_mut().unwrap().conn.request(method, params);
-        note_halt(&a);
         until(&mut line, &mut terms, "停了", &|_, list| list[0]["busy"] == false);
-        let list = line.as_ref().unwrap().list.clone();
-        assert!(list[0]["running"] == true && list[0]["unseen"] == true && terms.running(&list, "我-1").is_none(), "{list:?}");
+        let mut list = line.as_ref().unwrap().list.clone();
+        assert!(list[0]["running"] == true && list[0]["stopped"] == true && terms.running(&list, "我-1").is_none(), "{list:?}");
+        // 那边记着是停掉的：别的电脑上、这个程序重开以后也不列
+        assert!(terms.afoot(&host, &list, "别人-", None).is_empty());
+        // 旧的后台程序不记：停它的这个程序自己记得
+        list[0]["unseen"] = json!(true);
+        assert_eq!(terms.afoot(&host, &list, "别人-", None).len(), 1);
+        note_halt(&a);
         assert!(terms.afoot(&host, &list, "别人-", None).is_empty());
         let conn = &mut line.as_mut().unwrap().conn;
         conn.request("term.write", json!({ "id": "我-1", "data": BASE64_STANDARD.encode("sleep 200\r") }));
