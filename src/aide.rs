@@ -149,12 +149,15 @@ impl Entry {
         // 写的是「转达 · 本机 #17f2 · …」：第一段是做了什么
         let head = self.text.lines().next().unwrap_or("");
         let (name, brief) = head.split_once(" · ").unwrap_or((head, ""));
+        let brief = if brief.is_empty() { brain::brief(&self.data["arguments"]) } else { brief.into() };
         // 对话里也有的工具叫一样的名字；会话那几样助手有自己的叫法
         let (raw, shared) = (self.data["name"].as_str().unwrap_or(""), brain::tool_title(self.data["name"].as_str().unwrap_or("")));
         let name = if shared == raw || raw.contains("_session") { name.to_string() } else { shared };
         let status = if self.data["ok"] == false { "失败" } else { "用了工具" };
         let result = self.data["result"].as_str().unwrap_or("").to_string();
-        Block::Tool(Box::new(Tool { id: self.id.clone(), name, brief: brief.into(), status, arguments: self.data["arguments"].clone(), result, icon: Some(self.icon()), ..Default::default() }))
+        // 派出去的记着是哪次调用（旧的后台程序不记）：点了到卡片里看它们
+        let id = if self.data["call"].is_string() { format!("{}{}", crate::crew::SENT, self.id) } else { self.id.clone() };
+        Block::Tool(Box::new(Tool { id, name, brief, status, arguments: self.data["arguments"].clone(), result, icon: Some(self.icon()), ..Default::default() }))
     }
 
     /// 它说的话，用的工具插在说到那儿的地方（offset：UTF-16 的第几个，同 Friday）
@@ -669,6 +672,15 @@ impl Aide {
             }
         }
         track
+    }
+
+    /// 这条派出去的是哪几个。有的服务每一轮的调用都从头编号：只认这条到下一条同号的之间开始的
+    pub fn sent(&self, id: &str) -> Vec<String> {
+        let Some(e) = self.entries.iter().find(|e| e.id == id) else { return Vec::new() };
+        let next = self.entries.iter().filter(|o| o.data["call"] == e.data["call"] && o.moment() > e.moment()).map(Entry::moment).min();
+        // 记下来比开始晚一点
+        let within = e.moment() - 5000..next.map_or(i64::MAX, |at| at - 5000);
+        self.crew.all.iter().filter(|r| !r.nested() && e.data["call"] == *r.call && within.contains(&r.started)).map(|r| r.id.clone()).collect()
     }
 
     /// 派出去的这个要做的事在等你点头。头一行说的是哪台、谁要做
@@ -2335,6 +2347,36 @@ for line in sys.stdin:
         a.crew.watching = true;
         a.attach(Err(std::io::Error::other("没有")));
         assert!(matches!(a.crew.told.take(), Some(Err((text, _))) if text == "快点") && !a.crew.watching);
+    }
+
+    /// 点派子智能体的那行，找到的是它派的那几个；有的服务每一轮的调用都从头编号，不能认到别的轮去
+    #[test]
+    fn a_row_leads_to_the_helpers_it_sent() {
+        let mut a = Aide::default();
+        let entry = |id: &str, at: &str, data: Value| json!({ "entry": { "id": id, "at": format!("2026-12-28T10:{at}Z"), "kind": "tool", "text": "派子智能体", "data": data } });
+        let sent = |call: &str| json!({ "name": "run_parallel_tasks", "call": call, "arguments": { "tasks": [{ "name": "甲" }, { "name": "乙", "task": "看看" }] } });
+        a.event("assistant.entry", entry("一", "00:02", sent("call_0")));
+        a.event("assistant.entry", entry("二", "05:01", sent("call_0")));
+        a.event("assistant.entry", entry("旧", "06:00", json!({ "name": "delegate_task" })));
+        a.event("assistant.entry", entry("没了", "07:00", sent("call_9")));
+        let agent = |id: &str, call: &str, slot: usize, at: &str, parent: Value| json!({ "id": id, "name": id, "state": "done", "call": call, "slot": slot, "parent": parent, "started": format!("2026-12-28T10:{at}Z"), "transcript": [] });
+        let all = [
+            agent("a1", "call_0", 0, "00:02", Value::Null),
+            agent("a2", "call_0", 1, "00:01", Value::Null),
+            // 它派的下级、工作流里后来才开始的一步
+            agent("a11", "call_0", 0, "00:09", json!("a1")),
+            agent("a3", "call_0", 2, "03:00", Value::Null),
+            agent("b1", "call_0", 0, "05:00", Value::Null),
+        ];
+        a.event("assistant.agents", json!({ "agents": all }));
+        assert_eq!((a.sent("一"), a.sent("二")), (vec!["a1".to_string(), "a2".into(), "a3".into()], vec!["b1".to_string()]));
+        assert!(a.sent("没了").is_empty() && a.sent("没有这条").is_empty());
+
+        // 记着是哪次调用的点了到卡片里去，旧的照旧在原地展开
+        let (none, msgs) = (std::collections::HashSet::new(), a.talk());
+        assert!(msgs.iter().flat_map(|m| &m.0.blocks).any(|b| matches!(b, Block::Tool(t) if t.brief == "甲、乙")));
+        let rows: Vec<(String, bool)> = msgs.iter().flat_map(|(m, _)| brain::view(m, &[], false, &brain::How { open: &none, full: false, asks: Vec::new() }).lines).filter_map(|l| if let crate::doc::Line::Row(r) = l { Some((r.key.clone(), r.leads)) } else { None }).collect();
+        assert_eq!(rows, [("sent:一".to_string(), true), ("sent:二".into(), true), ("旧".into(), false), ("sent:没了".into(), true)]);
     }
 
     #[test]

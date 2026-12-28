@@ -3669,17 +3669,8 @@ impl State {
                 }
             }
             Target::Toggle(key) if key.starts_with(doc::MINE) => self.aide.was_me(&key[doc::MINE.len()..]),
-            Target::Toggle(key) => {
-                if !self.open.remove(&key) {
-                    self.chat.opened = Some(key.clone());
-                    self.open.insert(key);
-                }
-                // 点的那行留在原处，内容往下撑开
-                self.chat.at_bottom = false;
-                self.brain.changed = self.brain.changed.max(Changed::All);
-                self.touch_aide();
-                self.sync_chat();
-            }
+            Target::Toggle(key) if self.visit_crew(&key) => {}
+            Target::Toggle(key) => self.flip_row(key),
             Target::Link(url) if url.starts_with("https://") || url.starts_with("http://") => open_url(&url),
             Target::Link(url) if url.starts_with(kin::GOTO) => self.visit(&url[kin::GOTO.len()..], o),
             Target::Link(path) => {
@@ -3694,6 +3685,19 @@ impl State {
                 self.copy(code);
             }
         }
+    }
+
+    /// 对话里的一行：收着的展开，展开着的收起
+    pub fn flip_row(&mut self, key: String) {
+        if !self.open.remove(&key) {
+            self.chat.opened = Some(key.clone());
+            self.open.insert(key);
+        }
+        // 点的那行留在原处，内容往下撑开
+        self.chat.at_bottom = false;
+        self.brain.changed = self.brain.changed.max(Changed::All);
+        self.touch_aide();
+        self.sync_chat();
     }
 
     /// 最晚到这时候重画一次

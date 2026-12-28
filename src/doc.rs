@@ -79,6 +79,8 @@ pub struct Row {
     pub open: bool,
     /// 几步收在一起、点开了的：和上面那行连成一块
     pub joined: bool,
+    /// 点了到卡片里看，不在这里展开
+    pub leads: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

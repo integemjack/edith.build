@@ -4,18 +4,32 @@
 use serde_json::{json, Value};
 
 use crate::aide::Ask;
+use crate::cards::Card;
+use crate::roster::Look;
 use crate::timeline::{self, Rec};
 use crate::{agents, State};
 
 /// 卡片里记着是哪段会话的：助手的写这个
 pub const AIDE: &str = "#assistant";
 
+/// 助手页上派子智能体的那行，后面是哪一条；会话里的一个一行，写的是「agent:哪个」
+pub const SENT: &str = "sent:";
+
+/// 这行点了到卡片里看它，不在原地展开
+pub fn leads(key: &str) -> bool {
+    key.starts_with("agent:") || key.starts_with(SENT)
+}
+
 #[derive(Default)]
 pub struct Crew {
     /// 那头会说（旧的不会）；正叫它说着
     pub able: bool,
     pub watching: bool,
+    /// 这次叫它说以后，整份来了
+    whole: bool,
     pub all: Vec<Rec>,
+    /// 点了哪条派子智能体的，等整份来了到卡片里找；卡片是为它打开的
+    seek: Option<(String, bool)>,
     /// 变过几次（brain.timeline 那样的）
     version: u64,
     /// 补给它的那句交到了没有
@@ -27,6 +41,7 @@ impl Crew {
     pub fn hear(&mut self, method: &str, params: &Value) {
         let now = crate::usage::now() * 1000;
         if method == "assistant.agents" {
+            self.whole = true;
             self.all = params["agents"].as_array().into_iter().flatten().map(|a| Rec::new(a, now)).collect();
             timeline::line_up(&mut self.all);
         } else {
@@ -53,6 +68,7 @@ impl State {
             _ if !self.crewed() => "还没有后台任务".into(),
             _ if !self.aide.connected() => self.aide_note(),
             _ if !self.aide.crew.able => "那台的助手程序太旧，看不了，等它自己升级".into(),
+            _ if !self.aide.crew.whole => "正在问…".into(),
             _ => "还没派过子智能体".into(),
         }
     }
@@ -133,8 +149,43 @@ impl State {
     pub fn follow_crew(&mut self) {
         let want = self.crewed() && self.aide.crew.able && self.panel.shown;
         if self.aide.connected() && want != self.aide.crew.watching {
-            self.aide.crew.watching = want;
+            (self.aide.crew.watching, self.aide.crew.whole) = (want, false);
             self.aide.ask("assistant.agents", json!({ "watch": want }), Ask::Nudge);
         }
+        if !want {
+            self.aide.crew.seek = None;
+        } else if self.aide.crew.whole && let Some((entry, opened)) = self.aide.crew.seek.take() {
+            let found = self.aide.sent(&entry);
+            if found.is_empty() {
+                // 太早的不在里面：在原地展开，看派它时说的
+                self.say("它太早了，卡片里只列最近的几十个".into());
+                if opened {
+                    self.shut_card(Card::Tree);
+                }
+                self.flip_row(format!("{SENT}{entry}"));
+            } else {
+                self.look_for(&found);
+            }
+        }
+    }
+
+    /// 点了派子智能体的那行：到卡片里看它（同 Friday 的精简）。回 false 的在原地展开、收起
+    pub fn visit_crew(&mut self, key: &str) -> bool {
+        let shown = self.card_on(Card::Tree);
+        // 会话的那张可能在另一个窗口里开着
+        let away = !self.crewed() && (self.kept.borrow().full() || self.cards.out.contains(&Card::Tree));
+        if !leads(key) || away || self.open.contains(key) {
+            return false;
+        }
+        if !shown {
+            self.panel.look = Look::List;
+            self.show_card(Card::Tree);
+        }
+        match key.strip_prefix(SENT) {
+            Some(entry) => self.aide.crew.seek = Some((entry.into(), !shown)),
+            None => self.look_for(&[key["agent:".len()..].to_string()]),
+        }
+        self.follow_crew();
+        true
     }
 }

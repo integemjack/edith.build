@@ -257,7 +257,7 @@ impl State {
                             let says = if matches!(row.state, Now::Asks(_) | Now::Denied) { row.words() } else { row.says() };
                             let says = crate::kin::mentions(&says).0;
                             match row.open {
-                                _ if row.key.is_empty() => says,
+                                _ if row.key.is_empty() || row.leads && !row.open => says,
                                 true => format!("▾ {says}"),
                                 false => format!("▸ {says}"),
                             }

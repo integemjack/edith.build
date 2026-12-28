@@ -66,6 +66,8 @@ pub struct Roster {
     shut: HashSet<String>,
     whole: [bool; 2],
     steps: HashSet<usize>,
+    /// 一次派了几个的：滚到它们那一轮（记着头一个是谁）
+    seek: Option<String>,
 }
 
 /// 一个占两行
@@ -151,6 +153,12 @@ fn lay(all: &[Rec], asks: &[(i64, String)], flipped: &HashSet<i64>, shut: &HashS
         out.extend(under.into_iter().filter(|_| open));
     }
     out
+}
+
+/// 主智能体派的第 i 个在哪一轮（那句什么时候说的，更早的是 0）
+fn round(all: &[Rec], asks: &[(i64, String)], i: usize) -> i64 {
+    let since = since(all)[i];
+    asks.partition_point(|a| a.0 / 1000 <= since).checked_sub(1).map_or(0, |n| asks[n].0)
 }
 
 /// Markdown 的记号去掉，只留字
@@ -338,6 +346,22 @@ impl State {
         self.tell.take();
     }
 
+    /// 从对话里点过来的：一个就打开它，几个就到它们那一轮；正看着图的在图上选中
+    pub fn look_for(&mut self, ids: &[String]) {
+        let here = self.crew_of();
+        if self.roster.of != here {
+            self.roster = Roster { of: here, ..Roster::default() };
+        }
+        if self.panel.look != Look::List {
+            return self.panel.see(self.panel.look, ids.first().cloned());
+        }
+        if self.roster.at.is_none() {
+            self.roster.before = self.roster.scroll;
+        }
+        self.look_at(ids.first().filter(|_| ids.len() == 1).cloned());
+        self.roster.seek = ids.first().filter(|_| ids.len() > 1).cloned();
+    }
+
     /// 鼠标在列表上：滚它
     pub fn wheel_roster(&mut self, x: f32, y: f32, dy: f32) -> bool {
         let on = self.panel.look == Look::List && self.card_on(Card::Tree) && inside(self.roster.area, x, y);
@@ -397,7 +421,17 @@ impl State {
     }
 
     fn draw_all(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
-        let lines = lay(self.crew(), &self.crew_asked(), &self.roster.flipped, &self.roster.shut);
+        let mut lines = lay(self.crew(), &self.crew_asked(), &self.roster.flipped, &self.roster.shut);
+        let seek = self.roster.seek.take().and_then(|id| self.crew().iter().position(|r| r.id == id));
+        if let Some(at) = seek.map(|i| round(self.crew(), &self.crew_asked(), i))
+            && lines.iter().any(|l| matches!(l, Line::Turn { at: own, open: false, .. } if *own == at))
+        {
+            // 那一轮收着：展开
+            if !self.roster.flipped.remove(&at) {
+                self.roster.flipped.insert(at);
+            }
+            lines = lay(self.crew(), &self.crew_asked(), &self.roster.flipped, &self.roster.shut);
+        }
         let asked = self.crew().iter().filter(|r| self.asking_for(r).is_some()).count();
         let failed = self.crew().iter().filter(|r| r.state == "failed").count();
         let mut left = x;
@@ -446,6 +480,11 @@ impl State {
                     self.hit_in(r, clip, Hit::Agents(Do::Turn(at)));
                 }
                 Line::Node { i, depth, more, last, kids, open } => {
+                    if seek == Some(i) {
+                        // 那一轮的头一行到最上面
+                        self.roster.scroll += y - ROW - 8.0 - clip[1];
+                        self.window.request_redraw();
+                    }
                     let left = x + depth as f32 * STEP;
                     let line = |k: usize| x + (k as f32 - 1.0) * STEP + 17.0;
                     let mut stroke = |r: [f32; 4]| quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL3, 1.0), 0.0, clip));
@@ -909,6 +948,16 @@ mod tests {
         let asks = [asks[0].clone(), asks[1].clone(), (900_000, "第三句".into())];
         assert_eq!(show(&all, &lay(&all, &asks, &HashSet::new(), &HashSet::new()))[0], "▾2 第二句 7/3");
         assert!(lay(&[], &asks, &HashSet::new(), &HashSet::new()).is_empty());
+        // 从对话里点过来的认得出在哪一轮
+        let (mut at, mut seen) = (None, 0);
+        for line in lay(&all, &asks, &HashSet::from([asks[0].0]), &HashSet::new()) {
+            match line {
+                Line::Turn { at: own, .. } => at = Some(own),
+                Line::Node { i, depth: 0, .. } => (seen, _) = (seen + 1, assert_eq!(Some(round(&all, &asks, i)), at)),
+                _ => {}
+            }
+        }
+        assert!(seen > 2);
     }
 
     #[test]

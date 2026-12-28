@@ -4104,6 +4104,10 @@ fn picture(line: &str) -> Option<Line> {
 /// 工具参数里最说明问题的一项
 pub fn brief(a: &Value) -> String {
     let v = ["path", "file_path", "command", "query", "pattern", "url", "name", "task", "title", "message"].iter().find_map(|k| a[*k].as_str()).or_else(|| a["questions"][0]["question"].as_str()).unwrap_or("");
+    // 一起派几个、一串步骤：写派了谁
+    let who: Vec<&str> = ["tasks", "steps"].iter().filter_map(|k| a[*k].as_array()).flatten().filter_map(|one| one["name"].as_str().or(one["id"].as_str())).collect();
+    let who = who.join("、");
+    let v = if v.is_empty() { &who } else { v };
     let line = v.lines().next().unwrap_or("");
     let short: String = line.chars().take(80).collect();
     if short.len() < v.len() { format!("{short}…") } else { short }
@@ -4384,7 +4388,7 @@ pub fn runs(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> Vec<
     }
     let folds = |n: usize, t: &Tool| {
         let settled = matches!(t.status, "完成" | "失败" | "没批准" | "没做完" | "停掉了" | "用了工具") || t.status == "在跑" && !how.asks.iter().any(|a| a.0 == t.id);
-        settled && !matches!(shapes::of_tool(&t.name), Shape::Team | Shape::Wait | Shape::Key | Shape::Image) && t.name != "read_session" && !agents.iter().any(|a| a.0 == n)
+        settled && !matches!(shapes::of_tool(&t.name), Shape::Team | Shape::Wait | Shape::Key | Shape::Image) && t.name != "read_session" && !crate::crew::leads(&t.id) && !agents.iter().any(|a| a.0 == n)
     };
     let mut runs = vec![Vec::new()];
     for (n, b) in m.blocks.iter().enumerate() {
@@ -4604,7 +4608,7 @@ fn row(t: &Tool, how: &How) -> Row {
         "交回了" => State::Done,
         _ => State::Quiet,
     };
-    Row { key: t.id.clone(), icon: t.icon.unwrap_or_else(|| icon_of(&t.name)), title, text, lines: t.lines, state, open: how.open.contains(&t.id), ..Row::default() }
+    Row { key: t.id.clone(), icon: t.icon.unwrap_or_else(|| icon_of(&t.name)), title, text, lines: t.lines, state, open: how.open.contains(&t.id), leads: !how.full && crate::crew::leads(&t.id), ..Row::default() }
 }
 
 /// 放一行，点开着就接上里面的
