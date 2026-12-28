@@ -398,6 +398,8 @@ pub enum Ask {
     Read(u64),
     /// 接着看哪个后台命令
     Attach(String),
+    /// 在那台的后台程序里开一个终端
+    Shell(String),
     /// 哪家的额度：地址、密钥名
     Usage(String, String),
     /// 存哪家的控制台登录
@@ -449,6 +451,8 @@ pub struct Aide {
     /// 那台机器上开着的终端；它们说的、接上了的，等着交给 term.rs
     /// 断线时留着，接上了换成新的
     pub terminals: Vec<Value>,
+    /// 那台的后台程序能留着人自己开的终端（term.rs 的 Stay）
+    pub shells: bool,
     /// 接上过几次：终端那边看它变了就把后台命令重新接一遍
     pub hellos: u32,
     /// 智能体开的网页（web.rs）：有哪些、来的一张画面、正看着哪个（它、多宽、多高）、复制来的
@@ -598,7 +602,7 @@ pub struct Aide {
 /// 连上那台的助手程序先说的
 pub fn greeting() -> Value {
     let client = json!({ "name": "EDITH", "version": crate::update::version(), "platform": std::env::consts::OS, "kind": "desktop" });
-    json!({ "protocol": 1, "client": client, "features": ["flow", "brief"] })
+    json!({ "protocol": 1, "client": client, "features": ["flow", "brief", "shells"] })
 }
 
 impl Aide {
@@ -609,6 +613,11 @@ impl Aide {
 
     pub fn connected(&self) -> bool {
         self.conn.is_some() && self.status.is_empty()
+    }
+
+    /// 没连成，也没打算再试
+    pub fn refused(&self) -> bool {
+        self.conn.is_none() && !self.status.is_empty() && self.again.is_none()
     }
 
     /// 断着，也没在连
@@ -1129,6 +1138,7 @@ impl Aide {
         match (what, result) {
             (Ask::Hello, Ok(v)) => {
                 self.hellos += 1;
+                self.shells = v["server"]["features"].as_array().is_some_and(|all| all.iter().any(|f| f == "shells"));
                 self.terminals = v["state"]["terminals"]["terminals"].as_array().cloned().unwrap_or_default();
                 self.browser = v["state"]["browser"].clone();
                 crate::web::again(&mut self.loads, &self.browser["downloads"]);
@@ -1234,6 +1244,8 @@ impl Aide {
             (Ask::Attach(id), Ok(v)) => self.streams.push((id, v)),
             // 刚好没了：列表马上会来
             (Ask::Attach(_), Err(_)) => {}
+            (Ask::Shell(_), Ok(_)) => {}
+            (Ask::Shell(id), Err((_, e))) => self.streams.push((id, json!({ "refused": e }))),
             (Ask::Loops, Ok(v)) => (self.loops, self.startup) = (v["tasks"].as_array().cloned(), v["startup"].as_bool()),
             (Ask::Boot, Ok(v)) => {
                 self.startup = v["startup"].as_bool();
@@ -1695,6 +1707,8 @@ impl State {
         for (id, v) in std::mem::take(&mut self.aide.streams) {
             if id.is_empty() {
                 self.terms.output(v["id"].as_str().unwrap_or(""), v["data"].as_str().unwrap_or(""));
+            } else if let Some(why) = v["refused"].as_str() {
+                self.terms.refused(&id, why);
             } else {
                 self.terms.attached(&id, &v);
             }

@@ -5132,7 +5132,7 @@ pub mod tests {
     // ---- 对着真的大脑（edith 仓库的假模型）：cargo test --release -- --ignored ----
 
     const EDITH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith");
-    const GATEWAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith.tools/tools/friday/target/release/edith-friday");
+    pub const GATEWAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith.tools/tools/friday/target/release/edith-friday");
 
     pub struct World {
         /// 什么模型都没配
@@ -5184,7 +5184,7 @@ pub mod tests {
             World { fresh: false, wait: None, hub: false, root, model, port: port.trim().to_string() }
         }
 
-        fn envs(&self) -> Vec<(String, String)> {
+        pub fn envs(&self) -> Vec<(String, String)> {
             let envs = [
                 ("EDITH_HOME", self.root.join("home").to_string_lossy().into_owned()),
                 ("EDITH_BASE_URL", format!("http://127.0.0.1:{}/v1", self.port)),

@@ -107,6 +107,8 @@ struct Data {
     /// 从「新建会话」的卡片开出去的；做完了、关掉了卡片的那几段
     started: Vec<Started>,
     done: Vec<String>,
+    /// 这台电脑：留在别的机器上的终端编号都是它开头，下回认得出是自己的
+    me: String,
 }
 
 /// 点了「新建会话」卡片上的「开始」
@@ -152,6 +154,14 @@ impl Kept {
         let file = dir.join("state.json");
         let data: Data = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         Kept { file, saved: data.clone(), data, ..Kept::default() }
+    }
+
+    pub fn me(&mut self) -> String {
+        if self.data.me.is_empty() {
+            self.data.me = format!("{}-", &crate::proto::new_id()[..8]);
+            self.save();
+        }
+        self.data.me.clone()
     }
 
     fn put(&mut self, key: &str, text: &str) {

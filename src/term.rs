@@ -1,11 +1,12 @@
 //! 终端：在对话下面开一条，本机是用户自己的 shell，远程是 ssh 过去的登录 shell。解析、滚动、选字用 alacritty_terminal，这里管画、按键、鼠标。
 //! 是人自己用的，和大脑没关系：它跑命令有自己的工具。一个地方一个，换走了还开着，切回来接着用；窗口关了一起结束。
+//! 远程的那台装了助手的，开在它那边的后台程序里（Stay）：断了线、关了窗口里面照跑，连回来接着看，关掉标签才结束；没装的才 ssh 过去开。
 //! 智能体开在后台的命令（run_in_terminal，跑在 edith-friday 里）也列在这条上：点开接着看它的输出，能按键、能停，走助手那条连接。
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -50,21 +51,21 @@ struct Ears {
 #[derive(Clone)]
 enum Out {
     Own(EventLoopSender),
-    Far(String, Arc<Mutex<Vec<(&'static str, Value)>>>),
+    Far(Arc<Mutex<Vec<(&'static str, Value)>>>),
 }
 
 impl Out {
     fn put(&self, bytes: Vec<u8>) {
         match self {
             Out::Own(tx) => drop(tx.send(Msg::Input(Cow::Owned(bytes)))),
-            Out::Far(id, queue) => queue.lock().unwrap().push(("term.write", json!({ "id": id, "data": BASE64_STANDARD.encode(bytes) }))),
+            Out::Far(queue) => queue.lock().unwrap().push(("term.write", json!({ "data": BASE64_STANDARD.encode(bytes) }))),
         }
     }
 
     fn resize(&self, size: Size) {
         match self {
             Out::Own(tx) => drop(tx.send(Msg::Resize(window(size)))),
-            Out::Far(id, queue) => queue.lock().unwrap().push(("term.resize", json!({ "id": id, "cols": size.cols, "rows": size.rows }))),
+            Out::Far(queue) => queue.lock().unwrap().push(("term.resize", json!({ "cols": size.cols, "rows": size.rows }))),
         }
     }
 }
@@ -192,12 +193,19 @@ impl Terminal {
     }
 
     /// 接着看别处开的一个：字从 feed 来
-    fn far(id: &str) -> Terminal {
+    fn far() -> Terminal {
         let size = Size { cols: 80, rows: 24 };
         let ears = Ears { said: Default::default(), wake: Arc::new(|| {}), back: Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
-        let out = Out::Far(id.to_string(), Default::default());
+        let out = Out::Far(Default::default());
         Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0 }
+    }
+
+    /// 从头看着的一个：那边刚要开
+    fn fresh(cols: usize, rows: usize) -> Terminal {
+        let mut t = Terminal::far();
+        t.replay(cols, rows, b"");
+        t
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -218,11 +226,11 @@ impl Terminal {
     }
 
     /// 要送过去的
-    fn sending(&self) -> Vec<(&'static str, Value)> {
-        match &self.out {
-            Out::Far(_, queue) => std::mem::take(&mut *queue.lock().unwrap()),
-            Out::Own(_) => Vec::new(),
-        }
+    fn sending(&self, id: &str) -> Vec<(&'static str, Value)> {
+        let Out::Far(queue) = &self.out else { return Vec::new() };
+        let mut all = std::mem::take(&mut *queue.lock().unwrap());
+        all.iter_mut().for_each(|(_, params)| params["id"] = json!(id));
+        all
     }
 
     pub fn poll(&mut self) {
@@ -298,6 +306,11 @@ impl Terminal {
             None => format!("\r\n和 {host} 断了，按回车再连\r\n"),
         }.as_bytes());
         away
+    }
+
+    /// 那边的 shell 没了：里面的程序改过的（全屏、鼠标、光标）恢复原样，上面的字留着
+    fn lost(&mut self) {
+        self.feed("\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?25h\x1b>\x1b[0m\r\n\x1b[2m那边的终端没了，重新开了一个\x1b[0m\r\n".as_bytes());
     }
 
     /// 从上到下看得见的字
@@ -545,7 +558,52 @@ pub struct Mine {
     tries: u32,
     again: Option<Instant>,
     t: Terminal,
+    /// 开在那台的后台程序里的
+    stay: Option<Stay>,
 }
+
+/// 这个程序里（哪个窗口都算）正开着的那几个：别的窗口不去接
+static OPEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+struct Stay {
+    id: String,
+    /// 正往这儿送；断过的要重新接
+    linked: bool,
+    /// 那台说过有它：后来没有了就是没了
+    known: bool,
+    /// 重新接的：以前的输出来了再换上，不闪
+    next: Option<Terminal>,
+}
+
+impl Stay {
+    fn new(id: String, linked: bool) -> Stay {
+        OPEN.lock().unwrap().insert(id.clone());
+        Stay { id, linked, known: !linked, next: None }
+    }
+}
+
+impl Drop for Stay {
+    fn drop(&mut self) {
+        OPEN.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// 远程的终端开在哪
+#[derive(PartialEq, Debug)]
+enum Way {
+    /// 那台的后台程序里
+    There,
+    /// 本机的；没有后台程序的那台，ssh 过去
+    Here,
+    /// 还在连，等一下就知道
+    Wait,
+}
+
+/// 等多久还没连上后台程序，就 ssh 过去开
+const PATIENCE: Duration = Duration::from_secs(8);
+
+/// 每次重新接，要最近多少输出：全要是 512 KB，慢线路上得等几秒
+const RECENT: usize = 96 << 10;
 
 /// 标签上写什么：shell 报的多半是「用户@机器:目录」，只留目录名；Windows 报的是程序在哪，只留程序名
 fn tab_name(title: &str) -> &str {
@@ -572,6 +630,10 @@ pub struct Terminals {
     tab: Option<String>,
     pub shown: bool,
     pub focused: bool,
+    /// 要开一个，还不知道开在哪：哪个目录的、什么时候起
+    waits: Option<(Place, Instant)>,
+    /// 关掉了的那几个（哪台的、送到了没有）：断着时关的，连上了再告诉它
+    shut: Vec<(Option<String>, String, bool)>,
     /// 从别的窗口搬过来时看着的后台命令：连上助手之前先等着
     awaited: Option<Instant>,
     /// 后台命令是助手第几次接上时接的
@@ -606,20 +668,93 @@ pub struct Job {
 
 impl Terminals {
     pub fn output(&mut self, id: &str, data: &str) {
-        if let (Some((_, t)), Ok(bytes)) = (self.far.iter_mut().find(|f| f.0 == id), BASE64_STANDARD.decode(data)) {
+        let Ok(bytes) = BASE64_STANDARD.decode(data) else { return };
+        if let Some((_, t)) = self.far.iter_mut().find(|f| f.0 == id) {
             t.feed(&bytes);
+        } else if let Some((stay, t)) = self.stay(id) {
+            stay.next.as_mut().unwrap_or(t).feed(&bytes);
         }
+    }
+
+    fn stay(&mut self, id: &str) -> Option<(&mut Stay, &mut Terminal)> {
+        self.all.iter_mut().filter_map(|m| Some((m.stay.as_mut()?, &mut m.t))).find(|(s, _)| s.id == id)
     }
 
     pub fn attached(&mut self, id: &str, v: &Value) {
         let n = |key: &str, or: u64| v[key].as_u64().unwrap_or(or) as usize;
         if let Some((_, t)) = self.far.iter_mut().find(|f| f.0 == id) {
             t.replay(n("cols", 80), n("rows", 24), &crate::proto::bytes(&v["data"]));
+        } else if let Some((stay, t)) = self.stay(id)
+            && let Some(mut next) = stay.next.take()
+        {
+            next.title = std::mem::take(&mut t.title);
+            next.replay(n("cols", 80), n("rows", 24), &crate::proto::bytes(&v["data"]));
+            *t = next;
+        }
+    }
+
+    /// 留在那台上的：断过就重新接，退了、没了的收掉。on：连着 host 那台；list：它现在有哪些。回要送过去的：做什么、带什么、哪一个
+    fn keep_up(&mut self, host: &Option<String>, on: bool, list: &[Value]) -> Vec<(&'static str, Value, String)> {
+        let mut asks = Vec::new();
+        for m in &mut self.all {
+            let Some(s) = m.stay.as_mut().filter(|_| !m.t.ended) else { continue };
+            // 断着的时候打的不要了：看不见它现在什么样，连上了忽然全打进去要出事
+            if !s.linked {
+                m.t.sending("");
+            }
+            if !on || m.place.host != *host {
+                (s.linked, s.next) = (false, None);
+                continue;
+            }
+            match list.iter().find(|t| t["id"] == s.id.as_str()) {
+                // 自己退的（打了 exit）
+                Some(v) if v["running"] != true => {
+                    (m.t.ended, m.brief) = (true, m.born.elapsed().as_secs() < 3);
+                    self.shut.push((host.clone(), s.id.clone(), false));
+                }
+                Some(_) => {
+                    s.known = true;
+                    if !s.linked {
+                        (s.linked, s.next) = (true, Some(Terminal::far()));
+                        asks.push(("term.attach", json!({ "id": s.id, "most": RECENT }), s.id.clone()));
+                    }
+                }
+                // 那台重启过、后台程序换过：看到它时再开一个
+                None if s.known || !s.linked => {
+                    m.t.lost();
+                    (m.t.ended, m.brief, m.again) = (true, true, Some(Instant::now()));
+                }
+                None => {}
+            }
+        }
+        for (_, id, sent) in self.shut.iter_mut().filter(|s| on && s.0 == *host && !s.2) {
+            *sent = true;
+            asks.push(("term.close", json!({ "id": id }), id.clone()));
+        }
+        asks
+    }
+
+    /// 上次留在那边的：dir 这个目录的、还在跑的、没有别人看着的，先开的在前。
+    /// 编号以 me 开头的是这台电脑留下的：那边还没发觉线断了（以为有人看着）也接得回来
+    fn left(&self, list: &[Value], me: &str, dir: &str) -> Vec<String> {
+        let open = OPEN.lock().unwrap();
+        let here = |t: &&Value| t["conversationID"] == "" && t["running"] == true && t["directory"] == dir;
+        let free = |id: &&str| !open.contains(*id) && !self.shut.iter().any(|s| s.1 == *id);
+        let ours = |t: &&Value| t["watched"] == false || t["id"].as_str().is_some_and(|id| id.starts_with(me));
+        list.iter().filter(here).filter(ours).filter_map(|t| t["id"].as_str()).filter(free).map(str::to_string).collect()
+    }
+
+    /// 那边没开成
+    pub fn refused(&mut self, id: &str, why: &str) {
+        if let Some(m) = self.all.iter_mut().find(|m| m.stay.as_ref().is_some_and(|s| s.id == id)) {
+            m.t.feed(format!("开不了终端：{why}。按回车再试\r\n").as_bytes());
+            (m.t.ended, m.brief) = (true, true);
         }
     }
 
     pub fn sending(&self) -> Vec<(&'static str, Value)> {
-        self.far.iter().flat_map(|(_, t)| t.sending()).collect()
+        let stays = self.all.iter().filter_map(|m| Some((&m.stay.as_ref()?.id, &m.t)));
+        self.far.iter().map(|(id, t)| (id, t)).chain(stays).flat_map(|(id, t)| t.sending(id)).collect()
     }
 }
 
@@ -678,7 +813,10 @@ impl State {
             return;
         };
         let seen = self.terms.tab.is_none() && self.shell_at() == Some(at);
-        self.terms.all.remove(at);
+        let m = self.terms.all.remove(at);
+        if let Some(s) = m.stay.as_ref().filter(|_| !m.t.ended) {
+            self.terms.shut.push((m.place.host.clone(), s.id.clone(), false));
+        }
         if seen {
             self.pick_near(i);
         }
@@ -775,9 +913,8 @@ impl State {
             return;
         };
         if shown && !self.terms.far.iter().any(|f| f.0 == id) {
-            self.terms.far.push((id.clone(), Terminal::far(&id)));
-            // 远程的先要最近这些：全要是 512 KB，慢线路上得等几秒
-            let most = if self.place.as_ref().is_some_and(|p| p.host.is_some()) { json!(96 << 10) } else { Value::Null };
+            self.terms.far.push((id.clone(), Terminal::far()));
+            let most = if self.place.as_ref().is_some_and(|p| p.host.is_some()) { json!(RECENT) } else { Value::Null };
             self.aide.ask("term.attach", json!({ "id": id, "most": most }), crate::aide::Ask::Attach(id.clone()));
         }
         if let Some((_, t)) = self.terms.far.iter_mut().find(|f| f.0 == id) {
@@ -817,9 +954,90 @@ impl State {
         }
     }
 
+    /// 开在哪
+    fn way(&self, place: &Place) -> Way {
+        let (aide, linked) = (&self.aide, self.brain.connected());
+        if place.host.is_none() || aide.absent() {
+            return Way::Here;
+        }
+        if aide.connected() {
+            return if aide.shells && linked { Way::There } else if aide.shells { Way::Wait } else { Way::Here };
+        }
+        // 断着，正在重连：它那边有，等连上（隔多久都等，这会儿 ssh 也过不去）
+        if aide.shells && !linked {
+            return Way::Wait;
+        }
+        let coming = self.brain.has_conn() || self.retries > 0;
+        let late = self.terms.waits.as_ref().is_some_and(|(p, since)| p == place && since.elapsed() >= PATIENCE);
+        if coming && !late && !aide.refused() { Way::Wait } else { Way::Here }
+    }
+
+    /// 在那台的后台程序里开：上次留下的接着，没有才开新的
+    fn open_stay(&mut self, place: Place) {
+        let mine = |id: String, linked: bool, seen: u64, t: Terminal| {
+            let win = Arc::new(AtomicU32::new(self.proxy.win));
+            Mine { place: place.clone(), win, seen, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: Some(Stay::new(id, linked)) }
+        };
+        let (seen, at) = (self.next_seen(), self.shell_at());
+        if at.is_none() {
+            let left = self.terms.left(&self.aide.terminals, &self.kept.borrow_mut().me(), &self.brain.workspace);
+            if !left.is_empty() {
+                let all: Vec<Mine> = left.into_iter().zip(seen..).map(|(id, seen)| mine(id, false, seen, Terminal::far())).collect();
+                self.terms.all.extend(all);
+                return;
+            }
+        }
+        let id = format!("{}{}", self.kept.borrow_mut().me(), crate::proto::new_id());
+        let (body, cw) = (self.terms.body, self.terms.cw.max(1.0));
+        let gone = at.filter(|at| self.terms.all[*at].t.ended);
+        // 换掉没了的那个：上面的字留着，新的接在下面
+        let t = match gone {
+            Some(at) if self.terms.all[at].stay.is_some() => {
+                let mut t = std::mem::replace(&mut self.terms.all[at].t, Terminal::far());
+                (t.ended, t.code) = (false, None);
+                t
+            }
+            _ if body[3] < CELL_H => Terminal::fresh(80, 24),
+            _ => Terminal::fresh((body[2] / cw) as usize, (body[3] / CELL_H) as usize),
+        };
+        let size = t.size;
+        let new = mine(id.clone(), true, seen, t);
+        match gone {
+            Some(at) => self.terms.all[at] = new,
+            None => self.terms.all.push(new),
+        }
+        let params = json!({ "id": id, "workingDirectory": self.brain.workspace, "cols": size.cols, "rows": size.rows });
+        self.aide.ask("term.open", params, crate::aide::Ask::Shell(id));
+    }
+
+    /// 每帧：留在那台上的跟着变
+    fn follow_stays(&mut self) {
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        let on = self.aide.connected() && self.aide.shells;
+        for (method, params, id) in self.terms.keep_up(&host, on, &self.aide.terminals) {
+            self.aide.ask(method, params, crate::aide::Ask::Attach(id));
+        }
+    }
+
     /// 起一个，看着它；正看着的那个退了就换掉它
     pub fn open_terminal(&mut self) {
         let Some(place) = self.place.clone() else { return };
+        match self.way(&place) {
+            Way::Wait => {
+                self.terms.tab = None;
+                self.terms.waits.take_if(|w| w.0 != place);
+                let late = self.terms.waits.get_or_insert_with(|| (place, Instant::now())).1 + PATIENCE;
+                if late > Instant::now() {
+                    self.wake_by(late);
+                }
+                return;
+            }
+            Way::There => {
+                (self.terms.waits, self.terms.tab, self.terms.focused) = (None, None, true);
+                return self.open_stay(place);
+            }
+            Way::Here => self.terms.waits = None,
+        }
         let gone = self.shell_at().filter(|at| self.terms.all[*at].t.ended);
         let seen = self.next_seen();
         let win = Arc::new(AtomicU32::new(self.proxy.win));
@@ -828,7 +1046,7 @@ impl State {
             let _ = proxy.send_event((to.load(Ordering::Relaxed), crate::UserEvent::Wake));
         }) {
             Ok(t) => {
-                let mine = Mine { place, win, seen, born: Instant::now(), brief: false, tries: 0, again: None, t };
+                let mine = Mine { place, win, seen, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: None };
                 match gone {
                     Some(at) => self.terms.all[at] = Mine { tries: self.terms.all[at].tries, ..mine },
                     None => self.terms.all.push(mine),
@@ -845,8 +1063,15 @@ impl State {
     /// 搬去别的窗口：自己开的这几个，和正看着的后台命令
     pub fn hand_terminals(&mut self) -> (Vec<Mine>, Option<String>) {
         let here = self.place.clone();
-        let (go, stay) = std::mem::take(&mut self.terms.all).into_iter().partition(|m| Some(&m.place) == here.as_ref());
+        let (mut go, stay): (Vec<Mine>, _) = std::mem::take(&mut self.terms.all).into_iter().partition(|m| Some(&m.place) == here.as_ref());
         self.terms.all = stay;
+        // 这边不看了：不然要关的窗口关掉之前看见一个都没有，又开一个
+        (self.terms.shown, self.terms.focused) = (false, false);
+        // 那个窗口走它自己的连接去接
+        for s in go.iter_mut().filter_map(|m| m.stay.as_mut()).filter(|s| s.linked) {
+            (s.linked, s.next) = (false, None);
+            self.aide.ask("term.detach", json!({ "id": s.id }), crate::aide::Ask::Attach(s.id.clone()));
+        }
         (go, self.terms.tab.clone())
     }
 
@@ -861,6 +1086,7 @@ impl State {
     pub fn follow_shells(&mut self) {
         // shell 自己退的（打了 exit）：收掉
         let had = self.shell_at().is_some();
+        self.follow_stays();
         self.terms.all.retain_mut(|m| {
             let was = m.t.ended;
             m.t.poll();
@@ -882,7 +1108,9 @@ impl State {
         if let Some(at) = again.filter(|at| *at > Instant::now()) {
             self.wake_by(at);
         }
-        let due = again.is_some_and(|at| at <= Instant::now());
+        // 等着看开在哪的：换了地方就不开了
+        self.terms.waits.take_if(|w| Some(&w.0) != self.place.as_ref());
+        let due = self.terms.waits.is_some() || again.is_some_and(|at| at <= Instant::now());
         if self.terms.shown && self.terms.tab.is_none() && self.place.is_some() && (due || self.shell().is_none()) {
             let focused = self.terms.focused;
             self.open_terminal();
@@ -899,17 +1127,23 @@ impl State {
         let left = self.bar_left(r);
         self.text.push(Src::Icon(Icon::Terminal, 16), left + 14.0, y + 6.0, NO_CLIP, look::DIM);
         let place = self.place.as_ref().map(Place::detail).unwrap_or_default();
-        // 写什么、退了没有；鼠标停上去说全的
-        let mine = shells.iter().map(|i| &self.terms.all[*i].t).map(|t| (tab_name(&t.title).to_string(), t.ended, if t.title.is_empty() { place.clone() } else { format!("{} · {place}", t.title) }));
-        let theirs = jobs.iter().map(|j| (j.command.lines().next().unwrap_or(""), !j.running)).map(|(line, over)| (line.to_string(), over, line.to_string()));
-        let tabs: Vec<(String, bool, String)> = mine.chain(theirs).collect();
+        // 写什么、后面跟着什么；鼠标停上去说全的
+        let over = |over: bool| if over { "（已退出）" } else { "" };
+        let mine = shells.iter().map(|i| &self.terms.all[*i]).map(|m| {
+            let (t, cut) = (&m.t, m.stay.as_ref().is_some_and(|s| !s.linked));
+            let whole = if t.title.is_empty() { place.clone() } else { format!("{} · {place}", t.title) };
+            (tab_name(&t.title).to_string(), if cut && !t.ended { "（断开了）" } else { over(t.ended) }, if cut && !t.ended { format!("{whole}\n里面的照跑，连上了接着看") } else { whole })
+        });
+        let theirs = jobs.iter().map(|j| (j.command.lines().next().unwrap_or(""), !j.running)).map(|(line, done)| (line.to_string(), over(done), line.to_string()));
+        let tabs: Vec<(String, &str, String)> = mine.chain(theirs).collect();
         let on = match &self.terms.tab {
             Some(id) => jobs.iter().position(|j| j.id == *id).map(|k| k + shells.len()),
             None => self.shell_at().and_then(|at| shells.iter().position(|i| *i == at)),
         };
-        let (gone, gw, _) = self.text.label("（已退出）", 12.0, false, None);
-        let faces: Vec<(u64, f32, f32)> = tabs.iter().map(|t| self.text.label(&t.0, 12.0, false, Some(TAB - if t.1 { gw } else { 0.0 }))).collect();
-        let wide: Vec<f32> = faces.iter().zip(&tabs).map(|(f, t)| f.1 + 34.0 + if t.1 { gw } else { 0.0 }).collect();
+        let tails: Vec<Option<(u64, f32, f32)>> = tabs.iter().map(|t| (!t.1.is_empty()).then(|| self.text.label(t.1, 12.0, false, None))).collect();
+        let tail = |i: usize| tails[i].map_or(0.0, |t| t.1);
+        let faces: Vec<(u64, f32, f32)> = tabs.iter().enumerate().map(|(i, t)| self.text.label(&t.0, 12.0, false, Some(TAB - tail(i)))).collect();
+        let wide: Vec<f32> = faces.iter().enumerate().map(|(i, f)| f.1 + 34.0 + tail(i)).collect();
         let area = [left + 36.0, plus[0] - 4.0];
         let ends: Vec<f32> = wide.iter().scan(0.0, |at, w| { *at += w + 2.0; Some(*at) }).collect();
         let (all, room) = (ends.last().copied().unwrap_or(0.0), area[1] - area[0]);
@@ -941,7 +1175,7 @@ impl State {
             if over {
                 self.explain(&tabs[i].2, seen(tab), NO_CLIP);
             }
-            if tabs[i].1 {
+            if let Some((gone, ..)) = tails[i] {
                 self.text.push(Src::Label(gone), x + 9.0 + lw, y + (28.0 - lh) / 2.0, clip, look::FAINT);
             }
             let b = [x + tab[2] - 23.0, y + 4.0, 20.0, 20.0];
@@ -984,6 +1218,9 @@ impl State {
             if more {
                 self.wake_by(Instant::now() + SETTLE);
             }
+        } else if self.terms.waits.is_some() {
+            let (k, ..) = self.text.label(if self.aide.shells { "断着，连上了就开" } else { "正在连…" }, 13.0, false, None);
+            self.text.push(Src::Label(k), body[0], body[1] + 2.0, NO_CLIP, look::DIM);
         }
     }
 
@@ -1196,21 +1433,133 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "要编好的 edith-friday"]
+    fn a_shell_left_there_goes_on_without_the_line() {
+        use crate::proto::{Conn, Incoming};
+        struct Line {
+            conn: Conn,
+            list: Vec<Value>,
+            asked: HashMap<u64, String>,
+        }
+        let mut w = crate::brain::tests::World::new("stay");
+        w.hub = true;
+        let host = Some("那台".to_string());
+        let connect = || {
+            let envs: Vec<_> = w.envs().into_iter().chain([("SHELL".to_string(), "/bin/sh".to_string())]).collect();
+            let mut conn = Conn::spawn(crate::brain::tests::GATEWAY, &["--attach".into()], &envs, "网关".into(), || {}).unwrap();
+            let want = conn.request("hello", crate::aide::greeting());
+            loop {
+                match conn.rx.recv_timeout(Duration::from_secs(40)).unwrap() {
+                    Incoming::Reply { id, result } if id == want => {
+                        let v = result.unwrap();
+                        assert!(v["server"]["features"].as_array().unwrap().contains(&json!("shells")), "{v}");
+                        return Line { conn, list: v["state"]["terminals"]["terminals"].as_array().unwrap().clone(), asked: HashMap::new() };
+                    }
+                    _ => {}
+                }
+            }
+        };
+        // 界面每帧做的
+        let turn = |line: &mut Option<Line>, terms: &mut Terminals| {
+            let Some(l) = line else { return assert!(terms.keep_up(&host, false, &[]).is_empty() && terms.sending().is_empty()) };
+            match l.conn.rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(Incoming::Event { method, params }) if method == "terminals" => l.list = params["terminals"].as_array().unwrap().clone(),
+                Ok(Incoming::Event { method, params }) if method == "term.output" => terms.output(params["id"].as_str().unwrap(), params["data"].as_str().unwrap()),
+                Ok(Incoming::Reply { id, result }) => {
+                    if let (Some(id), Ok(v)) = (l.asked.remove(&id), result) {
+                        terms.attached(&id, &v);
+                    }
+                }
+                _ => {}
+            }
+            for (method, params, id) in terms.keep_up(&host, true, &l.list) {
+                l.asked.insert(l.conn.request(method, params), id);
+            }
+            for (method, params) in terms.sending() {
+                l.conn.request(method, params);
+            }
+        };
+        let until = |line: &mut Option<Line>, terms: &mut Terminals, what: &str, done: &dyn Fn(&Terminals, &[Value]) -> bool| {
+            let t = Instant::now();
+            while !done(terms, line.as_ref().map_or(&[], |l| &l.list)) {
+                let screens: Vec<String> = terms.all.iter().map(|m| m.t.screen()).collect();
+                assert!(t.elapsed().as_secs() < 40, "等不到：{what}\n{:?}\n{screens:?}", line.as_ref().map(|l| &l.list));
+                turn(line, terms);
+            }
+        };
+        let dir = w.root.join("work").to_string_lossy().into_owned();
+        let place = Place { host: host.clone(), dir: dir.clone() };
+        let mine = |id: &str, linked: bool, t: Terminal| Mine { place: place.clone(), win: Default::default(), seen: 1, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: Some(Stay::new(id.into(), linked)) };
+        let shows = |terms: &Terminals, i: usize, word: &str| terms.all[i].t.screen().contains(word);
+
+        let (mut line, mut terms) = (Some(connect()), Terminals::default());
+        for id in ["我-1", "我-2"] {
+            terms.all.push(mine(id, true, Terminal::fresh(80, 24)));
+            line.as_mut().unwrap().conn.request("term.open", json!({ "id": id, "workingDirectory": dir, "cols": 80, "rows": 24 }));
+        }
+        until(&mut line, &mut terms, "开好", &|_, list| list.len() == 2);
+        terms.all[0].t.write("i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo tick$i; sleep 0.1; done; echo all-$((40+2))\r");
+        until(&mut line, &mut terms, "跑起来", &|t, _| shows(t, 0, "tick5\r") || shows(t, 0, "tick5"));
+        // 正开着的，别的窗口不去接
+        assert!(terms.left(&line.as_ref().unwrap().list, "我-", &dir).is_empty());
+
+        // 线断了：看得见以前的；这时打的不算，连上了也不补
+        line = None;
+        turn(&mut line, &mut terms);
+        assert!(shows(&terms, 0, "tick5") && !terms.all[0].stay.as_ref().unwrap().linked);
+        terms.all[0].t.write("echo lost-$((1+1))\r");
+        // 断着时关掉一个：先记着
+        let closed = terms.all.remove(1);
+        terms.shut.push((host.clone(), "我-2".into(), false));
+        drop(closed);
+        std::thread::sleep(Duration::from_secs(4));
+
+        // 连回来：断着的那会儿它跑完了
+        line = Some(connect());
+        until(&mut line, &mut terms, "接着看到跑完", &|t, _| shows(t, 0, "all-42"));
+        until(&mut line, &mut terms, "关了的也关了", &|_, list| list.len() == 1);
+        terms.all[0].t.write("echo typed-$((2+3))\r");
+        until(&mut line, &mut terms, "照样能打字", &|t, _| shows(t, 0, "typed-5"));
+        assert!(!shows(&terms, 0, "lost"), "{}", terms.all[0].t.screen());
+
+        // 程序关了再开：自己留下的认得出来；别人的要没人看着才接，别的目录的不接
+        drop(terms);
+        let mut terms = Terminals::default();
+        let list = line.as_ref().unwrap().list.clone();
+        assert_eq!(list[0]["watched"], true, "{list:?}");
+        assert_eq!(terms.left(&list, "我-", &dir), ["我-1"]);
+        assert!(terms.left(&list, "别人-", &dir).is_empty() && terms.left(&list, "我-", "/别处").is_empty());
+        line = None;
+        until(&mut line, &mut terms, "", &|_, _| true);
+        std::thread::sleep(Duration::from_millis(500));
+        line = Some(connect());
+        assert_eq!(terms.left(&line.as_ref().unwrap().list, "别人-", &dir), ["我-1"]);
+        terms.all.push(mine("我-1", false, Terminal::far()));
+        until(&mut line, &mut terms, "接回来", &|t, _| shows(t, 0, "typed-5"));
+
+        // 那边的后台程序没了：说一声，看到它时再开；上面的字留着
+        let entry: Value = serde_json::from_slice(&std::fs::read(w.root.join("home/friday/serve.json")).unwrap()).unwrap();
+        std::process::Command::new("kill").args(["-9", &entry["pid"].to_string()]).status().unwrap();
+        until(&mut line, &mut terms, "说没了", &|t, _| t.all[0].t.ended);
+        assert!(shows(&terms, 0, "那边的终端没了") && shows(&terms, 0, "typed-5") && terms.all[0].again.is_some() && terms.all[0].brief);
+    }
+
+    #[test]
     fn a_far_terminal_replays_then_follows() {
-        let mut t = Terminal::far("T1");
+        let mut t = Terminal::far();
         // 以前的输出还没到，先来了新的；这时改大小也不算
         t.feed("后来的\r\n".as_bytes());
         t.resize(100, 40);
-        assert!(t.sending().is_empty());
+        assert!(t.sending("T1").is_empty());
         // 以前的输出里问过终端（ESC[6n 问光标在哪）：早有人回过了，不再回
         t.replay(40, 6, "\x1b[32m以前的\x1b[0m\x1b[6n\r\n".as_bytes());
         assert_eq!(t.screen().lines().map(str::trim_end).take(2).collect::<Vec<_>>(), ["以前的", "后来的"]);
-        assert!(t.sending().is_empty());
+        assert!(t.sending("T1").is_empty());
         // 往后问的回，打的字、改的大小排着等送
         t.feed(b"\x1b[6n");
         t.write("y");
         t.resize(50, 8);
-        let sent = t.sending();
+        let sent = t.sending("T1");
         assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), ["term.write", "term.write", "term.resize"]);
         assert_eq!(sent[1].1, json!({ "id": "T1", "data": "eQ==" }));
         assert_eq!(sent[2].1, json!({ "id": "T1", "cols": 50, "rows": 8 }));
@@ -1218,17 +1567,17 @@ mod tests {
 
     #[test]
     fn waits_until_the_size_settles() {
-        let mut t = Terminal::far("T1");
+        let mut t = Terminal::far();
         t.replay(80, 24, b"");
         // 头一回要多大马上给；之后一路变着的只算最后停下的
         assert!(!t.settle(100, 30));
-        assert_eq!(t.sending().len(), 1);
-        assert!((60..100).rev().all(|w| t.settle(w, 30)) && t.sending().is_empty());
+        assert_eq!(t.sending("T1").len(), 1);
+        assert!((60..100).rev().all(|w| t.settle(w, 30)) && t.sending("T1").is_empty());
         std::thread::sleep(SETTLE);
         assert!(!t.settle(60, 30));
-        assert_eq!(t.sending(), [("term.resize", json!({ "id": "T1", "cols": 60, "rows": 30 }))]);
+        assert_eq!(t.sending("T1"), [("term.resize", json!({ "id": "T1", "cols": 60, "rows": 30 }))]);
         // 变了又变回去：不用改
-        assert!(t.settle(50, 30) && !t.settle(60, 30) && t.sending().is_empty());
+        assert!(t.settle(50, 30) && !t.settle(60, 30) && t.sending("T1").is_empty());
     }
 
     #[test]
