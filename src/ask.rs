@@ -50,7 +50,7 @@ fn stops(does: &str, all: &[String]) -> String {
     if all.is_empty() {
         return "刚才在跑的已经跑完了。".into();
     }
-    let mut said = vec![format!("终端里还在跑，{does}就停了：")];
+    let mut said = vec![format!("终端里还没完，{does}就停了：")];
     said.extend(all.iter().take(MOST).map(|name| short(name)));
     if all.len() > MOST {
         said.push(format!("还有 {} 条", all.len() - MOST));
@@ -176,8 +176,8 @@ impl State {
                 question(id, format!("撤回这段会话改的 {n} 个文件？"), "都回到这段会话改之前的样子，别人后来改的留着。", "撤回")
             }
             Hit::EndShell => {
-                let (id, name) = self.ending()?;
-                question(id, "关掉这个终端？".into(), stops("关掉", name.as_slice()), "关掉")
+                let (id, going) = self.ending()?;
+                question(id, "关掉这个终端？".into(), stops("关掉", &going), "关掉")
             }
             Hit::Quit(again) => {
                 let (title, does) = if again { ("重启换上新版？", "重启") } else { ("退出 EDITH？", "退出") };
@@ -320,8 +320,8 @@ mod tests {
         assert_eq!(labels(0, false), "删除「甲」？删掉不能恢复。取消/删除");
         assert_eq!(labels(2, true), "删除「甲」？它下面有 2 段子会话，可以一起删，也可以留着。\n还在干活的会先停下。\n删掉不能恢复。取消/只删它/一起删");
         let names = |n: usize| (1..=n).map(|i| format!("第 {i} 条 · 甲")).collect::<Vec<_>>();
-        assert_eq!(stops("退出", &names(1)), "终端里还在跑，退出就停了：\n第 1 条 · 甲");
-        assert_eq!(stops("关掉", &names(6)), "终端里还在跑，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
+        assert_eq!(stops("退出", &names(1)), "终端里还没完，退出就停了：\n第 1 条 · 甲");
+        assert_eq!(stops("关掉", &names(6)), "终端里还没完，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
         assert_eq!(stops("关掉", &[]), "刚才在跑的已经跑完了。");
         // 一起删的那个才带下面的
         assert!(session("1", "甲", 2, false).buttons.iter().all(|b| (b.0 == "一起删") == (b.2 == Hit::Sure(true))));

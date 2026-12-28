@@ -285,7 +285,11 @@ impl Terminal {
         term.scroll_display(Scroll::Bottom);
         term.selection = None;
         drop(term);
-        self.out.put(bytes.into());
+        let bytes = bytes.into();
+        if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+            self.peek.iter().for_each(|p| p.typed());
+        }
+        self.out.put(bytes);
     }
 
     pub fn paste(&self, text: &str) {
@@ -597,9 +601,17 @@ impl Mine {
         }
     }
 
-    /// 要关它了：在不在跑。本机的现看一眼
+    /// 要关它了：里面有没有没完的。本机的现看一眼
     fn check(&self, there: &[Value]) -> bool {
-        !self.t.ended && (self.t.peek.as_ref().is_some_and(|p| p.check()) || self.running(there).is_some())
+        !self.t.ended && (self.t.peek.as_ref().is_some_and(|p| p.check()) || !self.going(there).is_empty())
+    }
+
+    /// 关了就停的都有什么
+    fn going(&self, there: &[Value]) -> Vec<String> {
+        match &self.stay {
+            Some(s) => going(there, &s.id),
+            None => self.t.peek.as_ref().filter(|_| !self.t.ended).map_or(Vec::new(), |p| p.going()),
+        }
     }
 }
 
@@ -652,6 +664,13 @@ impl Afoot {
 /// 那台说的这个里面在跑的那件
 fn busy(there: &[Value], id: &str) -> Option<Afoot> {
     there.iter().find(|t| t["id"] == id).and_then(|t| Afoot::of(None, t)).filter(|a| a.running)
+}
+
+/// 那台说的这个里面关了就停的：在跑的、放到后台的、Ctrl+Z 停着的
+fn going(there: &[Value], id: &str) -> Vec<String> {
+    let Some(t) = there.iter().find(|t| t["id"] == id && t["running"] == true) else { return Vec::new() };
+    let behind = t["background"].as_array().into_iter().flatten().filter_map(|b| Some(crate::peek::said(b["name"].as_str()?, b["paused"] == true)));
+    busy(there, id).map(|a| a.name).into_iter().chain(behind).collect()
 }
 
 /// 不归哪段会话的那些：人自己开的
@@ -988,10 +1007,10 @@ impl State {
         self.brain.afar.1.iter().find(|t| t.host == *host).map_or(&[], |t| &t.shells[..])
     }
 
-    /// 关掉这个终端（标签上的、左边列着的）：里面还在跑的先问一声
+    /// 关掉这个终端（标签上的、左边列着的）：里面还有没完的先问一声
     pub fn shut_terminal(&mut self, place: Place, id: String) {
         let there = self.shells_on(&place.host);
-        if self.terms.find(&id).map_or_else(|| busy(there, &id).is_some(), |m| m.check(there)) {
+        if self.terms.find(&id).map_or_else(|| !going(there, &id).is_empty(), |m| m.check(there)) {
             self.terms.ending = Some((place, id));
             self.ask(Hit::EndShell);
         } else {
@@ -999,12 +1018,12 @@ impl State {
         }
     }
 
-    /// 正问着关不关的那个：认哪个、里面在跑什么。没有它了是 None
-    pub fn ending(&self) -> Option<(&str, Option<String>)> {
+    /// 正问着关不关的那个：认哪个、里面有什么没完。没有它了是 None
+    pub fn ending(&self) -> Option<(&str, Vec<String>)> {
         let (place, id) = self.terms.ending.as_ref()?;
         let there = self.shells_on(&place.host);
         let held = self.terms.find(id).is_some() || there.iter().any(|t| t["id"] == id.as_str());
-        held.then(|| (id.as_str(), self.terms.running(there, id).map(|a| a.name)))
+        held.then(|| (id.as_str(), self.terms.find(id).map_or_else(|| going(there, id), |m| m.going(there))))
     }
 
     pub fn end_asked(&mut self) {
@@ -2115,6 +2134,18 @@ mod tests {
         let mut other = Terminals { all: terms.leave(), ..Default::default() };
         assert_eq!((terms.all.len(), other.all.len(), other.all[0].id(), other.afoot_here(None).len()), (1, 1, Some(id.as_str()), 1));
         assert!(terms.leave().is_empty());
+        // 只有放到后台的：左边不列，关之前要问，窗口关了也交出去
+        #[cfg(unix)]
+        {
+            terms.all[0].t.write("sleep 30 &\r");
+            let t = Instant::now();
+            while !terms.all[0].check(&[]) {
+                assert!(t.elapsed().as_secs() < 20, "后台的没看到");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(terms.all[0].going(&[]).last().map(String::as_str), Some("后台：sleep 30"));
+            assert_eq!(terms.leave().len(), 1);
+        }
         other.all[0].t.ended = true;
         assert!(other.afoot_here(None).is_empty() && other.doing().next().is_none() && !other.all[0].check(&[]) && other.leave().is_empty());
         // 远程的听那台说
@@ -2123,6 +2154,13 @@ mod tests {
         let there = |busy: bool| json!({ "id": "t1", "conversationID": "", "running": true, "doing": "make", "directory": "/w", "busy": busy });
         assert!(far.running(&[there(true)]).is_some_and(|a| a.name == "make") && far.check(&[there(true)]));
         assert!(!far.check(&[there(false)]) && !far.check(&[]));
+        let behind = |busy: bool| {
+            let mut t = there(busy);
+            t["background"] = json!([{ "name": "npm run dev", "paused": false }, { "name": "vim a", "paused": true }]);
+            t
+        };
+        assert!(far.check(&[behind(false)]) && far.running(&[behind(false)]).is_none());
+        assert_eq!(far.going(&[behind(true)]), ["make", "后台：npm run dev", "停着：vim a"]);
         other.all.push(far);
         assert!(other.leave().is_empty());
     }

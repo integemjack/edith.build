@@ -21,6 +21,7 @@ pub struct Peek {
     at: String,
     front: Front,
     job: Mutex<Job>,
+    behind: Mutex<Behind>,
 }
 
 /// 最近那条跑得久的命令
@@ -36,7 +37,7 @@ pub struct Doing {
 impl Peek {
     /// login：shell 是 /usr/bin/login 起的（macOS 上默认的那种），不是我们直接起的
     pub fn start(pty: &Pty, login: bool, at: String, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Arc<Peek>> {
-        let peek = Arc::new(Peek { id: crate::proto::new_id(), at, front: Front::of(pty, login)?, job: Default::default() });
+        let peek = Arc::new(Peek { id: crate::proto::new_id(), at, front: Front::of(pty, login)?, job: Default::default(), behind: Default::default() });
         let weak = Arc::downgrade(&peek);
         let mut all = ALL.lock().unwrap();
         all.retain(|p| p.strong_count() > 0);
@@ -47,7 +48,8 @@ impl Peek {
                 // 终端关了：不看了
                 let Some(peek) = weak.upgrade() else { return };
                 let front = peek.front.look();
-                if peek.job.lock().unwrap().look(front, command_of, peek.front.shell()) {
+                let behind = peek.behind.lock().unwrap().look(peek.front.behind());
+                if peek.job.lock().unwrap().look(front, command_of, peek.front.shell()) || behind {
                     wake();
                 }
             }
@@ -65,12 +67,32 @@ impl Peek {
         self.job.lock().unwrap().due = false;
     }
 
-    /// 要关了，现看一眼在不在跑：刚开始的也算
+    /// 要关了，现看一眼在不在跑：刚开始的也算，放到后台的、Ctrl+Z 停着的也算
     pub fn check(&self) -> bool {
-        let Some(front) = self.front.look() else { return false };
-        self.job.lock().unwrap().count(|| command_of(front));
-        true
+        let front = self.front.look();
+        if let Some(front) = front {
+            self.job.lock().unwrap().count(|| command_of(front));
+        }
+        let mut behind = self.behind.lock().unwrap();
+        behind.count(self.front.behind());
+        front.is_some() || !behind.said.is_empty()
     }
+
+    /// 关了就停的都有什么
+    pub fn going(&self) -> Vec<String> {
+        let now = self.now().filter(|d| d.running).map(|d| d.name);
+        now.into_iter().chain(self.behind.lock().unwrap().said.iter().map(|b| said(&b.name, b.paused))).collect()
+    }
+
+    /// 往里打了一行：头一回之前就有的是配置文件自己起的（提示符的小帮手），不算人放到后台的
+    pub fn typed(&self) {
+        self.front.typed();
+    }
+}
+
+/// 不在前台的这一条怎么写
+pub fn said(name: &str, paused: bool) -> String {
+    format!("{}：{name}", if paused { "停着" } else { "后台" })
 }
 
 /// 现看一眼，有没有在跑的
@@ -80,11 +102,49 @@ pub fn check() -> bool {
 
 /// 在跑的各是什么、在哪个目录
 pub fn running() -> Vec<String> {
-    all().iter().filter_map(|p| p.now().filter(|d| d.running).map(|d| format!("{} · {}", d.name, p.at))).collect()
+    all().iter().flat_map(|p| p.going().into_iter().map(|name| format!("{name} · {}", p.at))).collect()
 }
 
 fn all() -> Vec<Arc<Peek>> {
     ALL.lock().unwrap().iter().filter_map(Weak::upgrade).collect()
+}
+
+/// 不在前台的一条：`命令 &` 放到后台的，按 Ctrl+Z 停着的
+#[derive(Clone, Debug)]
+pub struct Back {
+    pid: u32,
+    name: String,
+    paused: bool,
+}
+
+/// 名字不比：后台的循环一直在换
+impl PartialEq for Back {
+    fn eq(&self, other: &Back) -> bool {
+        (self.pid, self.paused) == (other.pid, other.paused)
+    }
+}
+
+#[derive(Default)]
+struct Behind {
+    last: Vec<Back>,
+    said: Vec<Back>,
+}
+
+impl Behind {
+    /// 连着两眼都在的才算：提示符、补全也常起一闪就没的。变了回 true
+    fn look(&mut self, now: Vec<Back>) -> bool {
+        let both: Vec<Back> = now.iter().filter(|b| self.last.iter().any(|l| l.pid == b.pid)).cloned().collect();
+        self.last = now;
+        let turned = both != self.said;
+        if turned {
+            self.said = both;
+        }
+        turned
+    }
+
+    fn count(&mut self, now: Vec<Back>) {
+        (self.last, self.said) = (now.clone(), now);
+    }
 }
 
 #[derive(Default)]
@@ -154,16 +214,20 @@ mod unix {
     use std::fs::File;
     use std::os::fd::AsRawFd;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     use alacritty_terminal::tty::Pty;
 
-    use super::one_line;
+    use super::{Back, one_line};
 
     pub struct Front {
         master: File,
         child: i32,
         login: bool,
+        /// shell 是哪个进程。0：还没看到
+        lead: AtomicI32,
+        /// 头一回打一行时它已经有的子进程
+        before: OnceLock<Vec<i32>>,
         /// 停在提示符上时自己管每个键（bash、zsh 这些；dash 不管）
         edits: AtomicBool,
         shell: OnceLock<String>,
@@ -171,7 +235,7 @@ mod unix {
 
     impl Front {
         pub fn of(pty: &Pty, login: bool) -> Option<Front> {
-            Some(Front { master: pty.file().try_clone().ok()?, child: pty.child().id() as i32, login, edits: Default::default(), shell: Default::default() })
+            Some(Front { master: pty.file().try_clone().ok()?, child: pty.child().id() as i32, login, lead: Default::default(), before: Default::default(), edits: Default::default(), shell: Default::default() })
         }
 
         pub fn shell(&self) -> &str {
@@ -189,6 +253,7 @@ mod unix {
             if front != self.child && !(self.login && parent(front) == self.child) {
                 return Some(front as u32);
             }
+            self.lead.store(front, Ordering::Relaxed);
             // 是 shell 自己：停在提示符上，还是循环里正换下一条
             let mut mode: libc::termios = unsafe { std::mem::zeroed() };
             if unsafe { libc::tcgetattr(fd, &mut mode) } != 0 {
@@ -201,6 +266,97 @@ mod unix {
             }
             self.edits.load(Ordering::Relaxed).then_some(front as u32)
         }
+
+        pub fn typed(&self) {
+            self.before.get_or_init(|| {
+                if self.lead.load(Ordering::Relaxed) == 0 {
+                    self.look();
+                }
+                children(self.lead.load(Ordering::Relaxed))
+            });
+        }
+
+        /// 不在前台、终端关了会跟着停的：shell 自己的子进程，一组（管道连着的）算一条
+        pub fn behind(&self) -> Vec<Back> {
+            let lead = self.lead.load(Ordering::Relaxed);
+            let Some(before) = self.before.get().filter(|_| lead > 0) else { return Vec::new() };
+            let group = |pid: i32| unsafe { libc::getpgid(pid) };
+            let home = unsafe { libc::getsid(lead) };
+            let mut seen = vec![group(lead), unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) }];
+            let mut all = Vec::new();
+            for pid in children(lead) {
+                // 不在这个终端里的（自己另开了终端的）不管
+                if before.contains(&pid) || unsafe { libc::getsid(pid) } != home || seen.contains(&group(pid)) {
+                    continue;
+                }
+                // 不理挂断的（nohup）终端关了照跑
+                let Some(paused) = state(pid).filter(|s| !s.deaf).map(|s| s.paused) else { continue };
+                seen.push(group(pid));
+                // 括号里的一串、后台的循环：看着和 shell 一样，说它正在跑的那条
+                let name = |pid: i32| command_of(pid as u32).filter(|name| name != self.shell());
+                let name = name(pid).or_else(|| children(pid).into_iter().find_map(name)).unwrap_or_else(|| "一条命令".into());
+                all.push(Back { pid: pid as u32, name, paused });
+            }
+            all
+        }
+    }
+
+    struct Now {
+        paused: bool,
+        /// 不理挂断
+        deaf: bool,
+    }
+
+    /// 它起的，先起的在前
+    #[cfg(target_os = "macos")]
+    fn children(pid: i32) -> Vec<i32> {
+        let mut all = vec![0i32; 1024];
+        let got = if pid > 0 { unsafe { libc::proc_listchildpids(pid, all.as_mut_ptr().cast(), size_of_val(&all[..]) as i32) } } else { 0 };
+        all.truncate(got.max(0) as usize);
+        all.sort_unstable();
+        all
+    }
+
+    /// 内核没带那份清单的（老的、裁过的）：一个个翻
+    #[cfg(target_os = "linux")]
+    fn children(pid: i32) -> Vec<i32> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut all: Vec<i32> = match std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            Ok(list) => list.split_whitespace().filter_map(|p| p.parse().ok()).collect(),
+            Err(_) => {
+                let every = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+                every.filter(|p: &i32| field(*p, "PPid:").is_some_and(|of| of.parse() == Ok(pid))).collect()
+            }
+        };
+        all.sort_unstable();
+        all
+    }
+
+    #[cfg(target_os = "linux")]
+    fn field(pid: i32, name: &str) -> Option<String> {
+        let all = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        all.lines().find_map(|line| line.strip_prefix(name)).map(|rest| rest.trim().to_string())
+    }
+
+    /// 完了、等着收的不算
+    #[cfg(target_os = "linux")]
+    fn state(pid: i32) -> Option<Now> {
+        let how = field(pid, "State:").filter(|s| !s.starts_with(['Z', 'X']))?;
+        let deaf = u64::from_str_radix(&field(pid, "SigIgn:")?, 16).is_ok_and(|bits| bits & 1 << (libc::SIGHUP - 1) != 0);
+        Some(Now { paused: how.starts_with(['T', 't']), deaf })
+    }
+
+    /// kinfo_proc 里的三格（libc 没写它的样子）：p_stat、p_pid、p_sigignore
+    #[cfg(target_os = "macos")]
+    fn state(pid: i32) -> Option<Now> {
+        let mut raw = [0u8; 648];
+        let (mut size, mut which) = (raw.len(), [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid]);
+        let got = unsafe { libc::sysctl(which.as_mut_ptr(), 4, raw.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+        let word = |at: usize| u32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let known = got == 0 && size == raw.len() && word(40) == pid as u32 && raw[36] != libc::SZOMB as u8;
+        known.then(|| Now { paused: raw[36] == libc::SSTOP as u8, deaf: word(232) & 1 << (libc::SIGHUP - 1) != 0 })
     }
 
     #[cfg(target_os = "macos")]
@@ -249,6 +405,17 @@ mod unix {
     pub fn command_of(_: u32) -> Option<String> {
         None
     }
+
+    #[cfg(test)]
+    pub fn alive(front: &Front, name: &str) -> bool {
+        children(front.lead.load(Ordering::Relaxed)).into_iter().any(|pid| command_of(pid as u32).is_some_and(|n| n == name))
+    }
+
+    /// 测试里起的都收掉
+    #[cfg(test)]
+    pub fn end(front: &Front) {
+        children(front.lead.load(Ordering::Relaxed)).into_iter().for_each(|pid| _ = unsafe { libc::kill(-libc::getpgid(pid), libc::SIGKILL) });
+    }
 }
 
 #[cfg(windows)]
@@ -257,7 +424,7 @@ mod windows {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 
-    use super::one_line;
+    use super::{Back, one_line};
 
     pub struct Front {
         child: u32,
@@ -276,6 +443,13 @@ mod windows {
         pub fn look(&self) -> Option<u32> {
             process(|entry| entry.th32ParentProcessID == self.child).map(|found| found.0)
         }
+
+        /// 上面那样看，放到后台的本来就算在跑
+        pub fn behind(&self) -> Vec<Back> {
+            Vec::new()
+        }
+
+        pub fn typed(&self) {}
     }
 
     /// 问不到参数，只有程序名
@@ -343,6 +517,25 @@ mod tests {
         assert_eq!(args(&["/bin/sh", "-c", "a; b"]).as_deref(), Some("sh -c a; b"));
         assert_eq!((args(&["-zsh"]).as_deref(), args(&[]), args(&[""])), (Some("zsh"), None, None));
         assert_eq!(args(&["echo", &"长".repeat(300)]).unwrap().chars().count(), 121);
+    }
+
+    #[test]
+    fn what_is_behind_stays_two_looks() {
+        let back = |pid: u32, name: &str, paused: bool| Back { pid, name: name.into(), paused };
+        let mut all = Behind::default();
+        // 一闪就没的不算；换了名字的（后台的循环）不吵
+        assert!(!all.look(vec![back(1, "一闪", false)]) && !all.look(vec![back(2, "服务", false)]) && all.said.is_empty());
+        assert!(all.look(vec![back(2, "服务", false), back(3, "vim", true)]));
+        assert_eq!(all.said, [back(2, "服务", false)]);
+        assert!(all.look(vec![back(2, "换了名字", false), back(3, "vim", true)]) && all.said.len() == 2);
+        assert!(!all.look(vec![back(2, "又换了", false), back(3, "vim", true)]));
+        // 停着的又跑起来、完了：马上知道
+        assert!(all.look(vec![back(2, "服务", false), back(3, "vim", false)]) && !all.said[1].paused);
+        assert!(all.look(vec![back(3, "vim", false)]) && all.said.len() == 1);
+        // 要关了现看的：一眼就算
+        all.count(vec![back(4, "刚起的", false)]);
+        assert_eq!((all.said.len(), all.look(vec![back(4, "刚起的", false)])), (1, false));
+        assert_eq!((said("npm run dev", false), said("vim a", true)), ("后台：npm run dev".into(), "停着：vim a".into()));
     }
 
     /// 真的 shell：直接起的，macOS 上经 login 起的
@@ -419,6 +612,35 @@ mod tests {
                         keys.write_all(b"\x03").unwrap();
                         (0..150).take_while(|_| !over()).for_each(|_| std::thread::sleep(Duration::from_millis(20)));
                     }
+                    // 打第一行之前就有的（配置文件里起的）不算：这时还没说打过字
+                    let went = |name: &str| peek.going().iter().any(|g| g == name);
+                    keys.write_all(b"sleep 401 &\r").unwrap();
+                    until("放到后台", &|| peek.front.look().is_none() && unix::alive(&peek.front, "sleep 401"));
+                    peek.typed();
+                    assert!(!peek.check() && peek.going().is_empty(), "{:?}", peek.going());
+                    // 人放到后台的：一组算一条；nohup 的终端关了照跑，不算
+                    keys.write_all(b"nohup sleep 402 >/dev/null 2>&1 &\r").unwrap();
+                    until("nohup", &|| unix::alive(&peek.front, "sleep 402"));
+                    keys.write_all(b"sleep 403 | cat &\r").unwrap();
+                    until("后台的管道", &|| went("后台：sleep 403"));
+                    assert!(peek.check() && peek.going().len() == 1 && peek.now().is_some_and(|d| !d.running), "{:?}", peek.going());
+                    keys.write_all(b"while :; do sleep 0.4; done &\r").unwrap();
+                    until("后台的循环", &|| went("后台：sleep 0.4"));
+                    // Ctrl+Z 停着的，又放到后台接着跑的，叫回前台的
+                    keys.write_all(b"sleep 404\r").unwrap();
+                    until("在跑", &|| on("sleep 404"));
+                    keys.write_all(b"\x1a").unwrap();
+                    until("停着", &|| went("停着：sleep 404") && !peek.now().is_some_and(|d| d.running));
+                    keys.write_all(b"bg\r").unwrap();
+                    until("接着跑", &|| went("后台：sleep 404"));
+                    keys.write_all(b"fg '%?404'\r").unwrap();
+                    until("回前台", &|| went("sleep 404") && !went("后台：sleep 404"));
+                    keys.write_all(b"\x03").unwrap();
+                    until("停了", &|| !went("sleep 404"));
+                    assert!(running().contains(&format!("后台：sleep 403 · {shell}")));
+                    unix::end(&peek.front);
+                    until("都完了", &|| peek.going().is_empty());
+                    assert!(!peek.check());
                     // 终端没了：不再看
                     let left = Arc::downgrade(&peek);
                     drop(peek);
