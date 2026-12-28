@@ -32,9 +32,9 @@ fn rings<'a>(news: &News, dirs: &'a Lists, apart: bool) -> Option<Option<(&'a st
     Some((!news.done || !kids || apart).then_some((dir, s)))
 }
 
-/// 终端里在跑的（哪台、哪个终端）：什么时候起的、跑完说过没有。断着线时跑完的，连回来再说；一件只说一次
+/// 终端里在跑的（哪台、哪个终端、放到后台的哪一组）：什么时候起的、跑完说过没有。断着线时跑完的，连回来再说；一件只说一次
 #[derive(Default)]
-pub struct Left(HashMap<(String, String), (i64, bool)>);
+pub struct Left(HashMap<(String, String, u32), (i64, bool)>);
 
 /// 跑完了的一件
 #[derive(Debug)]
@@ -49,7 +49,7 @@ pub struct Over {
 impl Left {
     /// 又看了一眼。tell：归这边说（只有别的电脑开着的归它说）
     pub fn note(&mut self, a: Afoot, tell: bool) -> Option<Over> {
-        let was = self.0.entry((a.place.host.clone().unwrap_or_default(), a.id.clone()));
+        let was = self.0.entry((a.place.host.clone().unwrap_or_default(), a.id.clone(), a.group));
         if a.running {
             // 列表可能是旧的（换窗口时先用着的）：说过的那件不从头来
             was.and_modify(|w| *w = if w.0 == a.since { *w } else { (a.since, false) }).or_insert((a.since, false));
@@ -64,10 +64,11 @@ impl Left {
 
     /// host 那台现在有哪些；ours：这个程序自己开着的。别的电脑上停掉的（stopped）不说
     pub fn hear(&mut self, host: &str, list: &[Value], ours: impl Fn(&str) -> bool) -> Vec<Over> {
-        list.iter().filter_map(|t| Afoot::of(Some(host), t).and_then(|a| {
-            let tell = t["stopped"] != true && (t["watched"] == false || ours(&a.id));
+        let all = list.iter().flat_map(|t| Afoot::of(Some(host), t).into_iter().map(move |(a, _)| (t, a)));
+        all.filter_map(|(t, a)| {
+            let tell = (a.group > 0 || t["stopped"] != true) && (t["watched"] == false || ours(&a.id));
             self.note(a, tell)
-        })).collect()
+        }).collect()
     }
 }
 
@@ -217,6 +218,15 @@ mod tests {
         // 从别的电脑上停掉的不说；下一件照说
         assert_eq!([hear(&[one("庚", true, 1)]), hear(&[with(one("庚", false, 9), "stopped", json!(true))])], [none.clone(), none.clone()]);
         assert_eq!([hear(&[one("庚", true, 20)]), hear(&[one("庚", false, 29)])], [none.clone(), vec![("庚".into(), 9)]]);
+        // 放到后台的各算各的：前台的停掉了它照说，前台的还在跑它也说；停着的、旧的后台程序不说是哪一组的不算
+        let behind = |t: Value, on: Value, done: Value| with(with(t, "background", on), "finished", done);
+        let bg = |group: u32, s: i64| json!({ "group": group, "name": format!("后{group}"), "paused": false, "since": at(s) });
+        let on = json!([bg(7, 2), bg(8, 3), with(bg(9, 3), "paused", json!(true)), { "name": "没说", "paused": false }]);
+        assert_eq!(hear(&[behind(one("辛", true, 1), on, json!([bg(6, 5)]))]), none);
+        assert_eq!(hear(&[behind(one("辛", true, 1), json!([bg(8, 3)]), json!([bg(6, 5), bg(7, 32), bg(9, 32)]))]), [("辛".into(), 30)]);
+        let stopped = with(one("辛", false, 40), "stopped", json!(true));
+        assert_eq!(hear(&[behind(stopped.clone(), Value::Null, json!([bg(7, 32), bg(8, 43)]))]), [("辛".into(), 40)]);
+        assert_eq!(hear(&[behind(stopped, Value::Null, json!([bg(7, 32), bg(8, 43)]))]), none);
         // 会话的后台命令、旧的后台程序（没说在跑什么）、退掉了的不算
         let odd = |busy: bool, since: i64| [with(one("丁", busy, since), "conversationID", json!("S")), with(one("戊", busy, since), "doing", Value::Null), with(one("己", busy, since), "running", json!(busy))];
         assert_eq!([hear(&odd(true, 1)), hear(&odd(false, 9))], [none.clone(), none]);

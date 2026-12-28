@@ -201,16 +201,16 @@ impl State {
     /// 会话列表里列着的终端
     pub fn pop_afoot(&mut self, n: usize) {
         let Some(a) = self.afoot_at(n).cloned() else { return };
-        let halt = a.running.then_some(("停掉这个命令", Hit::Context(Do::Halt)));
+        let halt = (a.running && a.stops).then_some(("停掉这个命令", Hit::Context(Do::Halt)));
         self.pop(halt.into_iter().chain([("关掉这个终端", Hit::Context(Do::End))]).collect());
         if let Some(p) = &mut self.popup {
             p.shell = Some(a);
         }
     }
 
-    /// 菜单开着的是哪个终端的
-    pub fn popped_shell(&self) -> Option<&str> {
-        self.popup.as_ref()?.shell.as_ref().map(|a| a.id.as_str())
+    /// 菜单开着的是哪个终端里的哪件
+    pub fn popped_shell(&self) -> Option<&Afoot> {
+        self.popup.as_ref()?.shell.as_ref()
     }
 
     /// 会话列表怎么排

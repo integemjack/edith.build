@@ -779,7 +779,7 @@ impl State {
     fn draw_afoot(&mut self, a: Afoot, y: f32, now: i64, list: [f32; 4], quads: &mut Vec<Quad>) {
         let wide = self.side();
         let (right, r) = (wide - 19.0, [8.0, y + 1.0, wide - 17.0, ROW_H - 2.0]);
-        let over = self.over_in(r, list) || self.popped_shell() == Some(a.id.as_str());
+        let over = self.over_in(r, list) || self.popped_shell().is_some_and(|p| p.is(&a));
         if over {
             quads.push(self.tint(r, look::FILL1, 6.0, list));
         }
@@ -790,8 +790,8 @@ impl State {
         let (says, short) = match halted {
             Some(_) if stopping.is_some() => ("正在停", Some("正在停")),
             Some(_) => ("没停下来，还在跑", Some("没停下")),
-            None if a.running => ("终端里在跑", None),
-            None => ("终端里跑完了，还没看", None),
+            None if a.running => (if a.group > 0 { "终端里放到后台在跑" } else { "终端里在跑" }, None),
+            None => (if a.group > 0 { "终端里放到后台的跑完了，还没看" } else { "终端里跑完了，还没看" }, None),
         };
         if let Some(left) = stopping {
             self.wake_by(Instant::now() + left);

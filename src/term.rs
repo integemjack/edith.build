@@ -29,7 +29,7 @@ use crate::cards::Card;
 use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
 use crate::look;
-use crate::peek::Peek;
+use crate::peek::{Doing, Peek};
 use crate::places::Place;
 use crate::icon::Icon;
 use crate::text::{Src, TextSys};
@@ -584,20 +584,31 @@ impl Mine {
         self.stay.as_ref().map(|s| &s.id).or(self.t.peek.as_ref().map(|p| &p.id)).map(String::as_str)
     }
 
-    /// 本机的：在跑、跑完了的那件，还没看过（让它停的不用看）
-    fn doing(&self) -> Option<(Afoot, bool)> {
-        let p = self.t.peek.as_ref().filter(|_| !self.t.ended)?;
-        let d = p.now()?;
-        let a = Afoot { place: self.place.clone(), id: p.id.clone(), name: d.name, since: d.since, running: d.running };
-        let due = d.due && halted(&a).is_none();
-        Some((a, due))
+    /// 本机的：在跑、跑完了的那几件（前台一件，放到后台的各一件），还没看过（让它停的不用看）
+    fn doing(&self) -> Vec<(Afoot, bool)> {
+        let Some(p) = self.t.peek.as_ref().filter(|_| !self.t.ended) else { return Vec::new() };
+        let one = |d: Doing| {
+            let a = Afoot { place: self.place.clone(), id: p.id.clone(), group: d.group, stops: true, name: d.name, since: d.since, running: d.running };
+            let due = d.due && halted(&a).is_none();
+            (a, due)
+        };
+        p.now().into_iter().chain(p.behind()).map(one).collect()
     }
 
-    /// 里面在跑的那件。there：那台说的各个终端，远程的看它
-    fn running(&self, there: &[Value]) -> Option<Afoot> {
+    /// 正看着：跑完了的都算看过了
+    fn saw(&mut self, there: &[Value]) {
+        if let Some(s) = &mut self.stay {
+            s.due = false;
+            s.seen = there.iter().find(|t| t["id"] == s.id.as_str()).map(|t| over(t).map(|o| o.0).collect());
+        }
+        self.t.peek.iter().for_each(|p| p.seen());
+    }
+
+    /// 里面在跑的那几件。there：那台说的各个终端，远程的看它
+    fn running(&self, there: &[Value]) -> Vec<Afoot> {
         match &self.stay {
             Some(s) => busy(there, &s.id),
-            None => self.doing().map(|d| d.0).filter(|a| a.running),
+            None => self.doing().into_iter().map(|d| d.0).filter(|a| a.running).collect(),
         }
     }
 
@@ -622,19 +633,21 @@ pub fn opened(id: &str) -> bool {
     OPEN.lock().unwrap().contains(id)
 }
 
-/// 从左边让它停的（哪个终端）：在跑的那件是什么时候起的、什么时候让它停的
-static HALTED: LazyLock<Mutex<HashMap<String, (i64, Instant)>>> = LazyLock::new(Default::default);
+/// 从左边让它停的（哪个终端、哪一组）：在跑的那件是什么时候起的、什么时候让它停的
+static HALTED: LazyLock<Mutex<Halts>> = LazyLock::new(Default::default);
+type Halts = HashMap<(String, u32), (i64, Instant)>;
 
 fn note_halt(a: &Afoot) {
-    HALTED.lock().unwrap().insert(a.id.clone(), (a.since, Instant::now()));
+    HALTED.lock().unwrap().insert((a.id.clone(), a.group), (a.since, Instant::now()));
 }
 
 /// 让它停了多久。没让它停、又跑起别的来了是 None
 pub fn halted(a: &Afoot) -> Option<Duration> {
     let mut all = HALTED.lock().unwrap();
-    let (since, at) = *all.get(&a.id)?;
+    let key = (a.id.clone(), a.group);
+    let (since, at) = *all.get(&key)?;
     if a.running && a.since != since {
-        all.remove(&a.id);
+        all.remove(&key);
         return None;
     }
     Some(at.elapsed())
@@ -645,6 +658,10 @@ pub fn halted(a: &Afoot) -> Option<Duration> {
 pub struct Afoot {
     pub place: Place,
     pub id: String,
+    /// 放到后台的是哪一组进程；0 是前台的
+    pub group: u32,
+    /// 停得了：放到后台的要那台的网关会才行（常驻的先换了新的、网关还是旧的时不会）
+    pub stops: bool,
     /// 命令
     pub name: String,
     /// 从什么时候起在跑、什么时候跑完的
@@ -653,24 +670,42 @@ pub struct Afoot {
 }
 
 impl Afoot {
-    /// host 那台说的一个；旧的后台程序不说在跑什么，没有
-    pub fn of(host: Option<&str>, t: &Value) -> Option<Afoot> {
-        let name = t["doing"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true)?;
-        let place = Place { host: host.map(str::to_string), dir: t["directory"].as_str()?.into() };
-        Some(Afoot { place, id: t["id"].as_str()?.into(), name: name.into(), since: parse_iso(t["since"].as_str().unwrap_or("")), running: t["busy"] == true })
+    /// host 那台说的这个终端里的几件，和没人看着时跑完的是不是。旧的后台程序不说在跑什么，没有；不说是哪一组的停不了，不列
+    pub fn of(host: Option<&str>, t: &Value) -> Vec<(Afoot, bool)> {
+        let (Some(id), Some(dir)) = (t["id"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true), t["directory"].as_str()) else { return Vec::new() };
+        let one = |v: &Value, name: &str, group: u32, running: bool| {
+            let place = Place { host: host.map(str::to_string), dir: dir.into() };
+            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: name.into(), since: parse_iso(v["since"].as_str().unwrap_or("")), running }, v["unseen"] == true)
+        };
+        let front = t["doing"].as_str().map(|name| one(t, name, 0, t["busy"] == true));
+        let behind = |key: &str, running: bool| {
+            let all = t[key].as_array().into_iter().flatten().filter(|b| b["paused"] != true);
+            all.filter_map(|b| Some(one(b, b["name"].as_str()?, b["group"].as_u64()? as u32, running))).collect::<Vec<_>>()
+        };
+        front.into_iter().chain(behind("background", true)).chain(behind("finished", false)).collect()
+    }
+
+    /// 是同一件
+    pub fn is(&self, other: &Afoot) -> bool {
+        (&self.id, self.group) == (&other.id, other.group)
     }
 }
 
-/// 那台说的这个里面在跑的那件
-fn busy(there: &[Value], id: &str) -> Option<Afoot> {
-    there.iter().find(|t| t["id"] == id).and_then(|t| Afoot::of(None, t)).filter(|a| a.running)
+/// 那台说的这个里面放到后台的、跑完了的（哪一组、什么时候完的），和完的时候有没有人看着（没有是 true）
+fn over(t: &Value) -> impl Iterator<Item = ((u32, i64), bool)> {
+    Afoot::of(None, t).into_iter().filter(|(a, _)| !a.running && a.group > 0).map(|(a, unseen)| ((a.group, a.since), unseen))
+}
+
+/// 那台说的这个里面在跑的那几件
+fn busy(there: &[Value], id: &str) -> Vec<Afoot> {
+    there.iter().filter(|t| t["id"] == id).flat_map(|t| Afoot::of(None, t)).map(|a| a.0).filter(|a| a.running).collect()
 }
 
 /// 那台说的这个里面关了就停的：在跑的、放到后台的、Ctrl+Z 停着的
 fn going(there: &[Value], id: &str) -> Vec<String> {
     let Some(t) = there.iter().find(|t| t["id"] == id && t["running"] == true) else { return Vec::new() };
     let behind = t["background"].as_array().into_iter().flatten().filter_map(|b| Some(crate::peek::said(b["name"].as_str()?, b["paused"] == true)));
-    busy(there, id).map(|a| a.name).into_iter().chain(behind).collect()
+    t["doing"].as_str().filter(|_| t["busy"] == true).map(str::to_string).into_iter().chain(behind).collect()
 }
 
 /// 不归哪段会话的那些：人自己开的
@@ -689,12 +724,14 @@ struct Stay {
     /// 里面在跑；没看着的时候跑完了
     busy: bool,
     due: bool,
+    /// 放到后台的，跑完了看过的（哪一组、什么时候完的）。刚接上还不知道
+    seen: Option<HashSet<(u32, i64)>>,
 }
 
 impl Stay {
     fn new(id: String, linked: bool) -> Stay {
         OPEN.lock().unwrap().insert(id.clone());
-        Stay { id, linked, known: !linked, next: None, busy: false, due: false }
+        Stay { id, linked, known: !linked, next: None, busy: false, due: false, seen: None }
     }
 }
 
@@ -840,6 +877,8 @@ impl Terminals {
                     s.known = true;
                     s.due |= v["unseen"] == true || s.busy && v["busy"] != true;
                     s.busy = v["busy"] == true;
+                    // 接上之前就跑完的：没人看着时完的才算没看过
+                    s.seen.get_or_insert_with(|| over(v).filter(|o| !o.1).map(|o| o.0).collect());
                     if !s.linked {
                         (s.linked, s.next) = (true, Some(Terminal::far()));
                         asks.push(("term.attach", json!({ "id": s.id, "most": RECENT }), s.id.clone()));
@@ -875,49 +914,51 @@ impl Terminals {
 
     /// host 那台上在跑的、跑完了还没看的。shown：终端那张卡片正开着哪个目录的，那几个不用列
     fn afoot(&self, host: &Option<String>, list: &[Value], me: &str, shown: Option<&Place>) -> Vec<Afoot> {
-        let one = |t: &Value| {
-            let a = Afoot::of(host.as_deref(), t)?;
-            let mine = self.all.iter().find_map(|m| Some((&m.place, m.stay.as_ref().filter(|s| s.id == a.id)?)));
+        let some = |t: &Value| {
+            let mine = self.all.iter().find_map(|m| Some((&m.place, m.stay.as_ref().filter(|s| t["id"] == s.id.as_str())?)));
             if mine.is_some_and(|m| shown == Some(m.0)) || mine.is_none() && !self.free(t, me) {
-                return None;
+                return Vec::new();
             }
-            let due = (t["unseen"] == true || mine.is_some_and(|m| m.1.due)) && halted(&a).is_none();
-            (a.running || due).then_some(a)
+            let due = |a: &Afoot| mine.is_some_and(|m| if a.group == 0 { m.1.due } else { m.1.seen.as_ref().is_some_and(|all| !all.contains(&(a.group, a.since))) });
+            let all = Afoot::of(host.as_deref(), t).into_iter();
+            all.filter(|(a, unseen)| a.running || (*unseen || due(a)) && halted(a).is_none()).map(|a| a.0).collect()
         };
-        list.iter().filter_map(one).collect()
+        list.iter().flat_map(some).collect()
     }
 
     /// 本机的，同上
     fn afoot_here(&self, shown: Option<&Place>) -> Vec<Afoot> {
-        let mine = self.all.iter().filter(|m| shown != Some(&m.place)).filter_map(Mine::doing);
+        let mine = self.all.iter().filter(|m| shown != Some(&m.place)).flat_map(Mine::doing);
         mine.filter(|(a, due)| a.running || *due).map(|(a, _)| a).collect()
     }
 
     fn leave(&mut self) -> Vec<Mine> {
-        let going = |m: &Mine| m.check(&[]) || m.doing().is_some_and(|(_, due)| due);
+        let going = |m: &Mine| m.check(&[]) || m.doing().iter().any(|d| d.1);
         let (go, stay) = std::mem::take(&mut self.all).into_iter().partition(going);
         self.all = stay;
         go
     }
 
-    /// 本机的这几个里最近那条跑得久的，看没看过都算
+    /// 本机的这几个里最近那条跑得久的、放到后台的，看没看过都算
     pub fn doing(&self) -> impl Iterator<Item = Afoot> {
-        self.all.iter().filter_map(Mine::doing).map(|(a, _)| a)
+        self.all.iter().flat_map(Mine::doing).map(|(a, _)| a)
     }
 
     fn find(&self, id: &str) -> Option<&Mine> {
         self.all.iter().find(|m| m.id() == Some(id))
     }
 
-    /// 这个终端（不一定在这个窗口手里）里面在跑的那件
-    fn running(&self, there: &[Value], id: &str) -> Option<Afoot> {
+    /// 这个终端（不一定在这个窗口手里）里面在跑的那几件
+    fn running(&self, there: &[Value], id: &str) -> Vec<Afoot> {
         self.find(id).map_or_else(|| busy(there, id), |m| m.running(there))
     }
 
-    /// 让左边列着的这件停下：在里面按一下 Ctrl+C。远程的回要跟那台说什么
+    /// 让左边列着的这件停下：在里面按一下 Ctrl+C，放到后台的单独叫它停。远程的回要跟那台说什么
     fn halt(&self, a: &Afoot) -> Option<(&'static str, Value)> {
         match self.find(&a.id).filter(|m| m.stay.is_none()) {
+            Some(m) if a.group > 0 => m.t.peek.iter().for_each(|p| p.stop(a.group)),
             Some(m) => m.t.write(CTRL_C),
+            None if a.group > 0 => return Some(("term.stop", json!({ "id": a.id, "group": a.group }))),
             None => return Some(("term.write", json!({ "id": a.id, "data": BASE64_STANDARD.encode(CTRL_C) }))),
         }
         None
@@ -1047,7 +1088,7 @@ impl State {
 
     /// 停掉左边列着的这一件；终端留着。菜单开着时它刚跑完、又跑起别的了：不动
     pub fn halt_afoot(&mut self, a: Afoot) {
-        if self.terms.running(self.shells_on(&a.place.host), &a.id).is_none_or(|now| now.since != a.since) {
+        if !self.terms.running(self.shells_on(&a.place.host), &a.id).iter().any(|now| now.is(&a) && now.since == a.since) {
             return;
         }
         if let Some((method, params)) = self.terms.halt(&a) {
@@ -1362,9 +1403,7 @@ impl State {
             && self.terms.tab.is_none()
             && let Some(at) = self.shell_at()
         {
-            let m = &mut self.terms.all[at];
-            m.stay.iter_mut().for_each(|s| s.due = false);
-            m.t.peek.iter().for_each(|p| p.seen());
+            self.terms.all[at].saw(&self.aide.terminals);
         }
     }
 
@@ -1934,7 +1973,7 @@ mod tests {
         line.as_mut().unwrap().conn.request(method, params);
         until(&mut line, &mut terms, "停了", &|_, list| list[0]["busy"] == false);
         let mut list = line.as_ref().unwrap().list.clone();
-        assert!(list[0]["running"] == true && list[0]["stopped"] == true && terms.running(&list, "我-1").is_none(), "{list:?}");
+        assert!(list[0]["running"] == true && list[0]["stopped"] == true && terms.running(&list, "我-1").is_empty(), "{list:?}");
         // 那边记着是停掉的：别的电脑上、这个程序重开以后也不列
         assert!(terms.afoot(&host, &list, "别人-", None).is_empty());
         // 旧的后台程序不记：停它的这个程序自己记得
@@ -1946,7 +1985,7 @@ mod tests {
         conn.request("term.write", json!({ "id": "我-1", "data": BASE64_STANDARD.encode("sleep 200\r") }));
         conn.request("term.open", json!({ "id": "我-3", "workingDirectory": dir, "cols": 80, "rows": 24 }));
         until(&mut line, &mut terms, "又列着", &|t, list| list.len() == 2 && t.afoot(&host, list, "别人-", None).iter().any(|a| a.name == "sleep 200"));
-        let now = terms.running(&line.as_ref().unwrap().list, "我-1").unwrap();
+        let now = terms.running(&line.as_ref().unwrap().list, "我-1").remove(0);
         assert!(now.name == "sleep 200" && now.since > a.since, "又跑起来的是另一件：{now:?} {a:?}");
         terms.shut.push((host.clone(), "我-3".into(), false));
         until(&mut line, &mut terms, "没开着的也关得掉", &|_, list| list.len() == 1 && list[0]["id"] == "我-1");
@@ -2127,14 +2166,14 @@ mod tests {
         // 正跑着就关了、退了：又跑起来的是另一件
         terms.all[1].t.write(format!("{long}\r"));
         until(&terms, "又在跑", &|l| l.iter().any(|a| a.running && a.name == name));
-        let now = terms.running(&[], &id).unwrap();
+        let now = terms.running(&[], &id).remove(0);
         assert!(halted(&now).is_none() && now.name == name && now.since > a.since && terms.all[1].check(&[]), "{now:?} {a:?}");
-        assert_eq!((terms.all[0].running(&[]), terms.all[0].check(&[])), (None, false));
+        assert_eq!((terms.all[0].running(&[]), terms.all[0].check(&[])), (Vec::new(), false));
         // 窗口要关了：只交在跑的，接过去还是那一个
         let mut other = Terminals { all: terms.leave(), ..Default::default() };
         assert_eq!((terms.all.len(), other.all.len(), other.all[0].id(), other.afoot_here(None).len()), (1, 1, Some(id.as_str()), 1));
         assert!(terms.leave().is_empty());
-        // 只有放到后台的：左边不列，关之前要问，窗口关了也交出去
+        // 只有放到后台的：左边也列，关之前要问，窗口关了也交出去
         #[cfg(unix)]
         {
             terms.all[0].t.write("sleep 30 &\r");
@@ -2144,6 +2183,25 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert_eq!(terms.all[0].going(&[]).last().map(String::as_str), Some("后台：sleep 30"));
+            let a = terms.afoot_here(None).remove(0);
+            assert!(a.running && a.group > 0 && a.name == "sleep 30" && terms.running(&[], &a.id) == [a.clone()], "{a:?}");
+            // 跑完了列着、说一声，看过就不列；前台那件照旧各算各的
+            terms.all[0].t.write("sleep 3 &\r");
+            until(&terms, "又放一个", &|l| l.iter().filter(|a| a.running && a.group > 0).count() == 2);
+            let over = until(&terms, "它完了", &|l| l.iter().any(|a| !a.running && a.name == "sleep 3"));
+            assert!(over.len() == 1 && over[0].1 == "sleep 3" && (1..60).contains(&over[0].3), "{over:?}");
+            assert_eq!(terms.afoot_here(None).len(), 2);
+            terms.all[0].t.peek.as_ref().unwrap().seen();
+            assert_eq!(terms.afoot_here(None), [a.clone()]);
+            // 让它停：不列、不叫
+            assert!(terms.halt(&a).is_none());
+            note_halt(&a);
+            assert!(halted(&a).is_some() && halted(&Afoot { group: 0, ..a.clone() }).is_none());
+            assert!(until(&terms, "后台的停了", &|l| l.is_empty()).is_empty() && !terms.all[0].check(&[]));
+            // 跑完了没看：窗口关了也交出去
+            terms.all[0].t.write("sleep 3 &\r");
+            until(&terms, "再放一个", &|l| l.iter().any(|a| a.running));
+            until(&terms, "再完一个", &|l| l.iter().any(|a| !a.running));
             assert_eq!(terms.leave().len(), 1);
         }
         other.all[0].t.ended = true;
@@ -2152,17 +2210,56 @@ mod tests {
         let mut far = Mine { stay: Some(Stay::new("t1".into(), true)), ..other.all.remove(0) };
         (far.t.ended, far.t.peek) = (false, None);
         let there = |busy: bool| json!({ "id": "t1", "conversationID": "", "running": true, "doing": "make", "directory": "/w", "busy": busy });
-        assert!(far.running(&[there(true)]).is_some_and(|a| a.name == "make") && far.check(&[there(true)]));
+        assert!(far.running(&[there(true)]).iter().any(|a| a.name == "make") && far.check(&[there(true)]));
         assert!(!far.check(&[there(false)]) && !far.check(&[]));
         let behind = |busy: bool| {
             let mut t = there(busy);
             t["background"] = json!([{ "name": "npm run dev", "paused": false }, { "name": "vim a", "paused": true }]);
             t
         };
-        assert!(far.check(&[behind(false)]) && far.running(&[behind(false)]).is_none());
+        // 不说是哪一组的（旧的后台程序）：关之前照问，左边不列
+        assert!(far.check(&[behind(false)]) && far.running(&[behind(false)]).is_empty());
         assert_eq!(far.going(&[behind(true)]), ["make", "后台：npm run dev", "停着：vim a"]);
         other.all.push(far);
         assert!(other.leave().is_empty());
+
+        // 远程放到后台的：在跑的、没看过的列着，停要跟那台说是哪一组。停着的不列
+        let host = Some("那台".to_string());
+        other.all[0].place = Place { host: host.clone(), dir: "/w".into() };
+        let one = |group: u32, at: u32, unseen: bool| json!({ "group": group, "name": format!("后{group}"), "paused": group == 9, "since": format!("2026-12-28T10:00:{at:02}Z"), "unseen": unseen });
+        let with = |on: Value, done: Value| {
+            let mut t = there(false);
+            (t["background"], t["finished"]) = (on, done);
+            [t]
+        };
+        let lists = |terms: &Terminals, list: &[Value]| terms.afoot(&host, list, "我-", None).into_iter().map(|a| (a.group, a.running)).collect::<Vec<_>>();
+        let list = with(json!([one(5, 1, false), one(9, 1, false)]), json!([one(3, 2, false), one(4, 3, true)]));
+        // 还没接上：只信那台说的。接上之前看着时完的不列
+        assert_eq!(lists(&other, &list), [(5, true), (4, false)]);
+        other.keep_up(&host, true, &list);
+        assert_eq!(lists(&other, &list), [(5, true), (4, false)]);
+        let a = other.afoot(&host, &list, "我-", None).remove(0);
+        assert!(!a.stops, "网关没说会停");
+        let mut able = list.clone();
+        able[0]["stops"] = json!(true);
+        assert!(other.afoot(&host, &able, "我-", None).remove(0).stops && Afoot::of(None, &there(true))[0].0.stops);
+        assert_eq!(other.halt(&a), Some(("term.stop", json!({ "id": "t1", "group": 5 }))));
+        // 我们接着、卡片收着时完的也要列
+        let list = with(Value::Null, json!([one(3, 2, false), one(4, 3, false), one(5, 9, false)]));
+        other.keep_up(&host, true, &list);
+        assert_eq!(lists(&other, &list), [(4, false), (5, false)]);
+        // 看过了就不列；同一组号的下一件另算；让它停的不列
+        other.all[0].saw(&list);
+        assert_eq!(lists(&other, &list), []);
+        let list = with(Value::Null, json!([one(5, 9, false), one(5, 30, false)]));
+        assert_eq!(lists(&other, &list), [(5, false)]);
+        note_halt(&a);
+        assert_eq!(lists(&other, &list), []);
+        // 别的客户端留着的：没人看着时完的才列
+        other.all.clear();
+        let mut list = with(json!([one(5, 1, false)]), json!([one(3, 2, false), one(4, 3, true)]));
+        (list[0]["id"], list[0]["watched"]) = (json!("我-7"), json!(false));
+        assert_eq!(lists(&other, &list), [(5, true), (4, false)]);
     }
 
     /// 远程的没连上、用着用着断了：说清楚，也分得出过一会儿再连有没有用
