@@ -1,21 +1,41 @@
 //! 下载、核对、解包：都交给系统自带的 curl 和 tar（macOS、Windows 10 起、常见的 Linux 都有），程序里不带 TLS。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-/// 起子程序；Windows 上不弹黑窗口
+/// 起子程序；Windows 上不弹黑窗口。标准输入是空的，要用的自己接
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut c = Command::new(program);
+    c.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     c
+}
+
+/// macOS 上开一根管道、标成不往下传是两步：别的线程正好在这中间起程序，那个程序就也拿着这根管道，这边要等它结束才读得到头。
+/// 所以那边开管道、起程序一次只来一个。里面不能再调这里的（会等自己）
+pub fn alone<T>(work: impl FnOnce() -> T) -> T {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = cfg!(target_os = "macos").then(|| ONE.lock().unwrap_or_else(PoisonError::into_inner));
+    work()
+}
+
+/// 同 c.spawn()。起程序都走这里、下面那个才管用：别处直接起的，clippy 会说（clippy.toml）
+#[allow(clippy::disallowed_methods)]
+pub fn spawn(c: &mut Command) -> std::io::Result<Child> {
+    alone(|| c.spawn())
+}
+
+/// 同 c.output()
+pub fn output(c: &mut Command) -> std::io::Result<Output> {
+    spawn(c.stdout(Stdio::piped()).stderr(Stdio::piped()))?.wait_with_output()
 }
 
 /// Windows 上 PATH 里可能先碰到 Git 带的 tar（不认 zip）：点名用系统的
@@ -33,7 +53,7 @@ fn proxy() -> Option<String> {
         return None;
     }
     let run = |program: &str, args: &[&str]| {
-        let out = command(program).args(args).stdin(Stdio::null()).output().ok()?;
+        let out = output(command(program).args(args)).ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
     if cfg!(target_os = "macos") {
@@ -74,11 +94,11 @@ fn curl(url: &str, head: Option<&str>) -> Command {
     if let Some(head) = head {
         c.args(["-D", head]);
     }
-    c.args(["--", url]).stdin(Stdio::null()).stderr(Stdio::piped());
+    c.args(["--", url]).stderr(Stdio::piped());
     c
 }
 
-fn failed(out: &std::process::Output) -> String {
+fn failed(out: &Output) -> String {
     let said = String::from_utf8_lossy(&out.stderr);
     let said = said.trim().lines().last().unwrap_or("没说原因").trim_start_matches("curl: ");
     // 常见的几样说成人话
@@ -95,7 +115,7 @@ fn failed(out: &std::process::Output) -> String {
 
 /// 小文件：读成字
 pub fn text(url: &str) -> Result<String, String> {
-    let out = curl(url, None).output().map_err(|e| format!("跑不了 curl：{e}"))?;
+    let out = output(&mut curl(url, None)).map_err(|e| format!("跑不了 curl：{e}"))?;
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(failed(&out)) }
 }
 
@@ -117,7 +137,8 @@ pub fn download(url: &str, file: &Path, sha256: &str, progress: impl Fn(u64, u64
     // 到那个目录里去写：英文 Windows 上的 curl 打不开写着中文的路径
     let name = format!("head-{}-{}", std::process::id(), &sha256[..sha256.len().min(8)]);
     let head = dir.join(&name);
-    let mut child = curl(url, Some(&name)).current_dir(dir).stdout(std::fs::File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?).spawn().map_err(|e| format!("跑不了 curl：{e}"))?;
+    let to = std::fs::File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?;
+    let mut child = spawn(curl(url, Some(&name)).current_dir(dir).stdout(to)).map_err(|e| format!("跑不了 curl：{e}"))?;
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         progress(std::fs::metadata(&part).map_or(0, |m| m.len()), told(&head));
         std::thread::sleep(Duration::from_millis(200));
@@ -155,7 +176,7 @@ pub fn extract(archive: &Path, into: &Path) -> Result<(), String> {
     } else {
         tar.arg("-xf").arg(archive).arg("-C").arg(into);
     }
-    let out = tar.output().map_err(|e| format!("跑不了 tar：{e}"))?;
+    let out = output(&mut tar).map_err(|e| format!("跑不了 tar：{e}"))?;
     if out.status.success() { Ok(()) } else { Err(format!("解不开 {}：{}", archive.display(), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 

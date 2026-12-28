@@ -69,7 +69,7 @@ fn place(program: &Path, tag: &str) -> Result<(), String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755));
         }
-        let run = net::command(&new).arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("edith 跑不起来：{e}"))?;
+        let run = net::output(net::command(&new).arg("--version")).map_err(|e| format!("edith 跑不起来：{e}"))?;
         if !run.status.success() {
             return Err(format!("edith 跑不起来：{}", String::from_utf8_lossy(&run.stderr).trim()));
         }
@@ -293,7 +293,7 @@ fn speak(to: &Machine, shell: Shell, script: &Script, input: Option<&File>, pass
             }
             None => Stdio::null(),
         };
-        let out = net::command(&program).args(&args).envs(envs.clone()).stdin(stdin).output().map_err(|e| format!("跑不了 ssh：{e}"))?;
+        let out = net::output(net::command(&program).args(&args).envs(envs.clone()).stdin(stdin)).map_err(|e| format!("跑不了 ssh：{e}"))?;
         let said = heard(&String::from_utf8_lossy(&out.stdout));
         if said == Said::default() {
             let why = legible(&out.stderr);

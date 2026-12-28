@@ -2,6 +2,7 @@
 //! edith-desktop.exe --install 来装（src/setup/windows.rs，窗口也是它画的），等它完了把临时目录删掉。参数原样带过去。
 //! 打包：edith-setup --pack <装着程序的目录> <出到哪>
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![allow(clippy::disallowed_methods)]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Error, Read, Result, Seek, SeekFrom, Write, copy};

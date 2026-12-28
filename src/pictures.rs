@@ -372,7 +372,7 @@ pub fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let from = std::env::temp_dir().join(format!("edith-{}", crate::proto::new_id()));
     let to = from.with_extension("jpg");
-    let run = std::fs::write(&from, bytes).ok().and_then(|_| std::process::Command::new("/usr/bin/sips").args(["-s", "format", "jpeg"]).arg(&from).arg("--out").arg(&to).output().ok());
+    let run = std::fs::write(&from, bytes).ok().and_then(|_| crate::net::output(crate::net::command("/usr/bin/sips").args(["-s", "format", "jpeg"]).arg(&from).arg("--out").arg(&to)).ok());
     let made = std::fs::read(&to).ok().filter(|_| run.is_some_and(|o| o.status.success()));
     let _ = (std::fs::remove_file(&from), std::fs::remove_file(&to));
     made

@@ -276,7 +276,7 @@ mod os {
         if pace != 1.0 {
             say.args(["-r", &format!("{:.0}", 175.0 * pace)]);
         }
-        let mut say = say.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(bad)?;
+        let mut say = crate::net::spawn(say.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())).map_err(bad)?;
         let _ = say.stdin.take().unwrap().write_all(words.as_bytes());
         let _ = say.wait();
         let sound = std::fs::read(&file).map_err(bad);

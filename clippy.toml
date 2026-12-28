@@ -1,0 +1,6 @@
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "走 net::spawn：macOS 上几条线程同时起程序会带走别人的管道" },
+    { path = "std::process::Command::output", reason = "走 net::output" },
+    { path = "std::process::Command::status", reason = "走 net::spawn(…)?.wait()" },
+    { path = "std::io::pipe", reason = "放在 net::alone 里" },
+]

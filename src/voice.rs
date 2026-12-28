@@ -259,12 +259,12 @@ pub fn pipes(shared: &Arc<Shared>, mic: Option<&[String]>, speaker: Option<&[Str
     let lost = |line: &[String]| format!("没有 {}：装上 pulseaudio-utils 就能用语音", line[0]);
     let gone = Arc::new(AtomicBool::new(false));
     let mut all = Pipes(Vec::new(), gone.clone());
-    let from = mic.map(|mic| run(mic).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| lost(mic))).transpose()?.map(|mut ear| {
+    let from = mic.map(|mic| crate::net::spawn(run(mic).stdout(Stdio::piped())).map_err(|_| lost(mic))).transpose()?.map(|mut ear| {
         let from = ear.stdout.take().unwrap();
         all.0.push(ear);
         from
     });
-    let mouth = speaker.map(|speaker| run(speaker).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|_| lost(speaker))).transpose()?;
+    let mouth = speaker.map(|speaker| crate::net::spawn(run(speaker).stdin(Stdio::piped()).stdout(Stdio::null())).map_err(|_| lost(speaker))).transpose()?;
     let to = mouth.map(|mut mouth| {
         let to = mouth.stdin.take().unwrap();
         all.0.push(mouth);

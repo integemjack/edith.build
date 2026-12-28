@@ -70,7 +70,8 @@ pub fn wrap(program: String, args: Vec<String>) -> (String, Vec<String>, Vec<(St
 }
 
 fn ask(sh: &mut Command) -> Option<String> {
-    let out = sh.arg("-c").arg(format!("{ASK}printf %s \"$p\"")).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    sh.arg("-c").arg(format!("{ASK}printf %s \"$p\"")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = crate::net::spawn(sh).ok()?.wait_with_output().ok()?;
     let path = String::from_utf8(out.stdout).ok()?;
     path.contains('/').then_some(path)
 }

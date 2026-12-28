@@ -2,7 +2,6 @@
 //! 密码只在内存里、只交给这一次的 ssh：ssh 要密码时跑 SSH_ASKPASS 指着的程序，指的就是我们自己，从环境变量里念给它。
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use crate::composer::Composer;
 use crate::gfx::Quad;
@@ -61,7 +60,7 @@ exit 0"#,
 
 /// 连那台时 ssh 会用哪把密钥：设置里写了的、平常的那几把里挑有公钥的；一把都没有就生成一把
 fn key_file(to: &Machine, home: &Path) -> Result<PathBuf, String> {
-    let told = net::command(install::program()).arg("-G").args(to.to()).stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let told = net::output(net::command(install::program()).arg("-G").args(to.to())).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let usual = home.join(".ssh/id_ed25519");
     let mut all: Vec<PathBuf> = told
         .lines()
@@ -86,7 +85,7 @@ fn key_file(to: &Machine, home: &Path) -> Result<PathBuf, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let made = net::command("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "edith", "-f"]).arg(new).stdin(Stdio::null()).output();
+    let made = net::output(net::command("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "edith", "-f"]).arg(new));
     let made = made.map_err(|e| format!("跑不了 ssh-keygen：{e}"))?;
     if !public(new).is_file() {
         return Err(format!("没生成成密钥：{}", String::from_utf8_lossy(&made.stderr).trim()));

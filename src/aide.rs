@@ -1531,7 +1531,7 @@ impl State {
         self.refreshed.insert(place.host.clone(), Instant::now());
         let (program, args, envs) = crate::edith_command(o, place, &["tools", "update", "edith-friday"]);
         std::thread::spawn(move || {
-            let _ = crate::net::command(program).args(args).envs(envs).stdin(std::process::Stdio::null()).output();
+            let _ = crate::net::output(crate::net::command(program).args(args).envs(envs));
         });
     }
 
@@ -1542,7 +1542,7 @@ impl State {
         let (tx, rx) = channel();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::install::patiently(&host, || match crate::net::command(&program).args(&args).envs(envs.clone()).stdin(std::process::Stdio::null()).output() {
+            let _ = tx.send(crate::install::patiently(&host, || match crate::net::output(crate::net::command(&program).args(&args).envs(envs.clone())) {
                 Ok(out) if out.status.success() => Ok(()),
                 Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("那头没说原因").to_string()),
                 Err(e) => Err(e.to_string()),

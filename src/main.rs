@@ -7,6 +7,7 @@
 //! 不动时不重画；--bench 跑脚本量帧耗时，--shot 截图。
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod abilities;
 mod agents;
@@ -1140,7 +1141,7 @@ fn reveal(path: &str) {
 
 /// 起一个外面的程序，不等它做完；它结束时收掉（Unix 上没人收的会一直挂在进程表里）
 fn launch(mut command: std::process::Command, what: &str) {
-    match command.spawn() {
+    match net::spawn(&mut command) {
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(e) => eprintln!("打不开 {what}：{e}"),
     }

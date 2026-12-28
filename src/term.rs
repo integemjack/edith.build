@@ -181,7 +181,7 @@ impl Terminal {
             env.insert("LC_CTYPE".into(), if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }.into());
         }
         let options = Options { shell, working_directory, env, ..Default::default() };
-        let pty = tty::new(&options, window(size), 0)?;
+        let pty = crate::net::alone(|| tty::new(&options, window(size), 0))?;
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         // true：shell 退了，先把它最后说的读完
         let run = EventLoop::new(term.clone(), ears.clone(), pty, true, false)?;

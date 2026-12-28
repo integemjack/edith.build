@@ -7,7 +7,6 @@
 //! 窗口开着装，装好了才重开，没给密码的接着用。
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -164,7 +163,7 @@ fn packaged(root: &Path) -> Option<&'static str> {
     if Path::new("/var/lib/dpkg/info/edith-desktop.list").exists() {
         return Some(".deb");
     }
-    net::command("rpm").args(["-q", "edith-desktop"]).output().is_ok_and(|o| o.status.success()).then_some(".rpm")
+    net::output(net::command("rpm").args(["-q", "edith-desktop"])).is_ok_and(|o| o.status.success()).then_some(".rpm")
 }
 
 fn stage_of(root: &Path, tag: &str) -> PathBuf {
@@ -208,7 +207,7 @@ fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Res
         if cfg!(target_os = "macos") {
             same_signer(&root, &fresh)?;
         }
-        let out = net::command(&program).arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("新版本跑不起来：{e}"))?;
+        let out = net::output(net::command(&program).arg("--version")).map_err(|e| format!("新版本跑不起来：{e}"))?;
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != package.tag {
             return Err(format!("新版本跑不起来：{}", String::from_utf8_lossy(&out.stderr).trim()));
         }
@@ -223,7 +222,7 @@ fn get(package: &net::Package, cache: &Path, progress: impl Fn(u64, u64)) -> Res
 
 /// .deb 解到旁边，回里面程序所在的目录
 fn unpack_deb(deb: &Path, stage: &Path) -> Result<PathBuf, String> {
-    let out = net::command("dpkg-deb").arg("-x").arg(deb).arg(stage).output().map_err(|e| format!("跑不了 dpkg-deb：{e}"))?;
+    let out = net::output(net::command("dpkg-deb").arg("-x").arg(deb).arg(stage)).map_err(|e| format!("跑不了 dpkg-deb：{e}"))?;
     if out.status.success() { Ok(stage.join("opt/edith-desktop")) } else { Err(format!("解不开 {}：{}", deb.display(), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
@@ -247,8 +246,7 @@ fn install(package: &Path, _: &Path) -> Result<(), String> {
         (&["rpm", "-U", "--nosignature"], "rpm -U --nosignature")
     };
     let mut c = net::command("pkexec");
-    c.args(how).arg(package).stdin(Stdio::null());
-    let out = c.output().map_err(|e| format!("要管理员的密码，但是跑不了 pkexec：{e}"))?;
+    let out = net::output(c.args(how).arg(package)).map_err(|e| format!("要管理员的密码，但是跑不了 pkexec：{e}"))?;
     match out.status.code() {
         Some(0) => Ok(()),
         Some(126) => Err("没有给密码".into()),
@@ -259,12 +257,12 @@ fn install(package: &Path, _: &Path) -> Result<(), String> {
 
 /// 新的签名完好，而且和现在的是同一个开发者（现在的没有正式签名就只看完好）
 pub fn same_signer(old: &Path, new: &Path) -> Result<(), String> {
-    let ok = net::command("codesign").args(["--verify", "--strict", "--deep"]).arg(new).output().map_err(|e| e.to_string())?;
+    let ok = net::output(net::command("codesign").args(["--verify", "--strict", "--deep"]).arg(new)).map_err(|e| e.to_string())?;
     if !ok.status.success() {
         return Err(format!("新版本的签名不对：{}", String::from_utf8_lossy(&ok.stderr).trim()));
     }
     let team = |app: &Path| {
-        let out = net::command("codesign").args(["-d", "--verbose=2"]).arg(app).output().ok()?;
+        let out = net::output(net::command("codesign").args(["-d", "--verbose=2"]).arg(app)).ok()?;
         let team = String::from_utf8_lossy(&out.stderr).lines().find_map(|l| l.strip_prefix("TeamIdentifier=").map(str::to_string))?;
         Some(team).filter(|t| t != "not set")
     };
@@ -491,7 +489,7 @@ impl Ready {
         if let Some(why) = failed {
             c.args(if cfg!(target_os = "macos") { &["--args"][..] } else { &[] }).args(["--update-failed", why]);
         }
-        if let Err(e) = c.spawn() {
+        if let Err(e) = net::spawn(&mut c) {
             eprintln!("起不来新版本：{e}");
         }
     }

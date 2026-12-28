@@ -126,7 +126,7 @@ impl Conn {
         let mut cmd = crate::net::command(program);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.envs(envs.iter().map(|(k, v)| (k, v)));
-        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        let mut child = crate::net::spawn(&mut cmd).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => std::io::Error::new(e.kind(), format!("找不到 {program} 这个程序")),
             std::io::ErrorKind::PermissionDenied => std::io::Error::new(e.kind(), format!("系统不让运行 {program}")),
             _ => e,

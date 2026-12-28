@@ -277,8 +277,8 @@ fn drain(from: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
 /// 一头的 edith 接到另一头的 edith 上，从这里过一道，数过去了多少；ids 给前面那头的标准输入，tick 隔一会儿叫一次。回的是后面那头说的
 pub fn pipe(from: Command, ids: Option<Value>, to: Command, flow: &Arc<Flow>, tick: &dyn Fn()) -> Result<Value, String> {
     let ((program, args, envs), (there, there_args, there_envs)) = (from, to);
-    let mut here = net::command(program).args(args).envs(envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("起不了这台的 edith：{e}"))?;
-    let there = net::command(there).args(there_args).envs(there_envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut here = net::spawn(net::command(program).args(args).envs(envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| format!("起不了这台的 edith：{e}"))?;
+    let there = net::spawn(net::command(there).args(there_args).envs(there_envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
     let mut there = there.map_err(|e| {
         let _ = here.kill();
         format!("跑不了 ssh：{e}")

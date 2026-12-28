@@ -98,7 +98,7 @@ impl Folders {
     fn dial(host: &str, shell: Shell, dir: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Folders, String> {
         let (program, args) = install::ssh(host, &shell.run(&THERE));
         let mut child =
-            net::command(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("跑不了 ssh：{e}"))?;
+            net::spawn(net::command(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| format!("跑不了 ssh：{e}"))?;
         let (out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let (tx, rx) = channel();
         let (who, up) = (host.to_string(), wake.clone());

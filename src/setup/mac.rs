@@ -73,7 +73,7 @@ fn open(app: &Path) -> Result<(), String> {
         return Ok(());
     }
     let given = std::env::var("EDITH_OPEN").ok().filter(|g| !g.is_empty());
-    let out = net::command(given.as_deref().unwrap_or("open")).arg("-n").arg(app).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let out = net::output(net::command(given.as_deref().unwrap_or("open")).arg("-n").arg(app)).map_err(|e| e.to_string())?;
     if out.status.success() { Ok(()) } else { Err(format!("打不开 {}：{}", app.display(), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
@@ -123,7 +123,7 @@ impl Move {
     fn put(&self, stage: &Path, part: &dyn Fn(f32)) -> Result<(), String> {
         let fresh = stage.join("EDITH.app");
         let all = size(&self.app).max(1);
-        let mut copy = net::command("ditto").arg(&self.app).arg(&fresh).stdin(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let mut copy = net::spawn(net::command("ditto").arg(&self.app).arg(&fresh).stderr(Stdio::piped())).map_err(|e| e.to_string())?;
         while copy.try_wait().map_err(|e| e.to_string())?.is_none() {
             part(size(&fresh) as f32 / all as f32 * 0.9);
             std::thread::sleep(Duration::from_millis(60));
@@ -134,7 +134,7 @@ impl Move {
         }
         part(0.92);
         // 系统问过「要打开吗」才跑到这里：记号不带过去，不再问一遍，也不再从只读的地方跑
-        let _ = net::command("xattr").args(["-dr", "com.apple.quarantine"]).arg(&fresh).output();
+        let _ = net::output(net::command("xattr").args(["-dr", "com.apple.quarantine"]).arg(&fresh));
         update::same_signer(&self.app, &fresh)?;
         part(0.95);
         self.close_old()?;
@@ -167,10 +167,11 @@ impl Move {
     /// 原来的那份收走：磁盘映像推出（得等我们退了），别的进废纸篓。收不走就留着，不算没成
     fn tidy(&self) {
         let disk = self.from.strip_prefix("/Volumes").ok().and_then(|p| p.components().next()).map(|name| Path::new("/Volumes").join(name));
-        let images = net::command("hdiutil").arg("info").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let images = net::output(net::command("hdiutil").arg("info")).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         if let Some(disk) = disk.filter(|d| images.lines().any(|l| l.ends_with(&format!("\t{}", d.display())))) {
             let wait = "while kill -0 $1 2>/dev/null; do sleep 0.2; done; for i in 1 2 3 4 5; do hdiutil detach -quiet \"$2\" && break; sleep 1; done";
-            let _ = net::command("sh").args(["-c", wait, "sh", &std::process::id().to_string()]).arg(disk).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            let mut sh = net::command("sh");
+            let _ = net::spawn(sh.args(["-c", wait, "sh", &std::process::id().to_string()]).arg(disk).current_dir("/").stdout(Stdio::null()).stderr(Stdio::null()));
         } else if let Err(e) = NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url(&self.from), None) {
             eprintln!("原来的那份还在 {}：{}", self.from.display(), e.localizedDescription());
         }
