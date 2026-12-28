@@ -619,6 +619,13 @@ impl Aide {
         self.state["reacting"] == true
     }
 
+    /// 清空时跟着停掉的（清空的弹窗里先说一声）
+    pub fn at_work(&self) -> String {
+        let helpers = self.helpers().map(|(n, ..)| format!("派出去的 {n} 个子智能体"));
+        let all: Vec<String> = self.reacting().then(|| "正在回的这句".to_string()).into_iter().chain(helpers).collect();
+        if all.is_empty() { String::new() } else { format!("{}会停掉。\n", all.join("、")) }
+    }
+
     /// 它自己正在回的停在那儿等什么
     pub fn resting(&self) -> Option<Rest> {
         Rest::of(&self.state["rests"]["kind"], &self.state["rests"]["resumeAt"]).filter(|_| self.reacting())
@@ -2236,10 +2243,13 @@ for line in sys.stdin:
         assert_eq!(words(&a).0, (Shape::Team, "2 个子智能体在干，1 个在等模型服务".into()));
         a.state = json!({ "helpers": [{ "started": at(9), "rests": { "kind": "network", "resumeAt": at(5) } }] });
         assert_eq!(words(&a).0, (Shape::Wait, "1 个子智能体连不上模型服务，通了接着做".into()));
+        assert_eq!(a.at_work(), "派出去的 1 个子智能体会停掉。\n");
         a.state = json!({ "helpers": [] });
-        assert!(a.helpers().is_none() && a.resting().is_none());
+        assert!(a.helpers().is_none() && a.resting().is_none() && a.at_work().is_empty());
         a.state = json!({ "reacting": true, "rests": { "kind": "busy", "resumeAt": at(5) } });
         assert_eq!(a.resting().unwrap().words(), "模型服务忙，好了接着做");
+        a.state["helpers"] = json!([{ "started": at(9) }, { "started": null }]);
+        assert_eq!(a.at_work(), "正在回的这句、派出去的 2 个子智能体会停掉。\n");
     }
 
     #[test]

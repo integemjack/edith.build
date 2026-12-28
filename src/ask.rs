@@ -138,7 +138,10 @@ impl State {
                 let (group, who, name) = self.bound_to(i)?;
                 question(who, format!("解绑「{}」？", short(&name)), if group { "这个群里说的话它就不听了。" } else { "这个人说的话它就不听了。" }, "解绑")
             }
-            Hit::AideClear => question("", "清空跟它说过的话？".into(), "说过的话、收到的回执都删掉，找不回来；记忆和各段会话不动。", "都删掉"),
+            Hit::AideClear => {
+                let said = format!("{}说过的话、收到的回执都删掉，找不回来；记忆和各段会话不动。", self.aide.at_work());
+                question("", "清空跟它说过的话？".into(), said, "都删掉")
+            }
             Hit::DropVoice(i) => {
                 let name = self.voice_name(i)?;
                 question(&name, format!("删掉声音「{}」？", short(&name)), "念话换回默认的声音。", "删掉")
