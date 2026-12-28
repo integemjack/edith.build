@@ -1076,8 +1076,10 @@ impl Aide {
                 }
                 Incoming::Closed(why) => {
                     self.conn = None;
-                    if crate::install::passing(&why) && self.since.is_none() {
-                        self.again = Some(Instant::now() + crate::fleet::later(self.turned + 2));
+                    // 连稳过的由 hail_aide 马上再接；刚连上又断了网的也得再来，不然一直断着。它自己退的不追
+                    let brief = self.since.is_some();
+                    if crate::install::passing(&why) && self.since.is_none_or(|t| t.elapsed() <= STEADY) {
+                        self.again = Some(Instant::now() + crate::fleet::later(if brief { 0 } else { self.turned + 2 }));
                         self.turned += 1;
                     }
                     let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
@@ -2721,6 +2723,25 @@ for line in sys.stdin:
     result = {"once": not have("old"), "state": {"enabled": True}, "entries": [nod] * have("ask") + [{"id": "1", "at": "2026-12-22T10:00:00Z", "kind": "receipt", "text": "问", "data": {"question": card}}]}
     if "id" in m: print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
 "#;
+
+    /// 刚连上没一会儿网就断了：过几秒再连；它自己退的不追；连稳过的本来就马上再接
+    #[test]
+    #[cfg(unix)]
+    fn comes_back_after_a_brief_line() {
+        let after = |why: &str, lived: u64| {
+            let mut a = Aide::default();
+            let hello = r#"{"jsonrpc":"2.0","id":1,"result":{"state":{}}}"#;
+            let sub = r#"{"jsonrpc":"2.0","id":2,"result":{"entries":[],"state":{}}}"#;
+            a.attach(Conn::spawn("sh", &["-c".into(), format!("read a; echo '{hello}'; read a; echo '{sub}'; sleep 0.3; echo '{why}' >&2; exit 255")], &[], "测试".into(), || {}));
+            until(&mut a, "连上", |a| a.connected());
+            a.since = Instant::now().checked_sub(std::time::Duration::from_secs(lived));
+            until(&mut a, "断开", |a| a.conn.is_none());
+            a.again.map(|at| at.saturating_duration_since(Instant::now()).as_secs())
+        };
+        let dead = "Timeout, server 10.0.0.1 not responding.";
+        assert!(after(dead, 20).is_some_and(|s| s <= 5));
+        assert_eq!((after(dead, 90), after("panicked", 20)), (None, None));
+    }
 
     /// 断线时没应的几句：连上了照先后再交，编号不变；答过的卡片不再答；说不准的还给输入框
     #[test]

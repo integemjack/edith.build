@@ -210,7 +210,7 @@ pub fn turned_away(why: &str) -> bool {
 
 /// 没连上，但过一会儿再连也许就行：没网、没回应、被挡了一下。不认密钥、没装 EDITH 这些再连也一样
 pub fn passing(why: &str) -> bool {
-    let away = ["Could not resolve hostname", "Name or service not known", "timed out", "No route to host", "Network is unreachable", "Host is down"];
+    let away = ["Could not resolve hostname", "Name or service not known", "timed out", "No route to host", "Network is unreachable", "Host is down", "not responding", "send disconnect", "closed by remote host"];
     turned_away(why) || away.iter().any(|w| why.contains(w)) || why == crate::proto::SILENT
 }
 
@@ -436,7 +436,7 @@ mod tests {
         // 那台上的命令说的不是 ssh 说的
         assert_eq!(explain("box", "sh: /root/.edith/bin/edith: Permission denied"), None);
         // 哪些过一会儿再连也许就行
-        for why in ["kex_exchange_identification: read: Connection reset by peer", "ssh: connect to host box port 22: Connection refused", "ssh: Could not resolve hostname box: nodename nor servname provided"] {
+        for why in ["Timeout, server box not responding.", "client_loop: send disconnect: Broken pipe", "Connection to box closed by remote host.", "kex_exchange_identification: read: Connection reset by peer", "ssh: connect to host box port 22: Connection refused", "ssh: Could not resolve hostname box: nodename nor servname provided"] {
             assert!(passing(why), "{why}");
         }
         assert!(!passing(no) && !passing("Host key verification failed.") && !passing("sh: /root/.edith/bin/edith: No such file or directory"));

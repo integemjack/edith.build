@@ -11,6 +11,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
+use crate::cards::Card;
 use crate::places::Place;
 use crate::windows::Post;
 use crate::fleet::raw;
@@ -364,6 +365,22 @@ impl App {
         self.tray.shown.as_ref()?.groups().get(g.parse::<usize>().ok()?)?.1.get(i.parse::<usize>().ok()?).cloned()
     }
 
+    /// 到远程的这个终端去：先找它在哪个窗口手里，再找开着那个目录的、就在那台的，都没有就换过去
+    fn show_shell(&mut self, place: Place, id: String) {
+        let held = self.windows.iter().position(|s| s.holding_shell(&id).is_some());
+        let find = |fits: &dyn Fn(&State) -> bool| self.windows.iter().position(fits);
+        let at = held
+            .or_else(|| find(&|s| s.cards.only == Some(Card::Term) && s.at_place(&place)))
+            .or_else(|| find(&|s| s.alone.is_none() && s.at_place(&place)))
+            .or_else(|| find(&|s| s.alone.is_none() && s.place.as_ref().is_some_and(|p| p.host == place.host)))
+            .or_else(|| find(&|s| s.alone.is_none()));
+        if let Some(st) = at.map(|at| &mut self.windows[at]) {
+            let place = st.holding_shell(&id).cloned().unwrap_or(place);
+            st.come_back();
+            st.see_shell(place, id);
+        }
+    }
+
     /// 点了菜单里的一条
     pub fn picked_tray(&mut self, el: &ActiveEventLoop, id: &str) {
         let full = self.windows.iter().position(|s| s.alone.is_none());
@@ -401,7 +418,11 @@ impl App {
             _ => {
                 let Some((g, i)) = id.split_once(':') else { return };
                 // 点的是系统通知（notify.rs）
-                let to = if g == "notice" { notify::of(i).map(|to| (to.place, to.id)) } else { self.row(g, i).map(|r| (r.place, r.id)) };
+                let to = if g == "notice" { notify::of(i) } else { None };
+                if let Some(notify::To { place: Some(place), id, shell: true }) = to {
+                    return self.show_shell(place, id);
+                }
+                let to = if g == "notice" { to.map(|to| (to.place, to.id)) } else { self.row(g, i).map(|r| (r.place, r.id)) };
                 let Some((place, id)) = to else { return };
                 let here = |s: &&mut State| s.place == place;
                 if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id) && s.cards.only.is_none()) {

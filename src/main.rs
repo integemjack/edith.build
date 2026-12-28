@@ -1056,6 +1056,7 @@ struct App {
     fleet: Rc<RefCell<fleet::Fleet>>,
     /// 有动静、还不知道该不该叫的：哪台、哪段（news.rs）
     news: Vec<(Option<String>, board::News)>,
+    left: news::Left,
     tray: tray::Tray,
     #[cfg(target_os = "macos")]
     bar: topbar::Bar,
@@ -5062,7 +5063,7 @@ fn main() {
         }
     }
     let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir) };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), left: Default::default(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir) };
     // 前面开过小窗口的，再跑一遍得这么跑（run_app 会当成已经退了）
     #[cfg(target_os = "macos")]
     let ran = winit::platform::run_on_demand::EventLoopExtRunOnDemand::run_app_on_demand(&mut el, &mut app);

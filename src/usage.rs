@@ -554,7 +554,7 @@ pub fn clock(t: i64) -> String {
 }
 
 /// 还有多久：只写两级，后一级是 0 的不写
-fn countdown(left: i64) -> String {
+pub fn countdown(left: i64) -> String {
     let pair = |big: i64, unit: &str, small: i64, less: &str| if small > 0 { format!("{big} {unit} {small} {less}") } else { format!("{big} {unit}") };
     match left.max(0) {
         s @ 86400.. => pair(s / 86400, "天", s % 86400 / 3600, "小时"),

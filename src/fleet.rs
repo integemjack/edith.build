@@ -392,6 +392,11 @@ impl Fleet {
         self.lines.iter().find(|l| l.there.host.as_deref() == host).map(|l| (*l.there.shells).clone()).unwrap_or_default()
     }
 
+    /// 别的机器各有哪些
+    pub fn all_shells(&self) -> impl Iterator<Item = (&str, &[Value])> {
+        self.lines.iter().filter_map(|l| Some((l.there.host.as_deref()?, &l.there.shells[..])))
+    }
+
     /// 在那台上办一件事（改名、置顶、删）：顺路把列表也问回来
     pub fn tell(&mut self, place: Place, method: &'static str, params: Value, o: &Opts, post: &Post) {
         let (o, post, tx) = (o.clone(), post.clone(), self.told().0.clone());

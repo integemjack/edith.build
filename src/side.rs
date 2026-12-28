@@ -498,7 +498,6 @@ impl State {
         }
         if let Some((place, id)) = self.side.going.take() {
             self.go_there(place, id, o);
-            self.came_for();
         }
     }
 

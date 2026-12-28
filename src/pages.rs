@@ -542,7 +542,7 @@ impl State {
         for (id, words) in std::mem::take(&mut self.brain.alerts).into_iter().filter(|_| !self.front) {
             let of = self.brain.summaries.iter().find(|s| raw(&s.id).eq_ignore_ascii_case(raw(&id)));
             let title = if id.is_empty() { "助手" } else { of.map_or("新对话", |s| &s.title) };
-            if notify::show(title, &words, notify::To { place: self.place.clone(), id: of.map_or(id.clone(), |s| s.id.clone()) }) {
+            if notify::show(title, &words, notify::To { place: self.place.clone(), id: of.map_or(id.clone(), |s| s.id.clone()), shell: false }) {
                 self.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
             }
         }

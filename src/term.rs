@@ -300,8 +300,9 @@ impl Terminal {
         let said = self.screen();
         let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         let why = lines.last().copied().unwrap_or("");
-        let away = lines.len() <= 3 && crate::install::passing(why);
-        self.feed(match crate::install::explain(host, why).filter(|_| lines.len() <= 3) {
+        let told = crate::install::explain(host, why).filter(|_| lines.len() <= 3);
+        let away = told.is_some() && crate::install::passing(why);
+        self.feed(match told {
             Some(what) => format!("\x1b[2J\x1b[H{what}。{}\r\n", if away { "过一会儿自己再连，按回车现在就连" } else { "按回车再连" }),
             None => format!("\r\n和 {host} 断了，按回车再连\r\n"),
         }.as_bytes());
@@ -565,6 +566,10 @@ pub struct Mine {
 /// 这个程序里（哪个窗口都算）正开着的那几个：别的窗口不去接
 static OPEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
+pub fn opened(id: &str) -> bool {
+    OPEN.lock().unwrap().contains(id)
+}
+
 /// 远程的终端里在跑的、跑完了还没看的一件：没看着的列在左边（side.rs）
 #[derive(Clone, PartialEq, Debug)]
 pub struct Afoot {
@@ -663,6 +668,8 @@ pub struct Terminals {
     slide: f32,
     /// 从左边点过来要看的那个：接上了就看它
     eager: Option<String>,
+    /// 它在别处：换过去了再打开终端
+    coming: bool,
     /// 哪段会话的后台命令见过哪些
     met: (Option<String>, HashSet<String>),
     /// 这一帧画在哪
@@ -768,7 +775,7 @@ impl Terminals {
     /// 没有哪个窗口开着、没有别人看着：接得过来
     fn free(&self, t: &Value, me: &str) -> bool {
         let id = t["id"].as_str().unwrap_or("");
-        (t["watched"] == false || id.starts_with(me)) && !self.shut.iter().any(|s| s.1 == id) && !OPEN.lock().unwrap().contains(id)
+        (t["watched"] == false || id.starts_with(me)) && !self.shut.iter().any(|s| s.1 == id) && !opened(id)
     }
 
     /// host 那台上在跑的、跑完了还没看的（旧的后台程序不说在跑什么，没有）。shown：终端那张卡片正开着哪个目录的，那几个不用列
@@ -925,19 +932,38 @@ impl State {
 
     /// 点了左边列着的这一件：到它那里接着看
     pub fn see_afoot(&mut self, a: Afoot) {
-        self.terms.eager = Some(a.id);
-        if a.place.dir == self.here() && a.place.host.as_deref().unwrap_or("") == self.host() {
+        self.see_shell(a.place, a.id);
+    }
+
+    /// 到那里看这个终端
+    pub fn see_shell(&mut self, place: Place, id: String) {
+        if self.cards.only == Some(Card::Term) {
+            return self.take_look((None, Some(id)));
+        }
+        self.terms.eager = Some(id);
+        if self.at_place(&place) {
             (self.page, self.back) = (None, None);
             self.see_terminals();
         } else {
-            self.side.going = Some((a.place, None));
+            (self.side.going, self.terms.coming) = (Some((place, None)), true);
         }
     }
 
-    /// 换过来了：打开终端
+    /// 开着的就是这里（目录写法可能不一样）
+    pub fn at_place(&self, place: &Place) -> bool {
+        self.place.as_ref().is_some_and(|p| p.host == place.host && (p.dir == place.dir || self.here() == place.dir))
+    }
+
+    /// 这个终端在这个窗口手里：开在哪
+    pub fn holding_shell(&self, id: &str) -> Option<&Place> {
+        self.terms.all.iter().find(|m| m.stay.as_ref().is_some_and(|s| s.id == id)).map(|m| &m.place)
+    }
+
+    /// 换过来了，这里的终端是不是单独开着也知道了：打开它
     pub fn came_for(&mut self) {
-        if self.terms.eager.is_some() {
+        if self.side.going.is_none() && std::mem::take(&mut self.terms.coming) {
             self.see_terminals();
+            self.window.request_redraw();
         }
     }
 
@@ -1630,11 +1656,15 @@ mod tests {
         // 正开着的，别的窗口不去接
         assert!(terms.left(&line.as_ref().unwrap().list, "我-", &dir).is_empty());
         // 卡片收着时左边列着它；停在提示符上的不列
-        until(&mut line, &mut terms, "说得出在跑什么", &|t, list| !t.afoot(&host, list, "我-", None).is_empty());
+        until(&mut line, &mut terms, "说得出在跑什么", &|t, list| t.afoot(&host, list, "我-", None).iter().any(|a| a.name == "sleep 0.1"));
         let seen = terms.afoot(&host, &line.as_ref().unwrap().list, "我-", None);
         assert_eq!((seen.len(), seen[0].id.as_str(), seen[0].name.as_str(), seen[0].running, &seen[0].place), (1, "我-1", "sleep 0.1", true, &place), "{seen:?}");
         assert!((crate::usage::now() - seen[0].since).abs() < 20, "{seen:?}");
         assert!(terms.afoot(&host, &line.as_ref().unwrap().list, "我-", Some(&place)).is_empty());
+
+        let mut left = crate::news::Left::default();
+        let mut hear = |list: &[Value]| left.hear("那台", list, opened);
+        assert!(hear(&line.as_ref().unwrap().list).is_empty());
 
         // 线断了：看得见以前的；这时打的不算，连上了也不补
         line = None;
@@ -1653,6 +1683,10 @@ mod tests {
         until(&mut line, &mut terms, "关了的也关了", &|_, list| list.len() == 1);
         // 没看着时跑完的：看过了才不列
         until(&mut line, &mut terms, "跑完了还没看", &|t, list| t.afoot(&host, list, "我-", None).iter().any(|a| !a.running));
+        // 断着时跑完的也叫一声，只叫一次
+        let over = hear(&line.as_ref().unwrap().list);
+        assert!(over.len() == 1 && over[0].id == "我-1" && over[0].place == place && (4..60).contains(&over[0].took), "{over:?}");
+        assert!(hear(&line.as_ref().unwrap().list).is_empty());
         terms.all[0].stay.as_mut().unwrap().due = false;
         until(&mut line, &mut terms, "看过了", &|t, list| t.afoot(&host, list, "我-", None).is_empty());
         assert!(!terms.all[0].stay.as_ref().unwrap().due);

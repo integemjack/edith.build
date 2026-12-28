@@ -1,4 +1,4 @@
-//! 系统的通知（同 Friday）：没看着窗口时，有会话在等你、做完了，助手主动跟你说了什么，弹一条；点了就到那里。
+//! 系统的通知（同 Friday）：没看着窗口时，有会话在等你、做完了，助手主动跟你说了什么，远程终端里的命令跑完了，弹一条；点了就到那里。
 //! 同一段会话只留最新的一条。要不要弹、响不响在系统的设置里管；弹不了的（没给权限、桌面不管这个）图标照样跳。
 //! macOS 走 UserNotifications，Windows 走 Toast，Linux 走 org.freedesktop.Notifications。
 
@@ -16,6 +16,8 @@ type Post = EventLoopProxy<(u32, UserEvent)>;
 pub struct To {
     pub place: Option<Place>,
     pub id: String,
+    /// id 是那里的一个终端，不是会话
+    pub shell: bool,
 }
 
 static POST: OnceLock<Post> = OnceLock::new();
@@ -43,7 +45,7 @@ fn number(to: To) -> usize {
 }
 
 /// 一行放得下的：换行、连着的空白并成一个
-fn short(text: &str, most: usize) -> String {
+pub fn short(text: &str, most: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() > most { text.chars().take(most).chain(['…']).collect() } else { text }
 }
@@ -315,7 +317,7 @@ mod tests {
 
     #[test]
     fn one_number_for_one_conversation() {
-        let to = |id: &str| To { place: Some(Place { host: None, dir: "/notify-test".into() }), id: id.into() };
+        let to = |id: &str| To { place: Some(Place { host: None, dir: "/notify-test".into() }), id: id.into(), shell: false };
         let (a, b) = (number(to("a")), number(to("b")));
         assert!(a != b && number(to("a")) == a);
         assert_eq!((of(&b.to_string()), of("99999"), of("x")), (Some(to("b")), None, None));

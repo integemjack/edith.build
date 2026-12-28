@@ -341,6 +341,7 @@ impl App {
             let place = self.windows[i].place.clone();
             let popped: Vec<Card> = crate::cards::ALL.into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
             self.windows[i].cards.out = popped;
+            self.windows[i].came_for();
             let out: HashSet<String> = self.windows.iter().filter(|s| s.cards.only.is_none()).filter_map(|s| s.alone_as(&place)).collect();
             let st = &mut self.windows[i];
             if st.alone.is_none() {
