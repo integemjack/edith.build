@@ -486,6 +486,8 @@ enum Hit {
     /// 弹窗里（ask.rs）：做（连下面的子会话）、不做
     Sure(bool),
     Unsure,
+    /// 退出；换上新版再开（真）。只在弹窗里用
+    Quit(bool),
     /// 文件卡片：开、收；里面的几个按钮
     Changes,
     Files(files::Do),
@@ -1046,6 +1048,8 @@ struct State {
     update: update::Step,
     updater: Option<std::sync::mpsc::Sender<update::Ask>>,
     relaunch: bool,
+    /// 要退出（换上新版再开、不用再问了）
+    quits: Option<(bool, bool)>,
 }
 
 struct App {
@@ -3989,6 +3993,7 @@ impl App {
             update: from.map_or_else(Default::default, |i| self.windows[i].update.clone()),
             updater: from.and_then(|i| self.windows[i].updater.clone()),
             relaunch: false,
+            quits: None,
             zoom,
             folded,
             alone,
@@ -4092,8 +4097,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                     st.update = step.clone();
                     // 等着它的：下好就换
                     if step.ready().is_some_and(|r| r.now) {
-                        st.relaunch = true;
-                        el.exit();
+                        st.quits = Some((true, false));
                     }
                     ev = Some(UserEvent::Update(step)); // 每个窗口都知道
                 }
@@ -4518,9 +4522,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         match hit {
                             Some(Hit::Update) => {
                                 if st.press_update() {
-                                    st.relaunch = true;
-                                    el.exit();
-                                    return;
+                                    st.quits = Some((true, false));
                                 }
                             }
                             Some(Hit::AutoUpdate) => st.switch_updates(),
@@ -4748,7 +4750,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if st.asking.is_some() {
                     let quits = (st.mods.super_key() || st.mods.control_key()) && matches!(&event.logical_key, Key::Character(c) if c == "q");
                     if quits {
-                        el.exit();
+                        st.quits = Some((false, false));
                     } else if event.logical_key == Key::Named(NamedKey::Escape) {
                         st.leave();
                     } else {
@@ -4880,7 +4882,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                         // ⌘1–9：列表里从上往下第几段
                         "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if st.place.is_some() && st.alone.is_none() => st.open_nth(c.parse::<usize>().unwrap() - 1),
                         "w" if !event.repeat => st.closing = true,
-                        "q" => el.exit(),
+                        "q" => st.quits = Some((false, false)),
                         _ => {}
                     },
                     _ => {

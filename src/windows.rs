@@ -11,7 +11,7 @@ use crate::fleet::{self, raw};
 use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
-use crate::{App, Hold, Opts, State, UserEvent, frame, look, proto};
+use crate::{App, Hit, Hold, Opts, State, UserEvent, frame, look, proto};
 
 /// 往某个窗口送事件（后台线程用）
 #[derive(Clone)]
@@ -233,14 +233,20 @@ impl App {
             st.hide(!sized);
         }
         if !self.windows.is_empty() && self.windows.iter().all(|s| s.closing) {
-            return el.exit(); // 最后一个：留着它，退之前还要存
+            // 最后一个：留着它，退之前还要存。要问的先不关；那段会话没了的不留
+            let Some(st) = self.windows.iter_mut().find(|s| !s.orphaned()) else { return el.exit() };
+            (st.closing, st.quits) = (false, st.quits.or(Some((false, false))));
         }
-        // 关了单开着的终端：里面在跑的还给原来那个窗口
+        if self.quits() {
+            return el.exit();
+        }
+        // 关了的窗口里自己开的终端交给还开着的：同一个地方的先，完整的先
         for i in 0..self.windows.len() {
-            if self.windows[i].closing && self.windows[i].cards.only == Some(Card::Term) {
-                let place = self.windows[i].place.clone();
-                if let Some(to) = self.windows.iter().position(|s| !s.closing && s.cards.only.is_none() && s.place == place) {
-                    let (all, _) = self.windows[i].hand_terminals();
+            if self.windows[i].closing {
+                let place = &self.windows[i].place;
+                let open = self.windows.iter().enumerate().filter(|(_, s)| !s.closing);
+                if let Some(to) = open.min_by_key(|(_, s)| (s.cards.only.is_some(), s.alone.is_some(), s.place != *place)).map(|(j, _)| j) {
+                    let all = self.windows[i].leave_terminals();
                     self.windows[to].take_terminals((all, None));
                 }
             }
@@ -369,6 +375,25 @@ impl App {
             st.brain.afar = (rev, fleet.seen(st.place.as_ref().and_then(|p| p.host.as_deref())));
             st.window.request_redraw();
         }
+    }
+
+    /// 哪个窗口说了要退：本机终端里还有在跑的，先在眼前的窗口里问一声；不用问、答应了的回真
+    fn quits(&mut self) -> bool {
+        let Some(asked) = self.windows.iter().position(|s| s.quits.is_some()) else { return false };
+        let all = self.windows.iter_mut().filter_map(|s| s.quits.take());
+        let (again, sure) = all.fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
+        if sure || !crate::peek::check() {
+            self.windows[asked].relaunch |= again;
+            return true;
+        }
+        let at = self.windows.iter().position(|s| s.focused).unwrap_or(asked);
+        let st = &mut self.windows[at];
+        if !st.focused {
+            st.come_back();
+        }
+        st.ask(Hit::Quit(again));
+        st.window.request_redraw();
+        false
     }
 
     /// 单独开着的卡片放回去：看着那段会话的窗口，没有就在完整的窗口里打开那段；都关了的话开一个完整的

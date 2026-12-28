@@ -187,7 +187,7 @@ impl Terminal {
         let options = Options { shell, working_directory, env, ..Default::default() };
         let pty = crate::net::alone(|| tty::new(&options, window(size), 0))?;
         let login = cfg!(target_os = "macos") && options.shell.is_none();
-        let peek = if place.host.is_none() { Peek::start(&pty, login, ears.wake.clone()) } else { None };
+        let peek = if place.host.is_none() { Peek::start(&pty, login, place.name(), ears.wake.clone()) } else { None };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         // true：shell 退了，先把它最后说的读完
         let run = EventLoop::new(term.clone(), ears.clone(), pty, true, false)?;
@@ -581,6 +581,20 @@ impl Mine {
         let d = p.now()?;
         Some((Afoot { place: self.place.clone(), id: p.id.clone(), name: d.name, since: d.since, running: d.running }, d.due))
     }
+
+    /// 里面在跑什么。there：那台说的各个终端，远程的看它
+    fn running(&self, there: &[Value]) -> Option<String> {
+        let a = match &self.stay {
+            Some(s) => there.iter().find(|t| t["id"] == s.id.as_str()).and_then(|t| Afoot::of(None, t)),
+            None => self.doing().map(|d| d.0),
+        };
+        a.filter(|a| a.running).map(|a| a.name)
+    }
+
+    /// 要关它了：在不在跑。本机的现看一眼
+    fn check(&self, there: &[Value]) -> bool {
+        !self.t.ended && (self.t.peek.as_ref().is_some_and(|p| p.check()) || self.running(there).is_some())
+    }
 }
 
 /// 这个程序里（哪个窗口都算）正开着的那几个：别的窗口不去接
@@ -827,6 +841,13 @@ impl Terminals {
         mine.filter(|(a, due)| a.running || *due).map(|(a, _)| a).collect()
     }
 
+    fn leave(&mut self) -> Vec<Mine> {
+        let going = |m: &Mine| m.check(&[]) || m.doing().is_some_and(|(_, due)| due);
+        let (go, stay) = std::mem::take(&mut self.all).into_iter().partition(going);
+        self.all = stay;
+        go
+    }
+
     /// 本机的这几个里最近那条跑得久的，看没看过都算
     pub fn doing(&self) -> impl Iterator<Item = Afoot> {
         self.all.iter().filter_map(Mine::doing).map(|(a, _)| a)
@@ -892,15 +913,33 @@ impl State {
         self.terms.focused = true;
     }
 
-    /// 关掉第几个标签：自己的（里面在跑的也停了），或者停掉、收掉后台命令
+    /// 关掉第几个标签：自己的（里面还在跑的先问一声），或者停掉、收掉后台命令
     pub fn shut_tab(&mut self, i: usize) {
         let mine = self.shells();
-        let Some(&at) = mine.get(i) else {
-            if let Some(id) = self.jobs().get(i - mine.len()).map(|j| j.id.clone()) {
-                self.end_job(&id);
+        match mine.get(i) {
+            Some(&at) if self.terms.all[at].check(&self.aide.terminals) => self.ask(Hit::ShutTab(i)),
+            Some(_) => self.shut_shell(i),
+            None => {
+                if let Some(id) = self.jobs().get(i - mine.len()).map(|j| j.id.clone()) {
+                    self.end_job(&id);
+                }
             }
-            return;
-        };
+        }
+    }
+
+    /// 自己的第几个标签：认哪个、里面在跑什么
+    pub fn shell_running(&self, i: usize) -> Option<(&str, Option<String>)> {
+        let m = &self.terms.all[*self.shells().get(i)?];
+        Some((m.id()?, m.running(&self.aide.terminals)))
+    }
+
+    pub fn shell_tab(&self, id: &str) -> Option<usize> {
+        self.shells().iter().position(|at| self.terms.all[*at].id() == Some(id))
+    }
+
+    /// 真关：里面在跑的也停了
+    pub fn shut_shell(&mut self, i: usize) {
+        let Some(&at) = self.shells().get(i) else { return };
         let seen = self.terms.tab.is_none() && self.shell_at() == Some(at);
         let m = self.terms.all.remove(at);
         if let Some(s) = m.stay.as_ref().filter(|_| !m.t.ended) {
@@ -1242,6 +1281,13 @@ impl State {
                 self.toast = Some((format!("开不了终端：{e}"), Instant::now() + crate::Duration::from_secs(4)));
             }
         }
+    }
+
+    /// 要关的窗口交给还开着的：单独开着的终端整个交；别的只交本机在跑的、跑完了还没看的，停在提示符上的跟着关
+    pub fn leave_terminals(&mut self) -> Vec<Mine> {
+        let mut go = if self.cards.only == Some(Card::Term) { self.hand_terminals().0 } else { Vec::new() };
+        go.extend(self.terms.leave());
+        go
     }
 
     /// 搬去别的窗口：自己开的这几个，和正看着的后台命令
@@ -1923,8 +1969,22 @@ mod tests {
         // 正跑着就关了、退了
         terms.all[1].t.write(format!("{long}\r"));
         until(&terms, "又在跑", &|l| l.iter().any(|a| a.running && a.name == name));
-        terms.all[1].t.ended = true;
-        assert!(terms.afoot_here(None).is_empty() && terms.doing().next().is_none());
+        assert_eq!((terms.all[1].running(&[]).as_deref(), terms.all[1].check(&[])), (Some(name), true));
+        assert_eq!((terms.all[0].running(&[]), terms.all[0].check(&[])), (None, false));
+        // 窗口要关了：只交在跑的，接过去还是那一个
+        let mut other = Terminals { all: terms.leave(), ..Default::default() };
+        assert_eq!((terms.all.len(), other.all.len(), other.all[0].id(), other.afoot_here(None).len()), (1, 1, Some(id.as_str()), 1));
+        assert!(terms.leave().is_empty());
+        other.all[0].t.ended = true;
+        assert!(other.afoot_here(None).is_empty() && other.doing().next().is_none() && !other.all[0].check(&[]) && other.leave().is_empty());
+        // 远程的听那台说
+        let mut far = Mine { stay: Some(Stay::new("t1".into(), true)), ..other.all.remove(0) };
+        (far.t.ended, far.t.peek) = (false, None);
+        let there = |busy: bool| json!({ "id": "t1", "conversationID": "", "running": true, "doing": "make", "directory": "/w", "busy": busy });
+        assert_eq!((far.running(&[there(true)]).as_deref(), far.check(&[there(true)])), (Some("make"), true));
+        assert!(!far.check(&[there(false)]) && !far.check(&[]));
+        other.all.push(far);
+        assert!(other.leave().is_empty());
     }
 
     /// 远程的没连上、用着用着断了：说清楚，也分得出过一会儿再连有没有用

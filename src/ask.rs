@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::text::Src;
 use crate::files::bytes;
-use crate::{Hit, State, improve, look, prompts, services, wrap};
+use crate::{Hit, State, improve, look, peek, prompts, services, wrap};
 
 const PAD: f32 = 22.0;
 /// 名字太长的只写这么多字
@@ -42,6 +42,20 @@ fn short(name: &str) -> String {
 
 fn question(who: impl Into<String>, title: String, said: impl Into<String>, does: &'static str) -> Question {
     Question { who: who.into(), title, said: said.into(), buttons: vec![("取消", look::FILL3, Hit::Unsure), (does, look::RED_BG, Hit::Sure(false))] }
+}
+
+/// 关了就停的：all 是在跑的各条，问着的时候跑完了就没有了
+fn stops(does: &str, all: &[String]) -> String {
+    const MOST: usize = 4;
+    if all.is_empty() {
+        return "刚才在跑的已经跑完了。".into();
+    }
+    let mut said = vec![format!("终端里还在跑，{does}就停了：")];
+    said.extend(all.iter().take(MOST).map(|name| short(name)));
+    if all.len() > MOST {
+        said.push(format!("还有 {} 条", all.len() - MOST));
+    }
+    said.join("\n")
 }
 
 /// 删一段会话。kids：下面有几段子会话
@@ -161,6 +175,14 @@ impl State {
                 let id = b.current().filter(|_| !b.generating() && n > 0)?;
                 question(id, format!("撤回这段会话改的 {n} 个文件？"), "都回到这段会话改之前的样子，别人后来改的留着。", "撤回")
             }
+            Hit::ShutTab(i) => {
+                let (id, name) = self.shell_running(i)?;
+                question(id, "关掉这个终端？".into(), stops("关掉", name.as_slice()), "关掉")
+            }
+            Hit::Quit(again) => {
+                let (title, does) = if again { ("重启换上新版？", "重启") } else { ("退出 EDITH？", "退出") };
+                question("", title.into(), stops(does, &peek::running()), does)
+            }
             Hit::Fit => {
                 let (title, said, does) = self.fit_question()?;
                 let mut q = question(self.host(), title.into(), said, does);
@@ -216,22 +238,25 @@ impl State {
     /// 还问不问：那一项在别处删了、换了人就不问了
     pub fn still_asked(&mut self) -> bool {
         let Some((hit, who)) = self.asking.take() else { return false };
-        // 会话的先后常变：还是那一段，看它现在在第几
+        // 会话、标签的先后会变：还是那一个，看它现在在第几
         let hit = match hit {
             Hit::Remove(_) => self.brain.find_listed(&who).map(Hit::Remove),
+            Hit::ShutTab(_) => self.shell_tab(&who).map(Hit::ShutTab),
             hit => Some(hit),
         };
         self.asking = hit.filter(|hit| self.question(*hit).is_some_and(|q| q.who == who)).map(|hit| (hit, who));
         self.asking.is_some()
     }
 
-    /// 答了：点在别处不算。答应了的回要做的那件事（删会话在这里就做了）
+    /// 答了：点在别处不算。答应了的回要做的那件事（删会话、关终端、退出在这里就做了）
     pub fn settle(&mut self, hit: Option<Hit>) -> Option<Hit> {
         match hit {
             Some(Hit::Unsure) => self.asking = None,
             Some(Hit::Sure(kids)) if self.still_asked() => match self.asking.take()? {
                 (Hit::Remove(_), id) => self.remove_session(&id, kids),
                 (Hit::Fit, _) if kids => self.go_other_way(),
+                (Hit::ShutTab(i), _) => self.shut_shell(i),
+                (Hit::Quit(again), _) => self.quits = Some((again, true)),
                 (hit, _) => return Some(hit),
             },
             _ => {}
@@ -298,6 +323,10 @@ mod tests {
         };
         assert_eq!(labels(0, false), "删除「甲」？删掉不能恢复。取消/删除");
         assert_eq!(labels(2, true), "删除「甲」？它下面有 2 段子会话，可以一起删，也可以留着。\n还在干活的会先停下。\n删掉不能恢复。取消/只删它/一起删");
+        let names = |n: usize| (1..=n).map(|i| format!("第 {i} 条 · 甲")).collect::<Vec<_>>();
+        assert_eq!(stops("退出", &names(1)), "终端里还在跑，退出就停了：\n第 1 条 · 甲");
+        assert_eq!(stops("关掉", &names(6)), "终端里还在跑，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
+        assert_eq!(stops("关掉", &[]), "刚才在跑的已经跑完了。");
         // 一起删的那个才带下面的
         assert!(session("1", "甲", 2, false).buttons.iter().all(|b| (b.0 == "一起删") == (b.2 == Hit::Sure(true))));
         assert_eq!((short(&"长".repeat(80)), short("看看邮件\n再说"), short(" 短 ")), ("长".repeat(NAME) + "…", "看看邮件…".into(), "短".into()));

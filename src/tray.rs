@@ -239,6 +239,7 @@ mod dock {
     use std::sync::OnceLock;
 
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2_foundation::NSAppleEventManager;
     use winit::event_loop::EventLoopProxy;
 
     use crate::UserEvent;
@@ -254,13 +255,27 @@ mod dock {
         Bool::YES
     }
 
+    /// ⌘Q、菜单和程序坞里的「退出」不经过事件循环：终端里还有在跑的，先不退（0），去问一声。注销、关机不拦（那时带着为什么退）
+    unsafe extern "C-unwind" fn quit(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+        let leaving = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent().is_some_and(|e| {
+            let why: *mut AnyObject = unsafe { objc2::msg_send![&*e, attributeDescriptorForKeyword: u32::from_be_bytes(*b"why?")] };
+            !why.is_null()
+        });
+        let Some(p) = TO.get().filter(|_| !leaving && crate::peek::check()) else { return 1 };
+        let _ = p.send_event((0, UserEvent::Tray("quit".into())));
+        0
+    }
+
     pub fn listen(proxy: EventLoopProxy<(u32, UserEvent)>) {
         let _ = TO.set(proxy);
         let Some(class) = AnyClass::get(c"WinitApplicationDelegate") else { return };
-        // 参数和类型串对得上 applicationShouldHandleReopen:hasVisibleWindows:
+        let class = std::ptr::from_ref(class).cast_mut();
+        // 参数和类型串对得上 applicationShouldHandleReopen:hasVisibleWindows: 和 applicationShouldTerminate:
         unsafe {
             let imp: Imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool, Imp>(reopen);
-            objc2::ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), objc2::sel!(applicationShouldHandleReopen:hasVisibleWindows:), imp, c"B@:@B".as_ptr());
+            objc2::ffi::class_addMethod(class, objc2::sel!(applicationShouldHandleReopen:hasVisibleWindows:), imp, c"B@:@B".as_ptr());
+            let imp: Imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize, Imp>(quit);
+            objc2::ffi::class_addMethod(class, objc2::sel!(applicationShouldTerminate:), imp, c"Q@:@".as_ptr());
         }
     }
 }
@@ -386,11 +401,8 @@ impl App {
         let full = self.windows.iter().position(|s| s.alone.is_none());
         let now = self.windows.iter().position(|s| s.focused);
         match id {
-            "quit" => el.exit(),
-            "update" => {
-                self.windows.iter_mut().for_each(|s| s.relaunch = true);
-                el.exit();
-            }
+            "quit" if self.windows.is_empty() => el.exit(),
+            "quit" | "update" => self.windows[now.or(full).unwrap_or(0)].quits = Some((id == "update", false)),
             "show" => self.windows[full.unwrap_or(0)].come_back(),
             "close" => {
                 if let Some(i) = now {

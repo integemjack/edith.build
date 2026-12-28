@@ -1,7 +1,8 @@
 //! 本机的终端里在跑什么、跑完了没有：每秒看一眼前台是谁，变了才叫醒窗口。
 //! 规则同 edith-friday 的 mod pty（远程的由那边看，改了两处一起改）。
+//! 退出之前也看这里：还有在跑的先问一声（ask.rs）。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use alacritty_terminal::tty::Pty;
@@ -10,9 +11,14 @@ use crate::usage;
 
 const LOOK: Duration = Duration::from_secs(1);
 
+/// 这个程序里（哪个窗口都算）本机开着的
+static ALL: Mutex<Vec<Weak<Peek>>> = Mutex::new(Vec::new());
+
 pub struct Peek {
     /// 左边列着的、通知点的认它
     pub id: String,
+    /// 开在哪个目录
+    at: String,
     front: Front,
     job: Mutex<Job>,
 }
@@ -29,9 +35,12 @@ pub struct Doing {
 
 impl Peek {
     /// login：shell 是 /usr/bin/login 起的（macOS 上默认的那种），不是我们直接起的
-    pub fn start(pty: &Pty, login: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Arc<Peek>> {
-        let peek = Arc::new(Peek { id: crate::proto::new_id(), front: Front::of(pty, login)?, job: Default::default() });
+    pub fn start(pty: &Pty, login: bool, at: String, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Arc<Peek>> {
+        let peek = Arc::new(Peek { id: crate::proto::new_id(), at, front: Front::of(pty, login)?, job: Default::default() });
         let weak = Arc::downgrade(&peek);
+        let mut all = ALL.lock().unwrap();
+        all.retain(|p| p.strong_count() > 0);
+        all.push(weak.clone());
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(LOOK);
@@ -55,6 +64,27 @@ impl Peek {
     pub fn seen(&self) {
         self.job.lock().unwrap().due = false;
     }
+
+    /// 要关了，现看一眼在不在跑：刚开始的也算
+    pub fn check(&self) -> bool {
+        let Some(front) = self.front.look() else { return false };
+        self.job.lock().unwrap().count(|| command_of(front));
+        true
+    }
+}
+
+/// 现看一眼，有没有在跑的
+pub fn check() -> bool {
+    all().iter().filter(|p| p.check()).count() > 0
+}
+
+/// 在跑的各是什么、在哪个目录
+pub fn running() -> Vec<String> {
+    all().iter().filter_map(|p| p.now().filter(|d| d.running).map(|d| format!("{} · {}", d.name, p.at))).collect()
+}
+
+fn all() -> Vec<Arc<Peek>> {
+    ALL.lock().unwrap().iter().filter_map(Weak::upgrade).collect()
 }
 
 #[derive(Default)]
@@ -92,6 +122,13 @@ impl Job {
         let renamed = name != self.name;
         self.name = name;
         turned || renamed
+    }
+
+    /// 不等第二眼，这会儿就算在跑；叫什么下一眼看清了再换
+    fn count(&mut self, name: impl Fn() -> Option<String>) {
+        if !self.busy {
+            *self = Job { busy: true, vague: true, name: name().unwrap_or_else(|| "一条命令".into()), since: usage::now(), front: self.front, ..Default::default() };
+        }
     }
 }
 
@@ -293,6 +330,13 @@ mod tests {
         // 一直是 shell 自己：先这么叫，看清了就换，换过的不再改回去
         assert_eq!([Some(0), Some(0), Some(0)].map(&mut look).map(|l| l.2), ["第7条", "sh", "sh"]);
         assert_eq!([Some(9), Some(0), Some(0)].map(&mut look).map(|l| (l.0, l.2)), [true, false, false].map(|told| (told, "第9条".to_string())));
+        // 要关了现看的：停着的马上算在跑，叫什么下一眼再看清；本来在跑的不动它
+        let mut job = Job { due: true, name: "以前那条".into(), ..Default::default() };
+        job.count(|| Some("sh".into()));
+        assert_eq!((job.busy, job.due, job.name.as_str()), (true, false, "sh"));
+        assert!(job.look(Some(3), name, "sh") && job.name == "第3条");
+        job.count(|| Some("别的".into()));
+        assert_eq!(job.name, "第3条");
         let args = |all: &[&str]| one_line(&all.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
         assert_eq!(args(&["/usr/bin/python3", "train.py", "--说明", "两\n行"]).as_deref(), Some("python3 train.py --说明 两 行"));
         assert_eq!(args(&["/bin/sh", "./build.sh", "22"]).as_deref(), Some("./build.sh 22"));
@@ -326,7 +370,7 @@ mod tests {
                     unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&out), libc::F_SETFL, 0) };
                     std::thread::spawn(move || while out.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {});
                     let woke = Arc::new(AtomicU32::new(0));
-                    let peek = Peek::start(&pty, login, Arc::new({ let woke = woke.clone(); move || _ = woke.fetch_add(1, Ordering::Relaxed) })).unwrap();
+                    let peek = Peek::start(&pty, login, shell.into(), Arc::new({ let woke = woke.clone(); move || _ = woke.fetch_add(1, Ordering::Relaxed) })).unwrap();
                     let until = |what: &str, done: &dyn Fn() -> bool| {
                         let t = Instant::now();
                         while !done() {
@@ -337,10 +381,20 @@ mod tests {
                     let on = |name: &str| peek.now().is_some_and(|d| d.running && d.name == name);
                     let over = || peek.now().is_some_and(|d| !d.running && d.due);
                     until("提示符", &|| peek.front.shell().starts_with(shell));
-                    assert!(peek.now().is_none());
+                    assert!(peek.now().is_none() && !peek.check() && peek.now().is_none());
+                    // 要关了现看的一眼：不等第二眼就算
                     keys.write_all(b"sleep 4\r").unwrap();
+                    let t = Instant::now();
+                    while !peek.check() {
+                        assert!(t.elapsed().as_secs() < 3);
+                    }
+                    assert!(peek.now().is_some_and(|d| d.running));
                     until("在跑", &|| on("sleep 4"));
+                    let listed = || running().contains(&format!("sleep 4 · {shell}"));
+                    assert!(listed() && check());
                     until("跑完", &over);
+                    assert!(!listed());
+                    assert!(!peek.check() && peek.now().is_some_and(|d| !d.running));
                     assert!((peek.now().unwrap().since - usage::now()).abs() < 20);
                     peek.seen();
                     assert!(peek.now().is_some_and(|d| !d.running && !d.due));
