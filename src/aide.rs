@@ -298,6 +298,11 @@ impl Aide {
             }
             using = e.kind == "tool";
         }
+        for block in msgs.iter_mut().flat_map(|m| &mut m.0.blocks) {
+            if let Block::Tool(t) = block {
+                self.mark(t);
+            }
+        }
         msgs
     }
 }
@@ -675,12 +680,34 @@ impl Aide {
     }
 
     /// 这条派出去的是哪几个。有的服务每一轮的调用都从头编号：只认这条到下一条同号的之间开始的
-    pub fn sent(&self, id: &str) -> Vec<String> {
+    pub fn sent(&self, id: &str) -> Vec<&crate::timeline::Rec> {
         let Some(e) = self.entries.iter().find(|e| e.id == id) else { return Vec::new() };
         let next = self.entries.iter().filter(|o| o.data["call"] == e.data["call"] && o.moment() > e.moment()).map(Entry::moment).min();
         // 记下来比开始晚一点
         let within = e.moment() - 5000..next.map_or(i64::MAX, |at| at - 5000);
-        self.crew.all.iter().filter(|r| !r.nested() && e.data["call"] == *r.call && within.contains(&r.started)).map(|r| r.id.clone()).collect()
+        self.crew.all.iter().filter(|r| !r.nested() && e.data["call"] == *r.call && within.contains(&r.started)).collect()
+    }
+
+    /// 派子智能体的那行写上它派的那几个怎样了；不知道的（太早的、旧的后台程序）照旧什么都不写
+    fn mark(&self, t: &mut Tool) {
+        let Some(all) = t.id.strip_prefix(crate::crew::SENT).map(|id| self.sent(id)).filter(|all| !all.is_empty()) else { return };
+        let of = |mood: &str| all.iter().filter(|r| r.mood() == mood).count();
+        t.status = match () {
+            _ if all.iter().any(|r| r.running() && self.asking_for(&r.id).is_some()) => "等你确认",
+            _ if of("running") > 0 => "在跑",
+            _ if of("waiting") > 0 => "等着",
+            _ if of("failed") > 0 => "没做成",
+            _ if of("stopped") > 0 => "停掉了",
+            _ => "交回了",
+        };
+        let more = match t.status {
+            "等着" => all.iter().find_map(|r| r.rests()),
+            "没做成" if of("failed") < all.len() => Some(format!("{} 个没做成", of("failed"))),
+            _ => None,
+        };
+        if let Some(more) = more {
+            t.brief = if t.brief.is_empty() { more } else { format!("{} · {more}", t.brief) };
+        }
     }
 
     /// 派出去的这个要做的事在等你点头。头一行说的是哪台、谁要做
@@ -985,7 +1012,7 @@ impl Aide {
                 self.crew.told = Some(Err((text, "断开了，不知道交到没有".into())));
             }
         }
-        self.crew.watching = false;
+        self.crew.watching = None;
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
         (self.improved, self.startup) = (false, None);
@@ -1285,7 +1312,11 @@ impl Aide {
             }
             "assistant.state" => self.state = params,
             "assistant.board" => self.board.set(&params["board"]),
-            "assistant.agents" | "assistant.agent" => self.crew.hear(method, &params),
+            "assistant.agents" | "assistant.agent" => {
+                if self.crew.hear(method, &params) {
+                    self.changed = self.changed.max(Changed::Live);
+                }
+            }
             "assistant.channels" => self.take_channels(&params),
             // 别的客户端在扫的不管
             "assistant.channels.scan" if !self.scan.is_null() => self.scan = params,
@@ -2344,9 +2375,9 @@ for line in sys.stdin:
         a.answered(Ask::Tell("快点".into()), Ok(json!({ "name": "k2" })));
         assert_eq!(a.crew.told.take(), Some(Ok("k2".into())));
         a.asked.insert(1, Ask::Tell("快点".into()));
-        a.crew.watching = true;
+        a.crew.watching = Some(true);
         a.attach(Err(std::io::Error::other("没有")));
-        assert!(matches!(a.crew.told.take(), Some(Err((text, _))) if text == "快点") && !a.crew.watching);
+        assert!(matches!(a.crew.told.take(), Some(Err((text, _))) if text == "快点") && a.crew.watching.is_none());
     }
 
     /// 点派子智能体的那行，找到的是它派的那几个；有的服务每一轮的调用都从头编号，不能认到别的轮去
@@ -2369,7 +2400,8 @@ for line in sys.stdin:
             agent("b1", "call_0", 0, "05:00", Value::Null),
         ];
         a.event("assistant.agents", json!({ "agents": all }));
-        assert_eq!((a.sent("一"), a.sent("二")), (vec!["a1".to_string(), "a2".into(), "a3".into()], vec!["b1".to_string()]));
+        let sent = |id: &str| a.sent(id).iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(" ");
+        assert_eq!((sent("一").as_str(), sent("二").as_str()), ("a1 a2 a3", "b1"));
         assert!(a.sent("没了").is_empty() && a.sent("没有这条").is_empty());
 
         // 记着是哪次调用的点了到卡片里去，旧的照旧在原地展开
@@ -2377,6 +2409,41 @@ for line in sys.stdin:
         assert!(msgs.iter().flat_map(|m| &m.0.blocks).any(|b| matches!(b, Block::Tool(t) if t.brief == "甲、乙")));
         let rows: Vec<(String, bool)> = msgs.iter().flat_map(|(m, _)| brain::view(m, &[], false, &brain::How { open: &none, full: false, asks: Vec::new() }).lines).filter_map(|l| if let crate::doc::Line::Row(r) = l { Some((r.key.clone(), r.leads)) } else { None }).collect();
         assert_eq!(rows, [("sent:一".to_string(), true), ("sent:二".into(), true), ("旧".into(), false), ("sent:没了".into(), true)]);
+    }
+
+    /// 派子智能体的那行写着它派的怎样了：等你点头 > 在干 > 等着 > 没做成 > 停掉了 > 做完
+    #[test]
+    fn a_row_says_how_the_helpers_are_doing() {
+        let mut a = Aide::default();
+        a.event("assistant.entry", json!({ "entry": { "id": "一", "at": "2026-12-28T10:00:02Z", "kind": "tool", "text": "派子智能体", "data": { "name": "run_parallel_tasks", "call": "c1", "arguments": { "tasks": [{ "name": "甲" }, { "name": "乙" }] } } } }));
+        let row = |a: &Aide| {
+            let all = a.talk();
+            all.iter().flat_map(|m| &m.0.blocks).find_map(|b| if let Block::Tool(t) = b { Some(format!("{} {}", t.status, t.brief)) } else { None }).unwrap()
+        };
+        let agent = |id: &str, state: &str| json!({ "id": id, "name": id, "state": state, "call": "c1", "started": "2026-12-28T10:00:01Z" });
+        assert_eq!(row(&a), "用了工具 甲、乙");
+        a.event("assistant.agents", json!({ "agents": [agent("甲", "running"), agent("乙", "waiting")] }));
+        assert_eq!(row(&a), "在跑 甲、乙");
+        a.changed = Changed::No;
+        let hears = |a: &mut Aide, data: Value| {
+            a.changed = Changed::No;
+            a.event("assistant.agent", json!({ "type": "agent", "at": 0, "data": data }));
+            (row(a), a.changed == Changed::Live)
+        };
+        // 用了个工具，还在干：不用重画
+        assert_eq!(hears(&mut a, agent("甲", "running")), ("在跑 甲、乙".into(), false));
+        assert_eq!(hears(&mut a, agent("甲", "failed")), ("等着 甲、乙".into(), true));
+        let mut rests = agent("乙", "running");
+        rests["activity"] = json!({ "kind": "quota", "of": "network", "resumeAt": "2099-01-01T00:00:00Z" });
+        let (said, fresh) = hears(&mut a, rests);
+        assert!(said.starts_with("等着 甲、乙 · ") && fresh, "{said}");
+        a.event("assistant.entry", json!({ "entry": { "id": "要", "at": "2026-12-28T10:00:09Z", "kind": "receipt", "text": "等确认｜本机｜乙\nrm -rf old", "data": { "approvalEventID": "e1", "approvalAgent": "乙", "needsReply": true } } }));
+        assert!(row(&a).starts_with("等你确认 甲、乙"));
+        a.entries.pop();
+        assert_eq!(hears(&mut a, agent("乙", "done")).0, "没做成 甲、乙 · 1 个没做成");
+        assert_eq!(hears(&mut a, agent("乙", "failed")).0, "没做成 甲、乙");
+        assert_eq!((hears(&mut a, agent("乙", "stopped")).0, hears(&mut a, agent("甲", "done")).0), ("没做成 甲、乙 · 1 个没做成".into(), "停掉了 甲、乙".into()));
+        assert_eq!(hears(&mut a, agent("乙", "done")).0, "交回了 甲、乙");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! 助手派出去的子智能体：助手页上开着的「智能体」卡片和会话里的是同一张（roster.rs），里面换成助手的。
-//! 只有这张卡片开在助手页上时才叫那头说它们做的每一步，平常只知道有几个在干。
+//! 开着助手页时叫那头说它们各自怎样了（派子智能体的那行写着），这张卡片也开着时连做的每一步都要；平常只知道有几个在干。
 
 use serde_json::{json, Value};
 
@@ -22,9 +22,9 @@ pub fn leads(key: &str) -> bool {
 
 #[derive(Default)]
 pub struct Crew {
-    /// 那头会说（旧的不会）；正叫它说着
+    /// 那头会说（旧的不会）；正叫它说着：每一步都要（true），还是只要怎样了
     pub able: bool,
-    pub watching: bool,
+    pub watching: Option<bool>,
     /// 这次叫它说以后，整份来了
     whole: bool,
     pub all: Vec<Rec>,
@@ -37,9 +37,10 @@ pub struct Crew {
 }
 
 impl Crew {
-    /// 整份（assistant.agents）、它们做的一步（assistant.agent）
-    pub fn hear(&mut self, method: &str, params: &Value) {
-        let now = crate::usage::now() * 1000;
+    /// 整份（assistant.agents）、它们做的一步（assistant.agent）。回哪个在干、做完变没变
+    pub fn hear(&mut self, method: &str, params: &Value) -> bool {
+        let look = |all: &[Rec]| all.iter().map(|r| (r.id.clone(), r.mood().to_string(), r.rests())).collect::<Vec<_>>();
+        let (now, before) = (crate::usage::now() * 1000, (params["type"] != "agent.event").then(|| look(&self.all)));
         if method == "assistant.agents" {
             self.whole = true;
             self.all = params["agents"].as_array().into_iter().flatten().map(|a| Rec::new(a, now)).collect();
@@ -48,6 +49,7 @@ impl Crew {
             timeline::hear(&mut self.all, params["type"].as_str().unwrap_or(""), &params["data"], params["at"].as_i64().unwrap_or(now));
         }
         self.version += 1;
+        before.is_some_and(|before| before != look(&self.all))
     }
 }
 
@@ -117,7 +119,7 @@ impl State {
 
     /// 标题行的按钮上写什么、有几个在干。没开着卡片时只知道几个在干
     pub fn crew_label(&self) -> (String, usize) {
-        let seen = !self.crewed() || self.aide.crew.watching && !self.aide.crew.all.is_empty();
+        let seen = !self.crewed() || self.aide.crew.watching.is_some() && !self.aide.crew.all.is_empty();
         let busy = if seen { self.crew().iter().filter(|a| a.running()).count() } else { self.aide.helpers().map_or(0, |h| h.0) };
         let label = match (self.crew().len(), busy) {
             (_, n) if !seen && n > 0 => format!("智能体 {n}"),
@@ -145,17 +147,18 @@ impl State {
         if self.crewed() { self.aide.tell("撤回", "assistant.agents.dequeue", json!({ "id": id, "item": item })) } else { self.brain.untell_agent(id, item) }
     }
 
-    /// 卡片在助手页上开着就叫那头说，收起、离开了就不用说了
+    /// 开着助手页就叫那头说（卡片也开着的要每一步），离开了就不用说了
     pub fn follow_crew(&mut self) {
-        let want = self.crewed() && self.aide.crew.able && self.panel.shown;
+        let want = (self.crewed() && self.aide.crew.able).then_some(self.panel.shown);
         if self.aide.connected() && want != self.aide.crew.watching {
             (self.aide.crew.watching, self.aide.crew.whole) = (want, false);
-            self.aide.ask("assistant.agents", json!({ "watch": want }), Ask::Nudge);
+            // 旧的那头不认 brief，每一步都说
+            self.aide.ask("assistant.agents", json!({ "watch": want.is_some(), "brief": want == Some(false) }), Ask::Nudge);
         }
-        if !want {
+        if want != Some(true) {
             self.aide.crew.seek = None;
         } else if self.aide.crew.whole && let Some((entry, opened)) = self.aide.crew.seek.take() {
-            let found = self.aide.sent(&entry);
+            let found: Vec<String> = self.aide.sent(&entry).iter().map(|r| r.id.clone()).collect();
             if found.is_empty() {
                 // 太早的不在里面：在原地展开，看派它时说的
                 self.say("它太早了，卡片里只列最近的几十个".into());
