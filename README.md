@@ -26,7 +26,7 @@ macOS 的包签了名、苹果公证过，直接打开就行。Windows 的安装
 cargo run --release -- ~/code/shop          # 开一个目录
 cargo run --release -- root@host:/srv/shop  # 开远程的
 cargo test --release -- --include-ignored   # 全部测试（要旁边有编好的 ../edith）
-tools/package.sh v0.1.5                     # 打安装包，Windows 用 tools/package.ps1
+tools/package.sh v0.1.5                     # 打安装包；Windows 用 tools/package.ps1，先下好大脑（见它开头）
 ```
 
 ## 代码在哪

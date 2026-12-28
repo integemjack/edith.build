@@ -62,7 +62,7 @@ jobs:
       - name: EDITH
         shell: bash
         run: |
-          gh release download -R integemjack/edith -p "edith-*-${{ matrix.key }}.zip" -p "edith-*-${{ matrix.key }}.tar.gz" -D brain
+          tools/brain.sh brain ${{ matrix.key }}
           cd brain && if [ -n "$EXE" ]; then 7z x -y *.zip > /dev/null; else tar -xzf *.tar.gz; fi
           find . -mindepth 2 -name "edith$EXE" -exec cp {} . \; ; ls
       - name: GNOME
@@ -115,6 +115,8 @@ jobs:
         if: always()
         timeout-minutes: 30
         shell: bash
+        env:
+          EDITH_PACKAGES: brain
         run: |
           for tag in v0.0.1 v0.0.2; do
             if [ -n "$EXE" ]; then pwsh tools/package.ps1 $tag "$TARGET"; else tools/package.sh $tag "$TARGET"; fi

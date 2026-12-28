@@ -6,7 +6,7 @@
 # 环境变量：
 #   CODE_SIGN_IDENTITY   macOS 的签名身份（Developer ID Application: …）；没有就临时签名，只能自己用
 #   GLIBC                Linux 上用 zig 编、最低要的 glibc（如 2.28）；没有就照本机的编
-#   EDITH_BRAIN=<程序> EDITH_BRAIN_TAG=<标签>   带这一份 edith；没给就下最新发布的（核对 SHA-256）
+#   EDITH_PACKAGES=<目录>   从这里拿要带的 edith（文件名和发布的一样）；没给就用 brain.sh 下最新的
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TAG="${1:?用法：tools/package.sh <标签> [目标平台]}"
@@ -45,26 +45,12 @@ if [[ "$KEY" == macos-* ]]; then
 fi
 
 # 要带的大脑
-if [ -n "${EDITH_BRAIN:-}" ]; then
-  BRAIN="$EDITH_BRAIN"; BRAIN_TAG="${EDITH_BRAIN_TAG:?给了 EDITH_BRAIN 也要给 EDITH_BRAIN_TAG}"
-else
-  FROM=https://github.com/integemjack/edith/releases
-  fetch() {
-    curl -fsSL --retry 3 "$FROM/latest/download/SHA256SUMS" -o "$WORK/SUMS" &&
-      LINE="$(grep -E "  edith-v[0-9.]+-${KEY}\.tar\.gz$" "$WORK/SUMS")" &&
-      FILE="${LINE##* }" && BRAIN_TAG="${FILE#edith-}" && BRAIN_TAG="${BRAIN_TAG%-"${KEY}".tar.gz}" &&
-      curl -fsSL --retry 3 "$FROM/download/${BRAIN_TAG}/${FILE}" -o "$WORK/$FILE" &&
-      (cd "$WORK" && echo "$LINE" | shasum -a 256 -c -)
-  }
-  # edith 正好在换新版：刚看到的那一版转眼就删了，等一会儿从头再取
-  for n in 1 2 3 4 5 6; do
-    if fetch; then break; fi
-    [ "$n" -lt 6 ] || { echo "取不到 edith 的包" >&2; exit 1; }
-    sleep 20
-  done
-  tar -xzf "$WORK/$FILE" -C "$WORK"
-  BRAIN="$WORK/${FILE%.tar.gz}/edith"
-fi
+PACKAGES="${EDITH_PACKAGES:-$WORK}"
+[ -n "${EDITH_PACKAGES:-}" ] || tools/brain.sh "$PACKAGES" "$KEY"
+FILE="$(cd "$PACKAGES" && ls edith-v*-"$KEY".tar.gz)"
+BRAIN_TAG="${FILE#edith-}"; BRAIN_TAG="${BRAIN_TAG%%-*}"
+tar -xzf "$PACKAGES/$FILE" -C "$WORK"
+BRAIN="$WORK/${FILE%.tar.gz}/edith"
 echo "带上 edith ${BRAIN_TAG}"
 
 if [[ "$KEY" == linux-* ]]; then

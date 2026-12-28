@@ -1,4 +1,5 @@
-# 打 Windows 包。用法：tools/package.ps1 v0.1.5 [目标平台三元组]。里面带一份 edith，出两个：
+# 打 Windows 包。用法：tools/package.ps1 v0.1.5 [目标平台三元组]。里面带一份 edith：从 EDITH_PACKAGES 指着的目录拿，
+# 先跑 tools/brain.sh <目录> <平台，如 windows-x64>（在 Git Bash 里）。出两个：
 #   dist/EDITH-<标签>-<平台>-setup.exe  安装程序（外壳在 setup/，窗口和装的步骤在 src/setup/windows.rs）
 #   dist/EDITH-<标签>-<平台>.zip        自动更新用的，解开也能直接跑
 param([Parameter(Mandatory)][ValidatePattern('^v\d+(\.\d+)*$')][string]$Tag, [string]$Target = 'x86_64-pc-windows-msvc')
@@ -17,24 +18,12 @@ if ($LASTEXITCODE -ne 0) { exit 1 }
 $program = "target/$Target/release/edith-desktop.exe"
 # 跑一下看是不是这一版（自动更新换上之前也这么看）
 if ("$(& $program --version | Out-String)".Trim() -ne $Tag) { throw "编出来的跑不起来，或者不是 $Tag" }
-$from = 'https://github.com/integemjack/edith/releases'
-# edith 正好在换新版：刚看到的那一版转眼就删了，等一会儿从头再取
-for ($n = 1; ; $n++) {
-    try {
-        Invoke-WebRequest "$from/latest/download/SHA256SUMS" -OutFile "$work/SUMS"
-        $line = Get-Content "$work/SUMS" | Where-Object { $_ -match "^([0-9a-f]{64})\s+\*?(edith-(v[\d.]+)-$key\.zip)$" } | Select-Object -First 1
-        if (-not $line -or $line -notmatch "^([0-9a-f]{64})\s+\*?(edith-(v[\d.]+)-$key\.zip)$") { throw "最新的 edith 发布里没有 $key 的包" }
-        $sha, $file, $brain = $Matches[1], $Matches[2], $Matches[3]
-        Invoke-WebRequest "$from/download/$brain/$file" -OutFile "$work/$file"
-        if ((Get-FileHash "$work/$file" -Algorithm SHA256).Hash -ne $sha) { throw 'edith 的包校验不对' }
-        break
-    } catch {
-        if ($n -ge 6) { throw }
-        Write-Host "没取到，再试：$_"
-        Start-Sleep 20
-    }
-}
-Expand-Archive "$work/$file" "$work/brain"
+# 要带的大脑：EDITH_PACKAGES 指着的目录里那一份（tools/brain.sh 下好的，核对过了）
+$file = Get-Item "$env:EDITH_PACKAGES/edith-v*-$key.zip"
+if (@($file).Count -ne 1 -or $file.Name -notmatch '^edith-(v[\d.]+)-') { throw "EDITH_PACKAGES（$env:EDITH_PACKAGES）里要有一份 $key 的 edith：先跑 tools/brain.sh" }
+$brain = $Matches[1]
+"带上 edith $brain"
+Expand-Archive $file "$work/brain"
 Copy-Item (Get-ChildItem "$work/brain" -Recurse -Filter edith.exe | Select-Object -First 1).FullName "$work/$name/"
 Copy-Item $program "$work/$name/"
 Set-Content -Encoding ascii "$work/$name/edith.version" $brain
