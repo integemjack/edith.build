@@ -949,8 +949,6 @@ pub struct Brain {
     /// 刚连上：头一份列表是全部
     relisting: bool,
     live: HashMap<String, Live>,
-    /// 每段会话派出去、还在干的子智能体
-    out: HashMap<String, HashSet<String>>,
     pub conv: Option<Conv>,
     pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
@@ -1133,7 +1131,6 @@ impl Brain {
             relist: false,
             relisting: true,
             live: HashMap::new(),
-            out: HashMap::new(),
             conv: None,
             approvals: Vec::new(),
             questions: Vec::new(),
@@ -1255,7 +1252,6 @@ impl Brain {
             (l.whole, l.cut) = (false, true);
             self.conv.as_mut().unwrap().refetch = true;
         }
-        self.out.clear();
         self.hint.clear();
         self.waiting = false;
         self.missing = false;
@@ -3923,17 +3919,17 @@ impl Brain {
             // 哪家额度用完了、恢复了：选的那个这会儿由谁顶着跟着变
             "usage" if data["observed"] == true => self.look_models(),
             "usage" | "approval" | "question" | "agent.event" => {}
-            // 派出去的都回来了（被停掉的不再开一轮，列表不会重取）
+            // 派出去了；回来了的等它说都了结了（rest），或者看完再开的那一轮
             "agent" => {
-                let id = data["id"].as_str().unwrap_or("").to_string();
-                let out = self.out.entry(session.to_string()).or_default();
-                if matches!(data["state"].as_str(), Some("running" | "waiting")) { out.insert(id) } else { out.remove(&id) };
-                let team = !out.is_empty();
-                if let Some(s) = self.summaries.iter_mut().find(|s| s.id == session && s.team != team) {
-                    s.team = team;
+                if matches!(data["state"].as_str(), Some("running" | "waiting"))
+                    && let Some(s) = self.summaries.iter_mut().find(|s| s.id == session && !s.team)
+                {
+                    s.team = true;
                     self.mark(Changed::Live);
                 }
             }
+            // 派出去的都了结了，不会再有一轮（停掉的）：没有别的事会来叫重取列表
+            "rest" => self.list(),
             // 后台的子智能体在这一轮之后还会报：没有正在干的这一轮就不管
             "notice" if self.live.get(session).is_none_or(|l| l.turn != turn) => {}
             _ => {
@@ -4882,7 +4878,7 @@ pub fn introduce(whole: bool) -> Value {
     json!({
         "protocolVersion": "1", "name": "desktop",
         "capability": { "title": "EDITH 桌面端", "version": crate::update::version() },
-        "senses": [], "actions": [], "receives": if whole { &["*", "changed"][..] } else { &[] }, "sessions": "all", "approves": whole, "asks": whole, "secrets": whole, "offers": whole,
+        "senses": [], "actions": [], "receives": if whole { &["*", "changed", "rest"][..] } else { &[] }, "sessions": "all", "approves": whole, "asks": whole, "secrets": whole, "offers": whole,
         // 那台的时区常和这里不一样（服务器多半是 UTC）：说的钟点照这里的
         "utcOffset": chrono::Local::now().offset().local_minus_utc() / 60,
     })
@@ -6512,6 +6508,21 @@ pub mod tests {
         assert!(b.your_turn().is_none() && b.asks().is_empty(), "不是这段的");
     }
 
+    /// 派出去的停掉了，不会再有一轮：左边那个点也灭。别的窗口也是——这边一停它就重取列表，正好撞在收尾那一下
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn the_dot_goes_out_once_all_are_stopped() {
+        let w = World::new("stopped-all");
+        let (mut a, mut b) = (w.client(), w.client());
+        until(&mut [&mut a, &mut b], "模型", |c| c.iter().all(|b| !b.models.is_empty() && idle(b)));
+        for _ in 0..10 {
+            a.send(r#"按活派活 [{"task":"子任务：慢慢做完","name":"甲"},{"task":"子任务：慢慢做完","name":"乙"},{"task":"子任务：慢慢做完","name":"丙"}]"#.into(), false);
+            until(&mut [&mut a, &mut b], "派出去了", |c| idle(c[0]) && c[0].hands() == 3 && c.iter().all(|b| b.summaries.iter().any(|s| s.team && !s.working)));
+            a.stop();
+            until(&mut [&mut a, &mut b], "灭了", |c| idle(c[0]) && !c[0].moving() && c.iter().all(|b| b.summaries.iter().all(|s| !s.team && !s.working)));
+        }
+    }
+
     /// 做到一半大脑没了：没开「自动继续」的停在那儿、弹「停在半路」；开着的再起来自己接着做完，那句写明是自己接上的，做完了不弹
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -6722,13 +6733,20 @@ pub mod tests {
     #[test]
     fn the_row_follows_who_is_still_out() {
         let mut b = Brain::new();
-        b.summaries.push(summary(&json!({ "id": "s", "title": "派两个", "team": 2 })));
-        assert!(b.summaries[0].team);
+        b.ready = true;
+        b.summaries.push(summary(&json!({ "id": "s", "title": "派两个" })));
+        assert!(!b.summaries[0].team);
         let mut agent = |id: &str, state: &str| {
             b.on_event(&json!({ "session": "s", "turn": "t", "type": "agent", "data": { "id": id, "name": "甲", "state": state } }));
             b.summaries[0].team
         };
-        assert_eq!([agent("a", "running"), agent("b", "waiting"), agent("a", "stopped"), agent("b", "stopped")], [true, true, true, false]);
+        // 停下来了还要收尾，收完大脑会说一声；半路连上的不知道还有谁，不自己数
+        assert_eq!([agent("a", "running"), agent("b", "waiting"), agent("a", "stopped"), agent("b", "stopped")], [true; 4]);
+        assert!(!b.listing);
+        b.on_event(&json!({ "session": "s", "turn": "", "type": "rest", "data": {} }));
+        assert!(b.listing && b.live.is_empty(), "该重取一次");
+        b.on_reply(Req::List, Ok(json!({ "sessions": [{ "id": "s", "title": "派两个" }], "gone": [] })));
+        assert!(!b.summaries[0].team);
     }
 
     #[test]
