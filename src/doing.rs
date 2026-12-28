@@ -59,7 +59,7 @@ pub fn team(all: usize, rests: Option<(usize, Rest)>) -> (Shape, String) {
 impl State {
     fn doing(&mut self) -> Option<Doing> {
         let (stopping, away) = (self.brain.stopping(), !self.brain.connected());
-        let team = || team(self.brain.agents.iter().filter(|a| a.running()).count(), self.brain.team_resting());
+        let team = || team(self.brain.hands(), self.brain.team_resting());
         if !self.brain.generating() {
             if away {
                 return None;

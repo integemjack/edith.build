@@ -2244,6 +2244,12 @@ impl Brain {
         self.live.get(self.current()?)?.resting
     }
 
+    /// 打开着的这段派出去的里面真在做、真在等的几个：又往下派了、只是等着它们的不算
+    pub fn hands(&self) -> usize {
+        let leads = |a: &Rec| self.agents.iter().any(|k| k.running() && k.parent.as_ref() == Some(&a.id));
+        self.agents.iter().filter(|a| a.running() && !leads(a)).count()
+    }
+
     /// 打开着的这段派出去的，在等额度、等网、等服务的有几个
     pub fn team_resting(&self) -> Option<(usize, Rest)> {
         crate::usage::foremost(self.agents.iter().filter_map(|a| a.rest))
@@ -5158,7 +5164,7 @@ pub mod tests {
                 ("EDITH_BASE_URL", format!("http://127.0.0.1:{}/v1", self.port)),
                 ("EDITH_MODEL", "fake".into()),
                 ("EDITH_API_KEY", "none".into()),
-                ("NO_PROXY", "127.0.0.1".into()),
+                ("NO_PROXY", "127.0.0.1,localhost".into()),
                 ("EDITH_BIN", format!("{EDITH}/target/release/edith")),
                 ("EDITH_FRIDAY_HUB", "off".into()),
                 ("EDITH_FRIDAY_DIRECTORY", self.root.join("work").to_string_lossy().into_owned()),
@@ -5392,8 +5398,9 @@ pub mod tests {
     fn a_helper_waiting_for_quota_shows() {
         let mut w = World::new("helper-rests");
         w.fresh = true;
-        let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://127.0.0.1:{}/v1", w.port), "model": name, "apiKeySecret": "none" });
-        let engines = [engine("main", "glm-5.4"), engine("other", "used-up")];
+        // 两家：同一家的话，主智能体答成一句就当额度恢复了，在等的自己又去试
+        let engine = |id: &str, host: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", w.port), "model": name, "apiKeySecret": "none" });
+        let engines = [engine("main", "127.0.0.1", "glm-5.4"), engine("other", "localhost", "used-up")];
         std::fs::write(w.root.join("home/config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
         let mut b = w.client();
         until(&mut [&mut b], "模型列表", |b| b[0].models.len() == 2 && b[0].staff.is_some());
@@ -5442,6 +5449,48 @@ pub mod tests {
         b.retry_agent(&two.0);
         until(&mut [&mut b], "乙又在等", |b| at(b[0], "乙").is_some_and(|now| now.1 > two.1));
         assert_eq!(at(&b, "甲"), Some(one));
+    }
+
+    /// 子智能体又往下派的那个在等额度：数的是在等的那一个，它上面那个只是等着它；大脑没了又起来也一样，等到了两层都接着干完
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_helper_below_another_waiting_for_quota_shows() {
+        let mut w = World::new("below-rests");
+        w.fresh = true;
+        // 两家：同一家的话，主智能体答成一句就当额度恢复了，在等的自己又去试
+        let engine = |id: &str, host: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", w.port), "model": name, "apiKeySecret": "none" });
+        let engines = [engine("main", "127.0.0.1", "glm-5.4"), engine("other", "localhost", "used-up")];
+        std::fs::write(w.root.join("home/config.json"), json!({ "defaultEngine": "main", "engines": engines, "subAgentEngineID": "other", "quotaFallback": "wait" }).to_string()).unwrap();
+        let charged = w.root.join("requests.jsonl.charged");
+        std::fs::write(&charged, "").unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "模型列表", |b| b[0].models.len() == 2);
+        // 下面那个做着一步的时候额度用完了
+        let go = w.root.join("go");
+        let both = |tasks: Value| format!("一起做 {}", json!([{ "name": "delegate_task", "arguments": { "tasks": tasks } }]));
+        let step = json!([{ "name": "run_shell", "arguments": { "command": format!("until [ -e '{}' ]; do sleep 0.1; done", go.display()) } }]);
+        let top = both(json!([{ "task": format!("子任务：一起做 {step}"), "name": "下面的", "work": "look" }]));
+        assert!(b.send(format!("按活派活 {}", json!([{ "task": format!("带头：{top}"), "name": "上面的", "work": "look" }])), false));
+        until(&mut [&mut b], "两层都在干", |b| b[0].agents.iter().any(|a| a.nested() && a.track.steps.iter().any(|s| s.kind == "tool")) && !b[0].generating());
+        assert_eq!((b.agents.len(), b.hands()), (2, 1));
+        std::fs::remove_file(&charged).unwrap();
+        std::fs::write(&go, "").unwrap();
+        let rests = |b: &Brain| idle(b) && b.team_resting().is_some();
+        let words = |b: &Brain| crate::doing::team(b.hands(), b.team_resting());
+        until(&mut [&mut b], "下面的在等额度", |b| rests(b[0]));
+        let told = words(&b);
+        assert!(told.0 == Shape::Wait && told.1.starts_with("1 个子智能体"), "{told:?}");
+        w.crash();
+        until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+        b.attach(w.conn());
+        until(&mut [&mut b], "起来了还在等", |b| b[0].has_conn() && rests(b[0]));
+        let told = words(&b);
+        assert!(told.0 == Shape::Wait && told.1.starts_with("1 个子智能体") && b.agents.iter().all(Rec::running), "{told:?}");
+        std::fs::write(&charged, "").unwrap();
+        b.retry_now();
+        until(&mut [&mut b], "收回来", |b| idle(b[0]) && !b[0].generating() && shows(b[0]).last().is_some_and(|t| t.contains("验收通过")));
+        assert!(b.agents.len() == 2 && b.agents.iter().all(|a| a.state == "done") && b.hands() == 0, "{:?}", b.agents.iter().map(|a| (&a.name, &a.state)).collect::<Vec<_>>());
+        same_after_reopen(&mut b);
     }
 
     /// 派出去的活用哪个模型：设置里挑，两个窗口都知道；按活挑的时候照它算哪一档

@@ -2553,9 +2553,10 @@ for line in sys.stdin:
     fn a_waiting_helper_keeps_what_it_was_told() {
         let mut w = crate::brain::tests::World::new("aide-waits");
         (w.hub, w.fresh) = (true, true);
-        let base = w.base();
-        let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": base, "model": name, "apiKeySecret": "none" });
-        let config = json!({ "defaultEngine": "main", "engines": [engine("main", "glm-5.4"), engine("other", "used-up")], "quotaFallback": "wait", "subAgentEngineID": "other" });
+        // 两家：同一家的话，助手答成一句就当额度恢复了，在等的自己又去试
+        let base = |host: &str| w.base().replace("127.0.0.1", host);
+        let engine = |id: &str, host: &str, name: &str| json!({ "id": id, "title": id, "baseURL": base(host), "model": name, "apiKeySecret": "none" });
+        let config = json!({ "defaultEngine": "main", "engines": [engine("main", "127.0.0.1", "glm-5.4"), engine("other", "localhost", "used-up")], "quotaFallback": "wait", "subAgentEngineID": "other" });
         std::fs::write(w.root.join("home/config.json"), config.to_string()).unwrap();
         let mut a = open(&w);
         a.put("派活测试".into(), Vec::new());
