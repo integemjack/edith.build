@@ -2586,15 +2586,20 @@ impl State {
             agents::St::Done => "做完了",
         };
         let last = if !a.reply.is_empty() { a.reply.clone() } else { a.steps.last().map(|s| s.label.clone()).unwrap_or_default() };
+        let rests = self.crew().iter().position(|r| r.id == a.key).and_then(|i| Some((i, self.crew()[i].rests()?)));
+        let state = rests.as_ref().map_or(state.to_string(), |r| r.1.clone());
         let (name, task, can_stop) = (format!("{} · {state} · {} 步", a.name, a.steps.len()), a.task.clone(), a.live && !a.main);
         let color = agents::agent_color(a, st);
         quads.push(Quad::fill(p, look::FILL1, 10.0, NO_CLIP));
         quads.push(Quad::new(p[0] + 14.0, p[1] + 17.0, 7.0, 7.0, rgba(color, 1.0), 3.5, NO_CLIP));
         let clip = [p[0], p[1], p[0] + p[2], p[1] + p[3]];
-        let (k, _, _) = self.text.label(&name, 13.0, true, Some(p[2] - 110.0));
+        let (k, _, _) = self.text.label(&name, 13.0, true, Some(p[2] - if rests.is_some() { 114.0 } else { 80.0 }));
         self.text.push(Src::Label(k), p[0] + 28.0, p[1] + 11.0, clip, look::INK);
         if can_stop {
             self.button(p[0] + p[2] - 38.0, p[1] + 7.0, "停掉", look::FILL3, look::INK, Hit::StopAgent, quads);
+            if let Some((i, _)) = rests {
+                self.button(p[0] + p[2] - 72.0, p[1] + 7.0, "再试", look::FILL3, look::INK, Hit::Agents(roster::Do::Retry(i)), quads);
+            }
             self.draw_tell([p[0] + 10.0, p[1] + p[3] - 40.0, p[2] - 20.0, 30.0], quads);
         }
         let mut y = p[1] + 38.0;

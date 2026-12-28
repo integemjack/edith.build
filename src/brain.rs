@@ -2256,6 +2256,13 @@ impl Brain {
         }
     }
 
+    /// 只叫派出去的这一个再试
+    pub fn retry_agent(&mut self, agent: &str) {
+        if let Some(id) = self.current().map(str::to_string) {
+            self.request("sessions.retry", json!({ "id": id, "agent": agent }), Req::Other);
+        }
+    }
+
     /// 问这个接口有哪些模型；没给密钥就用叫 secret 的那把
     pub fn offered_models(&mut self, url: &str, key: &str, secret: &str) {
         self.offered.clear();
@@ -5384,6 +5391,16 @@ mod tests {
         until(&mut [&mut b], "收回来", |b| idle(b[0]) && !b[0].generating() && shows(b[0]).last().is_some_and(|t| t.contains("验收通过")));
         let a = &b.agents[0];
         assert!(b.team_resting().is_none() && a.mood() == "done" && !a.row().brief.contains("等额度"), "{:?}", look(&b));
+        // 两个都在等：只叫第二个，第一个的钟点不动
+        std::fs::remove_file(w.root.join("requests.jsonl.charged")).unwrap();
+        assert!(b.send(r#"按活派活 [{"task":"子任务二","name":"甲","work":"look"},{"task":"子任务三","name":"乙","work":"look"}]"#.into(), false));
+        until(&mut [&mut b], "两个都在等", |b| idle(b[0]) && b[0].team_resting().is_some_and(|r| r.0 == 2));
+        let at = |b: &Brain, name: &str| b.agents.iter().find(|a| a.name == name).and_then(|a| Some((a.id.clone(), a.rest?.at)));
+        let (one, two) = (at(&b, "甲").unwrap(), at(&b, "乙").unwrap());
+        std::thread::sleep(Duration::from_millis(1100));
+        b.retry_agent(&two.0);
+        until(&mut [&mut b], "乙又在等", |b| at(b[0], "乙").is_some_and(|now| now.1 > two.1));
+        assert_eq!(at(&b, "甲"), Some(one));
     }
 
     /// 派出去的活用哪个模型：设置里挑，两个窗口都知道；按活挑的时候照它算哪一档

@@ -43,6 +43,8 @@ pub enum Do {
     /// 第几步的全文
     Step(usize),
     Stop(usize),
+    /// 等额度、等网的这一个现在再试
+    Retry(usize),
     /// 它还没看的第几句不要了
     Unsay(usize),
     Job(usize),
@@ -316,6 +318,11 @@ impl State {
                     self.stop_helper(&id);
                 }
             }
+            Do::Retry(i) => {
+                if let Some(id) = id(self, i) {
+                    self.retry_helper(&id);
+                }
+            }
             Do::Unsay(k) => {
                 if let Some(r) = self.opened_agent().map(|i| &self.crew()[i])
                     && let Some(item) = r.inbox.get(k)
@@ -512,7 +519,7 @@ impl State {
         let Some(a) = self.crew().get(i) else { return };
         let now = self.brain.now();
         let (what, color) = self.doing_now(a);
-        let (running, state) = (a.running(), a.mood().to_string());
+        let (running, state, rests) = (a.running(), a.mood().to_string(), a.rest.is_some());
         let asks = color == look::AMBER;
         let name = a.name.clone();
         let about: Vec<String> = [
@@ -556,6 +563,12 @@ impl State {
             self.small_sign(Icon::Stop, "停掉", b, clip, look::SOFT);
             self.hit_in(b, clip, Hit::Agents(Do::Stop(i)));
             right -= 28.0;
+            if rests {
+                let b = [b[0] - 28.0, b[1], 24.0, 24.0];
+                self.small_sign(Icon::Refresh, "现在再试", b, clip, look::SOFT);
+                self.hit_in(b, clip, Hit::Agents(Do::Retry(i)));
+                right -= 28.0;
+            }
         }
         let edge = if much.is_empty() { right } else { self.text_right(&much, right, r[1] + 7.0, clip, look::FAINT) - 8.0 };
         let lw = self.words(&name, 13.0, false, x, r[1] + 6.0, (edge - x).max(20.0), clip, look::INK);
@@ -712,8 +725,9 @@ impl State {
             self.button_in(x + w - 28.0, y - 4.0, "停掉", look::FILL2, look::INK, Hit::Agents(Do::Stop(i)), clip, quads);
         }
         if rests {
-            let wide = self.button_w("现在再试", Hit::RetryNow, look::FILL2);
-            self.button_in(x + w - 36.0 - wide, y - 4.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);
+            let hit = Hit::Agents(Do::Retry(i));
+            let wide = self.button_w("现在再试", hit, look::FILL2);
+            self.button_in(x + w - 36.0 - wide, y - 4.0, "现在再试", look::FILL2, look::INK, hit, clip, quads);
         }
         y += 24.0;
         // 一行放不下在两样之间折

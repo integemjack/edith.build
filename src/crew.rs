@@ -135,6 +135,11 @@ impl State {
         if self.crewed() { self.aide.tell("停掉", "assistant.agents.stop", json!({ "id": id })) } else { self.brain.stop_agent(id) }
     }
 
+    /// 等额度、等网的只叫这一个现在再试（旧的那头不认是哪个，一起再试）
+    pub fn retry_helper(&mut self, id: &str) {
+        if self.crewed() { self.aide.tell("再试", "assistant.retry", json!({ "agent": id })) } else { self.brain.retry_agent(id) }
+    }
+
     pub fn tell_helper(&mut self, id: &str, text: &str) {
         if self.crewed() {
             self.aide.ask("assistant.agents.send", json!({ "id": id, "text": text }), Ask::Tell(text.into()));
