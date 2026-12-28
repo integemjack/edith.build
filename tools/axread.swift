@@ -1,6 +1,6 @@
 // 像读屏软件那样读一个进程的界面。
-// 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字（同名的几个：press:名字@补的字）/ set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / watch:毫秒（听它主动念什么）/ act:名字@那样东西（按它带的动作，通知上的「允许」「关闭」这种）
-// 屏幕上的（真的动鼠标，只在 GitHub 的机器上用）：where:名字（正中间在哪）/ rect（最大的窗口在哪、多大）/ rects（一个个）/ place:x,y,宽,高 / click:x,y / double:x,y / drag:x,y,x,y
+// 用法：axread <pid> [步骤…]   没有步骤就把整棵树打出来；press:名字（同名的几个：press:名字@补的字）/ set:名字=字 / focus（现在停在哪）/ sleep:毫秒 / tree / icon（菜单栏里的图标，点开了的话还有菜单）/ watch:毫秒（听它主动念什么）/ act:名字@那样东西（按它带的动作，通知上的「允许」「关闭」这种）
+// 屏幕上的（真的动鼠标，只在 GitHub 的机器上用）：where:名字（正中间在哪）/ rect（最大的窗口在哪、多大）/ rects（一个个）/ place:x,y,宽,高 / click:x,y / double:x,y / poke:x,y（点，但不把它叫到前面）/ esc / close（点最大那个窗口的关闭）/ drag:x,y,x,y
 import AppKit
 import ApplicationServices
 
@@ -28,10 +28,12 @@ func show(_ e: AXUIElement, _ depth: Int = 0) {
     for k in kids(e) { show(k, depth + 1) }
 }
 func all(_ e: AXUIElement) -> [AXUIElement] { [e] + kids(e).flatMap(all) }
+/// 菜单栏里它的图标，和点开了的菜单
+func icons() -> [AXUIElement] { (get(app, "AXExtrasMenuBar")).map { all($0 as! AXUIElement) } ?? [] }
 func find(_ what: String) -> AXUIElement? {
     let parts = what.split(separator: "@", maxSplits: 1).map(String.init)
     let name = parts[0]
-    let list = all(app).filter { e in parts.count < 2 || text(e, kAXHelpAttribute).contains(parts[1]) }
+    let list = (all(app) + icons()).filter { e in parts.count < 2 || text(e, kAXHelpAttribute).contains(parts[1]) }
     let named = { (e: AXUIElement) in [kAXTitleAttribute, kAXDescriptionAttribute].map { text(e, $0) } }
     return list.first { named($0).contains(name) } ?? list.first { named($0).contains { $0.contains(name) } }
 }
@@ -90,6 +92,14 @@ for step in args.count > 2 ? Array(args[2...]) : ["tree"] {
     case "where":
         guard let e = find(rest) else { print("没有「\(rest)」"); continue }
         print("\(Int(frame(e).midX)),\(Int(frame(e).midY))")
+    case "icon": icons().forEach { print("\(Int(frame($0).midX)),\(Int(frame($0).midY)) \(line($0))") }
+    case "poke":
+        let n = rest.split(separator: ",").compactMap { Double($0) }
+        for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] { mouse(type, n[0], n[1]) }
+    case "esc": for down in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)!.post(tap: .cghidEventTap) }
+    case "close":
+        guard let b = windows().first.flatMap({ get($0, kAXCloseButtonAttribute) }) else { print("没有关闭按钮"); continue }
+        print(AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString) == .success ? "关了" : "没关成")
     case "quit": print(NSRunningApplication(processIdentifier: pid)?.terminate() == true ? "请它退了" : "没这个程序")
     case "rect": print(windows().first.map(say) ?? "没有窗口")
     case "rects": windows().forEach { print(say($0)) }

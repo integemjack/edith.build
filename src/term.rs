@@ -1164,11 +1164,22 @@ impl State {
         }
     }
 
-    /// 左边要列的：终端里在跑的、跑完了还没看的
+    /// 左边要列的：终端里在跑的、跑完了还没看的，卡片里正开着的不用
     pub fn afoot(&self) -> Vec<Afoot> {
+        self.afoot_but(self.place.as_ref().filter(|_| self.card_on(Card::Term)))
+    }
+
+    /// 菜单栏图标里要列的：在跑的都算；跑完了的，正看着的不用
+    pub fn afoot_all(&self) -> Vec<Afoot> {
+        let looking = !self.brain.away && self.card_on(Card::Term);
+        let mut all = self.afoot_but(None);
+        all.retain(|a| a.running || !looking || !self.at_place(&a.place));
+        all
+    }
+
+    fn afoot_but(&self, shown: Option<&Place>) -> Vec<Afoot> {
         let me = self.kept.borrow_mut().me();
         let host = self.place.as_ref().and_then(|p| p.host.clone());
-        let shown = self.place.as_ref().filter(|_| self.card_on(Card::Term));
         let near = host.is_some().then_some((&host, &self.aide.terminals[..]));
         let far = self.brain.afar.1.iter().filter(|t| t.host.is_some()).map(|t| (&t.host, &t.shells[..]));
         let there = near.into_iter().chain(far).flat_map(|(host, list)| self.terms.afoot(host, list, &me, shown));

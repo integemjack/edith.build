@@ -141,7 +141,7 @@ pub struct Back {
 }
 
 /// 问不到叫什么的
-const VAGUE: &str = "一条命令";
+pub const VAGUE: &str = "一条命令";
 /// 跑完的后台命令最多记几条
 const DONE: usize = 4;
 

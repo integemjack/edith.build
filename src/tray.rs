@@ -1,4 +1,4 @@
-//! 菜单栏（Windows、Linux 是托盘）里常驻的图标：谁在等你、谁在跑、谁做完了没看过，点一下就到那段。
+//! 菜单栏（Windows、Linux 是托盘）里常驻的图标：谁在等你、谁在跑、谁做完了没看过，终端里什么在跑、什么跑完了，点一下就到那里。
 //! 有它在，关掉最后一个完整的窗口只是藏起来，会话和远程的连接都还在；退出在它的菜单里，或者 ⌘Q。
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7,27 +7,45 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::cards::Card;
+use crate::peek::VAGUE;
 use crate::places::Place;
+use crate::term::Afoot;
 use crate::windows::Post;
 use crate::fleet::raw;
 use crate::{App, State, UserEvent, machines, notify};
 
-/// 每样最多列几段
+/// 每样最多列几条
 const MOST: usize = 8;
 
-/// 一段会话
-#[derive(Default, PartialEq, Clone)]
+/// 一段会话，或者终端里的一条命令
+#[derive(Default, PartialEq, Clone, Debug, Serialize, Deserialize)]
 struct Row {
     place: Option<Place>,
     id: String,
+    /// id 是一个终端
+    shell: bool,
+    #[serde(skip)]
     title: String,
     /// 不在哪个窗口开着的目录里：写上是哪台、哪个目录
+    #[serde(skip)]
     at: String,
+}
+
+impl Row {
+    /// 在菜单里的编号：点的时候列表可能已经变了，所以记的是哪一条，不是第几条
+    fn key(&self) -> String {
+        format!("row:{}", serde_json::to_string(self).unwrap_or_default())
+    }
+
+    fn of(key: &str) -> Option<Row> {
+        serde_json::from_str(key.strip_prefix("row:")?).ok()
+    }
 }
 
 /// 菜单里有什么；变了才重做
@@ -36,6 +54,9 @@ struct Shown {
     waiting: Vec<Row>,
     working: Vec<Row>,
     done: Vec<Row>,
+    /// 终端里的
+    running: Vec<Row>,
+    over: Vec<Row>,
     update: Option<String>,
 }
 
@@ -113,6 +134,18 @@ fn there(t: &TrayIcon, now: &Shown) -> tray_icon::Result<()> {
     ask()
 }
 
+/// 菜单正开着：这时换菜单，macOS 会把开着的那个关掉，等它关了再换。别的系统上换了不碍事
+#[cfg(target_os = "macos")]
+fn menu_open() -> bool {
+    let mode = objc2_foundation::NSRunLoop::currentRunLoop().currentMode();
+    mode.is_some_and(|m| &*m == unsafe { objc2_app_kit::NSEventTrackingRunLoopMode })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn menu_open() -> bool {
+    false
+}
+
 /// 没有就放一个，有就换成现在的样子
 fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
     let face = picture(!now.waiting.is_empty());
@@ -147,17 +180,19 @@ fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
 }
 
 impl Shown {
-    fn groups(&self) -> [(&'static str, &Vec<Row>); 3] {
-        [("等你", &self.waiting), ("在跑", &self.working), ("做完了，还没看", &self.done)]
+    fn groups(&self) -> [(&'static str, &Vec<Row>); 5] {
+        let shells = [("终端里在跑", &self.running), ("终端里跑完了，还没看", &self.over)];
+        let [running, over] = shells;
+        [("等你", &self.waiting), ("在跑", &self.working), running, ("做完了，还没看", &self.done), over]
     }
 
     fn menu(&self) -> Menu {
         let menu = Menu::new();
         let line = |id: &str, text: &str, on: bool| drop(menu.append(&MenuItem::with_id(id, text, on, None)));
-        for (g, (name, rows)) in self.groups().into_iter().enumerate().filter(|(_, (_, rows))| !rows.is_empty()) {
+        for (name, rows) in self.groups().into_iter().filter(|g| !g.1.is_empty()) {
             line("", &format!("{name} {}", rows.len()), false);
-            for (i, row) in rows.iter().take(MOST).enumerate() {
-                line(&format!("{g}:{i}"), &format!("    {}{}", short(&row.title), row.at), true);
+            for row in rows.iter().take(MOST) {
+                line(&row.key(), &format!("    {}{}", short(&row.title), row.at), true);
             }
         }
         if self.groups().iter().all(|g| g.1.is_empty()) {
@@ -177,7 +212,7 @@ impl Shown {
 
     /// 图标旁边写的（只有 macOS 写得了）
     fn title(&self) -> String {
-        match (self.waiting.len(), self.working.len()) {
+        match (self.waiting.len(), self.working.len() + self.running.len()) {
             (0, 0) => String::new(),
             (0, n) => n.to_string(),
             (n, _) => format!("等你 {n}"),
@@ -304,7 +339,7 @@ impl App {
             self.tray = Tray::default();
             return;
         }
-        if self.tray.again.is_some_and(|at| Instant::now() < at) {
+        if self.tray.again.is_some_and(|at| Instant::now() < at) || menu_open() {
             return;
         }
         let now = self.look_tray();
@@ -337,7 +372,7 @@ impl App {
             }
             places.push(&st.place);
             let b = &st.brain;
-            let row = |id: &str| Row { place: st.place.clone(), id: id.into(), title: b.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone()), at: String::new() };
+            let row = |id: &str| Row { place: st.place.clone(), id: id.into(), title: b.summaries.iter().find(|s| s.id == id).map_or(String::new(), |s| s.title.clone()), ..Row::default() };
             for id in b.approvals.iter().map(|a| &a.session).chain(b.questions.iter().map(|q| &q.session)) {
                 if !now.waiting.iter().any(|r| r.place == st.place && r.id == *id) {
                     now.waiting.push(row(id));
@@ -355,6 +390,7 @@ impl App {
             }
         }
         // 别的目录、别的机器上的：状态板知道
+        let at = |place: &Place| format!(" · {}", place.host.as_ref().map_or_else(|| place.name(), |h| machines::title(h)).replace('&', "&&"));
         let mut far: Vec<(Place, &str)> = Vec::new();
         for st in self.windows.iter().filter(|s| s.alone.is_none()) {
             for (place, s, said) in st.stirring() {
@@ -362,8 +398,7 @@ impl App {
                 if far.iter().any(|f| f.1 == id && f.0 == place) || self.covered(&place) {
                     continue;
                 }
-                let at = place.host.as_ref().map_or_else(|| place.name(), |h| machines::title(h));
-                let row = Row { place: Some(place.clone()), id: id.into(), title: s.title.clone(), at: format!(" · {}", at.replace('&', "&&")) };
+                let row = Row { place: Some(place.clone()), id: id.into(), title: s.title.clone(), at: at(&place), ..Row::default() };
                 match said {
                     Some(r) if r.asks().is_some() => now.waiting.push(row),
                     Some(_) => now.working.push(row),
@@ -372,12 +407,19 @@ impl App {
                 far.push((place, id));
             }
         }
+        // 终端里的：远程那台的几个窗口都知道
+        let mut shells: Vec<Afoot> = Vec::new();
+        for a in self.windows.iter().flat_map(State::afoot_all) {
+            if shells.iter().any(|s| s.is(&a)) {
+                continue;
+            }
+            let here = self.windows.iter().any(|s| s.at_place(&a.place));
+            let title = if a.name.is_empty() { VAGUE.into() } else { a.name.clone() };
+            let row = Row { place: Some(a.place.clone()), id: a.id.clone(), shell: true, title, at: if here { String::new() } else { at(&a.place) } };
+            if a.running { &mut now.running } else { &mut now.over }.push(row);
+            shells.push(a);
+        }
         now
-    }
-
-    /// 菜单里第 g 组的第 i 条
-    fn row(&self, g: &str, i: &str) -> Option<Row> {
-        self.tray.shown.as_ref()?.groups().get(g.parse::<usize>().ok()?)?.1.get(i.parse::<usize>().ok()?).cloned()
     }
 
     /// 到这个终端去：先找它在哪个窗口手里，再找开着那个目录的、就在那台的，都没有就换过去
@@ -428,14 +470,15 @@ impl App {
                 }
             }
             _ => {
-                let Some((g, i)) = id.split_once(':') else { return };
-                // 点的是系统通知（notify.rs）
-                let to = if g == "notice" { notify::of(i) } else { None };
-                if let Some(notify::To { place: Some(place), id, shell: true }) = to {
+                // 点的是系统通知（notify.rs），或者菜单里列着的一条
+                let to = match id.strip_prefix("notice:") {
+                    Some(n) => notify::of(n),
+                    None => Row::of(id).map(|r| notify::To { place: r.place, id: r.id, shell: r.shell }),
+                };
+                let Some(notify::To { place, id, shell }) = to else { return };
+                if let Some(place) = place.clone().filter(|_| shell) {
                     return self.show_shell(place, id);
                 }
-                let to = if g == "notice" { to.map(|to| (to.place, to.id)) } else { self.row(g, i).map(|r| (r.place, r.id)) };
-                let Some((place, id)) = to else { return };
                 let here = |s: &&mut State| s.place == place;
                 if let Some(st) = self.windows.iter_mut().filter(here).find(|s| s.alone.as_ref() == Some(&id) && s.cards.only.is_none()) {
                     return st.come_back();
@@ -653,9 +696,27 @@ mod tests {
         assert_eq!((now.title(), now.tip()), ("2".into(), "EDITH：在跑 2".into()));
         now.waiting.push(row("c", "丙"));
         assert_eq!((now.title(), now.tip()), ("等你 1".into(), "EDITH：等你 1，在跑 2".into()));
+        // 终端里的一起算
+        now.waiting.clear();
+        now.running.push(Row { shell: true, ..row("d", "make") });
+        assert_eq!(now.title(), "3");
+        now.over.push(Row { shell: true, ..row("e", "sleep 9") });
+        now.done.push(row("f", "己"));
+        assert_eq!((now.title(), now.tip()), ("3".into(), "EDITH：在跑 2，终端里在跑 1，做完了，还没看 1，终端里跑完了，还没看 1".into()));
         assert_eq!((short(" 改 A&B\n两处 "), short("")), ("改 A&&B 两处".into(), "没有标题".into()));
         assert_eq!(short(&"长".repeat(40)).chars().count(), 29);
         assert!(picture(true).is_some());
+    }
+
+    /// 菜单开着时列表变了，点的还是看见的那一条
+    #[test]
+    fn a_line_knows_what_it_is() {
+        let far = Place { host: Some("远:22".into()), dir: "/a \"b\"".into() };
+        for one in [row("", "助手"), Row { place: Some(far.clone()), ..row("甲", "一段") }, Row { place: Some(far), shell: true, at: " · 远".into(), ..row("乙", "make") }] {
+            let back = Row::of(&one.key()).unwrap();
+            assert_eq!((back.place, back.id, back.shell), (one.place, one.id, one.shell));
+        }
+        assert!(["", "show", "row:", "row:{", "0:1"].iter().all(|id| Row::of(id).is_none()));
     }
 
     #[test]
