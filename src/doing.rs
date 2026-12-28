@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 use crate::brain::Block;
 use crate::doc::ROW_TEXT;
 use crate::shapes::{of_tool, Shape, Sign};
+use crate::usage::Rest;
 use crate::{agents, look, Hit, Quad, State};
 
 /// 环多大、这一行多高
 const RING: f32 = 24.0;
 const HIGH: f32 = 24.0;
+/// 底下再留一点：这一行里的按钮比字高，不留就被切掉一条边
+const UNDER: f32 = 4.0;
 /// 用过的工具至少说这么久：读个文件几毫秒就完了；助手用完了才报
 const TOLD: Duration = Duration::from_millis(1100);
 
@@ -44,31 +47,31 @@ const THINKING: &str = "思考中…";
 const WORKING: &str = "工具运行中";
 const WRITING: &str = "写回答";
 
+/// 派出去的几个还没交回，里面停在那儿的几个、等什么
+pub fn team(all: usize, rests: Option<(usize, Rest)>) -> (Shape, String) {
+    match rests {
+        Some((n, rest)) if n >= all => (Shape::Wait, format!("{n} 个子智能体{}", rest.team())),
+        Some((n, rest)) => (Shape::Team, format!("{} 个子智能体在干，{n} 个{}", all - n, rest.team().split('，').next().unwrap_or(""))),
+        None => (Shape::Team, format!("{all} 个子智能体在干")),
+    }
+}
+
 impl State {
     fn doing(&mut self) -> Option<Doing> {
         let (stopping, away) = (self.brain.stopping(), !self.brain.connected());
-        let rests = self.brain.team_resting();
-        let team = || {
-            let busy = self.brain.agents.iter().filter(|a| a.running()).count() - rests.map_or(0, |r| r.0);
-            match rests {
-                Some((n, rest)) if busy == 0 => format!("{n} 个子智能体{}", rest.team()),
-                Some((n, rest)) => format!("{busy} 个子智能体在干，{n} 个{}", rest.team().split('，').next().unwrap_or("")),
-                None => format!("{busy} 个子智能体在干"),
-            }
-        };
-        let still = rests.is_some_and(|(n, _)| n == self.brain.agents.iter().filter(|a| a.running()).count());
+        let team = || team(self.brain.agents.iter().filter(|a| a.running()).count(), self.brain.team_resting());
         if !self.brain.generating() {
             if away {
                 return None;
             }
             // 它自己说完了，派出去的、子会话还没完
             let began = self.brain.agents.iter().filter(|a| a.running()).map(|a| a.started).min();
-            let (words, secs) = match (began, self.kids_doing()) {
+            let ((shape, words), secs) = match (began, self.kids_doing()) {
                 (Some(began), _) => (team(), (self.brain.now() - began).max(0) as f32 / 1000.0),
                 (_, 0) => return None,
-                (_, n) => (format!("{n} 段子会话在干"), 0.0),
+                (_, n) => ((Shape::Team, format!("{n} 段子会话在干")), 0.0),
             };
-            return Some(if stopping { Doing(Shape::Wait, "正在停止…".into(), 0.0) } else { Doing(if still { Shape::Wait } else { Shape::Team }, words, secs) });
+            return Some(if stopping { Doing(Shape::Wait, "正在停止…".into(), 0.0) } else { Doing(shape, words, secs) });
         }
         let (msgs, from) = self.brain.messages();
         let live = &msgs[from..];
@@ -90,7 +93,7 @@ impl State {
             (Shape::Wait, rest.words())
         } else if let Some(t) = tools().find(|t| t.status == "在跑") {
             let shape = of_tool(&t.name);
-            (shape, if shape == Shape::Team && self.brain.agents.iter().any(|a| a.running()) { team() } else { WORKING.into() })
+            (shape, if shape == Shape::Team && self.brain.agents.iter().any(|a| a.running()) { team().1 } else { WORKING.into() })
         } else if let Some((t, at)) = told {
             until = Some(at + TOLD);
             (of_tool(&t.name), WORKING.into())
@@ -110,11 +113,20 @@ impl State {
         let a = &self.aide;
         if !a.connected() || !a.reacting() || a.talk.is_some() {
             self.strip.since = None;
-            return None;
+            // 它自己说完了，派出去的还没交回
+            let (all, rests, secs) = a.helpers().filter(|_| a.connected() && a.talk.is_none())?;
+            if let Some(waited) = a.begged(secs) {
+                return Some(Doing(Shape::Wait, "等你确认".into(), waited));
+            }
+            let (shape, words) = team(all, rests);
+            return Some(Doing(shape, words, secs));
         }
         let secs = self.strip.since.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
         if let Some(waited) = a.begged(secs) {
             return Some(Doing(Shape::Wait, "等你确认".into(), waited));
+        }
+        if let Some(rest) = a.resting() {
+            return Some(Doing(Shape::Wait, rest.words(), secs));
         }
         let (using, writing) = (a.using(), a.writing());
         let id = using.as_ref().map_or(self.strip.used.0.clone(), |u| u.0.clone());
@@ -146,7 +158,7 @@ impl State {
         self.strip.of = of;
         // 说完了、派出去的还没完：最后一条下面那排按钮照样有，再往下一行
         let after = !aide && doing.is_some() && !self.brain.generating();
-        self.chat.foot = HIGH * if after { 2.0 } else { 1.0 };
+        self.chat.foot = UNDER + HIGH * if after { 2.0 } else { 1.0 };
         self.strip.now = doing;
     }
 
@@ -162,7 +174,7 @@ impl State {
             return self.shapes.put("now", sign, r, clip, 1.0);
         }
         let Some([x, y]) = self.chat.end.filter(|e| e[1] < clip[3]) else { return };
-        let y = y + 2.0 + self.chat.foot - HIGH;
+        let y = y + 2.0 + self.chat.foot - HIGH - UNDER;
         // 和上面一行行操作对齐
         self.shapes.put("now", sign, [x + 6.0, y + (HIGH - RING) / 2.0, RING, RING], clip, 1.0);
         let at = x + ROW_TEXT;
@@ -171,10 +183,17 @@ impl State {
             self.words(&agents::fmt_t(secs), 12.0, false, at + lw + 10.0, y + 4.0, 80.0, clip, look::FAINT);
         }
         self.wake_by(Instant::now() + Duration::from_secs_f32(1.0 - secs.fract() + 0.01));
+        // 停在那儿等额度、等网的
+        let rests = if self.at_aide() {
+            let team = || !self.aide.reacting() && self.aide.helpers().is_some_and(|(_, rests, _)| rests.is_some());
+            !self.aide.begs() && (self.aide.resting().is_some() || team())
+        } else {
+            (self.brain.resting().is_some() || !self.brain.generating() && self.brain.team_resting().is_some()) && !self.brain.stopping()
+        };
         // 自己闲着、只有子会话在干：下面没有停下的按钮，在这里一次都停
         if !self.at_aide() && !self.brain.moving() && self.kids_doing() > 0 && !self.brain.stopping() {
             self.buttons(at + lw + 84.0, y - 2.0, &[("都停下", look::FILL2, Hit::StopKids)], clip, quads);
-        } else if !self.at_aide() && (self.brain.resting().is_some() || !self.brain.generating() && self.brain.team_resting().is_some()) && !self.brain.stopping() {
+        } else if rests {
             let gone = self.text.label(&agents::fmt_t(secs), 12.0, false, None).1;
             let mut left = at + lw + 10.0 + gone + 12.0;
             self.button_in(left, y - 2.0, "现在再试", look::FILL2, look::INK, Hit::RetryNow, clip, quads);

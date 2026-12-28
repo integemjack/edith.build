@@ -669,7 +669,11 @@ impl State {
             _ if self.aide.begs() => (Shape::Wait, "在等你确认".into()),
             _ if waits > 0 => (Shape::Wait, format!("{waits} 段在等你")),
             _ if busy > 0 => (Shape::Text, format!("{busy} 段在跑")),
-            _ if self.aide.connected() => (Shape::Text, "没有在跑的".into()),
+            _ if self.aide.connected() => match (self.aide.resting(), self.aide.helpers()) {
+                (Some(rest), _) => (Shape::Wait, rest.words()),
+                (_, Some((all, rests, _))) => crate::doing::team(all, rests),
+                _ => (Shape::Text, "没有在跑的".into()),
+            },
             _ if self.aide.absent() => (Shape::Text, "还没装".into()),
             _ if self.brain.has_conn() && !self.brain.connected() => (Shape::Text, "正在连…".into()),
             _ => (Shape::Text, "没连着".into()),

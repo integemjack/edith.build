@@ -4582,6 +4582,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             }
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::StopKids) => st.brain.stop_all(),
+                            Some(Hit::RetryNow) if st.at_aide() => st.aide.tell("再试", "assistant.retry", serde_json::json!({})),
                             Some(Hit::RetryNow) => st.brain.retry_now(),
                             Some(Hit::Send) => {
                                 let text = st.composer.text.clone();

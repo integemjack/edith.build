@@ -20,7 +20,7 @@ use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
 use crate::shapes::{self, Shape};
 use crate::timeline::{self, Rec, Track};
-use crate::usage::{Lack, Rest};
+use crate::usage::Rest;
 
 /// 大脑说没有这段会话
 const NO_SESSION: i64 = -32002;
@@ -2244,10 +2244,9 @@ impl Brain {
         self.live.get(self.current()?)?.resting
     }
 
-    /// 打开着的这段派出去的，在等额度、等网、等服务的有几个；有等额度的先说它，最早什么时候再试
+    /// 打开着的这段派出去的，在等额度、等网、等服务的有几个
     pub fn team_resting(&self) -> Option<(usize, Rest)> {
-        let all = self.agents.iter().filter_map(|a| a.rest);
-        Some((all.clone().count(), all.clone().filter(|r| r.lack == Lack::Quota).min().or(all.min())?))
+        crate::usage::foremost(self.agents.iter().filter_map(|a| a.rest))
     }
 
     /// 等额度、等网的现在就再试（派出去的也是）
@@ -4859,6 +4858,7 @@ pub fn introduce(whole: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::Lack;
 
     fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
         let text = |l: Line| match l {

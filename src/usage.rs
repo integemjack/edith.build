@@ -538,6 +538,11 @@ impl Rest {
     }
 }
 
+/// 几个里停在那儿的有几个；有等额度的先说它，最早什么时候再试
+pub fn foremost(all: impl Iterator<Item = Rest> + Clone) -> Option<(usize, Rest)> {
+    Some((all.clone().count(), all.clone().filter(|r| r.lack == Lack::Quota).min().or(all.min())?))
+}
+
 /// 这句里已经写着在等什么
 pub fn waits(text: &str) -> bool {
     ["等额度", OFFLINE, SWAMPED].iter().any(|w| text.contains(w))

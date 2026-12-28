@@ -24,6 +24,7 @@ use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
 use crate::shapes::{self, Shape, Sign};
 use crate::text::Src;
+use crate::usage::Rest;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
 use crate::when;
@@ -616,6 +617,19 @@ impl Aide {
 
     pub fn reacting(&self) -> bool {
         self.state["reacting"] == true
+    }
+
+    /// 它自己正在回的停在那儿等什么
+    pub fn resting(&self) -> Option<Rest> {
+        Rest::of(&self.state["rests"]["kind"], &self.state["rests"]["resumeAt"]).filter(|_| self.reacting())
+    }
+
+    /// 派出去还没交回的：几个、里面停在那儿的几个和等什么、最早那个开始多少秒了
+    pub fn helpers(&self) -> Option<(usize, Option<(usize, Rest)>, f32)> {
+        let all = self.state["helpers"].as_array().filter(|all| !all.is_empty())?;
+        let rests = all.iter().filter_map(|h| Rest::of(&h["rests"]["kind"], &h["rests"]["resumeAt"]));
+        let began = all.iter().filter_map(|h| h["started"].as_str()).map(brain::parse_iso).filter(|at| *at > 0).min();
+        Some((all.len(), crate::usage::foremost(rests), began.map_or(0, |at| (crate::usage::now() - at).max(0)) as f32))
     }
 
     pub fn on_call(&self) -> bool {
@@ -1914,7 +1928,8 @@ impl State {
         let (x, right) = (r[0], r[0] + r[2]);
         let y = area[1] + 10.0;
         let (connected, usable) = (self.aide.connected(), self.aide.usable());
-        let reacting = connected && self.aide.reacting();
+        // 派出去的还没交回也能停：停下时它们一起停
+        let reacting = connected && (self.aide.reacting() || self.aide.helpers().is_some());
         let mut left = self.corner(right, y, "关闭", Hit::ClosePicker, look::SOFT, quads);
         if connected {
             left = self.corner(left, y, "设置", Hit::Settings(Tab::Aide), look::SOFT, quads);
@@ -2205,6 +2220,26 @@ for line in sys.stdin:
         assert_eq!((card(&a), a.nodded("可以")), ("E".into(), None));
         a.entries.pop();
         assert_eq!(card(&a), "可以接着做");
+    }
+
+    #[test]
+    fn says_who_is_still_at_it() {
+        let mut a = Aide::default();
+        assert!(a.helpers().is_none());
+        let at = |ago: i64| chrono::DateTime::from_timestamp(crate::usage::now() - ago, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let words = |a: &Aide| a.helpers().map(|(all, rests, secs)| (crate::doing::team(all, rests), secs)).unwrap();
+        // 排着的还没开始：没有几时开始
+        a.state = json!({ "helpers": [{ "started": at(70) }, { "started": at(30) }, { "started": null }] });
+        let ((shape, said), secs) = words(&a);
+        assert!(shape == Shape::Team && said == "3 个子智能体在干" && (70.0..75.0).contains(&secs), "{said} {secs}");
+        a.state["helpers"][1]["rests"] = json!({ "kind": "busy", "resumeAt": at(5) });
+        assert_eq!(words(&a).0, (Shape::Team, "2 个子智能体在干，1 个在等模型服务".into()));
+        a.state = json!({ "helpers": [{ "started": at(9), "rests": { "kind": "network", "resumeAt": at(5) } }] });
+        assert_eq!(words(&a).0, (Shape::Wait, "1 个子智能体连不上模型服务，通了接着做".into()));
+        a.state = json!({ "helpers": [] });
+        assert!(a.helpers().is_none() && a.resting().is_none());
+        a.state = json!({ "reacting": true, "rests": { "kind": "busy", "resumeAt": at(5) } });
+        assert_eq!(a.resting().unwrap().words(), "模型服务忙，好了接着做");
     }
 
     #[test]
