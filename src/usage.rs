@@ -495,25 +495,52 @@ impl State {
     }
 }
 
-/// 停在那儿等恢复：什么时候再试（秒）。offline：是用成过的服务连不上了，没有「几点」，通了就接着做（at 是几时开始等的）
+/// 停在那儿等恢复：什么时候再试（秒）。等网、等服务的没有「几点」，好了就接着做（at 是几时开始等的）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rest {
     pub at: i64,
-    pub offline: bool,
+    pub lack: Lack,
 }
 
-/// 连不上时怎么说
-pub const OFFLINE: &str = "连不上模型服务，通了接着做";
+/// 等的是什么：额度、用成过的服务连不上了、它说自己忙不过来
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lack {
+    Quota,
+    Network,
+    Service,
+}
+
+const OFFLINE: &str = "连不上模型服务，通了接着做";
+const SWAMPED: &str = "模型服务忙，好了接着做";
 
 impl Rest {
-    /// 大脑报的等什么（usage / balance / network）、等到几点
+    /// 大脑报的等什么（usage / balance / network / busy）、等到几点
     pub fn of(kind: &Value, at: &Value) -> Option<Rest> {
-        Some(Rest { at: crate::brain::parse_iso(at.as_str()?), offline: kind == "network" })
+        let lack = match kind.as_str() {
+            Some("network") => Lack::Network,
+            Some("busy") => Lack::Service,
+            _ => Lack::Quota,
+        };
+        Some(Rest { at: crate::brain::parse_iso(at.as_str()?), lack })
     }
 
     pub fn words(self) -> String {
-        if self.offline { OFFLINE.into() } else { format!("等额度，{} 再试", clock(self.at)) }
+        match self.lack {
+            Lack::Quota => format!("等额度，{} 再试", clock(self.at)),
+            Lack::Network => OFFLINE.into(),
+            Lack::Service => SWAMPED.into(),
+        }
     }
+
+    /// 派出去的几个这样，前面接「N 个子智能体」
+    pub fn team(self) -> String {
+        if self.lack == Lack::Service { "在等模型服务，好了接着做".into() } else { self.words() }
+    }
+}
+
+/// 这句里已经写着在等什么
+pub fn waits(text: &str) -> bool {
+    ["等额度", OFFLINE, SWAMPED].iter().any(|w| text.contains(w))
 }
 
 /// 今天的只写几点
@@ -712,6 +739,10 @@ mod tests {
 
     #[test]
     fn says_what_is_left() {
+        let words = |kind: &str| Rest::of(&json!(kind), &json!("2026-12-28T08:00:00Z")).map(|r| (r.words(), r.team())).unwrap();
+        assert_eq!(words("busy"), ("模型服务忙，好了接着做".into(), "在等模型服务，好了接着做".into()));
+        assert_eq!(words("network").0, words("network").1);
+        assert!(words("usage").0.starts_with("等额度，") && waits(&words("busy").0) && !waits("看目录"));
         let now = parse_iso("2026-12-22T04:00:00Z");
         let say = |v: Value| line(&v, now);
         assert_eq!(say(json!({ "supported": false, "observed": {} })), None);

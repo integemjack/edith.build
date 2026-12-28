@@ -20,7 +20,7 @@ use crate::places::leaf;
 use crate::proto::{self, Conn, Incoming};
 use crate::shapes::{self, Shape};
 use crate::timeline::{self, Rec, Track};
-use crate::usage::Rest;
+use crate::usage::{Lack, Rest};
 
 /// 大脑说没有这段会话
 const NO_SESSION: i64 = -32002;
@@ -2244,10 +2244,10 @@ impl Brain {
         self.live.get(self.current()?)?.resting
     }
 
-    /// 打开着的这段派出去的，在等额度、等网的有几个，最早什么时候再试（都在等网的才是等网）
+    /// 打开着的这段派出去的，在等额度、等网、等服务的有几个；有等额度的先说它，最早什么时候再试
     pub fn team_resting(&self) -> Option<(usize, Rest)> {
         let all = self.agents.iter().filter_map(|a| a.rest);
-        Some((all.clone().count(), all.clone().filter(|r| !r.offline).min().or(all.min())?))
+        Some((all.clone().count(), all.clone().filter(|r| r.lack == Lack::Quota).min().or(all.min())?))
     }
 
     /// 等额度、等网的现在就再试（派出去的也是）
@@ -3953,9 +3953,11 @@ fn reply_of(live: &mut Live) -> &mut Msg {
     live.msgs.last_mut().unwrap()
 }
 
-/// 断网时顺带说的几句（答到一半断了、在等网、通了、叫它现在再试）：只留最近的一条，接着做了就收掉——断开的那段回答也就接上了
+/// 断网、服务忙时顺带说的几句（重试、答到一半断了、在等、好了、叫它现在再试）：只留最近的一条，接着做了就收掉——断开的那段回答也就接上了
 fn passing(note: &str) -> bool {
-    ["从断的地方接着写", "等连上了自己接着做"].iter().any(|end| note.ends_with(end)) || ["连上了，接着做", "现在再试一次"].iter().any(|w| note.starts_with(w))
+    ["从断的地方接着写", "等连上了自己接着做", "等它缓过来自己接着做"].iter().any(|end| note.ends_with(end))
+        || ["连上了，接着做", "缓过来了，接着做", "现在再试一次"].iter().any(|w| note.starts_with(w))
+        || note.contains("秒后重试（第")
 }
 
 /// 一个事件 → 回答里的内容
@@ -3996,13 +3998,9 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
         // 动作进度、子智能体的说明不单列
         // 「收到 1 段补充」写在补充的那句上了
         "notice" if d["call"].is_null() && d["agent"].is_null() && !s("text").ends_with("段补充，接着做时一起考虑") => {
-            // 一次次重试、等额度、等网只留最近的一条
-            let again = |t: &str| {
-                let waits = ["额度用完了，", "余额不足或欠费，"].iter().any(|w| t.starts_with(w)) || passing(t);
-                if t.contains("秒后重试（第") { 1 } else { waits as i32 * 2 }
-            };
-            let now = again(&s("text"));
-            if now > 0 && matches!(m.blocks.last(), Some(Block::Note(t)) if again(t) == now) {
+            // 等额度、一次次重试、等网、等服务只留最近的一条
+            let again = |t: &str| passing(t) || ["额度用完了，", "余额不足或欠费，"].iter().any(|w| t.starts_with(w));
+            if again(&s("text")) && matches!(m.blocks.last(), Some(Block::Note(t)) if again(t)) {
                 m.blocks.pop();
             }
             m.blocks.push(Block::Note(s("text")));
@@ -4946,7 +4944,7 @@ mod tests {
     fn keeps_waiting_while_others_speak() {
         let mut live = Live::new("t");
         live.step("notice", &json!({ "text": "额度用完了，等到 12:00", "quota": { "resumeAt": "2026-12-25T04:00:00Z" } }), 1);
-        assert_eq!(live.resting, Some(Rest { at: 1_798_171_200, offline: false }));
+        assert_eq!(live.resting, Some(Rest { at: 1_798_171_200, lack: Lack::Quota }));
         // 派出去的、后台的命令说一句：它自己还在等
         live.step("notice", &json!({ "text": "甲：快好了", "agent": "a1" }), 2);
         live.step("notice", &json!({ "text": "编到一半", "call": "c1" }), 3);
@@ -5097,6 +5095,8 @@ mod tests {
     struct World {
         /// 什么模型都没配
         fresh: bool,
+        /// 等额度、等服务最多隔这么多秒再试
+        wait: Option<&'static str>,
         root: PathBuf,
         model: Child,
         port: String,
@@ -5137,7 +5137,7 @@ mod tests {
             let mut model = Command::new("python3").args(["-u", &format!("{EDITH}/tests/fake/model.py"), "0"]).arg(root.join("requests.jsonl")).stdout(Stdio::piped()).spawn().unwrap();
             let mut port = String::new();
             std::io::BufReader::new(model.stdout.take().unwrap()).read_line(&mut port).unwrap();
-            World { fresh: false, root, model, port: port.trim().to_string() }
+            World { fresh: false, wait: None, root, model, port: port.trim().to_string() }
         }
 
         fn envs(&self) -> Vec<(String, String)> {
@@ -5152,7 +5152,8 @@ mod tests {
                 ("EDITH_FRIDAY_DIRECTORY", self.root.join("work").to_string_lossy().into_owned()),
             ];
             let set = ["EDITH_BASE_URL", "EDITH_MODEL", "EDITH_API_KEY"];
-            envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).map(|(k, v)| (k.to_string(), v)).collect()
+            let wait = self.wait.map(|w| ("EDITH_QUOTA_WAIT_MAX", w.to_string()));
+            envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).chain(wait).map(|(k, v)| (k.to_string(), v)).collect()
         }
 
         fn conn(&self) -> std::io::Result<Conn> {
@@ -5301,7 +5302,7 @@ mod tests {
         say(&mut b, "只聊天");
         w.offline();
         assert!(b.send("只聊天".into(), false));
-        until(&mut [&mut b], "在等网", |b| b[0].resting().is_some_and(|r| r.offline));
+        until(&mut [&mut b], "在等网", |b| b[0].resting().is_some());
         assert_eq!(b.resting().unwrap().words(), "连不上模型服务，通了接着做");
         let id = b.current().unwrap().to_string();
         assert_eq!(b.shape(&id), Some(Shape::Wait));
@@ -5313,7 +5314,7 @@ mod tests {
         assert_eq!((last(&b).matches("等连上了自己接着做").count(), last(&b).contains("现在再试一次")), (1, false), "{}", last(&b));
         let mut late = w.client();
         late.open(&id);
-        until(&mut [&mut late], "半路打开的也看得出", |b| b[0].resting().is_some_and(|r| r.offline));
+        until(&mut [&mut late], "半路打开的也看得出", |b| b[0].resting().is_some_and(|r| r.lack == Lack::Network));
         w.back();
         until(&mut [&mut b, &mut late], "做完", |b| b.iter().all(|b| idle(b)));
         assert!(b.resting().is_none() && last(&b).contains("我是 EDITH") && !last(&b).contains("等连上了"), "{}", last(&b));
@@ -5322,6 +5323,27 @@ mod tests {
             say(&mut b, how);
             assert!(last(&b).contains("前半句，后半句。") && !last(&b).contains("接着写"), "{how}：{}", last(&b));
         }
+        same_after_reopen(&mut b);
+    }
+
+    /// 服务说自己忙：写着在等它，一次次重试的提示不留下；派出去的也看得出；它缓过来了接着做完
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn waits_for_a_busy_service() {
+        let mut w = World::new("busy");
+        w.wait = Some("0.5");
+        let mut b = w.client();
+        say(&mut b, "只聊天");
+        let state = w.root.join("requests.jsonl.busy");
+        std::fs::write(&state, "503").unwrap();
+        assert!(b.send("只聊天".into(), false));
+        until(&mut [&mut b], "在等它", |b| b[0].resting().is_some());
+        assert_eq!(b.resting().unwrap().words(), "模型服务忙，好了接着做");
+        let last = |b: &Brain| shows(b).last().unwrap().clone();
+        assert!(last(&b).contains("服务繁忙（HTTP 503）——等它缓过来自己接着做") && !last(&b).contains("秒后重试"), "{}", last(&b));
+        std::fs::remove_file(&state).unwrap();
+        until(&mut [&mut b], "做完", |b| idle(b[0]));
+        assert!(b.resting().is_none() && last(&b).contains("我是 EDITH") && !last(&b).contains("服务繁忙"), "{}", last(&b));
         same_after_reopen(&mut b);
     }
 
@@ -5347,8 +5369,8 @@ mod tests {
             (b.team_resting(), a.running(), a.mood().to_string(), a.row().status, a.row().brief)
         };
         let shown = look(&b);
-        let (n, Rest { at, offline }) = shown.0.unwrap();
-        assert!(n == 1 && !offline && (3500..3700).contains(&(at - b.now() / 1000)), "{shown:?}");
+        let (n, Rest { at, lack }) = shown.0.unwrap();
+        assert!(n == 1 && lack == Lack::Quota && (3500..3700).contains(&(at - b.now() / 1000)), "{shown:?}");
         assert!(shown.1 && shown.2 == "waiting" && shown.3 == "等着" && shown.4.contains(&crate::usage::clock(at)), "{shown:?}");
         assert!(b.resting().is_none(), "主智能体没在等");
         // 半路打开的

@@ -51,8 +51,8 @@ impl State {
         let team = || {
             let busy = self.brain.agents.iter().filter(|a| a.running()).count() - rests.map_or(0, |r| r.0);
             match rests {
-                Some((n, rest)) if busy == 0 => format!("{n} 个子智能体{}", rest.words()),
-                Some((n, rest)) => format!("{busy} 个子智能体在干，{n} 个{}", if rest.offline { "连不上模型服务" } else { "等额度" }),
+                Some((n, rest)) if busy == 0 => format!("{n} 个子智能体{}", rest.team()),
+                Some((n, rest)) => format!("{busy} 个子智能体在干，{n} 个{}", rest.team().split('，').next().unwrap_or("")),
                 None => format!("{busy} 个子智能体在干"),
             }
         };
