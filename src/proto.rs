@@ -4,10 +4,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::prelude::*;
 use serde_json::{json, Value};
@@ -86,8 +86,11 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// 发了请求多久没动静就问一声、再多久没动静就当线路死了
-const QUIET: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(20));
+/// 发了请求多久没动静就问一声（大脑马上会答）、再多久没动静就当线路死了；正传着文件的，路上那块过得慢，多等几倍
+const QUIET: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(7));
+const HEAVY: u32 = 3;
+/// 隔这么久看一眼钟：中间多过了一大截，就是电脑睡过
+const NAP: Duration = Duration::from_secs(5);
 /// 换目录时多久没应就算线路早断了；正传着文件的，要等路上那块先过去
 const DEAF: Duration = Duration::from_secs(2);
 const LADEN: Duration = Duration::from_secs(10);
@@ -100,6 +103,8 @@ pub struct Watch {
     bytes: Arc<AtomicU64>,
     /// 发请求时收到了多少字节
     mark: Arc<AtomicU64>,
+    /// 发的是文件
+    heavy: Arc<AtomicBool>,
     wake: SyncSender<()>,
 }
 
@@ -216,21 +221,31 @@ impl Conn {
         Ok(Conn { stdin, child: Arc::new(Mutex::new(child)), said: told, watch: None, next: 1, rx, moves: false, stale: 0, laden: None, bytes_in, label })
     }
 
-    /// 看着线路：合上盖子再打开、换了网，连接其实已经没了，ssh 自己要近一分钟才发现，这段时间说的话石沉大海。
-    /// 发了请求没动静就问一声，还没动静就断开（重连由上面管）。不发请求时不醒
+    /// 看着线路：合上盖子再打开、换了网，连接其实已经没了，ssh 自己要半分钟才发现，这段时间说的话石沉大海。
+    /// 发了请求没动静的、电脑刚睡醒的，问一声；还没动静就断开（重连由上面管）
     pub fn watched(self) -> Conn {
-        self.watched_for(QUIET)
+        self.watched_for(QUIET, SystemTime::now)
     }
 
-    fn watched_for(mut self, (quiet, dead): (Duration, Duration)) -> Conn {
+    /// clock：现在几点
+    fn watched_for(mut self, (quiet, dead): (Duration, Duration), clock: impl Fn() -> SystemTime + Send + 'static) -> Conn {
         let (tx, rx) = sync_channel(1);
-        let mark = Arc::new(AtomicU64::new(0));
-        self.watch = Some(Watch { bytes: self.bytes_in.clone(), mark: mark.clone(), wake: tx });
+        let (mark, heavy) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        self.watch = Some(Watch { bytes: self.bytes_in.clone(), mark: mark.clone(), heavy: heavy.clone(), wake: tx });
         let (bytes, child, said, stdin) = (self.bytes_in.clone(), self.child.clone(), self.said.clone(), self.stdin.clone());
         std::thread::spawn(move || {
-            for () in rx {
-                let had = mark.load(Ordering::Relaxed);
-                let moved = |wait: Duration| {
+            loop {
+                let last = clock();
+                let asked = match rx.recv_timeout(NAP) {
+                    Ok(()) => true,
+                    Err(RecvTimeoutError::Timeout) => false,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                let slept = clock().duration_since(last).is_ok_and(|gap| gap > NAP * 3);
+                if !asked && !slept {
+                    continue;
+                }
+                let moved = |had: u64, wait: Duration| {
                     let step = wait / 20;
                     (0..20).any(|_| {
                         let moved = bytes.load(Ordering::Relaxed) != had;
@@ -240,11 +255,14 @@ impl Conn {
                         moved
                     })
                 };
-                if moved(quiet) {
+                // 睡过的不用先等：睡着以前就在路上的，这时候来了不算
+                if !slept && moved(mark.load(Ordering::Relaxed), quiet) {
+                    heavy.store(false, Ordering::Relaxed);
                     continue;
                 }
+                let had = bytes.load(Ordering::Relaxed);
                 stdin.write(json!({"jsonrpc": "2.0", "id": 0, "method": "ping"}));
-                if !moved(dead) {
+                if !moved(had, if heavy.swap(false, Ordering::Relaxed) { dead * HEAVY } else { dead }) {
                     *said.lock().unwrap() = SILENT.into();
                     let _ = child.lock().unwrap().kill();
                     return;
@@ -312,12 +330,13 @@ impl Conn {
     pub fn request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
+        if method == "files.put" {
+            self.laden = Some(Instant::now());
+            self.watch.iter().for_each(|w| w.heavy.store(true, Ordering::Relaxed));
+        }
         if let Some(w) = &self.watch {
             w.mark.store(w.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
             let _ = w.wake.try_send(());
-        }
-        if method == "files.put" {
-            self.laden = Some(Instant::now());
         }
         self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         id
@@ -396,10 +415,10 @@ pub fn new_id() -> String {
 mod tests {
     use super::*;
 
-    /// 线路死了自己断开；慢吞吞、但在动的不断；不发请求不断
+    /// 线路死了自己断开；慢吞吞、但在动的不断；不发请求、没睡过的不断
     #[test]
     fn a_dead_line_is_noticed() {
-        let start = |script: &str| Conn::spawn("sh", &["-c".into(), script.into()], &[], "测试".into(), || {}).unwrap().watched_for((Duration::from_millis(200), Duration::from_millis(600)));
+        let start = |script: &str| start_at(script, SystemTime::now);
         let closed = |c: &Conn, ms: u64| match c.rx.recv_timeout(Duration::from_millis(ms)) {
             Ok(Incoming::Closed(why)) => Some(why),
             Ok(_) => panic!("不该有别的"),
@@ -410,7 +429,8 @@ mod tests {
         let t = Instant::now();
         dead.request("files.put", json!("长".repeat(1 << 20)));
         assert!(t.elapsed() < Duration::from_secs(2), "堵着的线路把界面卡住了");
-        assert_eq!(closed(&dead, 20_000).as_deref(), Some("线路没反应了"));
+        assert_eq!(closed(&dead, 20_000).as_deref(), Some(SILENT));
+        assert!(t.elapsed() > Duration::from_millis(1900), "传着文件的该多等一会儿");
         // 一行慢慢来：读不成一行，字节在动
         let mut slow = start("read x; for i in 1 2 3 4 5 6 7 8 9; do printf ' '; sleep 0.3; done; echo '{\"id\":1,\"result\":1}'; exec sleep 30");
         slow.request("sessions.get", Value::Null);
@@ -420,6 +440,29 @@ mod tests {
         busy.request("mcp.check", Value::Null);
         let ids: Vec<u64> = (0..2).filter_map(|_| match busy.rx.recv_timeout(Duration::from_secs(6)) { Ok(Incoming::Reply { id, .. }) => Some(id), _ => None }).collect();
         assert_eq!(ids, [0, 1]);
+    }
+
+    fn start_at(script: &str, clock: impl Fn() -> SystemTime + Send + 'static) -> Conn {
+        Conn::spawn("sh", &["-c".into(), script.into()], &[], "测试".into(), || {}).unwrap().watched_for((Duration::from_millis(200), Duration::from_millis(600)), clock)
+    }
+
+    /// 电脑睡醒了：没人说话也马上看一眼线路，死了的断开，活着的不动
+    #[test]
+    fn a_line_is_looked_at_after_a_sleep() {
+        // 每看一次钟过了一小时
+        let start = |script: &str| {
+            let times = AtomicU64::new(0);
+            start_at(script, move || SystemTime::UNIX_EPOCH + Duration::from_secs(3600 * times.fetch_add(1, Ordering::Relaxed)))
+        };
+        let alive = start("while read x; do echo '{\"id\":0,\"result\":{}}'; done");
+        let awake = start_at("exec sleep 60", SystemTime::now);
+        let (dead, t) = (start("exec sleep 60"), Instant::now());
+        assert!(matches!(dead.rx.recv_timeout(NAP * 3), Ok(Incoming::Closed(why)) if why == SILENT));
+        assert!(t.elapsed() < NAP * 2, "{:?}", t.elapsed());
+        assert!(matches!(alive.rx.recv_timeout(NAP * 2), Ok(Incoming::Reply { id: 0, .. })));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(alive.rx.try_recv().is_err(), "活着的断开了");
+        assert!(awake.rx.try_recv().is_err(), "没睡过的去问了");
     }
 
     /// 换目录：前一个大脑剩下没说完的不要；早断了的线路马上发现

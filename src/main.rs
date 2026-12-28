@@ -926,6 +926,8 @@ struct State {
     on_rail: Option<rail::Of>,
     brain: Brain,
     retries: u32,
+    /// 断着的什么时候再连
+    redial: Option<Instant>,
     /// 换到同一台的另一个目录：接着用的那条连接；现在这条是不是这样换过来的、还没连上
     line: Option<Conn>,
     moved: bool,
@@ -1277,6 +1279,7 @@ impl State {
             self.brain.page = usize::MAX; // 量的是整段会话
         }
         self.moved = self.line.is_some();
+        self.redial = None;
         self.brain.attach(match self.line.take() {
             Some(line) => Ok(line.go(&place.dir)),
             None => Conn::spawn(&program, &args, &envs, label, wake).map(|c| if far { c.watched() } else { c }),
@@ -1579,7 +1582,7 @@ impl State {
     fn poll(&mut self, o: &Opts, proxy: &Post) {
         let t = Instant::now();
         let was = self.brain.connected();
-        // 用着用着断了（断网、大脑换了新版本）：自己重连，越隔越久；一开始就连不上的不重试，点状态那行再连
+        // 用着用着断了（断网、大脑换了新版本）：自己重连，越隔越久；只是没网、没回应的一直试下去。一开始就连不上的不重试，点状态那行再连
         let closed = self.brain.poll();
         if std::mem::take(&mut self.brain.silent) {
             self.aide.cut(); // 同一台机器：它那条也没了
@@ -1587,7 +1590,7 @@ impl State {
         let known = || install::passing(&self.brain.why) && self.place.as_ref().and_then(|p| p.host.as_ref()).is_some_and(|h| machines::known(h));
         if closed && !was && std::mem::take(&mut self.moved) {
             self.connect(o, proxy); // 接着用的那条早断了：正经连一次
-        } else if closed && self.retries < 8 && (was || self.retries > 0 || known()) {
+        } else if closed && (self.retries < 8 || install::passing(&self.brain.why)) && (was || self.retries > 0 || known()) {
             if !was {
                 self.brain.status += "。过一会儿自己再连";
             }
@@ -1679,9 +1682,10 @@ impl State {
 
     fn retry_later(&mut self, proxy: &Post) {
         self.retries += 1;
-        let wait = Duration::from_secs(1 << (self.retries - 1).min(5));
+        let wait = Duration::from_secs((1 << (self.retries - 1).min(6)).min(60));
         // 一连就被挡：别追着连
         let wait = if self.retries > 1 && install::turned_away(&self.brain.why) { wait.max(install::LATER) } else { wait };
+        self.redial = Some(Instant::now() + wait);
         later(wait, UserEvent::Reconnect, proxy);
     }
 
@@ -2669,8 +2673,9 @@ impl State {
         self.text.push(Src::Icon(icon::Icon::Compose, signs::TOP), r[0] + 6.0, r[1] + 4.0, clip, look::SOFT);
         self.explain("新对话", r, clip);
         self.hits.push((r, Hit::New));
-        // 断了：写在最下面那行上面，点了再连
-        let cut = !self.brain.has_conn() && self.place.is_some() && self.setup.is_none();
+        // 断了：写在最下面那行上面，点了再连。自己在重连的一直摆着（一连一断的不跳），头一下就连回来的不提
+        let trying = self.retries > 0 && !self.brain.connected() && (self.redial.is_some() || self.brain.has_conn());
+        let cut = self.place.is_some() && self.setup.is_none() && if trying { self.retries > 1 } else { !self.brain.has_conn() };
         let floor = h - 36.0 - if cut { 42.0 } else { 0.0 };
         let high = self.update_high();
         let news = floor - if high > 0.0 { high + 12.0 } else { 0.0 };
@@ -2682,7 +2687,7 @@ impl State {
         // 底部：新版本、断了、在哪台机器
         self.draw_update(floor - 8.0 - high, quads);
         if cut {
-            let (k, lw, lh) = self.text.label("没连着，点这里再连", 12.5, false, Some(wide - 44.0));
+            let (k, lw, lh) = self.text.label(if trying { "断开了，正在重连" } else { "没连着，点这里再连" }, 12.5, false, Some(wide - 44.0));
             let r = [8.0, h - 78.0, wide - 17.0, 34.0];
             if self.over(r) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, clip));
@@ -3900,6 +3905,7 @@ impl App {
             on_rail: None,
             brain: Brain::new(),
             retries: 0,
+            redial: None,
             line: None,
             moved: false,
             met: None,
@@ -4070,7 +4076,8 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         for st in self.windows.iter_mut().filter(|s| win == 0 || s.proxy.win == win) {
             let (o, post) = (self.o.clone(), st.proxy.clone());
             match ev.take() {
-                Some(UserEvent::Reconnect) if !st.brain.has_conn() => st.connect(&o, &post),
+                // 中间人回来、已经连过一次的，以前约的不算
+                Some(UserEvent::Reconnect) if !st.brain.has_conn() && st.redial.is_some_and(|at| at <= Instant::now()) => st.connect(&o, &post),
                 Some(UserEvent::Files(files)) => st.attach(files),
                 Some(UserEvent::Photo(name, Some(bytes))) => st.take_file(|brain| brain.attach_bytes(&name, bytes)),
                 Some(UserEvent::Photo(name, None)) => st.say(format!("{name} 打不开")),
@@ -4283,10 +4290,9 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             WindowEvent::Focused(on) => {
                 st.focused = on;
                 st.popup = None;
-                // 断久了不再自己连的：人回来了就再试
-                let waits = install::turned_away(&st.brain.why) && st.retries < 8; // 被挡着的：来回切窗口别把它越连越久
-                if on && st.retries > 0 && !st.brain.has_conn() && !waits {
-                    st.retries = st.retries.min(7);
+                // 断着的，人回来了马上就连，没网、没回应的重新从勤的试起；被挡着的照旧等：来回切窗口别把它越连越久
+                if on && st.retries > 0 && !st.brain.has_conn() && !install::turned_away(&st.brain.why) {
+                    st.retries = if install::passing(&st.brain.why) { 1 } else { st.retries.min(7) };
                     st.connect(&o, &post);
                 }
                 // 别的目录的窗口改了模型，这边的大脑不会来说：人回来时重看一眼

@@ -178,8 +178,8 @@ pub fn ssh(host: &str, script: &str) -> (String, Vec<String>) {
 }
 
 pub fn dial(to: &Machine, script: &str) -> (String, Vec<String>) {
-    // -C 压着传：Ubuntu 的 sshd 只压得掉三成左右，也有用
-    let mut args = ["-T", "-C", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"].map(str::to_string).to_vec();
+    // -C 压着传：Ubuntu 的 sshd 只压得掉三成左右，也有用。半分钟没动静就当断了：断了重连不丢东西，不用多等
+    let mut args = ["-T", "-C", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"].map(str::to_string).to_vec();
     args.extend(to.to());
     args.push(script.into());
     (program(), args)
