@@ -1,17 +1,19 @@
 //! 不在这个目录里的会话有动静了：别的目录、别的机器上的开始等你、做完了，也叫你一声；菜单栏图标里、收着的列表按钮上也看得到。
 //! 窗口自己开着的目录由它的大脑说（`Brain::alert`），这里只管状态板上知道的。
-//! 远程终端里在跑的命令跑完了也叫一声：开在哪都算，那台的后台程序看着。
+//! 终端里在跑的命令跑完了也叫一声：远程的开在哪都算，那台的后台程序看着；本机的自己看（peek.rs）。
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use serde_json::Value;
 use winit::window::UserAttentionType;
 
 use crate::board::{News, Row};
-use crate::brain::{Summary, parse_iso};
+use crate::brain::Summary;
 use crate::fleet::{Lists, raw};
 use crate::places::Place;
+use crate::term::Afoot;
 use crate::{App, State, machines, notify, usage};
 
 /// 刚开的那段列表里还没有：等它列出来，最多这么久
@@ -30,7 +32,7 @@ fn rings<'a>(news: &News, dirs: &'a Lists, apart: bool) -> Option<Option<(&'a st
     Some((!news.done || !kids || apart).then_some((dir, s)))
 }
 
-/// 远程终端里在跑的（哪台、哪个终端）：什么时候起的、跑完说过没有。断着线时跑完的，连回来再说；一件只说一次
+/// 终端里在跑的（哪台、哪个终端）：什么时候起的、跑完说过没有。断着线时跑完的，连回来再说；一件只说一次
 #[derive(Default)]
 pub struct Left(HashMap<(String, String), (i64, bool)>);
 
@@ -45,25 +47,26 @@ pub struct Over {
 }
 
 impl Left {
-    /// host 那台现在有哪些（同 Afoot：旧的后台程序不说在跑什么，没有）。只有别的电脑开着的归它说，不算；ours：这个程序自己开着的
-    pub fn hear(&mut self, host: &str, list: &[Value], ours: impl Fn(&str) -> bool) -> Vec<Over> {
-        let mut over = Vec::new();
-        for t in list.iter().filter(|t| t["conversationID"] == "" && t["running"] == true) {
-            let (Some(id), Some(name), Some(dir)) = (t["id"].as_str(), t["doing"].as_str(), t["directory"].as_str()) else { continue };
-            let since = parse_iso(t["since"].as_str().unwrap_or(""));
-            let was = self.0.entry((host.into(), id.into()));
-            if t["busy"] == true {
-                // 列表可能是旧的（换窗口时先用着的）：说过的那件不从头来
-                was.and_modify(|w| *w = if w.0 == since { *w } else { (since, false) }).or_insert((since, false));
-            } else if let std::collections::hash_map::Entry::Occupied(mut w) = was
-                && !std::mem::replace(&mut w.get_mut().1, true)
-                && (t["watched"] == false || ours(id))
-            {
-                let place = Place { host: Some(host.into()), dir: dir.into() };
-                over.push(Over { place, id: id.into(), name: name.into(), took: since - w.get().0 });
-            }
+    /// 又看了一眼。tell：归这边说（只有别的电脑开着的归它说）
+    pub fn note(&mut self, a: Afoot, tell: bool) -> Option<Over> {
+        let was = self.0.entry((a.place.host.clone().unwrap_or_default(), a.id.clone()));
+        if a.running {
+            // 列表可能是旧的（换窗口时先用着的）：说过的那件不从头来
+            was.and_modify(|w| *w = if w.0 == a.since { *w } else { (a.since, false) }).or_insert((a.since, false));
+            return None;
         }
-        over
+        // 一打开就已经跑完的不说
+        let Entry::Occupied(mut w) = was else { return None };
+        let told = std::mem::replace(&mut w.get_mut().1, true);
+        (!told && tell).then(|| Over { took: a.since - w.get().0, place: a.place, id: a.id, name: a.name })
+    }
+
+    /// host 那台现在有哪些；ours：这个程序自己开着的
+    pub fn hear(&mut self, host: &str, list: &[Value], ours: impl Fn(&str) -> bool) -> Vec<Over> {
+        list.iter().filter_map(|t| Afoot::of(Some(host), t).and_then(|a| {
+            let tell = t["watched"] == false || ours(&a.id);
+            self.note(a, tell)
+        })).collect()
     }
 }
 
@@ -89,7 +92,7 @@ impl App {
         self.windows.iter().any(|s| s.place.as_ref().is_some_and(|p| p.host == place.host) && s.here() == place.dir)
     }
 
-    /// 远程终端里的命令跑完了：没有窗口在前面就叫一声；在前面的，左边那一行变绿就够了
+    /// 终端里的命令跑完了：没有窗口在前面就叫一声；在前面的，左边那一行变绿就够了
     fn follow_left(&mut self) {
         let Some(me) = self.windows.first().map(|s| s.kept.borrow_mut().me()) else { return };
         let ours = |id: &str| id.starts_with(&me) || crate::term::opened(id);
@@ -97,7 +100,8 @@ impl App {
         let mut near: Vec<&State> = self.windows.iter().filter(|s| !s.host().is_empty()).collect();
         near.sort_by_key(|s| !s.aide.connected());
         let mut heard: Vec<String> = Vec::new();
-        let mut over = Vec::new();
+        let here: Vec<Afoot> = self.windows.iter().flat_map(|s| s.terms.doing()).collect();
+        let mut over: Vec<Over> = here.into_iter().filter_map(|a| self.left.note(a, true)).collect();
         for st in near {
             if !heard.iter().any(|h| h == st.host()) {
                 over.extend(self.left.hear(st.host(), &st.aide.terminals, ours));
@@ -112,7 +116,8 @@ impl App {
         }
         let Some(st) = self.windows.iter().find(|s| s.alone.is_none()) else { return };
         for o in over {
-            let title = format!("{} · {}", notify::short(&o.name, 40), machines::title(o.place.host.as_deref().unwrap_or("")));
+            let at = o.place.host.as_ref().map_or_else(|| o.place.name(), |h| machines::title(h));
+            let title = format!("{} · {at}", notify::short(&o.name, 40));
             let words = if o.took > 0 { format!("终端里跑完了，用了 {}", usage::countdown(o.took)) } else { "终端里跑完了".into() };
             if notify::show(&title, &words, notify::To { place: Some(o.place), id: o.id, shell: true }) {
                 st.window.request_user_attention(Some(UserAttentionType::Informational));

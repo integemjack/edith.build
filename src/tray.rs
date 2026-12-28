@@ -365,7 +365,7 @@ impl App {
         self.tray.shown.as_ref()?.groups().get(g.parse::<usize>().ok()?)?.1.get(i.parse::<usize>().ok()?).cloned()
     }
 
-    /// 到远程的这个终端去：先找它在哪个窗口手里，再找开着那个目录的、就在那台的，都没有就换过去
+    /// 到这个终端去：先找它在哪个窗口手里，再找开着那个目录的、就在那台的，都没有就换过去
     fn show_shell(&mut self, place: Place, id: String) {
         let held = self.windows.iter().position(|s| s.holding_shell(&id).is_some());
         let find = |fits: &dyn Fn(&State) -> bool| self.windows.iter().position(fits);

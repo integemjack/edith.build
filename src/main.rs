@@ -87,6 +87,7 @@ mod notify;
 mod offers;
 mod opener;
 mod pages;
+mod peek;
 mod pictures;
 mod plugins;
 mod places;

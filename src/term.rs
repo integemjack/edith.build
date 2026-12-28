@@ -29,6 +29,7 @@ use crate::cards::Card;
 use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
 use crate::look;
+use crate::peek::Peek;
 use crate::places::Place;
 use crate::icon::Icon;
 use crate::text::{Src, TextSys};
@@ -137,6 +138,8 @@ pub struct Terminal {
     /// 输入法正在组的字
     pub preedit: String,
     wheel: f32,
+    /// 本机的里面在跑什么
+    peek: Option<Arc<Peek>>,
 }
 
 impl Drop for Terminal {
@@ -183,13 +186,15 @@ impl Terminal {
         }
         let options = Options { shell, working_directory, env, ..Default::default() };
         let pty = crate::net::alone(|| tty::new(&options, window(size), 0))?;
+        let login = cfg!(target_os = "macos") && options.shell.is_none();
+        let peek = if place.host.is_none() { Peek::start(&pty, login, ears.wake.clone()) } else { None };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         // true：shell 退了，先把它最后说的读完
         let run = EventLoop::new(term.clone(), ears.clone(), pty, true, false)?;
         let tx = run.channel();
         let _ = ears.back.set(Out::Own(tx.clone()));
         run.spawn();
-        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0 })
+        Ok(Terminal { term, ears, out: Out::Own(tx), parser: Processor::new(), early: None, size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0, peek })
     }
 
     /// 接着看别处开的一个：字从 feed 来
@@ -198,7 +203,7 @@ impl Terminal {
         let ears = Ears { said: Default::default(), wake: Arc::new(|| {}), back: Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         let out = Out::Far(Default::default());
-        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0 }
+        Terminal { term, ears, out, parser: Processor::new(), early: Some(Vec::new()), size, asked: None, title: String::new(), ended: false, code: None, preedit: String::new(), wheel: 0.0, peek: None }
     }
 
     /// 从头看着的一个：那边刚要开
@@ -236,7 +241,8 @@ impl Terminal {
     pub fn poll(&mut self) {
         for event in std::mem::take(&mut *self.ears.said.lock().unwrap()) {
             match event {
-                Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(80).collect(),
+                // 目录名在最后，长的也留全
+                Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(1000).collect(),
                 Event::ResetTitle => self.title.clear(),
                 // 它最后说的可能还没读完，读完了才说 Exit
                 Event::ChildExit(how) => self.code = how.code(),
@@ -563,6 +569,20 @@ pub struct Mine {
     stay: Option<Stay>,
 }
 
+impl Mine {
+    /// 左边列着的、通知点的认哪个
+    fn id(&self) -> Option<&str> {
+        self.stay.as_ref().map(|s| &s.id).or(self.t.peek.as_ref().map(|p| &p.id)).map(String::as_str)
+    }
+
+    /// 本机的：在跑、跑完了的那件，还没看过
+    fn doing(&self) -> Option<(Afoot, bool)> {
+        let p = self.t.peek.as_ref().filter(|_| !self.t.ended)?;
+        let d = p.now()?;
+        Some((Afoot { place: self.place.clone(), id: p.id.clone(), name: d.name, since: d.since, running: d.running }, d.due))
+    }
+}
+
 /// 这个程序里（哪个窗口都算）正开着的那几个：别的窗口不去接
 static OPEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
@@ -570,7 +590,7 @@ pub fn opened(id: &str) -> bool {
     OPEN.lock().unwrap().contains(id)
 }
 
-/// 远程的终端里在跑的、跑完了还没看的一件：没看着的列在左边（side.rs）
+/// 终端里在跑的、跑完了的一件：没看着的列在左边（side.rs），跑完了叫一声（news.rs）
 #[derive(Clone, PartialEq, Debug)]
 pub struct Afoot {
     pub place: Place,
@@ -580,6 +600,15 @@ pub struct Afoot {
     /// 从什么时候起在跑、什么时候跑完的
     pub since: i64,
     pub running: bool,
+}
+
+impl Afoot {
+    /// host 那台说的一个；旧的后台程序不说在跑什么，没有
+    pub fn of(host: Option<&str>, t: &Value) -> Option<Afoot> {
+        let name = t["doing"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true)?;
+        let place = Place { host: host.map(str::to_string), dir: t["directory"].as_str()?.into() };
+        Some(Afoot { place, id: t["id"].as_str()?.into(), name: name.into(), since: parse_iso(t["since"].as_str().unwrap_or("")), running: t["busy"] == true })
+    }
 }
 
 /// 不归哪段会话的那些：人自己开的
@@ -778,20 +807,29 @@ impl Terminals {
         (t["watched"] == false || id.starts_with(me)) && !self.shut.iter().any(|s| s.1 == id) && !opened(id)
     }
 
-    /// host 那台上在跑的、跑完了还没看的（旧的后台程序不说在跑什么，没有）。shown：终端那张卡片正开着哪个目录的，那几个不用列
+    /// host 那台上在跑的、跑完了还没看的。shown：终端那张卡片正开着哪个目录的，那几个不用列
     fn afoot(&self, host: &Option<String>, list: &[Value], me: &str, shown: Option<&Place>) -> Vec<Afoot> {
         let one = |t: &Value| {
-            let name = t["doing"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true)?;
-            let (id, dir) = (t["id"].as_str()?, t["directory"].as_str()?);
-            let mine = self.all.iter().find_map(|m| Some((&m.place, m.stay.as_ref().filter(|s| s.id == id)?)));
+            let a = Afoot::of(host.as_deref(), t)?;
+            let mine = self.all.iter().find_map(|m| Some((&m.place, m.stay.as_ref().filter(|s| s.id == a.id)?)));
             if mine.is_some_and(|m| shown == Some(m.0)) || mine.is_none() && !self.free(t, me) {
                 return None;
             }
-            let (running, due) = (t["busy"] == true, t["unseen"] == true || mine.is_some_and(|m| m.1.due));
-            let since = parse_iso(t["since"].as_str().unwrap_or(""));
-            (running || due).then(|| Afoot { place: Place { host: host.clone(), dir: dir.into() }, id: id.into(), name: name.into(), since, running })
+            let due = t["unseen"] == true || mine.is_some_and(|m| m.1.due);
+            (a.running || due).then_some(a)
         };
         list.iter().filter_map(one).collect()
+    }
+
+    /// 本机的，同上
+    fn afoot_here(&self, shown: Option<&Place>) -> Vec<Afoot> {
+        let mine = self.all.iter().filter(|m| shown != Some(&m.place)).filter_map(Mine::doing);
+        mine.filter(|(a, due)| a.running || *due).map(|(a, _)| a).collect()
+    }
+
+    /// 本机的这几个里最近那条跑得久的，看没看过都算
+    pub fn doing(&self) -> impl Iterator<Item = Afoot> {
+        self.all.iter().filter_map(Mine::doing).map(|(a, _)| a)
     }
 
     /// 那边没开成
@@ -920,14 +958,18 @@ impl State {
         }
     }
 
-    /// 左边要列的：远程的终端里在跑的、跑完了还没看的
+    /// 左边要列的：终端里在跑的、跑完了还没看的
     pub fn afoot(&self) -> Vec<Afoot> {
         let me = self.kept.borrow_mut().me();
         let host = self.place.as_ref().and_then(|p| p.host.clone());
         let shown = self.place.as_ref().filter(|_| self.card_on(Card::Term));
         let near = host.is_some().then_some((&host, &self.aide.terminals[..]));
         let far = self.brain.afar.1.iter().filter(|t| t.host.is_some()).map(|t| (&t.host, &t.shells[..]));
-        near.into_iter().chain(far).flat_map(|(host, list)| self.terms.afoot(host, list, &me, shown)).collect()
+        let there = near.into_iter().chain(far).flat_map(|(host, list)| self.terms.afoot(host, list, &me, shown));
+        let mut here = self.terms.afoot_here(shown);
+        // 会话列表里写的是大脑说的那种写法
+        here.iter_mut().filter(|a| Some(&a.place) == self.place.as_ref()).for_each(|a| a.place.dir = self.here());
+        here.into_iter().chain(there).collect()
     }
 
     /// 点了左边列着的这一件：到它那里接着看
@@ -956,7 +998,7 @@ impl State {
 
     /// 这个终端在这个窗口手里：开在哪
     pub fn holding_shell(&self, id: &str) -> Option<&Place> {
-        self.terms.all.iter().find(|m| m.stay.as_ref().is_some_and(|s| s.id == id)).map(|m| &m.place)
+        self.terms.all.iter().find(|m| m.id() == Some(id)).map(|m| &m.place)
     }
 
     /// 换过来了，这里的终端是不是单独开着也知道了：打开它
@@ -971,7 +1013,7 @@ impl State {
     fn pick_eager(&mut self) {
         let Some(id) = self.terms.eager.clone().filter(|_| self.terms.shown) else { return };
         let Some(place) = self.place.clone() else { return };
-        let at = |st: &State| st.terms.all.iter().position(|m| m.stay.as_ref().is_some_and(|s| s.id == id));
+        let at = |st: &State| st.terms.all.iter().position(|m| m.id() == Some(&id));
         if at(self).is_none() {
             if self.way(&place) != Way::There {
                 return;
@@ -1153,9 +1195,11 @@ impl State {
         // 看着的这个：跑完了看得到
         if self.card_on(Card::Term)
             && self.terms.tab.is_none()
-            && let Some(s) = self.shell_at().and_then(|at| self.terms.all[at].stay.as_mut())
+            && let Some(at) = self.shell_at()
         {
-            s.due = false;
+            let m = &mut self.terms.all[at];
+            m.stay.iter_mut().for_each(|s| s.due = false);
+            m.t.peek.iter().for_each(|p| p.seen());
         }
     }
 
@@ -1835,6 +1879,52 @@ mod tests {
             assert!(t.ended, "退了没认出来");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 本机的：卡片收着时左边列着在跑的，跑完了看过才不列；叫一声；退了的不算
+    #[test]
+    fn a_command_here_is_listed_and_rings() {
+        #[cfg(unix)]
+        let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
+        // Windows 上问不到参数
+        let (brief, long, short, name) = if cfg!(windows) { ("ping -n 6 127.0.0.1", "ping -n 300 127.0.0.1", "ping", "ping") } else { ("sleep 4", "sleep 300", "sleep 4", "sleep 300") };
+        if cfg!(unix) {
+            unsafe { std::env::set_var("EDITH_SHELL", "/bin/sh") };
+        }
+        let place = Place { host: None, dir: std::env::temp_dir().to_string_lossy().into_owned() };
+        let mut terms = Terminals::default();
+        for _ in 0..2 {
+            let t = Terminal::open(&place, || {}).unwrap();
+            terms.all.push(Mine { place: place.clone(), win: Default::default(), seen: 1, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: None });
+        }
+        let id = terms.all[1].id().unwrap().to_string();
+        assert_ne!(terms.all[0].id(), Some(id.as_str()));
+        let mut left = crate::news::Left::default();
+        let mut rang = Vec::new();
+        let mut until = |terms: &Terminals, what: &str, done: &dyn Fn(&[Afoot]) -> bool| {
+            let t = Instant::now();
+            loop {
+                let list = terms.afoot_here(None);
+                rang.extend(terms.doing().filter_map(|a| left.note(a, true)).map(|o| (o.id, o.name, o.place, o.took)));
+                if done(&list) {
+                    return std::mem::take(&mut rang);
+                }
+                assert!(t.elapsed().as_secs() < 60, "等不到：{what} {list:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        terms.all[1].t.write(format!("{brief}\r"));
+        let on = until(&terms, "在跑", &|l| l.iter().any(|a| a.running && a.name == short && a.id == id && a.place == place));
+        assert!(on.is_empty() && terms.afoot_here(None).len() == 1 && terms.afoot_here(Some(&place)).is_empty());
+        let over = until(&terms, "跑完了", &|l| l.iter().any(|a| !a.running));
+        assert!(over.len() == 1 && over[0].0 == id && over[0].1 == short && over[0].2 == place && (1..60).contains(&over[0].3), "{over:?}");
+        terms.all[1].t.peek.as_ref().unwrap().seen();
+        assert!(until(&terms, "看过了", &|l| l.is_empty()).is_empty());
+        // 正跑着就关了、退了
+        terms.all[1].t.write(format!("{long}\r"));
+        until(&terms, "又在跑", &|l| l.iter().any(|a| a.running && a.name == name));
+        terms.all[1].t.ended = true;
+        assert!(terms.afoot_here(None).is_empty() && terms.doing().next().is_none());
     }
 
     /// 远程的没连上、用着用着断了：说清楚，也分得出过一会儿再连有没有用
