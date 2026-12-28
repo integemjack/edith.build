@@ -218,7 +218,7 @@ impl State {
     /// 点开着的那个是第几个
     fn opened_agent(&self) -> Option<usize> {
         let at = self.roster.at.as_deref()?;
-        self.brain.agents.iter().position(|r| r.id == at)
+        self.crew().iter().position(|r| r.id == at)
     }
 
     /// 选着的那个（列表里点开的、图上选中的）还在跑：能停、能补一句
@@ -229,12 +229,12 @@ impl State {
             Look::List => self.roster.at.as_deref()?,
             _ => &pn.tree.s.agents.get(pn.tree.sel)?.key,
         };
-        self.brain.agents.iter().find(|r| r.id == id && r.running())
+        self.crew().iter().find(|r| r.id == id && r.running())
     }
 
     /// 它要做的事在等用户点头
     fn asking_for(&self, r: &Rec) -> Option<String> {
-        self.brain.approvals.iter().find(|a| a.agent.as_deref() == Some(r.id.as_str())).map(|a| a.summary.clone())
+        self.crew_asks(&r.id)
     }
 
     /// 第二行：在做什么、交回了什么，和它的颜色
@@ -257,7 +257,7 @@ impl State {
     }
 
     pub fn press_roster(&mut self, what: Do) {
-        let id = |st: &State, i: usize| st.brain.agents.get(i).map(|r| r.id.clone());
+        let id = |st: &State, i: usize| st.crew().get(i).map(|r| r.id.clone());
         let ro = &mut self.roster;
         match what {
             Do::See(to) => {
@@ -293,7 +293,7 @@ impl State {
             }
             Do::Whole(which) => ro.whole[which as usize] ^= true,
             Do::Copy(which) => {
-                if let Some(r) = self.opened_agent().map(|i| &self.brain.agents[i]) {
+                if let Some(r) = self.opened_agent().map(|i| &self.crew()[i]) {
                     let text = if which { r.reply.clone() } else { r.task.clone() };
                     self.copy(text);
                 }
@@ -305,15 +305,15 @@ impl State {
             }
             Do::Stop(i) => {
                 if let Some(id) = id(self, i) {
-                    self.brain.stop_agent(&id);
+                    self.stop_helper(&id);
                 }
             }
             Do::Unsay(k) => {
-                if let Some(r) = self.opened_agent().map(|i| &self.brain.agents[i])
+                if let Some(r) = self.opened_agent().map(|i| &self.crew()[i])
                     && let Some(item) = r.inbox.get(k)
                 {
                     let (id, item) = (r.id.clone(), item.0.clone());
-                    self.brain.untell_agent(&id, &item);
+                    self.untell_helper(&id, &item);
                 }
             }
             Do::Job(i) => {
@@ -353,7 +353,7 @@ impl State {
 
     /// 标题栏里那行灰字
     pub fn roster_note(&self) -> String {
-        let all = &self.brain.agents;
+        let all = self.crew();
         let busy = all.iter().filter(|r| r.running()).count();
         match (all.len(), busy) {
             (0, _) => String::new(),
@@ -363,13 +363,13 @@ impl State {
     }
 
     pub fn draw_roster(&mut self, r: [f32; 4], quads: &mut Vec<Quad>) {
-        let here = self.brain.current().map(str::to_string);
+        let here = self.crew_of();
         if here.is_some() && self.roster.of != here {
             self.roster = Roster { of: here, ..Roster::default() };
         }
         let at = self.opened_agent();
         // 还在跑的下面留着补一句
-        let tell = at.is_some_and(|i| self.brain.agents[i].running());
+        let tell = at.is_some_and(|i| self.crew()[i].running());
         let r = [r[0], r[1], r[2], r[3] - if tell { 46.0 } else { 0.0 }];
         self.roster.area = r;
         let rails = self.rail_count();
@@ -391,15 +391,15 @@ impl State {
         if tell {
             self.draw_tell([r[0] + 12.0, r[1] + r[3] + 6.0, r[2] - 24.0, 32.0], quads);
         }
-        if self.brain.agents.iter().any(Rec::running) || self.jobs().iter().any(|j| j.running) {
+        if self.crew().iter().any(Rec::running) || self.jobs().iter().any(|j| j.running) {
             self.wake_by(Instant::now() + Duration::from_secs(1));
         }
     }
 
     fn draw_all(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
-        let lines = lay(&self.brain.agents, &self.brain.asked(), &self.roster.flipped, &self.roster.shut);
-        let asked = self.brain.agents.iter().filter(|r| self.asking_for(r).is_some()).count();
-        let failed = self.brain.agents.iter().filter(|r| r.state == "failed").count();
+        let lines = lay(self.crew(), &self.crew_asked(), &self.roster.flipped, &self.roster.shut);
+        let asked = self.crew().iter().filter(|r| self.asking_for(r).is_some()).count();
+        let failed = self.crew().iter().filter(|r| r.state == "failed").count();
         let mut left = x;
         for (n, name, color) in [(asked, "待确认", look::AMBER), (failed, "失败", look::RED)] {
             if n > 0 {
@@ -414,9 +414,10 @@ impl State {
         if left > x {
             y += 30.0;
         }
-        let (jobs, tasks) = (self.jobs(), self.loops_here());
+        // 后台命令、定时任务说的是会话的
+        let (jobs, tasks) = if self.crewed() { Default::default() } else { (self.jobs(), self.loops_here()) };
         if lines.is_empty() && jobs.is_empty() && tasks.is_empty() {
-            let (k, lw, _) = self.text.label("还没有后台任务", 13.0, false, Some(w));
+            let (k, lw, _) = self.text.label(&self.crew_void(), 13.0, false, Some(w));
             self.text.push(Src::Label(k), x + (w - lw) / 2.0, clip[1] + (clip[3] - clip[1]) * 0.4, clip, look::FAINT);
             return y;
         }
@@ -469,7 +470,7 @@ impl State {
 
     /// 两行的一个：图标、名字（模型、几个下级）、用量，下面是在做什么或者结论
     fn draw_node(&mut self, i: usize, r: [f32; 4], kids: Option<(usize, bool)>, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(a) = self.brain.agents.get(i) else { return };
+        let Some(a) = self.crew().get(i) else { return };
         let now = self.brain.now();
         let (what, color) = self.doing_now(a);
         let (running, state) = (a.running(), a.mood().to_string());
@@ -636,13 +637,13 @@ impl State {
     fn draw_one(&mut self, i: usize, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         // 上面一串：回列表、上一层、再上一层
         let mut chain = Vec::new();
-        let mut up = self.brain.agents[i].parent.clone();
-        while let Some(at) = up.and_then(|p| self.brain.agents.iter().position(|r| r.id == p)).filter(|at| !chain.contains(at)) {
+        let mut up = self.crew()[i].parent.clone();
+        while let Some(at) = up.and_then(|p| self.crew().iter().position(|r| r.id == p)).filter(|at| !chain.contains(at)) {
             chain.push(at);
-            up = self.brain.agents[at].parent.clone();
+            up = self.crew()[at].parent.clone();
         }
         let mut left = x;
-        let steps: Vec<(String, Option<usize>)> = std::iter::once(("‹ 列表".to_string(), None)).chain(chain.iter().rev().map(|at| (self.brain.agents[*at].name.clone(), Some(*at)))).collect();
+        let steps: Vec<(String, Option<usize>)> = std::iter::once(("‹ 列表".to_string(), None)).chain(chain.iter().rev().map(|at| (self.crew()[*at].name.clone(), Some(*at)))).collect();
         for (name, to) in steps {
             if left > x {
                 left += self.words("›", 12.0, false, left, y + 4.0, 12.0, clip, look::FAINT) + 2.0;
@@ -658,7 +659,7 @@ impl State {
         }
         y += 32.0;
 
-        let a = &self.brain.agents[i];
+        let a = &self.crew()[i];
         let (what, color) = self.doing_now(a);
         let (name, state, running, line) = (a.name.clone(), a.mood().to_string(), a.running(), spent(a));
         let rests = a.rest.is_some();
@@ -711,7 +712,7 @@ impl State {
             };
             y = self.draw_text(title, &reply, true, color, x, y, w, clip, quads);
         }
-        let kids = Family::new(&self.brain.agents).of(Some(&self.brain.agents[i].id)).to_vec();
+        let kids = Family::new(self.crew()).of(Some(&self.crew()[i].id)).to_vec();
         if !kids.is_empty() {
             y = self.section(&format!("它派出的（{}）", kids.len()), x, y, clip);
             for k in kids {
@@ -719,7 +720,7 @@ impl State {
                 y += HIGH + GAP;
             }
         }
-        let count = self.brain.agents[i].track.steps.len();
+        let count = self.crew()[i].track.steps.len();
         if count > 0 {
             y = self.section("过程", x, y, clip);
         }
@@ -768,7 +769,7 @@ impl State {
     fn draw_step(&mut self, i: usize, k: usize, x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         let r = [x, y, w, ROW];
         let open = self.roster.steps.contains(&k);
-        let s = &self.brain.agents[i].track.steps[k];
+        let s = &self.crew()[i].track.steps[k];
         if y < clip[3] && (y + ROW > clip[1] || open) {
             let busy = s.kind == "tool" && s.ms.is_none();
             let icon = match s.kind {
@@ -800,7 +801,7 @@ impl State {
             return y + ROW;
         }
         // 全文：工具和对话里点开看到的一样，说的话去掉 Markdown 的记号
-        let s = &self.brain.agents[i].track.steps[k];
+        let s = &self.crew()[i].track.steps[k];
         let tool = Tool { name: s.name.clone(), arguments: s.input.clone(), result: s.said.clone(), ..Tool::default() };
         let mono = s.kind == "tool";
         let (size, high) = if mono { (12.0, 17.0) } else { (12.5, 19.0) };

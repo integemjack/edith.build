@@ -75,6 +75,22 @@ pub fn line_up(all: &mut Vec<Rec>) {
     all.extend(rows.into_iter().map(|r| r.1));
 }
 
+/// 大脑报的一件：状态变了（agent）、它做了一步（agent.event）。回看得出的变没变
+pub fn hear(all: &mut Vec<Rec>, kind: &str, data: &Value, at: i64) -> bool {
+    let id = data[if kind == "agent" { "id" } else { "agent" }].as_str().unwrap_or("");
+    match (kind, all.iter_mut().find(|a| a.id == id)) {
+        ("agent", Some(rec)) => rec.update(data, at),
+        ("agent", None) => all.push(Rec::new(data, at)),
+        ("agent.event", Some(rec)) => {
+            let steps = rec.track.len();
+            rec.track.event(data["type"].as_str().unwrap_or(""), &data["data"], at);
+            return rec.track.len() != steps;
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// 标题够了：换行了，或者够长了
 fn done(text: &str) -> bool {
     let text = text.trim_start();

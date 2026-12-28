@@ -24,6 +24,7 @@ use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
 use crate::shapes::{self, Shape, Sign};
 use crate::text::Src;
+use crate::timeline::Track;
 use crate::usage::Rest;
 use crate::plugins::News;
 use crate::voice::{self, Talk, Told};
@@ -175,6 +176,16 @@ impl Entry {
         blocks
     }
 
+    /// 你说的那句。定时任务到点交给它的：怎么收尾那几句是说给模型的
+    fn said(&self) -> String {
+        if self.source.starts_with("loop:") { brain::shown(&self.text) } else { self.text.clone() }
+    }
+
+    /// 什么时候，毫秒
+    fn moment(&self) -> i64 {
+        brain::parse_iso(&self.at) * 1000
+    }
+
     /// 给不给人看：它自己说不用说的不给；在想、还没出字的由输入框上面那条说着（doing.rs）
     fn shown(&self) -> bool {
         self.data["silent"] != true && !(self.kind == "assistant" && self.text.is_empty() && self.streaming)
@@ -189,10 +200,8 @@ impl Entry {
         let files: Vec<&str> = self.data["attachments"].as_array().into_iter().flatten().filter_map(|f| f.as_str().or(f["path"].as_str())).collect();
         let mut blocks = match self.kind.as_str() {
             "user" => {
-                // 定时任务到点交给它的：怎么收尾那几句是说给模型的
                 let timed = self.source.starts_with("loop:");
-                let text = if timed { crate::brain::shown(&self.text) } else { self.text.clone() };
-                let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(text)]);
+                let mut m = Msg::new(self.id.clone(), true, vec![Block::Text(self.said())]);
                 m.files = files.iter().map(|f| f.to_string()).collect();
                 // 在这台说的后面写着「语音」
                 let from = if timed || ["", "desktop", "voice"].contains(&&*self.source) { String::new() } else { format!("来自 {} · ", place(&self.source)) };
@@ -345,6 +354,8 @@ struct Card {
 
 /// 问出去的是什么
 pub enum Ask {
+    /// 给派出去的一个补的那句（crew.rs）
+    Tell(String),
     /// 定时任务（回的都是整份）；「/loop …」记进了哪段会话
     Loops,
     Loop(String),
@@ -488,6 +499,8 @@ pub struct Aide {
     pub brought: Option<Answer>,
     /// 输入框里能打的「/」命令（find.rs）
     pub commands: Vec<Command>,
+    /// 派出去的子智能体都做了什么（crew.rs）
+    pub crew: crate::crew::Crew,
     /// 各段会话在干什么（board.rs）
     pub board: crate::board::Board,
     /// 没连上时说什么（空的是连上了）；没装
@@ -637,6 +650,31 @@ impl Aide {
         let rests = all.iter().filter_map(|h| Rest::of(&h["rests"]["kind"], &h["rests"]["resumeAt"]));
         let began = all.iter().filter_map(|h| h["started"].as_str()).map(brain::parse_iso).filter(|at| *at > 0).min();
         Some((all.len(), crate::usage::foremost(rests), began.map_or(0, |at| (crate::usage::now() - at).max(0)) as f32))
+    }
+
+    /// 跟它说的每一句（什么时候、头一行）：派出去的按它分轮
+    pub fn told_it(&self) -> Vec<(i64, String)> {
+        let head = |e: &Entry| e.said().trim_start().lines().next().unwrap_or("").chars().take(60).collect();
+        self.entries.iter().filter(|e| e.kind == "user" && e.moment() > 0).map(|e| (e.moment(), head(e))).collect()
+    }
+
+    /// 它自己的那一条线：跟它说的几句、用过的工具
+    pub fn track(&self) -> Track {
+        let mut track = Track::default();
+        for e in self.entries.iter().filter(|e| e.moment() > 0) {
+            match e.kind.as_str() {
+                "user" => track.turn(e.moment(), &e.said()),
+                "tool" => track.push("tool", (&e.id, e.data["name"].as_str().unwrap_or("")), e.moment(), Some(0), e.text.lines().next().unwrap_or(""), e.data["ok"] != false),
+                _ => {}
+            }
+        }
+        track
+    }
+
+    /// 派出去的这个要做的事在等你点头。头一行说的是哪台、谁要做
+    pub fn asking_for(&self, id: &str) -> Option<String> {
+        let e = self.entries.iter().rev().take(200).find(|e| e.waiting() && e.data["approvalAgent"] == id)?;
+        Some(e.text.split_once('\n').map_or(e.text.as_str(), |(_, what)| what).to_string())
     }
 
     pub fn on_call(&self) -> bool {
@@ -930,7 +968,12 @@ impl Aide {
     }
 
     fn attach(&mut self, conn: std::io::Result<Conn>) {
-        self.asked.clear();
+        for (_, ask) in self.asked.drain() {
+            if let Ask::Tell(text) = ask {
+                self.crew.told = Some(Err((text, "断开了，不知道交到没有".into())));
+            }
+        }
+        self.crew.watching = false;
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
         (self.improved, self.startup) = (false, None);
@@ -1059,6 +1102,7 @@ impl Aide {
                 self.board.set(&v["board"]);
                 self.changed = Changed::Reset;
                 (self.once, self.met) = (v["once"] == true, true);
+                self.crew.able = v["crew"] == true;
                 self.resume();
             }
             (Ask::History, Ok(v)) => {
@@ -1105,6 +1149,8 @@ impl Aide {
             (Ask::Picked(cut), Ok(v)) => self.picked = Some((v["text"].as_str().unwrap_or("").into(), cut)),
             (Ask::Picked(_), Err(_)) => self.note = Some("这台的助手还太旧，网页里的字复制不出来".into()),
             (Ask::Nudge, _) => {}
+            (Ask::Tell(_), Ok(v)) => self.crew.told = Some(Ok(v["name"].as_str().unwrap_or("").into())),
+            (Ask::Tell(text), Err((_, e))) => self.crew.told = Some(Err((text, e))),
             (Ask::Do(_) | Ask::Fit, Ok(v)) => {
                 if let Some(list) = v["channels"].as_array() {
                     self.take_channels(&json!({ "channels": list }));
@@ -1227,6 +1273,7 @@ impl Aide {
             }
             "assistant.state" => self.state = params,
             "assistant.board" => self.board.set(&params["board"]),
+            "assistant.agents" | "assistant.agent" => self.crew.hear(method, &params),
             "assistant.channels" => self.take_channels(&params),
             // 别的客户端在扫的不管
             "assistant.channels.scan" if !self.scan.is_null() => self.scan = params,
@@ -1532,6 +1579,7 @@ impl State {
         self.follow_sweep();
         self.follow_usage(o);
         self.follow_terminals(o);
+        self.follow_crew();
         self.follow_web();
         self.swap_chat();
         if let Some(note) = self.aide.note.take() {
@@ -2250,6 +2298,43 @@ for line in sys.stdin:
         assert_eq!(a.resting().unwrap().words(), "模型服务忙，好了接着做");
         a.state["helpers"] = json!([{ "started": at(9) }, { "started": null }]);
         assert_eq!(a.at_work(), "正在回的这句、派出去的 2 个子智能体会停掉。\n");
+    }
+
+    /// 助手页上那张智能体卡片：先来整份，后面一步步接着；要你点头的认得出是哪个
+    #[test]
+    fn the_card_follows_what_the_helpers_do() {
+        let mut a = Aide::default();
+        let entry = |id: &str, at: &str, kind: &str, text: &str, data: Value| json!({ "entry": { "id": id, "at": format!("2026-12-28T10:00:{at}Z"), "kind": kind, "text": text, "data": data } });
+        a.event("assistant.entry", entry("u", "00", "user", "看看谁占着磁盘\n快点", Value::Null));
+        a.event("assistant.entry", entry("t", "02", "tool", "派子智能体 · 查磁盘的", json!({ "name": "delegate_task", "ok": true })));
+        let t0 = brain::parse_iso("2026-12-28T10:00:00Z") * 1000;
+        assert_eq!(a.told_it(), [(t0, "看看谁占着磁盘".to_string())]);
+        assert_eq!(a.track().len(), 1);
+
+        let agent = |id: &str, state: &str, reply: &str| json!({ "id": id, "name": id, "state": state, "started": "2026-12-28T10:00:02Z", "reply": reply, "transcript": [] });
+        let look = |a: &Aide| a.crew.all.iter().map(|r| format!("{} {} {}", r.name, r.state, r.track.len())).collect::<Vec<_>>();
+        a.event("assistant.agents", json!({ "agents": [agent("旧的", "done", "好"), agent("k1", "running", "")] }));
+        let step = |id: &str, kind: &str, data: Value| json!({ "type": "agent.event", "at": t0 + 3000, "data": { "agent": id, "type": kind, "data": data } });
+        a.event("assistant.agent", step("k1", "tool", json!({ "id": "c", "name": "run_shell", "arguments": { "command": "du" } })));
+        a.event("assistant.agent", step("没见过的", "text", json!({ "text": "?" })));
+        a.event("assistant.agent", json!({ "type": "agent", "at": t0 + 4000, "data": agent("k2", "waiting", "") }));
+        assert_eq!(look(&a), ["k1 running 1", "旧的 done 0", "k2 waiting 0"]);
+        a.event("assistant.agent", json!({ "type": "agent", "at": t0 + 9000, "data": agent("k1", "done", "是缓存") }));
+        assert_eq!((look(&a)[0].as_str(), a.crew.all[0].reply.as_str()), ("k1 done 1", "是缓存"));
+
+        let nod = |state: Value| entry("n", "05", "receipt", "等确认｜本机｜助手自己要做的\n删掉缓存", json!({ "approvalEventID": "E", "approvalAgent": "k2", "approval": state }));
+        a.event("assistant.entry", nod(Value::Null));
+        assert_eq!((a.asking_for("k2").as_deref(), a.asking_for("k1")), (Some("删掉缓存"), None));
+        a.event("assistant.entry", nod(json!({ "state": "approved" })));
+        assert!(a.asking_for("k2").is_none());
+
+        // 补的那句交到了没有；还没回就断了，字还给输入框
+        a.answered(Ask::Tell("快点".into()), Ok(json!({ "name": "k2" })));
+        assert_eq!(a.crew.told.take(), Some(Ok("k2".into())));
+        a.asked.insert(1, Ask::Tell("快点".into()));
+        a.crew.watching = true;
+        a.attach(Err(std::io::Error::other("没有")));
+        assert!(matches!(a.crew.told.take(), Some(Err((text, _))) if text == "快点") && !a.crew.watching);
     }
 
     #[test]

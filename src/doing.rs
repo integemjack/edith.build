@@ -178,7 +178,20 @@ impl State {
         // 和上面一行行操作对齐
         self.shapes.put("now", sign, [x + 6.0, y + (HIGH - RING) / 2.0, RING, RING], clip, 1.0);
         let at = x + ROW_TEXT;
-        let lw = self.words(&words, 12.5, false, at, y + 3.5, list[2] - 160.0, clip, if shape == Shape::Wait && words.starts_with("等你") { look::AMBER } else { look::DIM });
+        // 派出去的在干：点它看每一个在做什么
+        let team = words.contains("个子智能体") && self.crew_known();
+        let wide = self.text.label(&words, 12.5, false, None).1;
+        let r = [x + 6.0, y, at - x - 6.0 + wide + 4.0, HIGH];
+        let color = match () {
+            _ if shape == Shape::Wait && words.starts_with("等你") => look::AMBER,
+            _ if team && self.over(r) => look::INK,
+            _ => look::DIM,
+        };
+        let lw = self.words(&words, 12.5, false, at, y + 3.5, list[2] - 160.0, clip, color);
+        if team {
+            self.hit_in(r, clip, Hit::Tree);
+            self.hint("看它们在做什么", r, clip);
+        }
         if secs >= 2.0 {
             self.words(&agents::fmt_t(secs), 12.0, false, at + lw + 10.0, y + 4.0, 80.0, clip, look::FAINT);
         }

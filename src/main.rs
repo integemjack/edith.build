@@ -23,6 +23,7 @@ mod calm;
 #[cfg(windows)]
 mod caption;
 mod cards;
+mod crew;
 mod channels;
 mod chat;
 mod code;
@@ -2545,15 +2546,15 @@ impl State {
 
     /// 让 Agent 树和打开着的会话一致
     fn sync_tree(&mut self) {
-        let pn = &mut self.panel;
+        let ((version, moving), id) = (self.crew_moves(), self.crew_of());
         // 列表不用拼这张图
-        if !pn.shown || pn.look == Look::List || (pn.version == self.brain.timeline && !self.brain.moving()) {
+        if !self.panel.shown || self.panel.look == Look::List || (self.panel.version == version && self.panel.conv == id && !moving) {
             return;
         }
-        let s = self.brain.session();
-        pn.version = self.brain.timeline;
-        let id = self.brain.current().map(str::to_string);
-        let fresh = pn.conv != id || pn.tree.s.agents[0].steps.is_empty();
+        let s = self.crew_session();
+        let pn = &mut self.panel;
+        pn.version = version;
+        let fresh = pn.conv != id || pn.tree.s.agents.len() == 1 && pn.tree.s.agents[0].steps.is_empty();
         pn.conv = id;
         pn.tree.now = s.end;
         if fresh {
@@ -2567,7 +2568,7 @@ impl State {
         if let Some(i) = pn.pick.take().and_then(|id| pn.tree.s.agents.iter().position(|a| a.key == id)) {
             pn.tree.sel = i;
         }
-        if self.brain.moving() {
+        if moving {
             // 还在动：一秒画十五次就够看，不用跟着屏幕刷
             self.wake_by(Instant::now() + Duration::from_millis(66));
         }
@@ -2770,6 +2771,8 @@ impl State {
         // ---- 中：对话 ----
         let title = match self.cards.only {
             Some(Card::Term) => "终端".into(),
+            // 助手页自己写着「助手」：底下那段会话叫什么不关它的事
+            None if self.at_aide() => String::new(),
             _ => self.brain.title(),
         };
         let mut right = w - 16.0 - self.right();
@@ -2777,13 +2780,8 @@ impl State {
         // 开着的那几张亮着
         let open: Vec<Card> = cards::ALL.into_iter().filter(|c| self.card_on(*c)).collect();
         let on = |c: Card| if open.contains(&c) { look::ACCENT } else { look::SOFT };
-        if self.brain.conv.is_some() && !only {
-            let (all, busy) = (self.brain.agents.len(), self.brain.agents.iter().filter(|a| a.running()).count());
-            let label = match (all, busy) {
-                (0, _) => "智能体".to_string(),
-                (n, 0) => format!("智能体 {n}"),
-                (n, b) => format!("智能体 {b}/{n}"),
-            };
+        if self.crew_known() && !only {
+            let (label, busy) = self.crew_label();
             right = self.corner(right, HEAD_Y, &label, Hit::Tree, if busy > 0 { look::BLUE } else { on(Card::Tree) }, &mut under);
         }
         if self.brain.connected() && self.brain.manage && !only {
@@ -2933,7 +2931,7 @@ impl State {
         self.draw_rails(rails, &mut under);
         // 快翻到头了、Agent 树要从头画：把前面的取来。助手页开着时 chat 里是助手的话，翻到哪和这段对话没关系
         if self.brain.has_older() {
-            let all = self.panel.shown && (self.panel.look != Look::List || !self.brain.agents.is_empty()) || self.find.wants_all();
+            let all = self.panel.shown && !self.crewed() && (self.panel.look != Look::List || !self.brain.agents.is_empty()) || self.find.wants_all();
             if all || !picking && self.chat.near_top(list[3] * 2.0) {
                 self.brain.load_older(all);
             }
@@ -3109,8 +3107,12 @@ impl State {
             if list {
             } else if s.turns.is_empty() && s.agents.len() == 1 {
                 card = None;
-                let why = if self.chat.msg_count() == 0 { "发一句话，它干的每一步会画在这里" } else { "这段会话是旧版 EDITH 存的，没记每一步的时间" };
-                let (k, lw, _) = self.text.label(why, 13.0, false, Some(view[2] - 20.0));
+                let why = match () {
+                    _ if self.crewed() => self.crew_void(),
+                    _ if self.chat.msg_count() == 0 => "发一句话，它干的每一步会画在这里".into(),
+                    _ => "这段会话是旧版 EDITH 存的，没记每一步的时间".into(),
+                };
+                let (k, lw, _) = self.text.label(&why, 13.0, false, Some(view[2] - 20.0));
                 self.text.push(Src::Label(k), view[0] + (view[2] - lw) / 2.0, view[1] + view[3] * 0.4, NO_CLIP, look::FAINT);
             } else if pn.look == Look::Solid {
                 self.text.top = true; // 名字压在自己的底板上
@@ -4577,7 +4579,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Agents(what)) => st.press_roster(what),
                             Some(Hit::StopAgent) => {
                                 if let Some(id) = st.running_agent().map(|r| r.id.clone()) {
-                                    st.brain.stop_agent(&id);
+                                    st.stop_helper(&id);
                                 }
                             }
                             Some(Hit::Stop) => st.brain.stop(),

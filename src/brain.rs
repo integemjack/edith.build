@@ -3754,11 +3754,7 @@ impl Brain {
         self.clock = Some((at, Instant::now()));
         if here {
             self.timeline += 1;
-            if kind == "agent" {
-                match self.agents.iter_mut().find(|a| data["id"] == a.id.as_str()) {
-                    Some(agent) => agent.update(data, at),
-                    None => self.agents.push(Rec::new(data, at)),
-                }
+            if timeline::hear(&mut self.agents, kind, data, at) {
                 self.mark(Changed::Live);
             }
         }
@@ -3883,16 +3879,7 @@ impl Brain {
             }
             // 哪家额度用完了、恢复了：选的那个这会儿由谁顶着跟着变
             "usage" if data["observed"] == true => self.look_models(),
-            "usage" | "approval" | "question" => {}
-            "agent.event" => {
-                if here && let Some(agent) = self.agents.iter_mut().find(|a| data["agent"] == a.id.as_str()) {
-                    let steps = agent.track.len();
-                    agent.track.event(data["type"].as_str().unwrap_or(""), &data["data"], at);
-                    if agent.track.len() != steps {
-                        self.mark(Changed::Live);
-                    }
-                }
-            }
+            "usage" | "approval" | "question" | "agent.event" => {}
             // 派出去的都回来了（被停掉的不再开一轮，列表不会重取）
             "agent" => {
                 let id = data["id"].as_str().unwrap_or("").to_string();

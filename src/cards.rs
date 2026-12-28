@@ -188,7 +188,7 @@ impl State {
     /// 标题行的按钮、快捷键：开着就收起，没开就开
     pub fn toggle_card(&mut self, c: Card) {
         if self.cards.only.is_some() {
-        } else if self.cards.out.contains(&c) {
+        } else if self.cards.out.contains(&c) && !(c == Card::Tree && self.crewed()) {
             self.want = Some(Want::Card(c));
         } else if self.card_on(c) {
             self.shut_card(c);
@@ -248,8 +248,8 @@ impl State {
         let mut x = r[0] + r[2] - 8.0;
         let max = if self.card_full() { (Icon::Restore, "放回去") } else { (Icon::Maximize, "最大化") };
         for (icon, label, what) in [(Icon::Close, "收起", Do::Shut(c)), (max.0, max.1, Do::Max(c)), (Icon::Out, "在新窗口中打开", Do::Out(c))] {
-            // 智能体的图、文件、网页说的是一段会话：还没有会话就没什么可单独看的
-            if what == Do::Out(c) && c != Card::Term && self.brain.current().is_none() {
+            // 智能体的图、文件、网页说的是一段会话：还没有会话就没什么可单独看的。助手派出去的只在助手页上看
+            if what == Do::Out(c) && (c != Card::Term && self.brain.current().is_none() || c == Card::Tree && self.crewed()) {
                 continue;
             }
             x -= 28.0;

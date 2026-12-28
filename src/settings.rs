@@ -940,7 +940,7 @@ impl State {
         let Some(id) = self.running_agent().map(|r| r.id.clone()) else { return };
         let text = self.tell.text.trim().to_string();
         if !text.is_empty() {
-            self.brain.tell_agent(&id, &text);
+            self.tell_helper(&id, &text);
             self.tell.take();
         }
     }
@@ -951,7 +951,7 @@ impl State {
 
     /// 大脑回的：交到了没有
     pub fn follow_told(&mut self) {
-        match self.brain.told.take() {
+        match self.brain.told.take().or_else(|| self.aide.crew.told.take()) {
             Some(Ok(name)) => self.say(format!("交给「{name}」了")),
             Some(Err((text, why))) => {
                 if self.tell.text.is_empty() {
