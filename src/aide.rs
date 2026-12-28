@@ -1007,11 +1007,7 @@ impl Aide {
     }
 
     fn attach(&mut self, conn: std::io::Result<Conn>) {
-        for (_, ask) in self.asked.drain() {
-            if let Ask::Tell(text) = ask {
-                self.crew.told = Some(Err((text, "断开了，不知道交到没有".into())));
-            }
-        }
+        self.asked.clear();
         self.crew.watching = None;
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
@@ -1076,12 +1072,17 @@ impl Aide {
                     let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
                     let gone = || Some(Err((0, "后台程序断开了，再试一次".into())));
+                    let mut told = Vec::new();
                     for (_, what) in lost {
                         match what {
                             Ask::Bring => self.bring = gone(),
                             Ask::Brought => self.brought = gone(),
+                            Ask::Tell(text) => told.push(text),
                             _ => {}
                         }
+                    }
+                    if !told.is_empty() {
+                        self.crew.told = Some(Err((told.join(" "), crate::crew::UNSURE.into())));
                     }
                     self.hold_words();
                     self.added = Some(Err("后台程序断开了，再试一次".into()));
@@ -2371,13 +2372,24 @@ for line in sys.stdin:
         a.event("assistant.entry", nod(json!({ "state": "approved" })));
         assert!(a.asking_for("k2").is_none());
 
-        // 补的那句交到了没有；还没回就断了，字还给输入框
+        // 补的那句交到了没有
         a.answered(Ask::Tell("快点".into()), Ok(json!({ "name": "k2" })));
         assert_eq!(a.crew.told.take(), Some(Ok("k2".into())));
-        a.asked.insert(1, Ask::Tell("快点".into()));
         a.crew.watching = Some(true);
         a.attach(Err(std::io::Error::other("没有")));
-        assert!(matches!(a.crew.told.take(), Some(Err((text, _))) if text == "快点") && a.crew.watching.is_none());
+        assert!(a.crew.watching.is_none());
+    }
+
+    /// 补给子智能体的话还没回就断了：都还给输入框，说不知道交到没有
+    #[cfg(unix)]
+    #[test]
+    fn what_a_helper_was_told_comes_back_when_cut_off() {
+        let mut a = Aide::default();
+        a.attach(Conn::spawn("sh", &["-c".into(), "read a; read b; read c".into()], &[], "没回就断".into(), || {}));
+        a.tell_agent("k1", "快点");
+        a.tell_agent("k1", "再看看乙");
+        until(&mut a, "断了", |a| a.crew.told.is_some());
+        assert_eq!(a.crew.told.take(), Some(Err(("快点 再看看乙".into(), crate::crew::UNSURE.into()))));
     }
 
     /// 点派子智能体的那行，找到的是它派的那几个；有的服务每一轮的调用都从头编号，不能认到别的轮去
@@ -2444,6 +2456,130 @@ for line in sys.stdin:
         assert_eq!(hears(&mut a, agent("乙", "failed")).0, "没做成 甲、乙");
         assert_eq!((hears(&mut a, agent("乙", "stopped")).0, hears(&mut a, agent("甲", "done")).0), ("没做成 甲、乙 · 1 个没做成".into(), "停掉了 甲、乙".into()));
         assert_eq!(hears(&mut a, agent("乙", "done")).0, "交回了 甲、乙");
+    }
+
+    // ---- 接真的后台程序和大脑（假模型）：cargo test --release -- --ignored ----
+
+    fn wait(a: &mut Aide, what: &str, done: impl Fn(&Aide) -> bool) {
+        let t = Instant::now();
+        while !done(a) {
+            let said: Vec<String> = a.entries.iter().map(|e| format!("{} {}", e.kind, e.text)).collect();
+            assert!(t.elapsed() < std::time::Duration::from_secs(40), "等不到：{what}（{}）\n{:?}\n{}", a.status, helpers(a), said.join("\n"));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            a.poll();
+        }
+    }
+
+    /// 派出去的：谁、怎样了、补给它还没看的
+    fn helpers(a: &Aide) -> Vec<String> {
+        a.crew.all.iter().map(|r| format!("{} {} {:?}", r.name, r.mood(), r.inbox.iter().map(|i| i.1.as_str()).collect::<Vec<_>>())).collect()
+    }
+
+    /// 派子智能体的那几行写着怎样了
+    fn rows(a: &Aide) -> Vec<&'static str> {
+        a.talk().iter().flat_map(|m| &m.0.blocks).filter_map(|b| if let Block::Tool(t) = b { Some(t.status) } else { None }).collect()
+    }
+
+    /// 开着助手页和智能体卡片
+    fn open(w: &crate::brain::tests::World) -> Aide {
+        let mut a = Aide::default();
+        a.attach(w.gateway());
+        wait(&mut a, "连上", Aide::connected);
+        a.tell("打开", "assistant.settings.update", json!({ "enabled": true, "autoWakesPerHour": 0 }));
+        a.watch_crew(Some(true));
+        wait(&mut a, "整份来了", |a| a.crew.whole && a.enabled());
+        a
+    }
+
+    /// 给助手派出去的补一句、撤回一句：它看到的只有留着的那句；交回了再补就补不了，字还回来
+    #[test]
+    #[ignore = "要 edith、edith-friday 的程序"]
+    fn tells_a_helper_of_the_assistant() {
+        let mut w = crate::brain::tests::World::new("aide-tell");
+        w.hub = true;
+        let mut a = open(&w);
+        a.put("派活测试，慢一点，再慢点".into(), Vec::new());
+        wait(&mut a, "派出去了", |a| a.crew.all.iter().any(|r| r.running()));
+        let id = a.crew.all[0].id.clone();
+        a.tell_agent(&id, "顺便看看乙");
+        wait(&mut a, "一句在了", |a| a.crew.all[0].inbox.len() == 1);
+        a.tell_agent(&id, "别忘了丙");
+        wait(&mut a, "两句都在", |a| a.crew.all[0].inbox.len() == 2);
+        wait(&mut a, "交到了", |a| a.crew.told.is_some());
+        assert_eq!(a.crew.told.take(), Some(Ok("小助手".into())));
+        let item = a.crew.all[0].inbox.iter().find(|i| i.1 == "别忘了丙").unwrap().0.clone();
+        a.untell_agent(&id, &item);
+        wait(&mut a, "撤回了", |a| a.crew.all[0].inbox.len() == 1);
+        wait(&mut a, "交回了", |a| !a.reacting() && a.helpers().is_none() && a.entries.iter().any(|e| e.text.contains("验收通过")));
+        assert_eq!((helpers(&a), rows(&a)), (vec!["小助手 done []".to_string()], vec!["交回了"]));
+        assert!(a.crew.all[0].reply.contains("看到补的话了"), "{}", a.crew.all[0].reply);
+        let asked = std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap();
+        assert!(asked.contains("顺便看看乙") && !asked.contains("别忘了丙"));
+        a.crew.told = None;
+        a.tell_agent(&id, "再看看");
+        wait(&mut a, "交不到", |a| a.crew.told.is_some());
+        assert!(matches!(a.crew.told.take(), Some(Err((text, why))) if text == "再看看" && why.contains("做完了")));
+    }
+
+    /// 大脑忽然没了：在干的那个断了，助手自己再派一个，补给它的话带着；新的照样补得进话，卡片、那几行都跟着
+    #[test]
+    #[ignore = "要 edith、edith-friday 的程序"]
+    fn helpers_of_the_assistant_after_the_brain_crashed() {
+        let mut w = crate::brain::tests::World::new("aide-crash");
+        w.hub = true;
+        let mut a = open(&w);
+        a.put("派活测试，慢一点，再慢点".into(), Vec::new());
+        wait(&mut a, "派出去了", |a| !a.reacting() && a.crew.all.iter().any(|r| r.running()));
+        let tell = |a: &mut Aide, at: usize, text: &str| {
+            let id = a.crew.all[at].id.clone();
+            a.tell_agent(&id, text);
+            wait(a, "交到了", |a| a.crew.told.is_some());
+            assert_eq!(a.crew.told.take(), Some(Ok("小助手".into())));
+        };
+        tell(&mut a, 0, "顺便看看乙");
+        w.crash();
+        wait(&mut a, "断了的写着没做成，又派了一个", |a| a.crew.all.len() == 2 && a.crew.all[0].mood() == "failed" && a.crew.all[1].running());
+        tell(&mut a, 1, "别忘了丙");
+        wait(&mut a, "交回了", |a| !a.reacting() && a.helpers().is_none() && a.entries.iter().any(|e| e.text.contains("验收通过")));
+        assert_eq!((a.crew.all.len(), rows(&a)), (2, vec!["没做成", "交回了"]));
+        assert!(a.crew.all[1].task.contains("补给它的话：「顺便看看乙」"), "{}", a.crew.all[1].task);
+        assert!(a.crew.all[1].reply.contains("看到补的话了"), "{}", a.crew.all[1].reply);
+        assert!(std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap().contains("别忘了丙"));
+    }
+
+    /// 在等额度的补了两句，大脑忽然没了：起来还是它，两句都在、还能撤回；额度来了接着干，看到留着的那句
+    #[test]
+    #[ignore = "要 edith、edith-friday 的程序"]
+    fn a_waiting_helper_keeps_what_it_was_told() {
+        let mut w = crate::brain::tests::World::new("aide-waits");
+        (w.hub, w.fresh) = (true, true);
+        let base = w.base();
+        let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": base, "model": name, "apiKeySecret": "none" });
+        let config = json!({ "defaultEngine": "main", "engines": [engine("main", "glm-5.4"), engine("other", "used-up")], "quotaFallback": "wait", "subAgentEngineID": "other" });
+        std::fs::write(w.root.join("home/config.json"), config.to_string()).unwrap();
+        let mut a = open(&w);
+        a.put("派活测试".into(), Vec::new());
+        wait(&mut a, "在等额度", |a| !a.reacting() && a.crew.all.iter().any(|r| r.mood() == "waiting" && r.rest.is_some()));
+        let id = a.crew.all[0].id.clone();
+        a.tell_agent(&id, "顺便看看乙");
+        wait(&mut a, "一句在了", |a| a.crew.all[0].inbox.len() == 1);
+        a.tell_agent(&id, "别忘了丙");
+        wait(&mut a, "两句都在", |a| a.crew.all[0].inbox.len() == 2);
+        w.crash();
+        wait(&mut a, "没了", |a| a.helpers().is_none());
+        wait(&mut a, "起来还在等", |a| a.helpers().is_some() && a.crew.all[0].mood() == "waiting" && a.crew.all[0].rest.is_some());
+        assert_eq!((helpers(&a), a.crew.all[0].id == id), (vec![r#"小助手 waiting ["顺便看看乙", "别忘了丙"]"#.to_string()], true));
+        let item = a.crew.all[0].inbox.iter().find(|i| i.1 == "别忘了丙").unwrap().0.clone();
+        a.untell_agent(&id, &item);
+        wait(&mut a, "撤回了", |a| a.crew.all[0].inbox.len() == 1);
+        std::fs::write(w.root.join("requests.jsonl.charged"), "").unwrap();
+        a.retry_agent(&id);
+        wait(&mut a, "交回了", |a| !a.reacting() && a.helpers().is_none() && a.crew.all[0].mood() == "done");
+        assert_eq!((helpers(&a), rows(&a)), (vec!["小助手 done []".to_string()], vec!["交回了"]));
+        // 等着的那段写完才看到补的，重写了一遍：交回的只有后写的
+        assert_eq!((a.crew.all[0].reply.matches("结论：").count(), a.crew.all[0].reply.contains("看到补的话了")), (1, true), "{}", a.crew.all[0].reply);
+        let asked = std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap();
+        assert!(asked.contains("顺便看看乙") && !asked.contains("别忘了丙"));
     }
 
     #[test]

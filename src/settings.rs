@@ -954,9 +954,10 @@ impl State {
         match self.brain.told.take().or_else(|| self.aide.crew.told.take()) {
             Some(Ok(name)) => self.say(format!("交给「{name}」了")),
             Some(Err((text, why))) => {
-                if self.tell.text.is_empty() {
-                    self.tell.set(&text);
-                }
+                // 又打了字的接在后面
+                let more = self.tell.text.trim();
+                let all = if more.is_empty() { text } else { format!("{text} {more}") };
+                self.tell.set(&all);
                 self.say(why);
             }
             None => {}

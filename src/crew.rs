@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use crate::aide::Ask;
+use crate::aide::{Aide, Ask};
 use crate::cards::Card;
 use crate::roster::Look;
 use crate::timeline::{self, Rec};
@@ -26,7 +26,7 @@ pub struct Crew {
     pub able: bool,
     pub watching: Option<bool>,
     /// 这次叫它说以后，整份来了
-    whole: bool,
+    pub whole: bool,
     pub all: Vec<Rec>,
     /// 点了哪条派子智能体的，等整份来了到卡片里找；卡片是为它打开的
     seek: Option<(String, bool)>,
@@ -50,6 +50,36 @@ impl Crew {
         }
         self.version += 1;
         before.is_some_and(|before| before != look(&self.all))
+    }
+}
+
+/// 补的那句还没回就断了
+pub const UNSURE: &str = "断开了，不知道交到没有";
+
+impl Aide {
+    /// 要不要那头说派出去的怎样了：每一步都要（true）、只要怎样了、不要
+    pub fn watch_crew(&mut self, want: Option<bool>) {
+        if self.connected() && want != self.crew.watching {
+            (self.crew.watching, self.crew.whole) = (want, false);
+            // 旧的那头不认 brief，每一步都说
+            self.ask("assistant.agents", json!({ "watch": want.is_some(), "brief": want == Some(false) }), Ask::Nudge);
+        }
+    }
+
+    pub fn stop_agent(&mut self, id: &str) {
+        self.tell("停掉", "assistant.agents.stop", json!({ "id": id }));
+    }
+
+    pub fn retry_agent(&mut self, id: &str) {
+        self.tell("再试", "assistant.retry", json!({ "agent": id }));
+    }
+
+    pub fn tell_agent(&mut self, id: &str, text: &str) {
+        self.ask("assistant.agents.send", json!({ "id": id, "text": text }), Ask::Tell(text.into()));
+    }
+
+    pub fn untell_agent(&mut self, id: &str, item: &str) {
+        self.tell("撤回", "assistant.agents.dequeue", json!({ "id": id, "item": item }));
     }
 }
 
@@ -132,34 +162,26 @@ impl State {
     }
 
     pub fn stop_helper(&mut self, id: &str) {
-        if self.crewed() { self.aide.tell("停掉", "assistant.agents.stop", json!({ "id": id })) } else { self.brain.stop_agent(id) }
+        if self.crewed() { self.aide.stop_agent(id) } else { self.brain.stop_agent(id) }
     }
 
     /// 等额度、等网的只叫这一个现在再试（旧的那头不认是哪个，一起再试）
     pub fn retry_helper(&mut self, id: &str) {
-        if self.crewed() { self.aide.tell("再试", "assistant.retry", json!({ "agent": id })) } else { self.brain.retry_agent(id) }
+        if self.crewed() { self.aide.retry_agent(id) } else { self.brain.retry_agent(id) }
     }
 
     pub fn tell_helper(&mut self, id: &str, text: &str) {
-        if self.crewed() {
-            self.aide.ask("assistant.agents.send", json!({ "id": id, "text": text }), Ask::Tell(text.into()));
-        } else {
-            self.brain.tell_agent(id, text);
-        }
+        if self.crewed() { self.aide.tell_agent(id, text) } else { self.brain.tell_agent(id, text) }
     }
 
     pub fn untell_helper(&mut self, id: &str, item: &str) {
-        if self.crewed() { self.aide.tell("撤回", "assistant.agents.dequeue", json!({ "id": id, "item": item })) } else { self.brain.untell_agent(id, item) }
+        if self.crewed() { self.aide.untell_agent(id, item) } else { self.brain.untell_agent(id, item) }
     }
 
     /// 开着助手页就叫那头说（卡片也开着的要每一步），离开了就不用说了
     pub fn follow_crew(&mut self) {
         let want = (self.crewed() && self.aide.crew.able).then_some(self.panel.shown);
-        if self.aide.connected() && want != self.aide.crew.watching {
-            (self.aide.crew.watching, self.aide.crew.whole) = (want, false);
-            // 旧的那头不认 brief，每一步都说
-            self.aide.ask("assistant.agents", json!({ "watch": want.is_some(), "brief": want == Some(false) }), Ask::Nudge);
-        }
+        self.aide.watch_crew(want);
         if want != Some(true) {
             self.aide.crew.seek = None;
         } else if self.aide.crew.whole && let Some((entry, opened)) = self.aide.crew.seek.take() {

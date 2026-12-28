@@ -2866,8 +2866,19 @@ impl Brain {
                     self.silent = why == crate::proto::SILENT;
                     // 不知道到没到的话留着，连上了自己再交；那边认不出说没说过的（旧的大脑）还回来
                     self.reclaim(true);
-                    let timed = std::mem::take(&mut self.pending).into_values().find_map(|req| if let Req::Made { text, .. } = req { Some(text) } else { None });
-                    self.returned = timed.or(self.returned.take());
+                    let mut lost: Vec<_> = std::mem::take(&mut self.pending).into_iter().collect();
+                    lost.sort_by_key(|l| l.0);
+                    let mut told = Vec::new();
+                    for (_, req) in lost {
+                        match req {
+                            Req::Made { text, .. } => self.returned = Some(text),
+                            Req::Tell { text } => told.push(text),
+                            _ => {}
+                        }
+                    }
+                    if !told.is_empty() {
+                        self.told = Some(Err((told.join(" "), crate::crew::UNSURE.into())));
+                    }
                     self.waiting = false;
                     self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
                     self.fetch_got(Err("断开了，没取完".into()));
@@ -4854,7 +4865,7 @@ pub fn introduce(whole: bool) -> Value {
 
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::usage::Lack;
 
@@ -5089,13 +5100,16 @@ mod tests {
     // ---- 对着真的大脑（edith 仓库的假模型）：cargo test --release -- --ignored ----
 
     const EDITH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith");
+    const GATEWAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith.tools/tools/friday/target/release/edith-friday");
 
-    struct World {
+    pub struct World {
         /// 什么模型都没配
-        fresh: bool,
+        pub fresh: bool,
         /// 等额度、等服务最多隔这么多秒再试
-        wait: Option<&'static str>,
-        root: PathBuf,
+        pub wait: Option<&'static str>,
+        /// 后台程序常驻的那份也起（助手要）
+        pub hub: bool,
+        pub root: PathBuf,
         model: Child,
         port: String,
     }
@@ -5125,7 +5139,7 @@ mod tests {
     }
 
     impl World {
-        fn new(name: &str) -> World {
+        pub fn new(name: &str) -> World {
             use std::io::BufRead;
             sweep(&format!("edith-desktop-{name}-"));
             let root = std::env::temp_dir().join(format!("edith-desktop-{name}-{}", std::process::id()));
@@ -5135,7 +5149,7 @@ mod tests {
             let mut model = Command::new("python3").args(["-u", &format!("{EDITH}/tests/fake/model.py"), "0"]).arg(root.join("requests.jsonl")).stdout(Stdio::piped()).spawn().unwrap();
             let mut port = String::new();
             std::io::BufReader::new(model.stdout.take().unwrap()).read_line(&mut port).unwrap();
-            World { fresh: false, wait: None, root, model, port: port.trim().to_string() }
+            World { fresh: false, wait: None, hub: false, root, model, port: port.trim().to_string() }
         }
 
         fn envs(&self) -> Vec<(String, String)> {
@@ -5151,12 +5165,35 @@ mod tests {
             ];
             let set = ["EDITH_BASE_URL", "EDITH_MODEL", "EDITH_API_KEY"];
             let wait = self.wait.map(|w| ("EDITH_QUOTA_WAIT_MAX", w.to_string()));
-            envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).chain(wait).map(|(k, v)| (k.to_string(), v)).collect()
+            let mut all: Vec<_> = envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).chain(wait).map(|(k, v)| (k.to_string(), v)).collect();
+            if self.hub {
+                all.retain(|e| e.0 != "EDITH_FRIDAY_HUB");
+                // 它会去看这台机器上的别的：都指到空的地方，外面也连不上
+                let none = self.root.join("none").to_string_lossy().into_owned();
+                let kept = ["HOME", "FRIDAY_DATA_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "HF_HUB_CACHE", "MODELSCOPE_CACHE"];
+                all.extend(kept.map(|k| (k.to_string(), none.clone())));
+                all.push(("HTTPS_PROXY".into(), "http://127.0.0.1:9".into()));
+            }
+            all
+        }
+
+        pub fn base(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
         }
 
         fn conn(&self) -> std::io::Result<Conn> {
             let envs = self.envs();
             Conn::spawn(&format!("{EDITH}/target/release/edith"), &["--stdio".into(), "attach".into(), self.root.join("work").to_string_lossy().into_owned()], &envs, "测试".into(), || {})
+        }
+
+        /// 后台程序
+        pub fn gateway(&self) -> std::io::Result<Conn> {
+            Conn::spawn(GATEWAY, &["--attach".into()], &self.envs(), "网关".into(), || {})
+        }
+
+        /// 大脑忽然没了
+        pub fn crash(&self) {
+            self.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
         }
 
         fn client(&self) -> Brain {
@@ -5177,8 +5214,12 @@ mod tests {
 
     impl Drop for World {
         fn drop(&mut self) {
+            // 常驻的那份先走，不然它又把大脑叫起来
+            if let Some(pid) = std::fs::read(self.root.join("home/friday/serve.json")).ok().and_then(|b| Some(serde_json::from_slice::<Value>(&b).ok()?["pid"].to_string())) {
+                let _ = Command::new("kill").args(["-9", &pid]).stderr(Stdio::null()).status();
+            }
             for pid in self.pids() {
-                let _ = Command::new("kill").arg(pid).status();
+                let _ = Command::new("kill").arg(pid).stderr(Stdio::null()).status();
             }
             let _ = self.model.kill();
         }
@@ -7066,9 +7107,7 @@ mod tests {
 
     impl Friday {
         fn new(w: &World) -> Friday {
-            let gateway = concat!(env!("CARGO_MANIFEST_DIR"), "/../edith.tools/tools/friday/target/release/edith-friday");
-            let conn = Conn::spawn(gateway, &["--attach".into()], &w.envs(), "网关".into(), || {}).unwrap();
-            let mut f = Friday { conn, events: Vec::new() };
+            let mut f = Friday { conn: w.gateway().unwrap(), events: Vec::new() };
             f.ask("hello", json!({ "protocol": 1, "client": { "name": "Friday", "version": "9.9.9", "platform": "macos", "kind": "desktop" }, "features": [] }));
             f
         }
@@ -7394,6 +7433,21 @@ mod tests {
         b.tell_agent(&id, "再看看");
         until(&mut [&mut b], "交不到", |b| b[0].told.is_some());
         assert!(matches!(b.told.take(), Some(Err((text, _))) if text == "再看看"));
+    }
+
+    /// 补给子智能体的话还没回就断了：还给输入框，说不知道交到没有
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_a_sub_agent_was_told_comes_back_when_cut_off() {
+        let w = World::new("tell-cut");
+        let mut b = w.client();
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+        b.tell_agent("k1", "快点");
+        b.tell_agent("k1", "再看看乙");
+        b.conn.as_ref().unwrap().cut();
+        until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+        assert_eq!(b.told.take(), Some(Err(("快点 再看看乙".into(), crate::crew::UNSURE.into()))));
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-CONT", pid]).status()));
     }
 
     #[test]

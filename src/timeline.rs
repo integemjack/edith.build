@@ -114,18 +114,21 @@ impl Track {
         match kind {
             "text" | "thinking" => {
                 let kind = if kind == "text" { "text" } else { "thinking" };
-                match self.steps.last_mut() {
+                // 重写的另起一段
+                let (apart, more) = (d["apart"] == true, text("text"));
+                let more = if apart { more.trim_start() } else { more };
+                match self.steps.last_mut().filter(|_| !apart) {
                     Some(last) if last.kind == kind => {
                         last.ms = Some(at - last.at);
                         if !last.cut {
-                            let all = format!("{}{}", last.label, text("text"));
+                            let all = format!("{}{more}", last.label);
                             (last.label, last.cut) = (short(&all), done(&all));
                         }
                     }
-                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(text("text")), cut: done(text("text")), name: String::new(), ok: true, input: Value::Null, said: String::new() }),
+                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(more), cut: done(more), name: String::new(), ok: true, input: Value::Null, said: String::new() }),
                 }
                 if let Some(last) = self.steps.last_mut().filter(|s| keep && s.said.len() < FULL) {
-                    last.said.push_str(text("text"));
+                    last.said.push_str(more);
                 }
             }
             "tool" => self.tool(text("id"), at, text("name"), &d["arguments"]),
@@ -433,6 +436,21 @@ mod tests {
     fn idle_time_is_squeezed() {
         let s = Scale::new(vec![(1_000_000, 1_010_000), (1_005_000, 1_020_000), (9_000_000, 9_003_000)]);
         assert_eq!([1_000_000, 1_020_000, 1_022_000, 5_000_000, 9_000_000, 9_003_000].map(|t| s.at(t)), [0.0, 20.0, 22.0, 24.0, 24.0, 27.0]);
+    }
+
+    /// 子智能体重写的那段另起一段，不接在前一段后面；和重新读来的一样
+    #[test]
+    fn what_a_helper_writes_again_stands_apart() {
+        let said = |rec: &Rec| rec.track.steps.iter().map(|s| (s.kind, s.said.clone(), s.label.clone())).collect::<Vec<_>>();
+        let agent = |transcript: Value| json!({ "id": "a1", "name": "小助手", "state": "running", "transcript": transcript });
+        let mut all = vec![Rec::new(&agent(json!([])), 0)];
+        let steps = [json!({ "text": "没人" }), json!({ "text": "补话" }), json!({ "text": "\n\n看到", "apart": true }), json!({ "text": "了" })];
+        for (at, data) in (1000..).zip(steps) {
+            hear(&mut all, "agent.event", &json!({ "agent": "a1", "type": "text", "data": data }), at);
+        }
+        let again = json!([{ "type": "text", "text": "没人补话", "at": 1000, "ms": 1 }, { "type": "text", "text": "看到了", "apart": true, "at": 1002, "ms": 1 }]);
+        assert_eq!(said(&all[0]), [("text", "没人补话".into(), "没人补话".into()), ("text", "看到了".into(), "看到了".into())]);
+        assert_eq!(said(&all[0]), said(&Rec::new(&agent(again), 0)));
     }
 
     #[test]
