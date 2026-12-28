@@ -2336,7 +2336,7 @@ for line in sys.stdin:
         a.state["helpers"][1]["rests"] = json!({ "kind": "busy", "resumeAt": at(5) });
         assert_eq!(words(&a).0, (Shape::Team, "2 个子智能体在干，1 个在等模型服务".into()));
         a.state = json!({ "helpers": [{ "started": at(9), "rests": { "kind": "network", "resumeAt": at(5) } }] });
-        assert_eq!(words(&a).0, (Shape::Wait, "1 个子智能体连不上模型服务，通了接着做".into()));
+        assert_eq!(words(&a).0, (Shape::Wait, "1 个子智能体在等网络，通了接着做".into()));
         assert_eq!(a.at_work(), "派出去的 1 个子智能体会停掉。\n");
         a.state = json!({ "helpers": [] });
         assert!(a.helpers().is_none() && a.resting().is_none() && a.at_work().is_empty());

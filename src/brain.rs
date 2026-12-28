@@ -3895,6 +3895,10 @@ impl Brain {
                     let reply = reply_of(&mut live);
                     reply.steps = steps;
                     if let Some(end) = end {
+                        // 不等了：在等什么的那句跟着收掉
+                        if matches!(reply.blocks.last(), Some(Block::Note(t)) if passing(t)) {
+                            reply.blocks.pop();
+                        }
                         reply.blocks.push(Block::Note(end));
                     }
                     conv.history.append(&mut live.msgs);
@@ -4504,7 +4508,9 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
                 }
-                lines.push(Line::Row(Box::new(folded(m, run, writing && run.last().copied() == last, how))));
+                // 后面跟着一句「没有网，等……」的，那一步还没做完
+                let live = writing && (run.last().copied() == last || run.iter().any(|n| step(m, *n).is_some_and(|t| t.status == "在跑")));
+                lines.push(Line::Row(Box::new(folded(m, run, live, how))));
             }
             if !how.open.contains(&run_key(m, run)) {
                 continue;
@@ -5035,6 +5041,11 @@ pub mod tests {
         // 还在做：最后一步，前面还有几步
         let live = draw(&m, &[], true, false, &none, &[]);
         assert_eq!((live.len(), live[0].title.as_str(), live[0].state, live[0].count.as_str(), live[0].key.as_str()), (1, "跑命令", State::Going, "+2", "a…"));
+        // 没有网、停在那一步上等着：后面跟着一句，也还没做完
+        m.blocks.push(Block::Note("没有网，搜不了网页——等连上了自己接着做".into()));
+        let waits = draw(&m, &[], true, false, &none, &[]);
+        assert_eq!((waits.len(), waits[0].title.as_str(), waits[0].state, waits[0].count.as_str()), (1, "跑命令", State::Going, "+2"));
+        m.blocks.pop();
         // 等你点头的那步自己一行，前面的照样收
         assert_eq!(says(draw(&m, &[], true, false, &none, &["c"])), ["读文件 ×2 2 步", "跑命令  ls · 待确认"]);
         // 完整：一步一行，正在想的写最新一行
@@ -5186,7 +5197,9 @@ pub mod tests {
             ];
             let set = ["EDITH_BASE_URL", "EDITH_MODEL", "EDITH_API_KEY"];
             let wait = self.wait.map(|w| ("EDITH_QUOTA_WAIT_MAX", w.to_string()));
-            let mut all: Vec<_> = envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).chain(wait).map(|(k, v)| (k.to_string(), v)).collect();
+            // 搜索引擎也是那个假的
+            let web = [("EDITH_BING_URL", "bing"), ("EDITH_DDG_URL", "ddg"), ("EDITH_BAIDU_URL", "baidu")].map(|(k, page)| (k, format!("http://127.0.0.1:{}/{page}", self.port)));
+            let mut all: Vec<_> = envs.into_iter().filter(|e| !self.fresh || !set.contains(&e.0)).chain(wait).chain(web).map(|(k, v)| (k.to_string(), v)).collect();
             if self.hub {
                 all.retain(|e| e.0 != "EDITH_FRIDAY_HUB");
                 // 它会去看这台机器上的别的：都指到空的地方，外面也连不上
@@ -5363,7 +5376,7 @@ pub mod tests {
         w.offline();
         assert!(b.send("只聊天".into(), false));
         until(&mut [&mut b], "在等网", |b| b[0].resting().is_some());
-        assert_eq!(b.resting().unwrap().words(), "连不上模型服务，通了接着做");
+        assert_eq!(b.resting().unwrap().words(), "在等网络，通了接着做");
         let id = b.current().unwrap().to_string();
         assert_eq!(b.shape(&id), Some(Shape::Wait));
         // 叫现在再试：还是没有，只留一行
@@ -5378,6 +5391,29 @@ pub mod tests {
         w.back();
         until(&mut [&mut b, &mut late], "做完", |b| b.iter().all(|b| idle(b)));
         assert!(b.resting().is_none() && last(&b).contains("我是 EDITH") && !last(&b).contains("等连上了"), "{}", last(&b));
+        // 要上网的工具也等，通了自己做完，那句话不留下
+        let ahead = r#"一起做 [{"name":"run_shell","arguments":{"command":"until [ -e go ]; do sleep 0.1; done"}},{"name":"web_search","arguments":{"query":"rust"}}]"#;
+        assert!(b.send(ahead.into(), false));
+        until(&mut [&mut b], "跑着命令", |b| shows(b[0]).last().is_some_and(|m| m.contains("再做第二个")));
+        w.offline();
+        std::fs::write(w.root.join("work/go"), "").unwrap();
+        until(&mut [&mut b], "搜网页的在等", |b| b[0].resting().is_some_and(|r| r.lack == Lack::Network));
+        assert!(last(&b).contains("没有网，搜不了网页"), "{}", last(&b));
+        w.back();
+        until(&mut [&mut b], "搜到了", |b| idle(b[0]));
+        assert!(last(&b).contains("Bing 的结果") && !last(&b).contains("没有网"), "{}", last(&b));
+        // 等着的时候停下：不算它没成，在等什么的那句也收掉
+        std::fs::remove_file(w.root.join("work/go")).unwrap();
+        assert!(b.send(ahead.into(), false));
+        until(&mut [&mut b], "又跑着命令", |b| shows(b[0]).last().is_some_and(|m| m.contains("再做第二个") && !m.contains("Bing")));
+        w.offline();
+        std::fs::write(w.root.join("work/go"), "").unwrap();
+        until(&mut [&mut b], "又在等", |b| b[0].resting().is_some());
+        b.stop();
+        until(&mut [&mut b], "停下了", |b| idle(b[0]));
+        let status = b.messages().0.last().unwrap().blocks.iter().rev().find_map(|x| if let Block::Tool(t) = x { Some(t.status) } else { None });
+        assert_eq!((status, last(&b).contains("没有网"), last(&b).contains("已停止")), (Some("停掉了"), false, true), "{}", last(&b));
+        w.back();
         for how in ["断线测试", "断线测试 没标记"] {
             let _ = std::fs::remove_file(w.root.join("requests.jsonl.cuts"));
             say(&mut b, how);

@@ -510,7 +510,7 @@ pub enum Lack {
     Service,
 }
 
-const OFFLINE: &str = "连不上模型服务，通了接着做";
+const OFFLINE: &str = "在等网络，通了接着做";
 const SWAMPED: &str = "模型服务忙，好了接着做";
 
 impl Rest {
