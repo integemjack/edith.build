@@ -31,6 +31,8 @@ use crate::{UserEvent, crash, frame, inside, look, wrap};
 
 const SIZE: (f32, f32) = (440.0, 340.0);
 const PICTURE: &str = "图标";
+/// 旧的正问着人要不要退
+const ASKED: &str = "开着的 EDITH 在问你：终端里还有命令在跑，要不要退出。先去回答它";
 /// 右上角的关闭按钮多宽、多高（同 Windows 11）
 const KNOB: [f32; 2] = [46.0, 32.0];
 

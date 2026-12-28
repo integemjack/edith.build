@@ -1073,6 +1073,8 @@ struct App {
     drops: Option<drops::Drops>,
     /// 再点开时叫的是这个：记在哪个目录
     one: Option<PathBuf>,
+    /// 正问着要不要退
+    asks_quit: bool,
 }
 
 /// 窗口的图标（Windows 用程序里带着的，frame::badge；macOS 用 .app 里的）
@@ -4940,6 +4942,10 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
             let _s = proto::slow("收拾");
             self.settle(el);
         }
+        // 刚说了要退：Windows 上 winit 照样接着等，等到下一次有动静才走。藏在托盘里的一直没有动静
+        if el.exiting() {
+            return el.set_control_flow(ControlFlow::Poll);
+        }
         el.set_control_flow(self.windows.iter().flat_map(|s| [s.wake_at, s.spin_at]).chain([self.fleet.borrow().due(), later]).flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -5026,7 +5032,7 @@ fn main() {
     let dir = Places::load(o.config.as_deref()).dir();
     // 请开着的那个退
     if o.quit {
-        std::process::exit(if tray::leave(&dir) { 0 } else { 1 });
+        std::process::exit(if tray::leave(&dir, || false) == tray::Left::Gone { 0 } else { 1 });
     }
     crash::note(dir.clone());
     let alone = o.dir.is_empty() && o.ssh.is_none() && (!cfg!(target_os = "macos") || std::env::var("EDITH_ONE").is_ok());
@@ -5069,7 +5075,7 @@ fn main() {
         }
     }
     let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), left: Default::default(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir) };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), left: Default::default(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir), asks_quit: false };
     // 前面开过小窗口的，再跑一遍得这么跑（run_app 会当成已经退了）
     #[cfg(target_os = "macos")]
     let ran = winit::platform::run_on_demand::EventLoopExtRunOnDemand::run_app_on_demand(&mut el, &mut app);

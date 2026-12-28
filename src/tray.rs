@@ -525,17 +525,88 @@ pub fn called(dir: &Path) -> bool {
     ask(dir, "show").is_some()
 }
 
-/// 请开着的退，等它真的没了才回；没有开着的也算
-pub fn leave(dir: &Path) -> bool {
-    if !open(dir) {
-        return true;
+// 请它退，它可能要先问人（终端里还有在跑的）：请的那个放一个空文件在这里，它把问到哪了写进去
+
+const WORD: &str = "leaving";
+/// 正问着、说了不退、答应了
+pub const ASKING: &str = "asking";
+pub const NO: &str = "no";
+pub const YES: &str = "yes";
+
+/// 问到哪了：有人等着才写
+pub fn answered(dir: &Path, word: &str) {
+    let at = dir.join(WORD);
+    if at.exists() {
+        let _ = std::fs::write(at, word);
     }
-    let Some(mut line) = ask(dir, "quit") else { return false };
+}
+
+/// 请它退，后来怎么样了
+#[derive(Debug, PartialEq)]
+pub enum Left {
+    Gone,
+    /// 它问了人，人说先不退
+    Stays,
+    Stuck,
+}
+
+impl Left {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn done(self, stuck: &str) -> Result<(), String> {
+        match self {
+            Left::Gone => Ok(()),
+            Left::Stays => Err("你选了先不退出 EDITH，这次没有动它。等终端里的命令跑完，再试一次".into()),
+            Left::Stuck => Err(stuck.into()),
+        }
+    }
+}
+
+/// 请（ask）开着的退，等它真的没了（gone：看一眼，隔一会儿再回）。
+/// 它正问着人：告诉 asking，回真就一直等到人答了；别的时候最多等 most
+pub fn see_off(dir: &Path, most: Duration, ask: impl FnOnce() -> bool, mut gone: impl FnMut() -> bool, mut asking: impl FnMut() -> bool) -> Left {
+    let at = dir.join(WORD);
+    let _ = std::fs::write(&at, "");
+    let wait = || {
+        if !ask() {
+            return Left::Stuck;
+        }
+        let mut since = Instant::now();
+        while !gone() {
+            match std::fs::read_to_string(&at).as_deref() {
+                Ok(NO) => return Left::Stays,
+                Ok(ASKING) if asking() => since = Instant::now(),
+                _ if since.elapsed() > most => return Left::Stuck,
+                _ => {}
+            }
+        }
+        Left::Gone
+    };
+    let left = wait();
+    let _ = std::fs::remove_file(&at);
+    left
+}
+
+/// 请开着的退；没有开着的也算退了。asking 见 see_off
+pub fn leave(dir: &Path, asking: impl FnMut() -> bool) -> Left {
+    if !open(dir) {
+        return Left::Gone;
+    }
+    let line = std::cell::OnceCell::new();
+    let ask = || ask(dir, "quit").is_some_and(|l| l.set_read_timeout(Some(Duration::from_millis(200))).is_ok() && line.set(l).is_ok());
     // 它不关这条连接，进程没了连接才断
-    let _ = line.set_read_timeout(Some(Duration::from_secs(20)));
-    let gone = !matches!(line.read(&mut [0]), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+    let dropped = |mut l: &TcpStream| !matches!(l.read(&mut [0]), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+    let mut looks = 0;
+    let gone = || {
+        looks += 1;
+        // 第 270 到 272 步的那几版在 Windows 上听到了，却等着下一次动静才走：过一秒还在、又没在问人的，叫它一声
+        if looks == 5 && std::fs::read(dir.join(WORD)).is_ok_and(|w| w.is_empty()) {
+            called(dir);
+        }
+        line.get().is_some_and(dropped)
+    };
+    let left = see_off(dir, Duration::from_secs(20), ask, gone, asking);
     std::thread::sleep(Duration::from_millis(300)); // 程序文件再晚一点才放开
-    gone
+    left
 }
 
 /// 等着被叫：show 出来，quit 退掉
@@ -607,7 +678,76 @@ mod tests {
         std::thread::spawn(move || other.accept().unwrap().0.write_all(b"HTTP/1.1 400\n"));
         assert!(!called(&dir));
         hush(&dir);
-        assert!(!called(&dir) && leave(&dir));
+        assert!(!called(&dir) && leave(&dir, || false) == Left::Gone);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn nudges_one_that_lingers() {
+        let dir = std::env::temp_dir().join(format!("edith-linger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 假的那个：听到「退」不走，再听到一声才走（连接断了就是走了）
+        let at = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        std::fs::write(dir.join(FILE), at.local_addr().unwrap().port().to_string()).unwrap();
+        let old = std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for mut from in at.incoming().flatten() {
+                let mut said = String::new();
+                let _ = BufReader::new(&from).read_line(&mut said);
+                if said.is_empty() {
+                    continue; // 只是看看有没有
+                }
+                let _ = from.write_all(b"edith ok\n");
+                kept.push((from, said.trim().to_string()));
+                if kept.len() == 2 {
+                    return kept.into_iter().map(|k| k.1).collect::<Vec<_>>();
+                }
+            }
+            Vec::new()
+        });
+        let begun = Instant::now();
+        assert_eq!(leave(&dir, || true), Left::Gone);
+        assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+        assert_eq!(old.join().unwrap(), ["edith quit", "edith show"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn waits_for_an_answer() {
+        let dir = std::env::temp_dir().join(format!("edith-leaving-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 没人等着：不写
+        answered(&dir, ASKING);
+        assert!(!dir.join(WORD).exists());
+        // 每看一眼过 10 毫秒，最多等 300 毫秒；第几眼时它说了什么，第几眼时没了
+        let run = |said: &[(usize, &str)], end: usize, wait: bool| {
+            let (mut n, mut asked) = (0, 0);
+            let gone = || {
+                std::thread::sleep(Duration::from_millis(10));
+                n += 1;
+                said.iter().filter(|s| s.0 == n).for_each(|s| answered(&dir, s.1));
+                n >= end
+            };
+            let left = see_off(&dir, Duration::from_millis(300), || true, gone, || {
+                asked += 1;
+                wait
+            });
+            assert!(!dir.join(WORD).exists(), "用完收走");
+            (left, asked > 0)
+        };
+        assert_eq!(run(&[], 2, true), (Left::Gone, false));
+        assert_eq!(run(&[], 99, true), (Left::Stuck, false));
+        // 正问着：等多久都行；答应了，过一会儿才没
+        assert_eq!(run(&[(1, ASKING), (60, YES)], 62, true), (Left::Gone, true));
+        assert_eq!(run(&[(1, ASKING), (60, NO)], 99, true), (Left::Stays, true));
+        // 答应了又一直不走，还是退不掉
+        assert_eq!(run(&[(1, ASKING), (8, YES)], 99, true), (Left::Stuck, true));
+        // 没人看着的（静默安装）：问着也只等这么久
+        assert_eq!(run(&[(1, ASKING)], 99, false), (Left::Stuck, true));
+        // 上次没收走的不算
+        std::fs::write(dir.join(WORD), NO).unwrap();
+        assert_eq!(run(&[], 3, true).0, Left::Gone);
+        assert_eq!(see_off(&dir, Duration::ZERO, || false, || unreachable!(), || true), Left::Stuck);
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

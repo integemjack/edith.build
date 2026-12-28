@@ -240,6 +240,11 @@ impl App {
         if self.quits() {
             return el.exit();
         }
+        // 问着要不要退，后来不问了（取消、换成问别的）：不退
+        if self.asks_quit && !self.windows.iter().any(|s| matches!(s.asking, Some((Hit::Quit(_), _)))) {
+            self.asks_quit = false;
+            self.told_asker(crate::tray::NO);
+        }
         // 关了的窗口里自己开的终端交给还开着的：同一个地方的先，完整的先
         for i in 0..self.windows.len() {
             if self.windows[i].closing {
@@ -384,6 +389,8 @@ impl App {
         let (again, sure) = all.fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
         if sure || !crate::peek::check() {
             self.windows[asked].relaunch |= again;
+            self.asks_quit = false; // 说了要走，还会再转几圈
+            self.told_asker(crate::tray::YES);
             return true;
         }
         let at = self.windows.iter().position(|s| s.focused).unwrap_or(asked);
@@ -393,7 +400,14 @@ impl App {
         }
         st.ask(Hit::Quit(again));
         st.window.request_redraw();
+        self.asks_quit = true;
+        self.told_asker(crate::tray::ASKING);
         false
+    }
+
+    /// 安装程序请我们退的，它等着：告诉它问到哪了
+    fn told_asker(&self, word: &str) {
+        crate::tray::answered(&crate::places::Places::load(self.o.config.as_deref()).dir(), word);
     }
 
     /// 单独开着的卡片放回去：看着那段会话的窗口，没有就在完整的窗口里打开那段；都关了的话开一个完整的

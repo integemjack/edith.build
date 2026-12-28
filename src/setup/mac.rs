@@ -3,14 +3,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use objc2_foundation::{NSFileManager, NSString, NSURL};
 
-use super::{Do, Face, Job, Now, Press, Tell};
-use crate::net;
-use crate::update;
+use super::{ASKED, Do, Face, Job, Now, Press, Tell};
+use crate::places::Places;
+use crate::{net, tray, update};
 
 const ID: &str = "com.integem.edith.desktop";
 
@@ -112,7 +112,7 @@ impl Move {
         let folder = self.to.parent().ok_or("没有「应用程序」")?;
         let stage = folder.join(format!(".EDITH-move-{}", std::process::id()));
         std::fs::create_dir_all(&stage).map_err(|e| format!("{} 写不了：{e}", folder.display()))?;
-        let done = self.put(&stage, &|part| tell.part(saying, part));
+        let done = self.put(&stage, &|part| tell.part(saying, part), &|| tell.part(ASKED, 0.95));
         let _ = std::fs::remove_dir_all(&stage);
         done?;
         open(&self.to)?;
@@ -120,7 +120,7 @@ impl Move {
         Ok(())
     }
 
-    fn put(&self, stage: &Path, part: &dyn Fn(f32)) -> Result<(), String> {
+    fn put(&self, stage: &Path, part: &dyn Fn(f32), asked: &dyn Fn()) -> Result<(), String> {
         let fresh = stage.join("EDITH.app");
         let all = size(&self.app).max(1);
         let mut copy = net::spawn(net::command("ditto").arg(&self.app).arg(&fresh).stderr(Stdio::piped())).map_err(|e| e.to_string())?;
@@ -137,7 +137,8 @@ impl Move {
         let _ = net::output(net::command("xattr").args(["-dr", "com.apple.quarantine"]).arg(&fresh));
         update::same_signer(&self.app, &fresh)?;
         part(0.95);
-        self.close_old()?;
+        self.close_old(asked)?;
+        part(0.95);
         // 旧的退出时会把下好的更新换上：这时候可能已经比这份新了
         if about(&self.to).is_some_and(|a| net::older(&format!("v{}", self.mine), &format!("v{}", a.1))) {
             return Ok(());
@@ -146,20 +147,34 @@ impl Move {
     }
 
     /// 那里的旧的开着：请它退，草稿它自己存
-    fn close_old(&self) -> Result<(), String> {
+    /// asked：它正问着人
+    fn close_old(&self, asked: &dyn Fn()) -> Result<(), String> {
         unsafe extern "C" {
             fn kill(pid: i32, signal: i32) -> i32;
         }
-        let begun = Instant::now();
         for a in running(&self.to) {
             let pid = a.processIdentifier();
-            a.terminate();
-            while !a.isTerminated() && unsafe { kill(pid, 0) } == 0 {
-                if begun.elapsed() > Duration::from_secs(20) {
-                    return Err("旧的 EDITH 还开着，退不掉。先把它退出，再试一次".into());
+            let gone = || {
+                let gone = a.isTerminated() || unsafe { kill(pid, 0) } != 0;
+                if !gone {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+                gone
+            };
+            // 我们在前面，它自己到不了前面来：头一回看见它在问，替它叫出来
+            let mut seen = false;
+            let asking = || {
+                if !std::mem::replace(&mut seen, true) {
+                    asked();
+                    a.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+                }
+                true
+            };
+            let ask = || {
+                a.terminate();
+                true
+            };
+            tray::see_off(&Places::load(None).dir(), Duration::from_secs(20), ask, gone, asking).done("旧的 EDITH 还开着，退不掉。它在问你什么的话先回答，要不就自己把它退出，再试一次")?;
         }
         Ok(())
     }

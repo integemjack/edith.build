@@ -16,11 +16,11 @@ use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_PublicDesktop, IShellLinkW, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
     SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
 use winit::event_loop::EventLoop;
 
-use super::{Do, Face, Job, Now, Press, Tell};
+use super::{ASKED, Do, Face, Job, Now, Press, Tell};
 use crate::places::Places;
 use crate::{UserEvent, fonts, net, tray, update};
 
@@ -205,7 +205,7 @@ const OPEN: u32 = 10;
 fn hand_over(args: &str, tell: &Tell) -> Result<u32, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     tell.part("正在退出开着的 EDITH…", 0.0);
-    close_running()?;
+    close_running(true, &|what, part| tell.part(what, part))?;
     tell.part("等你同意用管理员权限…", 0.0);
     match as_admin(&me, args, || tell.hide())? {
         code @ (0 | OPEN) => Ok(code),
@@ -215,9 +215,19 @@ fn hand_over(args: &str, tell: &Tell) -> Result<u32, String> {
 
 // ---------------- 装 ----------------
 
-/// 开着的那个多半藏在任务栏右下角：请它自己退，草稿它会存好。正在干的活在大脑那边，不受影响
-fn close_running() -> Result<(), String> {
-    if tray::leave(&Places::load(None).dir()) { Ok(()) } else { Err("EDITH 还开着，退不掉。在任务栏右下角的图标上退出它，再试一次".into()) }
+/// 开着的那个多半藏在任务栏右下角：请它自己退，草稿它会存好。正在干的活在大脑那边，不受影响。
+/// 它要先问人的（终端里还有在跑的），seen：有人看着我们的窗口就等到人答了
+fn close_running(seen: bool, tell: &dyn Fn(&str, f32)) -> Result<(), String> {
+    // 准它到我们前面来，不然问的那个窗口只在任务栏上闪
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let mut told = false;
+    let asking = || {
+        if !std::mem::replace(&mut told, true) {
+            tell(ASKED, 0.0);
+        }
+        seen
+    };
+    tray::leave(&Places::load(None).dir(), asking).done("EDITH 还开着，退不掉。它在问你什么的话先回答，要不就在任务栏右下角的图标上退出它，再试一次")
 }
 
 /// 要装成什么样
@@ -231,11 +241,11 @@ struct Plan {
     update: bool,
 }
 
-fn install(Plan { from, to, who, desktop, update }: &Plan, tell: &dyn Fn(&str, f32)) -> Result<(), String> {
+fn install(Plan { from, to, who, desktop, update }: &Plan, seen: bool, tell: &dyn Fn(&str, f32)) -> Result<(), String> {
     use std::io::{Read, Write};
     if !update {
         tell("正在退出开着的 EDITH…", 0.0);
-        close_running()?;
+        close_running(seen, tell)?;
     }
     let cannot = |e: std::io::Error| format!("{} 写不了，换个地方再试：{e}", to.display());
     let stage = to.join(format!(".update-{}", std::process::id()));
@@ -366,7 +376,7 @@ impl Install {
                 code => return Err(format!("没装成（{code}）")),
             }
         } else {
-            install(&self.plan, &|what, _| println!("{what}"))?;
+            install(&self.plan, false, &|what, _| println!("{what}"))?;
         }
         if self.plan.who == For::All && !self.helper {
             drop_mine(&self.plan.to);
@@ -451,7 +461,7 @@ impl Job for Install {
             _ => {
                 let (plan, mine) = (self.plan.clone(), !self.helper);
                 return Do::Work(Box::new(move |tell: &Tell| {
-                    install(&plan, &|what, part| tell.part(what, part))?;
+                    install(&plan, true, &|what, part| tell.part(what, part))?;
                     if plan.who == For::All && mine {
                         drop_mine(&plan.to);
                     }
@@ -493,9 +503,9 @@ fn clear(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn uninstall(root: &Path, who: For, tell: &dyn Fn(&str, f32)) -> Result<(), String> {
+fn uninstall(root: &Path, who: For, seen: bool, tell: &dyn Fn(&str, f32)) -> Result<(), String> {
     tell("正在退出开着的 EDITH…", 0.0);
-    close_running()?;
+    close_running(seen, tell)?;
     tell("正在删除…", 0.4);
     for at in who.links().into_iter().flatten() {
         let _ = std::fs::remove_file(at);
@@ -557,7 +567,7 @@ impl Job for Uninstall {
             return Do::Work(Box::new(|tell: &Tell| hand_over("--uninstall /ADMIN", tell).map(drop)));
         }
         let (root, who) = (self.root.clone(), self.who);
-        Do::Work(Box::new(move |tell: &Tell| uninstall(&root, who, &|what, part| tell.part(what, part))))
+        Do::Work(Box::new(move |tell: &Tell| uninstall(&root, who, true, &|what, part| tell.part(what, part))))
     }
 }
 
@@ -602,7 +612,7 @@ pub fn called() -> Option<i32> {
             let me = root.join(EXE);
             as_admin(&me, "--uninstall /S /ADMIN", || ()).and_then(|code| if code == 0 { Ok(()) } else { Err(format!("没卸成（{code}）")) })
         } else {
-            uninstall(&root, who, &|what, _| println!("{what}"))
+            uninstall(&root, who, false, &|what, _| println!("{what}"))
         }
     };
     if !install_it {
