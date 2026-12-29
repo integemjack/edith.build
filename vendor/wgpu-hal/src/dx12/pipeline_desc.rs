@@ -131,7 +131,7 @@ impl<'a> RenderPipelineStateStream<'a> {
 
     /// Adds a subobject to the pipeline state stream.
     fn add_object<T: RenderPipelineStreamObject>(&mut self, object: T) {
-        // EDITH：改过的只有这一处。每段从指针那么宽的边界开始：64 位上是 8，32 位上是 4
+        // EDITH：每段从指针那么宽的边界开始：64 位上是 8，32 位上是 4
         // （原来写死 8，32 位 Windows 上一条管线都建不起来，见 gfx-rs/wgpu#11520）
         self.align_to(size_of::<*const ()>());
 

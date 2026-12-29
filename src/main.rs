@@ -851,6 +851,8 @@ struct State {
     #[cfg(target_os = "linux")]
     shade: Option<shade::Shade>,
     gpu: Gpu,
+    /// 连着几帧崩在显卡那边（crash.rs）
+    slips: u32,
     quads: QuadRenderer,
     corners: Option<gfx::Corners>,
     /// 最大化时画布最上面有多少行在屏幕外面（Windows 11，caption.rs）
@@ -2592,8 +2594,9 @@ impl State {
             pn.tl.fit = true;
         }
         pn.tree.sel = pn.tree.sel.min(s.agents.len() - 1);
-        pn.scene.set_statics(&self.gpu.device, &self.gpu.queue, &look::at_night(|| pn.ov.setup(&s)));
         pn.tree.s = s;
+        self.on_gpu(|s| s.panel.scene.set_statics(&s.gpu.device, &s.gpu.queue, &look::at_night(|| s.panel.ov.setup(&s.panel.tree.s))));
+        let pn = &mut self.panel;
         if let Some(i) = pn.pick.take().and_then(|id| pn.tree.s.agents.iter().position(|a| a.key == id)) {
             pn.tree.sel = i;
         }
@@ -2775,7 +2778,9 @@ impl State {
         self.move_preedit();
         self.text.begin();
         self.shapes.begin();
-        self.pictures.begin(&self.gpu.device, &self.gpu.queue);
+        if self.on_gpu(|s| s.pictures.begin(&s.gpu.device, &s.gpu.queue)).is_none() {
+            return true;
+        }
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
@@ -3273,7 +3278,14 @@ impl State {
             }
         });
         under.extend(over.into_iter().chain(above).chain(top));
-        self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, &under);
+        self.on_gpu(|s| s.put_up(o, &under, at, scene_u, t_frame, waited)).unwrap_or(true)
+    }
+
+    /// 摆好的交给显卡，画到窗口上。还接着跑吗
+    fn put_up(&mut self, o: &Opts, under: &[Quad], at: [usize; 4], scene_u: Option<(scene3d::Uniform, Vec<scene3d::Inst>, [f32; 4])>, t_frame: Instant, waited: f64) -> bool {
+        let scale = self.scale();
+        let (w, h) = self.logical();
+        self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, under);
         if let Some(c) = &self.corners {
             c.upload(&self.gpu.queue, [w, h], scale, self.round());
         }
@@ -3381,6 +3393,7 @@ impl State {
         proto::mark(|| format!("画 {:.1}", total - waited));
         self.text.trim();
         self.settle_cursor();
+        self.slips = 0;
         self.keep_spinning();
         if let Some(b) = o.bench.as_deref()
             && self.bench_done(b, o)
@@ -3450,6 +3463,7 @@ impl State {
                 c.draw(&mut pass);
             }
         }
+        crash::slip();
         self.gpu.queue.submit(Some(enc.finish()));
     }
 
@@ -3823,7 +3837,9 @@ impl App {
         });
         drop(step);
         let step = proto::slow("找显卡");
-        let gpu = Gpu::new(&window, el.owned_display_handle(), wake).unwrap_or_else(|e| crash::no_picture(&e));
+        self.ungear();
+        // 已经开着别的窗口的：显卡这会儿正好没了，过一会儿自己画上
+        let gpu = Gpu::new(&window, el.owned_display_handle(), wake.clone()).unwrap_or_else(|e| if self.windows.is_empty() { crash::no_picture(&e) } else { Gpu::none(&window, el.owned_display_handle(), wake) });
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
         drop(step);
         let step = proto::slow("备好画的");
@@ -3876,6 +3892,7 @@ impl App {
             shade: shade::Shade::new(&window, el.owned_display_handle()),
             window,
             gpu,
+            slips: 0,
             quads,
             corners,
             sunk: 0,
@@ -4144,6 +4161,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, ev: WindowEvent) {
+        self.ungear();
         let Some(st) = self.windows.iter_mut().find(|s| s.window.id() == id) else { return };
         let _s = proto::slow(match &ev {
             WindowEvent::RedrawRequested => "画",
@@ -4185,7 +4203,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 #[cfg(windows)]
                 frame::crossed(st, scale_factor, &mut inner_size_writer);
                 if scale_factor > 1.25 {
-                    st.text.finer(&st.gpu.device, &st.gpu.queue);
+                    st.on_gpu(|s| s.text.finer(&s.gpu.device, &s.gpu.queue));
                 }
             }
             // 被挡住、藏着时画不了：露出来补一帧
@@ -4249,6 +4267,13 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 if let Some(i) = self.o.ruin.iter().position(|c| t >= c.0) {
                     match self.o.ruin.remove(i).1.as_str() {
                         "gpu" => st.gpu.device.destroy(),
+                        what if what.starts_with("remove") => st.gpu.remove(what[6..].parse().unwrap_or(0)),
+                        what if what.starts_with("slip") => crash::SLIP.store(what[4..].parse().unwrap_or(1), std::sync::atomic::Ordering::Relaxed),
+                        // 换来的那个当成靠 CPU 画的
+                        "soft" => {
+                            gfx::SOFT.store(true, std::sync::atomic::Ordering::Relaxed);
+                            st.gpu.device.destroy();
+                        }
                         what => panic!("测试：{what}"),
                     }
                 }

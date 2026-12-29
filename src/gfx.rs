@@ -2,11 +2,15 @@
 //! 坐标一律用逻辑像素，乘缩放比交给着色器。
 
 use std::cell::{OnceCell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
+
+/// 测试：下一个当成靠 CPU 画的
+pub static SOFT: AtomicBool = AtomicBool::new(false);
 
 pub struct Gpu {
     #[allow(dead_code)]
@@ -26,6 +30,16 @@ pub struct Gpu {
     pub cuts: bool,
     /// 显卡设备没了（驱动更新、崩了重来）：上面的东西全作废，要重来一遍（regain）
     pub lost: Arc<AtomicBool>,
+    /// 已经放手了，等着换新的
+    pub gone: bool,
+    /// 设备没了，等过它停下来了
+    calm: Arc<Once>,
+    /// 要了几回没要来，下一回什么时候
+    pub again: (u32, Option<Instant>),
+    /// 原来有显卡，这会儿靠 CPU 顶着：换过几回了
+    stopgaps: u32,
+    #[cfg(windows)]
+    watch: Option<Watch>,
     display: winit::event_loop::OwnedDisplayHandle,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -38,22 +52,91 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// 从头再来一遍
+    /// 这会儿要不来（驱动正在装）：先占着位置，过一会儿 regain
+    pub fn none(window: &Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, wake: Arc<dyn Fn() + Send + Sync>) -> Gpu {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        Gpu {
+            instance: wgpu::Instance::default(),
+            device,
+            queue,
+            surface: None,
+            config,
+            can_capture: false,
+            adapter_name: String::new(),
+            soft: false,
+            clear: false,
+            cuts: false,
+            lost: Arc::new(AtomicBool::new(true)),
+            gone: true,
+            calm: Arc::new(Once::new()),
+            again: (0, None),
+            stopgaps: 0,
+            #[cfg(windows)]
+            watch: None,
+            display,
+            wake,
+        }
+    }
+
+    /// 设备没了：旧的全放手，换成什么都不画的占着位置。Windows 上一块显卡在一个程序里只有一个设备，还有谁拿着旧的就要不来新的
+    pub fn let_go(&mut self) {
+        self.lost.store(true, Ordering::Relaxed);
+        self.gone = true;
+        self.calm.call_once(|| calm(self.soft));
+        #[cfg(windows)]
+        drop(self.watch.take());
+        self.surface = None;
+        (self.device, self.queue) = wgpu::Device::noop(&Default::default());
+    }
+
+    /// 换一个新的
     pub fn regain(&mut self, window: &Arc<Window>) -> Result<(), String> {
-        let new = pollster::block_on(Gpu::open(window, self.display.clone(), self.wake.clone(), Some(self.clear)))?;
-        drop(std::mem::replace(self, new)); // 旧的先放手：一个窗口只能有一份画面
+        let mut new = pollster::block_on(Gpu::open(window, self.display.clone(), self.wake.clone(), (!self.adapter_name.is_empty()).then_some(self.clear)))?;
+        let had = !self.adapter_name.is_empty() && (!self.soft || self.stopgaps > 0);
+        if new.soft && had {
+            new.stopgaps = self.stopgaps + 1;
+            new.look_out();
+        }
+        *self = new;
         self.configure();
         Ok(())
     }
 
+    /// 驱动正在换时系统只给得出靠 CPU 画的：隔一会儿看一眼（越隔越久），显卡回来了再换回去
+    fn look_out(&self) {
+        let (lost, wake, every) = (self.lost.clone(), self.wake.clone(), Duration::from_secs(5 << self.stopgaps.min(7) >> 1));
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(every);
+                if lost.load(Ordering::Relaxed) {
+                    return;
+                }
+                let all = pollster::block_on(wgpu::Instance::new(about(wgpu::InstanceDescriptor::new_without_display_handle_from_env())).enumerate_adapters(wgpu::Backends::all()));
+                if all.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu) {
+                    if !lost.swap(true, Ordering::Relaxed) {
+                        eprintln!("显卡回来了，换回去");
+                        wake();
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
     async fn open(window: &Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, wake: Arc<dyn Fn() + Send + Sync>, clear: Option<bool>) -> Result<Gpu, String> {
-        let mut about = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone()));
-        // Windows 上只用 DX12（总是有的）。Vulkan 拉窗口大小时，新露出来的边先是白的；备着 OpenGL 会在一个不收消息的
-        // 线程上藏一个窗口：系统挨个通知窗口时（换输入法、改放大比例）等不到它回话，我们就跟着卡死
-        if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
-            about.backends = wgpu::Backends::DX12;
-        }
-        let instance = wgpu::Instance::new(about);
+        let instance = wgpu::Instance::new(about(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone()))));
         let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -64,11 +147,16 @@ impl Gpu {
             .await
             .map_err(|e| e.to_string())?;
         let info = adapter.get_info();
-        let (adapter_name, soft) = (info.name, info.device_type == wgpu::DeviceType::Cpu);
+        let (adapter_name, soft) = (info.name, info.device_type == wgpu::DeviceType::Cpu || SOFT.swap(false, Ordering::Relaxed));
         let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.map_err(|e| e.to_string())?;
         let lost = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let watch = Watch::new(&device, lost.clone(), wake.clone());
         let (flag, call) = (lost.clone(), wake.clone());
+        let calm = Arc::new(Once::new());
+        let still = calm.clone();
         device.set_device_lost_callback(move |why, said| {
+            still.call_once(|| self::calm(soft)); // wgpu 先说一声，再把显存里的都毁掉
             if !flag.swap(true, Ordering::Relaxed) {
                 eprintln!("显卡设备没了（{why:?}）：{said}");
                 call();
@@ -105,12 +193,35 @@ impl Gpu {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        Ok(Gpu { instance, device, queue, surface: Some(surface), config, can_capture, adapter_name, soft, clear, cuts, lost, display, wake })
+        Ok(Gpu {
+            instance,
+            device,
+            queue,
+            surface: Some(surface),
+            config,
+            can_capture,
+            adapter_name,
+            soft,
+            clear,
+            cuts,
+            lost,
+            gone: false,
+            calm,
+            again: (0, None),
+            stopgaps: 0,
+            #[cfg(windows)]
+            watch,
+            display,
+            wake,
+        })
     }
 
     /// 换到这个窗口上画
     #[cfg(target_os = "linux")]
     pub fn onto(&mut self, window: &Arc<Window>) -> Result<(), String> {
+        if self.gone {
+            return Ok(()); // regain 会画到新的上
+        }
         self.surface = Some(self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?);
         let size = window.inner_size();
         self.resize(size.width, size.height);
@@ -134,11 +245,95 @@ impl Gpu {
         self.surface.as_ref().map_or(wgpu::CurrentSurfaceTexture::Occluded, |s| s.get_current_texture())
     }
 
+    /// 测试：显卡真的掉线那样。Windows 上由系统把设备收走，正画着一半也收；别处只能把它毁掉
+    pub fn remove(&self, after: u64) {
+        let device = self.device.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(after));
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+                use windows_core::Interface;
+                if let Some(d) = device.as_hal::<wgpu::hal::api::Dx12>().and_then(|d| d.raw_device().cast::<ID3D12Device5>().ok()) {
+                    eprintln!("把显卡设备收走");
+                    return d.RemoveDevice();
+                }
+            }
+            device.destroy();
+        });
+    }
+
     /// 不再碰这个窗口：交出去的都画完了才放手
     #[cfg(target_os = "linux")]
     pub fn leave(&mut self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         self.surface = None;
+    }
+}
+
+/// 靠 CPU 画的：系统说设备没了，它自己的几个线程还在画最后那一两帧，这时候放手就是抽走它脚下的内存，整个程序跟着没。
+/// 真的显卡由系统看着，不用等
+fn calm(soft: bool) {
+    if cfg!(windows) && soft {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// 用哪套画法
+fn about(mut d: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
+    // Windows 上只用 DX12（总是有的）。Vulkan 拉窗口大小时，新露出来的边先是白的；备着 OpenGL 会在一个不收消息的
+    // 线程上藏一个窗口：系统挨个通知窗口时（换输入法、改放大比例）等不到它回话，我们就跟着卡死
+    if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+        d.backends = wgpu::Backends::DX12;
+    }
+    d
+}
+
+/// 停着不画时 wgpu 不知道设备没了，画面就黑着、白着，等人来碰一下。系统收走设备时会把所有栅栏推到头：拿一个等着
+#[cfg(windows)]
+struct Watch {
+    /// 它也算拿着设备：换新的之前得放手
+    _fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    event: usize,
+    wait: Option<std::thread::JoinHandle<()>>,
+    /// 最后放：设备都没了 wgpu 就把 D3D12 的库卸了，栅栏还没放手的话就崩
+    _device: wgpu::Device,
+}
+
+#[cfg(windows)]
+impl Watch {
+    fn new(device: &wgpu::Device, lost: Arc<AtomicBool>, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Watch> {
+        use windows::Win32::{Foundation::HANDLE, Graphics::Direct3D12, System::Threading};
+        unsafe {
+            let raw = device.as_hal::<wgpu::hal::api::Dx12>()?;
+            let fence: Direct3D12::ID3D12Fence = raw.raw_device().CreateFence(0, Direct3D12::D3D12_FENCE_FLAG_NONE).ok()?;
+            let event = Threading::CreateEventW(None, true, false, None).ok()?;
+            let on = fence.SetEventOnCompletion(u64::MAX, event);
+            let event = event.0 as usize;
+            let wait = on.is_ok().then(|| {
+                std::thread::spawn(move || {
+                    Threading::WaitForSingleObject(HANDLE(event as _), Threading::INFINITE);
+                    if !lost.swap(true, Ordering::Relaxed) {
+                        eprintln!("系统把显卡设备收走了");
+                        wake();
+                    }
+                })
+            });
+            Some(Watch { _fence: fence, event, wait, _device: device.clone() })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Watch {
+    fn drop(&mut self) {
+        use windows::Win32::{Foundation::{CloseHandle, HANDLE}, System::Threading::SetEvent};
+        unsafe {
+            let event = HANDLE(self.event as _);
+            let _ = SetEvent(event);
+            let _ = self.wait.take().map(|w| w.join());
+            let _ = CloseHandle(event);
+        }
     }
 }
 
@@ -590,6 +785,45 @@ mod tests {
             // 白的按预乘的写：颜色和不透明度一样大
             assert!(got.as_chunks::<4>().0.iter().all(|p| (p[0] as i32 - p[3] as i32).abs() <= 2), "{scale}");
         }
+    }
+
+    /// 系统把设备收走：停着也知道；谁还拿着旧的就要不来新的，画面上的东西都放手了就有了（没有 DX12 的跳过）
+    #[cfg(windows)]
+    #[test]
+    fn a_lost_device_comes_back_once_let_go() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+        use windows_core::Interface;
+        let Some((_alone, device, queue)) = alone() else { return };
+        let Some(raw) = (unsafe { device.as_hal::<wgpu::hal::api::Dx12>().and_then(|d| d.raw_device().cast::<ID3D12Device5>().ok()) }) else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let (mut quads, mut corners) = (QuadRenderer::new(&device, format), Corners::new(&device, format));
+        let mut shapes = crate::shapes::Shapes::new(&device, format);
+        let mut text = crate::text::TextSys::new(&device, &queue, format, false);
+        let mut pictures = crate::pictures::Pictures::new(&device, format, || ());
+        let mut scene = crate::scene3d::Scene3d::new(&device, format);
+        let lost = Arc::new(AtomicBool::new(false));
+        let watch = Watch::new(&device, lost.clone(), Arc::new(|| ()));
+        device.on_uncaptured_error(Arc::new(|_| ())); // 收走时后台可能正编着
+        // 正编着的那个编完才放手，慢的机器要十几秒
+        let until = |there: &dyn Fn() -> bool| (0..900).any(|_| there() || { std::thread::sleep(Duration::from_millis(100)); false });
+        let again = || pollster::block_on(wgpu::Instance::new(about(wgpu::InstanceDescriptor::new_without_display_handle())).request_adapter(&Default::default())).is_ok_and(|a| pollster::block_on(a.request_device(&Default::default())).is_ok());
+        assert!(!lost.load(Ordering::Relaxed) && again());
+        unsafe { raw.RemoveDevice() };
+        drop(raw);
+        assert!(until(&|| lost.load(Ordering::Relaxed)), "停着也该知道");
+        let (none, nil) = wgpu::Device::noop(&Default::default());
+        quads = { drop(quads); QuadRenderer::new(&none, format) };
+        corners = { drop(corners); Corners::new(&none, format) };
+        shapes.renew(&none, format, false);
+        text.renew(&none, &nil, format, false);
+        pictures.renew(&none, format);
+        scene = { drop(scene); crate::scene3d::Scene3d::new(&none, format) };
+        drop((device, queue));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!again(), "看着它的那个也算拿着");
+        drop(watch);
+        assert!(until(&again), "还有谁拿着旧的");
+        drop((quads, corners, shapes, text, pictures, scene));
     }
 
     #[test]

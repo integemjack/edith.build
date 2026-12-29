@@ -226,7 +226,6 @@ impl super::Device {
             null_rtv_handle,
             mem_allocator,
             compiler_container,
-            shader_cache: Default::default(),
             counters: Default::default(),
             limits: limits.clone(),
         })
@@ -408,11 +407,11 @@ impl super::Device {
         };
 
         {
-            let mut shader_cache = self.shader_cache.lock();
+            let mut shader_cache = super::SHADERS.lock();
             let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
             if let Some(value) = shader_cache.entries.get_mut(&key) {
                 value.last_used = nr_of_shaders_compiled;
-                return Ok(value.shader.clone());
+                return Ok(super::CompiledShader::Precompiled(value.shader.clone()));
             }
         }
 
@@ -434,12 +433,12 @@ impl super::Device {
         )?;
 
         {
-            let mut shader_cache = self.shader_cache.lock();
+            let mut shader_cache = super::SHADERS.lock();
             shader_cache.nr_of_shaders_compiled += 1;
             let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
             let value = ShaderCacheValue {
                 last_used: nr_of_shaders_compiled,
-                shader: compiled_shader.clone(),
+                shader: compiled_shader.bytes(),
             };
             shader_cache.entries.insert(key, value);
 

@@ -495,9 +495,12 @@ impl State {
 
     /// 只有立体图标在动：上一帧摆好的都留着，换个时间再画一遍
     pub fn spin(&mut self) {
-        if !std::mem::take(&mut self.spinning) || self.hidden || self.covered {
-            return;
+        if std::mem::take(&mut self.spinning) && !self.hidden && !self.covered {
+            self.on_gpu(State::spin_once);
         }
+    }
+
+    fn spin_once(&mut self) {
         let Some((at, view)) = self.laid else { return };
         let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = self.gpu.frame() else {
             return self.window.request_redraw();

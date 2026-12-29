@@ -780,7 +780,6 @@ pub struct Device {
     null_rtv_handle: descriptor::Handle,
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
-    shader_cache: Mutex<ShaderCache>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
@@ -1324,6 +1323,10 @@ pub struct ShaderModule {
 
 impl crate::DynShaderModule for ShaderModule {}
 
+// EDITH：编好的整个程序共用一份（原来一个设备一份）。设备没了重来、再开一个窗口都不用重编；
+// 编的时候拿着设备，几次掉线挨得近也不会因为还在编就要不来新的
+pub(super) static SHADERS: std::sync::LazyLock<Mutex<ShaderCache>> = std::sync::LazyLock::new(Default::default);
+
 #[derive(Default)]
 pub struct ShaderCache {
     nr_of_shaders_compiled: u32,
@@ -1342,7 +1345,7 @@ pub(super) struct ShaderCacheValue {
     /// This is the value of [`ShaderCache::nr_of_shaders_compiled`]
     /// at the time the cache entry was last used.
     last_used: u32,
-    shader: CompiledShader,
+    shader: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -1353,6 +1356,12 @@ pub(super) enum CompiledShader {
 }
 
 impl CompiledShader {
+    /// EDITH：抄出来存着。设备都没了编译器的库就卸了，它给的不能留
+    fn bytes(&self) -> Vec<u8> {
+        let code = self.create_native_shader();
+        unsafe { core::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    }
+
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         match self {
             CompiledShader::Dxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
