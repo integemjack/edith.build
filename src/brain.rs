@@ -1458,6 +1458,12 @@ impl Brain {
         (out, from)
     }
 
+    /// 这一轮还没有它的那条（刚发出去、刚轮到它）
+    pub fn not_yet(&self) -> bool {
+        let (msgs, from) = self.messages();
+        from == msgs.len()
+    }
+
     /// 打开着的会话用过后台命令
     pub fn commanded(&self) -> bool {
         self.messages().0.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Tool(t) if t.name == "run_in_terminal")))

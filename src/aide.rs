@@ -484,6 +484,8 @@ pub struct Aide {
     pub drafted: bool,
     /// 助手的状态、设置，聊天工具，本地能力
     pub state: Value,
+    /// 又开始干的时候最后那条已经写完了：是哪条
+    done: String,
     pub channels: Vec<Value>,
     pub powers: Value,
     /// 那台的本地模型、在下的；问过了没有；模型列表该重新问了
@@ -647,6 +649,30 @@ impl Aide {
 
     pub fn reacting(&self) -> bool {
         self.state["reacting"] == true
+    }
+
+    /// 最后露着的是它说的（用的工具算在那条里）：是哪条、写完了没有
+    fn last_said(&self) -> Option<(&str, bool)> {
+        let said = |id: &str| self.entries.iter().rev().find(|e| e.id == id);
+        // 用的工具画在用它的那条里，那条不给看的才自己一行
+        let last = self.entries.iter().rev().find(|e| e.shown() && !e.within().and_then(said).is_some_and(Entry::shown))?;
+        let id = last.within().unwrap_or(&last.id);
+        let over = said(id).is_some_and(|e| !e.streaming);
+        ["assistant", "tool"].contains(&last.kind.as_str()).then_some((id, over))
+    }
+
+    /// 它接着干的另起一段，不是接着最后那条往下写：「正在处理」跟那段一样离上一条远一点，跑完了落进对话还在原地。
+    /// 闲着也这样算：它常常自己想一下、决定不说，那时候才空出来就一上一下地跳
+    pub fn apart(&self) -> bool {
+        !self.entries.is_empty() && self.last_said().is_none_or(|(id, over)| over && id == self.done)
+    }
+
+    /// 这一条写完了，状态才跟着报：还在干的（派出去的也算）是下一段的事
+    fn hear_state(&mut self, state: Value) {
+        self.state = state;
+        if self.reacting() || self.helpers().is_some() {
+            self.done = self.last_said().filter(|(_, over)| *over).map_or(String::new(), |(id, _)| id.to_string());
+        }
     }
 
     /// 清空时跟着停掉的（清空的弹窗里先说一声）
@@ -1152,7 +1178,7 @@ impl Aide {
                 self.entries = v["entries"].as_array().into_iter().flatten().map(Entry::new).collect();
                 self.older = self.entries.len() >= BATCH;
                 self.channels = v["channels"].as_array().cloned().unwrap_or_default();
-                self.state = v["state"].clone();
+                self.hear_state(v["state"].clone());
                 self.board.set(&v["board"]);
                 self.changed = Changed::Reset;
                 (self.once, self.met) = (v["once"] == true, true);
@@ -1327,7 +1353,7 @@ impl Aide {
                     }
                 }
             }
-            "assistant.state" => self.state = params,
+            "assistant.state" => self.hear_state(params),
             "assistant.board" => self.board.set(&params["board"]),
             "assistant.agents" | "assistant.agent" => {
                 if self.crew.hear(method, &params) {
@@ -2445,6 +2471,52 @@ for line in sys.stdin:
         assert!(msgs.iter().flat_map(|m| &m.0.blocks).any(|b| matches!(b, Block::Tool(t) if t.brief == "甲、乙")));
         let rows: Vec<(String, bool)> = msgs.iter().flat_map(|(m, _)| brain::view(m, &[], false, &brain::How { open: &none, full: false, asks: Vec::new() }).lines).filter_map(|l| if let crate::doc::Line::Row(r) = l { Some((r.key.clone(), r.leads)) } else { None }).collect();
         assert_eq!(rows, [("sent:一".to_string(), true), ("sent:二".into(), true), ("旧".into(), false), ("sent:没了".into(), true)]);
+    }
+
+    /// 「正在处理」是接着最后那条，还是另起一段：跑完的那行落进对话时要在原地
+    #[test]
+    fn the_strip_stands_where_the_next_step_will_land() {
+        let mut a = Aide::default();
+        let entry = |id: &str, kind: &str, text: &str, streaming: bool, data: Value| json!({ "entry": { "id": id, "at": "2026-12-29T10:00:02Z", "kind": kind, "text": text, "streaming": streaming, "data": data } });
+        let state = |reacting: bool, helpers: Value| json!({ "enabled": true, "reacting": reacting, "helpers": helpers });
+        let mut hears = |method: &str, v: Value| {
+            a.event(&format!("assistant.{method}"), v);
+            a.apart()
+        };
+        assert!(!hears("state", state(false, json!([]))), "还没有一条");
+        assert!(hears("entry", entry("u1", "user", "看看", false, Value::Null)));
+        assert!(hears("state", state(true, json!([]))));
+        // 还没说话就用了工具：那行自己落在新的一段里，后面的接着它
+        assert!(!hears("entry", entry("t1", "tool", "跑命令", false, json!({ "name": "run_shell", "reply": "r1" }))));
+        assert!(!hears("state", state(true, json!([]))));
+        assert!(!hears("entry", entry("r1", "assistant", "看了", true, Value::Null)));
+        assert!(!hears("state", state(true, json!([]))));
+        // 写完了、状态还没跟上的那一下不动；闲下来也不动
+        assert!(!hears("entry", entry("r1", "assistant", "看了", false, Value::Null)));
+        assert!(!hears("state", state(false, json!([]))));
+        // 派出去的还在干、它自己又想起来了：下一段的事。想完了没说什么，留着，不一上一下地跳
+        assert!(hears("state", state(false, json!([{ "started": "2026-12-29T10:00:02Z" }]))));
+        assert!(hears("state", state(true, json!([]))));
+        assert!(hears("entry", entry("r2", "assistant", "", false, json!({ "silent": true }))));
+        assert!(hears("state", state(false, json!([]))));
+        assert!(!hears("entry", entry("r3", "assistant", "还有", true, Value::Null)));
+        // 会话的回执、说明后面都是新的一段，闲着也是
+        assert!(!hears("entry", entry("r3", "assistant", "还有", false, Value::Null)));
+        assert!(hears("entry", entry("c1", "receipt", "完成｜本机｜看看", false, Value::Null)));
+        assert!(hears("state", state(true, json!([]))));
+        // 不给看的回复里用过工具：那行自己在那儿，说完了就是另一段
+        assert!(!hears("entry", entry("t2", "tool", "跑命令", false, json!({ "name": "run_shell", "reply": "r4" }))));
+        assert!(!hears("entry", entry("r4", "assistant", "", false, json!({ "silent": true }))));
+        assert!(hears("state", state(true, json!([]))));
+        // 工具记在回复后面，也还是那一条：写着的时候接着它，写完了的算完
+        assert!(!hears("entry", entry("r5", "assistant", "先看", true, Value::Null)));
+        assert!(!hears("entry", entry("t3", "tool", "跑命令", false, json!({ "name": "run_shell", "reply": "r5" }))));
+        assert!(!hears("entry", entry("r5", "assistant", "先看，好了", false, Value::Null)));
+        assert!(hears("state", state(true, json!([]))));
+        // 写到一半来了条回执，它又用了工具：工具画在上面那条里，最后露着的是回执
+        assert!(!hears("entry", entry("r6", "assistant", "再看", true, Value::Null)));
+        assert!(hears("entry", entry("c2", "receipt", "完成｜本机｜看看", false, Value::Null)));
+        assert!(hears("entry", entry("t4", "tool", "跑命令", false, json!({ "name": "run_shell", "reply": "r6" }))));
     }
 
     /// 派子智能体的那行写着它派的怎样了：等你点头 > 在干 > 等着 > 没做成 > 停掉了 > 做完

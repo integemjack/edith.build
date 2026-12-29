@@ -19,6 +19,21 @@ fn stopped(at: usize, tries: usize) -> String {
     format!("停在 {at}.{tries}")
 }
 
+/// 最后一条下面留多高：离卡片（没有卡片就是「正在处理」）多远，它们一共多高
+fn room(lead: f32, cards: f32, doing: f32, over: bool) -> (f32, f32) {
+    let carded = cards > 0.0;
+    // 卡片贴着说它的那条
+    let foot = if over { chat::MSG_GAP } else if carded { 0.0 } else { lead };
+    let rest = match () {
+        // 卡片在最下面的，离输入框再远一点
+        _ if doing == 0.0 && carded => 4.0,
+        // 刚说完：下面一共还留那么多，不然整页往下一沉
+        _ if doing == 0.0 && over => (lead + doing::HIGH - foot).max(0.0),
+        _ => doing,
+    };
+    (foot, cards + rest)
+}
+
 impl State {
     /// 卡片的边；在量高的回 None
     pub fn plate(&self, seat: Seat, w: f32, h: f32, quads: &mut Vec<Quad>) -> Option<(f32, f32, [f32; 4])> {
@@ -99,8 +114,11 @@ impl State {
         let high = if shown { self.inset(w, None, &mut Vec::new()) } else { 0.0 };
         self.chat.cards = if high > 0.0 { GAP + high + LOW } else { 0.0 };
         let doing = if shown { self.seat_doing(w) } else { 0.0 };
-        // 卡片在最下面的，离输入框再远一点
-        self.chat.low = self.chat.cards + if doing == 0.0 && high > 0.0 { 4.0 } else { doing };
+        // 会话说完了，最后一条下面有一排按钮
+        let over = !self.at_aide() && !self.brain.generating();
+        // 「正在处理」摆在它跑完了会落进对话的地方：到时候原地不动
+        let lead = self.chat.lead(if self.at_aide() { self.aide.apart() } else { !over && self.brain.not_yet() });
+        (self.chat.foot, self.chat.low) = room(lead, self.chat.cards, doing, over);
     }
 
     /// 画在最后一条（和它下面那排按钮）下面，「正在处理」在它下面
@@ -114,5 +132,24 @@ impl State {
     /// 卡片右上角的关闭；返回它的左边
     pub fn close_sign(&mut self, right: f32, y: f32, hit: Hit, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
         self.corner_in(right - 8.0, y + 6.0, "关闭", hit, look::DIM, clip, quads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_moves_when_a_turn_ends() {
+        let high = doing::HIGH;
+        // 最后是话的、是一行操作的、什么都没说的：说完前后，下面一共留得一样多
+        for lead in [12.0, 2.0, 0.0] {
+            let (going, over) = (room(lead, 0.0, high, false), room(lead, 0.0, 0.0, true));
+            assert_eq!((going.0, going.0 + going.1), (lead, over.0 + over.1));
+            // 说完了派出去的还在干：摆在按钮下面，就是下一段开始的地方
+            assert_eq!(room(lead, 0.0, high, true), (chat::MSG_GAP, high));
+        }
+        // 有卡片：在干的时候贴着上面那条，说完了让开那排按钮；在最下面的离输入框远一点
+        assert_eq!([room(12.0, 90.0, high, false), room(12.0, 90.0, 0.0, true)], [(0.0, 90.0 + high), (chat::MSG_GAP, 94.0)]);
     }
 }

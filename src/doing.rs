@@ -368,8 +368,6 @@ impl State {
         let of = if aide { Some(String::new()) } else { self.brain.current().map(str::to_string) };
         let doing = if aide { self.aide_doing() } else { self.doing() };
         self.strip.of = of;
-        // 说完了的最后一条下面有一排按钮；正在干的没有
-        self.chat.foot = if aide || self.brain.generating() { 0.0 } else { HIGH };
         self.strip.now = doing;
     }
 

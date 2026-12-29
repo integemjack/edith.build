@@ -144,6 +144,9 @@ pub const ROW_V: f32 = 5.0;
 pub const BOX: f32 = 12.0;
 /// 框的头尾是一行操作的，上下再空一点
 pub const AIR: f32 = 4.0;
+/// 一行操作离上一行多远；空行（半行高）
+const ROW_GAP: f32 = 2.0;
+const BLANK: f32 = 10.0;
 
 /// 气泡里的字离边多远；上面那行标注离气泡里的字多远
 pub const BUBBLE_PAD: [f32; 2] = [14.0, 9.0];
@@ -830,6 +833,16 @@ pub fn restart(lines: &[Line], ctx: &[Ctx], k: usize) -> usize {
     k
 }
 
+/// 这一条的最后一行是它，再来一行操作离它多远：说的话下面空一行（同 brain::view），还没有内容的顶着开头
+pub fn before_row(last: Option<&Line>) -> f32 {
+    match last {
+        None => 0.0,
+        Some(Line::Body(t)) if !t.trim().is_empty() => BLANK + ROW_GAP,
+        Some(Line::Row(row)) if row.joined => ROW_GAP + AIR,
+        _ => ROW_GAP,
+    }
+}
+
 /// 这一行上面就是点开了的那行：框从这里开始
 fn heads(lines: &[Line], i: usize) -> bool {
     matches!(i.checked_sub(1).map(|i| &lines[i]), Some(Line::Row(row)) if !row.joined)
@@ -994,11 +1007,11 @@ impl<'a> Builder<'a> {
                 let base = sans(SMALL, 18.0, if row.icon == Icon::Warn { look::RED } else { look::DIM });
                 let joined = |i: usize| matches!(&lines[i], Line::Row(row) if row.joined);
                 let gap = match (i > 0 && joined(i - 1), row.joined) {
-                    (false, false) => 2.0,
+                    (false, false) => ROW_GAP,
                     (true, true) => 0.0,
                     (false, true) if !heads(lines, i) => 0.0,
                     // 框的边上
-                    _ => 2.0 + AIR,
+                    _ => ROW_GAP + AIR,
                 };
                 let d = self.start(Kind::Row(row.clone()), gap, 0);
                 d.action = Some(row.key.clone()).filter(|k| !k.is_empty());
@@ -1175,7 +1188,7 @@ impl<'a> Builder<'a> {
         }
         if trimmed.is_empty() {
             // 空行：半行高；引用里的留着竖线
-            let base = sans(8.0, 10.0, look::INK);
+            let base = sans(8.0, BLANK, look::INK);
             let indent = self.draft.as_ref().and_then(|d| if let Kind::Flow { indent } = d.kind { Some(indent) } else { None }).unwrap_or(0.0);
             self.flow(indent, quote).lines.push((String::new(), AttrsList::new(&base), None));
             return Ctx::None;

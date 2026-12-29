@@ -23,7 +23,7 @@ use crate::text::{Src, TextSys};
 
 pub use crate::doc::{BUBBLE_PAD, FONT, LINE};
 const SEG_CAP: usize = 2400; // 一段最多多少字（只在行边界切，代码块、表格里也切）
-const MSG_GAP: f32 = 22.0;
+pub const MSG_GAP: f32 = 22.0;
 const MAX_TEXT_W: f32 = 720.0;
 const VISIBLE: u64 = 1 << 40;
 
@@ -140,7 +140,7 @@ pub struct Chat {
     pub pictures: Vec<(String, [f32; 4])>,
     /// 最后一条的下沿、正文从哪开始（最后一条露着才有）
     pub end: Option<[f32; 2]>,
-    /// 最后一条下面留多高：先是它那排按钮，再是卡片（inset.rs）和「正在处理」（doing.rs）
+    /// 最后一条下面留多高：先是它那排按钮（在干的是离下一行多远），再是卡片（inset.rs）和「正在处理」（doing.rs）
     pub foot: f32,
     pub low: f32,
     /// low 里卡片那部分多高
@@ -426,6 +426,15 @@ impl Chat {
         seg.st = St::Done;
         self.waiting.retain(|k| *k != d.key);
         true
+    }
+
+    /// 再来一行操作会离现在的结尾多远：接着最后一条的，或者另起一段（new）
+    pub fn lead(&self, new: bool) -> f32 {
+        match self.msgs.last() {
+            Some(m) if new || m.user => MSG_GAP,
+            Some(m) => doc::before_row(m.lines.last()),
+            None => 0.0,
+        }
     }
 
     /// 这一帧看得见、还在等后台的段
@@ -1290,6 +1299,51 @@ mod tests {
         // 收起来的几步没做成：红叉在前面，后面不再留地方
         let tail = |title: &str, state| doc::Row { title: title.into(), state, ..Default::default() }.tail();
         assert_eq!([tail("", doc::State::Fail), tail("读文件", doc::State::Fail)], [0.0, 23.0]);
+    }
+
+    /// 在跑的那行摆在它跑完了会落进对话的地方：前面是话、代码、表格、别的操作、你说的都一样
+    #[test]
+    fn a_step_lands_where_it_was_running() {
+        use crate::brain::{self, Block, Tool};
+        let mut fs = crate::fonts::load();
+        let done = |id: &str| Block::Tool(Box::new(Tool { id: id.into(), name: "run_shell".into(), brief: "x".into(), status: "完成", result: "好".into(), ..Default::default() }));
+        let fold = || Block::Fold("给看的内容".into(), "很长".into());
+        // 精简时连着的几步收成一行，完整时一步一行
+        let opened = std::collections::HashSet::from(["a".to_string()]);
+        let how = brain::How { open: &opened, full: true, asks: Vec::new() };
+        let mut end = |chat: &mut Chat| {
+            (0..chat.segs.len()).for_each(|i| chat.layout_sync(i, &mut fs, chat.text_w(&chat.segs[i])));
+            (0..chat.segs.len()).map(|i| chat.h(i)).sum::<f32>()
+        };
+        let row = |chat: &Chat| {
+            let p = chat.segs.last().unwrap().pieces.last().unwrap();
+            assert!(matches!(p.kind, Kind::Row(_)));
+            p.h + p.pads().0 + p.pads().1
+        };
+        let texts = ["", "看了一眼。", "看了一眼。\n\n", "```\nls\n```", "| 甲 | 乙 |\n|---|---|\n| 1 | 2 |", "- 一\n- 二", "## 小标题", "> 引用", "![图](/tmp/a.png)"];
+        let before = texts.iter().map(|t| vec![Block::Text(t.to_string())]).chain([vec![], vec![done("b")], vec![done("a")], vec![fold()], vec![Block::Note("已回复到 微信".into())]]);
+        for (n, blocks) in before.enumerate() {
+            let mut m = brain::Msg::new("m".into(), false, blocks);
+            let mut chat = Chat::new();
+            chat.width = 800.0;
+            chat.push_message(brain::view(&m, &[], true, &how), true);
+            let stands = end(&mut chat) + chat.lead(false);
+            m.blocks.push(done("z"));
+            chat.update_message(0, brain::view(&m, &[], true, &how), true);
+            // 落下来的那行后面没有别的：它的顶就是一共多高减去它自己
+            let lands = end(&mut chat) - row(&chat);
+            assert!((lands - stands).abs() < 0.01, "第 {n} 种：摆在 {stands}，落在 {lands}");
+        }
+        // 你说的、上一条已经说完的后面：另起一段
+        for user in [true, false] {
+            let mut chat = Chat::new();
+            chat.width = 800.0;
+            chat.push_message(MsgView { id: "a".into(), user, lines: vec![Line::Body("说了一句".into())] }, false);
+            let stands = end(&mut chat) + chat.lead(!user);
+            chat.push_message(brain::view(&brain::Msg::new("m".into(), false, vec![done("z")]), &[], true, &how), true);
+            assert!((end(&mut chat) - row(&chat) - stands).abs() < 0.01);
+        }
+        assert_eq!(Chat::new().lead(true), 0.0);
     }
 
     #[test]
