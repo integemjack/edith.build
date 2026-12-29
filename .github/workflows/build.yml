@@ -114,6 +114,14 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked --release --no-fail-fast --target "$TARGET"
 
+      # 上面用的是系统自带的 5.1；装了 7 的人不少，两种不一样
+      - name: Test with PowerShell 7
+        if: matrix.test && runner.os == 'Windows'
+        shell: bash
+        run: |
+          export EDITH_SHELL="$(cygpath -w "$(which pwsh)")"
+          cargo test --locked --release --no-fail-fast --target "$TARGET" -- powershell a_command_here
+
       - name: Signing certificate (macOS)
         id: signing
         if: runner.os == 'macOS' && github.ref == 'refs/heads/main'

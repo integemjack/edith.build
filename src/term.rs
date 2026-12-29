@@ -2276,6 +2276,45 @@ mod tests {
         assert!(!shell.check());
     }
 
+    /// 放到后台的成没成：Start-Job 只有没做成的说得准，别的程序问它自己
+    #[cfg(windows)]
+    #[test]
+    fn powershell_hears_how_the_ones_behind_went() {
+        let shell = Shell::open();
+        let peek = shell.0.all[0].t.peek.as_ref().unwrap();
+        for (line, code) in [("$j = Start-Job { Start-Sleep 8; throw 'no' }", Some(1)), ("$j = Start-Job { Start-Sleep 8; cmd /c exit 3 }", None), ("Start-Process -NoNewWindow cmd '/c ping -n 9 127.0.0.1 >nul & exit 5'", Some(5))] {
+            shell.write(line);
+            shell.is(&[(line, true, true)]);
+            // 打了一半的字还在
+            shell.0.all[0].t.write("'ha");
+            shell.is(&[(line, false, true)]);
+            // 一说跑完就带着
+            assert_eq!(shell.0.afoot_here(None)[0].code, code, "{line}\n{}", shell.0.all[0].t.screen());
+            shell.write("lf' + 'way'");
+            shell.shows(|screen| screen.contains("\nhalfway"));
+            shell.write("cls");
+            shell.ready();
+            shell.seen();
+        }
+        // 前台正忙时完的：先说跑完了，闲下来再补上
+        let (job, front) = ("$j = Start-Job { Start-Sleep 8; throw 'no' }", "Start-Sleep 25");
+        shell.write(job);
+        shell.is(&[(job, true, true)]);
+        shell.write(front);
+        shell.is(&[(front, true, false), (job, true, true)]);
+        shell.is(&[(front, true, false), (job, false, true)]);
+        shell.is(&[(front, false, false), (job, false, true)]);
+        let t = Instant::now();
+        while peek.behind()[0].code != Some(1) {
+            assert!(t.elapsed().as_secs() < 30, "没补上\n{}", shell.0.all[0].t.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // 没有在跑的就不看着了；我们用的那些人看不到
+        std::thread::sleep(Duration::from_secs(3));
+        shell.write("cls; ''; \"left-$(@(Get-EventSubscriber -Force).Count)-$(@(Get-EventSubscriber).Count)-$(@(Get-Job).Count)\"");
+        shell.shows(|screen| screen.contains("\nleft-0-0-3"));
+    }
+
     /// 配置文件又读了一遍（把提示符、读一行的那个函数换掉了、去掉了）：不会一直当它在跑，再跑的也看得到
     #[cfg(windows)]
     #[test]

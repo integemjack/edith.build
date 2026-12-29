@@ -787,12 +787,11 @@ impl State {
         // 让它停了的：过一阵还在跑，就是没理会
         let halted = halted(&a).filter(|_| a.running);
         let stopping = halted.and_then(|t| STUBBORN.checked_sub(t));
-        let ended = format!("终端里{}，还没看", crate::news::how(a.code));
+        let ended = format!("终端里{}{}，还没看", if a.group > 0 { "放到后台的" } else { "" }, crate::news::how(a.code));
         let (says, short) = match halted {
             Some(_) if stopping.is_some() => ("正在停", Some("正在停")),
             Some(_) => ("没停下来，还在跑", Some("没停下")),
             None if a.running => (if a.group > 0 { "终端里放到后台在跑" } else { "终端里在跑" }, None),
-            None if a.group > 0 => ("终端里放到后台的跑完了，还没看", None),
             None => (&*ended, a.failed().map(|_| "出错了")),
         };
         if let Some(left) = stopping {

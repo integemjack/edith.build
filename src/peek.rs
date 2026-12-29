@@ -38,7 +38,7 @@ pub struct Doing {
     pub running: bool,
     /// 跑完了还没看
     pub due: bool,
-    /// 退出码。放到后台的 shell 不说
+    /// 退出码
     pub code: Option<i32>,
 }
 
@@ -60,17 +60,18 @@ impl Peek {
                 let told = peek.told();
                 let on = peek.on();
                 let front = peek.front.look(on);
+                let back = peek.back(on);
                 let mut job = peek.job.lock().unwrap();
                 let line = |since| peek.line(since);
                 let (mut behind, idle) = (peek.behind.lock().unwrap(), job.idle);
-                let changed = behind.look(peek.front.behind(on), at, job.front(), peek.started(idle));
+                let changed = behind.look(back, at, job.front(), peek.started(idle));
                 let turned = job.look((at, told), front, command_of, peek.front.shell(), line);
                 if turned {
                     job.hear(told, |at| peek.codes.as_ref()?.after(at));
                     behind.take(&mut job, idle);
                 }
                 drop((job, behind));
-                if turned || changed {
+                if peek.hear() || turned || changed {
                     wake();
                 }
             }
@@ -90,6 +91,43 @@ impl Peek {
         self.codes.as_ref()?.line(since)
     }
 
+    /// 不在前台的，和前台现在是哪组；各记着成没成要问哪个进程
+    fn back(&self, on: On) -> Option<(Vec<Back>, u32)> {
+        let (mut all, front) = self.front.behind(on)?;
+        for b in all.iter_mut().filter(|b| b.key.is_none()) {
+            b.key = self.codes.as_ref().and_then(|c| c.last(b.group));
+        }
+        Some((all, front))
+    }
+
+    /// 放到后台的跑完了，成没成：shell 记下的就是，没记下的问它一声、等一会儿，没答的下一眼再问。停在提示符上才问：
+    /// 正跑着 wait 的会被吵醒，提早回来；一直没停下来的先说跑完了，停下来再补。
+    /// 变了回 true
+    fn hear(&self) -> bool {
+        let Some(codes) = &self.codes else { return false };
+        let mut heard = false;
+        for n in 0..10 {
+            let mut behind = self.behind.lock().unwrap();
+            heard |= behind.hear(|key| codes.apart(key));
+            let left = behind.left();
+            drop(behind);
+            if left.is_empty() || n == 0 && self.front.look(self.on()).is_some() {
+                break;
+            }
+            match n {
+                0 => {
+                    codes.ask(&left);
+                    self.front.ask(false);
+                    self.behind.lock().unwrap().tried(&left);
+                }
+                4 if codes.drowsy() => self.front.ask(true),
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        self.behind.lock().unwrap().publish() || heard
+    }
+
     /// 放到后台的那条是哪行打的：上一眼以后打的。Start-Job 起得慢，那行一直在跑：停着（idle）以后打的都算
     fn started(&self, idle: i64) -> impl Fn(i64) -> Option<Typed> {
         move |since| self.line(if cfg!(windows) { idle } else { since })
@@ -104,8 +142,8 @@ impl Peek {
     /// 放到后台的：在跑的，最近跑完的几条
     pub fn behind(&self) -> Vec<Doing> {
         let behind = self.behind.lock().unwrap();
-        let one = |b: &Back, running: bool| Doing { group: b.group, name: b.name.clone(), since: b.since, running, due: b.due, code: None };
-        behind.said.iter().filter(|b| !b.paused).map(|b| one(b, true)).chain(behind.done.iter().map(|b| one(b, false))).collect()
+        let one = |b: &Back, running: bool| Doing { group: b.group, name: b.name.clone(), since: b.since, running, due: b.due, code: b.code };
+        behind.said.iter().filter(|b| !b.paused).map(|b| one(b, true)).chain(behind.done.iter().map(|b| one(b, b.over.is_some()))).collect()
     }
 
     pub fn seen(&self) {
@@ -115,7 +153,7 @@ impl Peek {
 
     /// 让放到后台的这一组停下；完了不用再提
     pub fn stop(&self, group: u32) {
-        if self.front.behind(self.on()).is_some_and(|(all, _)| all.iter().any(|b| b.group == group)) {
+        if self.back(self.on()).is_some_and(|(all, _)| all.iter().any(|b| b.group == group)) {
             self.behind.lock().unwrap().told.push(group);
             self.front.stop(group);
         }
@@ -136,7 +174,7 @@ impl Peek {
         }
         drop(job);
         let mut behind = self.behind.lock().unwrap();
-        behind.count(self.front.behind(on), at, was, started);
+        behind.count(self.back(on), at, was, started);
         front.is_some() || !behind.said.is_empty()
     }
 
@@ -172,7 +210,7 @@ fn all() -> Vec<Arc<Peek>> {
 }
 
 /// 不在前台的一条：`命令 &` 放到后台的，按 Ctrl+Z 停着的
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Back {
     /// 哪一组进程
     group: u32,
@@ -184,12 +222,37 @@ pub struct Back {
     since: i64,
     /// 跑完了还没看
     due: bool,
+    /// 成没成要问 shell 哪个进程（PowerShell：什么时候起的，毫秒）；不知道的问不了
+    key: Option<i64>,
+    /// 还能问几回
+    asks: u8,
+    code: Option<i32>,
+    /// 这时完了，正问它成没成：问到了、再看这么几眼还没问到，再说它完了
+    over: Option<(i64, u8)>,
+    /// 完了还能问系统退出码的
+    #[cfg(windows)]
+    held: Option<Arc<crate::kids::Open>>,
 }
 
 /// 问不到叫什么的
 pub const VAGUE: &str = "一条命令";
 /// 跑完的后台命令最多记几条
 const DONE: usize = 4;
+/// 成没成最多问几回
+const ASKS: u8 = 3;
+
+impl Back {
+    /// 这时完了。成没成有处问的先问
+    fn done(&self, at: i64) -> Back {
+        #[cfg(windows)]
+        let code = self.held.as_ref().and_then(|h| h.code());
+        #[cfg(unix)]
+        let code = None;
+        let asks = self.key.is_some() && code.is_none();
+        let b = Back { due: true, code, asks: if asks { ASKS } else { 0 }, ..self.clone() };
+        if asks { Back { over: Some((at, ASKS)), ..b } } else { Back { since: at, ..b } }
+    }
+}
 
 /// 名字不比：后台的循环一直在换
 impl PartialEq for Back {
@@ -222,7 +285,7 @@ impl Behind {
         for b in &mut now {
             // Linux 上什么时候起的是算出来的，每次会差一秒：头一回的为准。循环里正换下一条、问不到名字的：上一眼的为准
             if let Some(last) = self.last.iter().find(|l| l.group == b.group) {
-                (b.since, b.whole) = (last.since, last.whole);
+                (b.since, b.whole, b.key) = (last.since, last.whole, last.key.or(b.key));
                 if b.name == VAGUE || b.whole {
                     b.name.clone_from(&last.name);
                 }
@@ -238,7 +301,9 @@ impl Behind {
         // 先起的在前。进程号用到头会从小的重新来，不能照它排
         now.sort_by_key(|b| b.since);
         let over = self.said.iter().filter(|b| !b.paused && b.group != front && !has(&now, b.group));
-        self.done.extend(over.filter(|b| !self.told.contains(&b.group)).map(|b| Back { since: at, due: true, ..b.clone() }));
+        // 该问谁，和前台的写在同一行的要等停下来才知道：照最后一眼的
+        let ask = |b: &Back| self.last.iter().find(|l| l.group == b.group).and_then(|l| l.key);
+        self.done.extend(over.filter(|b| !self.told.contains(&b.group)).map(|b| Back { key: ask(b), ..b.clone() }.done(at)));
         self.done.drain(..self.done.len().saturating_sub(DONE));
         let both: Vec<Back> = now.iter().filter(|b| has(&self.last, b.group)).cloned().collect();
         self.last = now;
@@ -258,6 +323,42 @@ impl Behind {
         if !job.busy && self.last.iter().any(|b| b.whole && b.name == job.name && b.since >= idle - 1) {
             (job.name, job.due, job.code) = (String::new(), false, None);
         }
+    }
+
+    /// 还不知道成没成的，要问哪几个
+    fn left(&self) -> Vec<i64> {
+        self.done.iter().filter(|b| b.asks > 0).filter_map(|b| b.key).collect()
+    }
+
+    /// shell 说了没有（told：说了可说不准的是 Some(None)）。多知道一个回 true
+    fn hear(&mut self, told: impl Fn(i64) -> Option<Option<i32>>) -> bool {
+        let mut heard = false;
+        for b in &mut self.done {
+            if let Some(code) = b.key.and_then(&told) {
+                (b.code, b.key, b.asks) = (code, None, 0);
+                heard |= code.is_some();
+            }
+        }
+        heard
+    }
+
+    /// 这几个问过一回了
+    fn tried(&mut self, all: &[i64]) {
+        self.done.iter_mut().filter(|b| b.asks > 0 && b.key.is_some_and(|key| all.contains(&key))).for_each(|b| b.asks -= 1);
+    }
+
+    /// 又看了一眼：问到了的、等够了的，可以说跑完了
+    fn publish(&mut self) -> bool {
+        let mut some = false;
+        for b in &mut self.done {
+            if let Some((at, left)) = b.over {
+                b.over = (b.key.is_some() && left > 1).then_some((at, left - 1));
+                if b.over.is_none() {
+                    (b.since, some) = (at, true);
+                }
+            }
+        }
+        some
     }
 
     /// 不等第二眼
@@ -478,9 +579,17 @@ mod unix {
                 // 括号里的一串、后台的循环：看着和 shell 一样，说它正在跑的那条
                 let name = |pid: i32| command_of(pid as u32).filter(|name| name != self.shell());
                 let name = name(pid).or_else(|| children(pid).into_iter().find_map(name)).unwrap_or_else(|| super::VAGUE.into());
-                all.push(Back { group: group as u32, name, whole: false, paused: s.paused, since: s.since, due: false });
+                all.push(Back { group: group as u32, name, paused: s.paused, since: s.since, ..Default::default() });
             }
             Some((all, front as u32))
+        }
+
+        /// 叫 shell 来看问的是什么。本来谁都不理的两个信号：没人接也没事，换成别的程序了也没事。wake：光叫不理的再推一下
+        pub fn ask(&self, wake: bool) {
+            let lead = self.lead.load(Ordering::Relaxed);
+            if lead > 1 {
+                unsafe { libc::kill(lead, if wake { libc::SIGWINCH } else { libc::SIGURG }) };
+            }
         }
 
         /// 停着的先得接着跑才理会。0、1 是「自己这组」「所有进程」，不能发
@@ -668,13 +777,21 @@ mod windows {
         pub fn behind(&self, on: On) -> Option<(Vec<Back>, u32)> {
             let Some(before) = self.before.get() else { return on.map(|_| (Vec::new(), 0)) };
             let (front, all) = kids::sort(kids::all(self.child), on?, self.child, before);
-            let one = |k: kids::Kid| Back { group: k.pid, name: k.name, whole: false, paused: false, since: k.began.duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64), due: false };
+            let one = |k: kids::Kid| {
+                let began = k.began.duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);
+                // Start-Job 的完了是被收走的，成没成只有 shell 知道
+                let (key, held) = if k.job { (Some(began), None) } else { (None, k.held) };
+                Back { group: k.pid, name: k.name, since: began / 1000, key, held, ..Default::default() }
+            };
             Some((all.into_iter().map(one).collect(), front.unwrap_or(0)))
         }
 
         pub fn stop(&self, group: u32) {
             kids::stop(self.child, group);
         }
+
+        /// 不用叫：停在提示符上时它自己看着
+        pub fn ask(&self, _wake: bool) {}
 
         pub fn typed(&self) {
             self.before.get_or_init(|| kids::all(self.child).iter().map(|k| k.pid).collect());
@@ -812,7 +929,7 @@ mod tests {
         assert!(job.name == "sleep 8" && job.front().is_none());
 
         // 放到后台的
-        let back = |group: u32| Back { group, name: format!("sleep {group}"), whole: false, paused: false, since: group as i64, due: false };
+        let back = |group: u32| Back { group, name: format!("sleep {group}"), since: group as i64, ..Default::default() };
         let mut all = Behind::default();
         let mut look = |now: &[u32], was: Option<(u32, String)>, line: Option<Typed>| {
             all.count(Some((now.iter().map(|g| back(*g)).collect(), 90)), 100, was, |_| line.clone());
@@ -884,9 +1001,45 @@ mod tests {
         assert_eq!((plain("bash --rcfile /x".into(), "bash --rcfile /x"), plain("bash a.sh".into(), "bash")), ("bash".into(), "bash a.sh".into()));
     }
 
+    /// 放到后台的成没成：问到了才说跑完了，几眼都没问到的不再等；之后问到了再补上
+    #[test]
+    fn waits_for_how_it_went() {
+        let over = |key: Option<i64>| {
+            let mut all = Behind::default();
+            // 头几眼还不知道该问谁；正重写着，这一眼没读到的照上一眼的
+            for key in [None, None, key, None] {
+                all.look(Some((vec![Back { group: 7, name: "make".into(), key, since: 10, ..Default::default() }], 90)), 100, None, |_| None);
+            }
+            all.look(Some((vec![], 90)), 200, None, |_| None);
+            all
+        };
+        // 在不在跑、什么时候完的、成没成
+        let now = |all: &Behind| (all.done[0].over.is_some(), all.done[0].since, all.done[0].code);
+        // 不知道问谁的：马上说
+        let mut all = over(None);
+        assert_eq!((all.left(), all.publish(), now(&all)), (vec![], false, (false, 200, None)));
+        // 说了的、说了可说不准的：不再问
+        for (code, sure) in [(Some(5), true), (None, false)] {
+            let mut all = over(Some(9));
+            assert_eq!((all.left(), all.hear(|_| None), now(&all)), (vec![9], false, (true, 10, None)));
+            assert_eq!((all.hear(|key| (key == 9).then_some(code)), all.left(), all.publish(), now(&all)), (sure, vec![], true, (false, 200, code)));
+            assert!(!all.hear(|_| Some(Some(1))) && !all.publish());
+        }
+        // 一直不答：再看几眼就说；问够几回不再问，它自己想起来说了再补
+        let mut all = over(Some(9));
+        assert_eq!([(); 4].map(|_| all.publish()), [false, false, true, false]);
+        for _ in 0..ASKS {
+            assert_eq!(all.left(), [9]);
+            all.tried(&[8]);
+            all.tried(&[9]);
+        }
+        assert!(all.left().is_empty() && now(&all) == (false, 200, None));
+        assert!(all.hear(|_| Some(Some(3))) && now(&all) == (false, 200, Some(3)));
+    }
+
     #[test]
     fn what_is_behind_stays_two_looks() {
-        let back = |group: u32, name: &str, paused: bool| Back { group, name: name.into(), whole: false, paused, since: 10, due: false };
+        let back = |group: u32, name: &str, paused: bool| Back { group, name: name.into(), paused, since: 10, ..Default::default() };
         // 前台是 90 那组
         let mut all = Behind::default();
         let mut at = 100;
@@ -949,8 +1102,6 @@ mod tests {
         use alacritty_terminal::event::WindowSize;
         use alacritty_terminal::tty::{self, Options, Shell};
 
-        // macOS 上忙的时候 bash 偶尔分不出进程组，那条命令留在 shell 自己那组，Ctrl+Z、Ctrl+C 都管不到：整个重来
-        const TORN: &str = "child setpgid";
         let mut ways = vec![(false, "/bin/bash", ["--norc", "-i"].map(str::to_string).to_vec(), "bash")];
         if let Ok(user) = std::env::var("USER").and_then(|user| if cfg!(target_os = "macos") { Ok(user) } else { Err(std::env::VarError::NotPresent) }) {
             ways.push((true, "/usr/bin/login", ["-qflp", &user, "/bin/zsh", "-fc", "exec -a -zsh /bin/zsh -f"].map(str::to_string).to_vec(), "zsh"));
@@ -1085,17 +1236,147 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 };
-                all.spawn(move || {
-                    for last in [false, false, true] {
-                        let said = Arc::new(Mutex::new(String::new()));
-                        let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(said.clone())));
-                        match went {
-                            Ok(()) => return,
-                            Err(_) if !last && said.lock().unwrap().contains(TORN) => {}
-                            Err(why) => std::panic::resume_unwind(why),
-                        }
+                all.spawn(move || untorn(watch));
+            }
+        });
+    }
+
+    /// macOS 上忙的时候 bash 偶尔分不出进程组，那条命令留在 shell 自己那组，Ctrl+Z、Ctrl+C 都管不到：整个重来
+    #[cfg(unix)]
+    const TORN: &str = "child setpgid";
+
+    #[cfg(unix)]
+    fn untorn(watch: impl Fn(Arc<Mutex<String>>)) {
+        for last in [false, false, true] {
+            let said = Arc::new(Mutex::new(String::new()));
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(said.clone()))) {
+                Ok(()) => return,
+                Err(_) if !last && said.lock().unwrap().contains(TORN) => {}
+                Err(why) => std::panic::resume_unwind(why),
+            }
+        }
+    }
+
+    /// 真的 shell：放到后台的跑完了说得出成没成，打了一半的字、它自己那句 Exit、你自己的 wait 都不受影响
+    #[cfg(unix)]
+    #[test]
+    fn hears_how_the_ones_behind_went() {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        use alacritty_terminal::event::{OnResize, WindowSize};
+        use alacritty_terminal::tty::{self, Options, Shell};
+
+        let watch = |program: &'static str, said: Arc<Mutex<String>>| {
+            let home = std::env::temp_dir().join(format!("edith-behind-{}", crate::proto::new_id())).join(program.rsplit('/').next().unwrap());
+            std::fs::create_dir_all(&home).unwrap();
+            // 自己挂着 DEBUG 陷阱的（bash-preexec 这些）：不能惊动它
+            std::fs::write(home.join(".bashrc"), "trap 'builtin echo \"$BASH_COMMAND\" >>~/debug' DEBUG\nset -o noclobber\n").unwrap();
+            std::fs::write(home.join(".zshrc"), "setopt no_clobber ksh_arrays\n").unwrap();
+            let kit = crate::codes::kit(program, false).unwrap();
+            let mut env: std::collections::HashMap<String, String> = [("HOME", home.to_str().unwrap()), ("PS1", "$ "), ("LC_ALL", "C"), ("skip_global_compinit", "1"), ("TERM", "xterm-256color"), ("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap())].map(|(k, v)| (k.into(), v.into())).into();
+            env.extend(kit.env.clone());
+            let options = Options { shell: Some(Shell::new(program.into(), kit.args.clone())), working_directory: Some(home.clone()), env, ..Default::default() };
+            let size = |cols: u16| WindowSize { num_lines: 24, num_cols: cols, cell_width: 8, cell_height: 18 };
+            let mut pty = crate::net::alone(|| tty::new(&options, size(120), 0)).unwrap();
+            let (mut out, mut keys) = (pty.file().try_clone().unwrap(), pty.file().try_clone().unwrap());
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&out), libc::F_SETFL, 0) };
+            let words = said.clone();
+            std::thread::spawn(move || {
+                let mut some = [0; 4096];
+                while let Some(n) = out.read(&mut some).ok().filter(|n| *n > 0) {
+                    let got = String::from_utf8_lossy(&some[..n]);
+                    // fish 4 问是什么终端，不答它要等两秒
+                    if got.contains("\x1b[c") || got.contains("\x1b[0c") {
+                        out.write_all(b"\x1b[?6c").unwrap();
                     }
-                });
+                    words.lock().unwrap().push_str(&got);
+                }
+            });
+            let peek = Peek::start(&pty, false, Some(kit.codes), program.into(), Arc::new(|| {})).unwrap();
+            let text = || said.lock().unwrap().clone();
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let t = Instant::now();
+                while !done() {
+                    let all: Vec<_> = peek.behind().into_iter().map(|d| (d.name, d.group, d.running, d.code)).collect();
+                    assert!(t.elapsed().as_secs() < 60 && !text().contains(TORN), "{program} 等不到：{what}（{all:?}）\n{}", text());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let fish = program.ends_with("fish");
+            // fish 打过一行才开始记
+            if fish {
+                keys.write_all(b"true\r").unwrap();
+            }
+            until("提示符", &|| peek.told() > 0 && peek.front.look(None).is_none());
+            peek.typed();
+            let one = |running: bool| peek.behind().into_iter().find(|d| d.running == running && d.due != running);
+            let debug = || std::fs::read_to_string(home.join("debug")).unwrap_or_default();
+            // 管道看最后一个；它早就完了的也是
+            for (line, code) in [("sleep 1 | sh -c 'sleep 2.5; exit 5' &", 5), ("sleep 2.5 | sh -c 'exit 6' &", 6), ("sh -c 'sleep 2.5; exit 0' &", 0)] {
+                keys.write_all(format!("{line}\r").as_bytes()).unwrap();
+                until("放到后台", &|| one(true).is_some());
+                keys.write_all(b"echo h").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                let was = debug().len();
+                until("跑完", &|| one(false).is_some());
+                // 一说跑完就带着，不先说一遍不知道的
+                assert_eq!(one(false).unwrap().code, Some(code), "{program} {line}\n{}", text());
+                // 忙的时候提示符自己的那几句这会儿才走到，那不算
+                let since = debug()[was..].to_string();
+                assert!(!["_edith_ask", "_edith_apart", "read ", "wait"].iter().any(|w| since.contains(w)), "{program}：惊动了 DEBUG {since}");
+                let had = text().len();
+                let sum = if fish { "(math 40+2)" } else { "$((40+2))" };
+                keys.write_all(format!("alf-{sum}\r").as_bytes()).unwrap();
+                until("接着打的", &|| text()[had..].contains("half-42"));
+                peek.seen();
+                if !fish && code > 0 {
+                    until("它自己的那句", &|| text().to_lowercase().contains(&format!("exit {code}")));
+                    keys.write_all(b"wait ${!} ; echo own-$?\r").unwrap();
+                    until("自己的 wait", &|| text().contains(&format!("own-{code}\r")));
+                }
+            }
+            // 前台正忙着时完的：先说跑完了，闲下来再补上
+            keys.write_all(b"sh -c 'sleep 2; exit 7' &\r").unwrap();
+            until("放到后台", &|| one(true).is_some());
+            keys.write_all(b"sleep 9\r").unwrap();
+            until("前台忙时跑完", &|| one(false).is_some());
+            assert!(peek.front.look(None).is_some(), "{program}");
+            until("补上", &|| one(false).is_some_and(|d| d.code == Some(7)));
+            peek.seen();
+            // 和前台的写在同一行
+            keys.write_all(b"sh -c 'sleep 4; exit 4' & sleep 1\r").unwrap();
+            until("放到后台", &|| one(true).is_some());
+            until("跑完", &|| one(false).is_some());
+            assert_eq!(one(false).unwrap().code, Some(4), "{program}\n{}", text());
+            peek.seen();
+            // 人自己停掉的不算出错
+            keys.write_all(b"sleep 60 &\r").unwrap();
+            until("放到后台", &|| one(true).is_some());
+            let group = one(true).unwrap().group as i32;
+            assert!(group > 1);
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+            until("停掉了", &|| one(false).is_some());
+            assert!(one(false).unwrap().code == Some(143) && !crate::codes::failed(143), "{program} {:?}", one(false).unwrap().code);
+            // 拖窗口、里面哪个先完了，都打断不了 wait
+            if !fish {
+                let t = Instant::now();
+                keys.write_all(b"sh -c 'sleep 2; exit 3' & sleep 5 &\r").unwrap();
+                until("放到后台", &|| one(true).is_some());
+                keys.write_all(b"wait; echo waited-$((40+2))\r").unwrap();
+                until("在等", &|| peek.front.look(None).is_some());
+                pty.on_resize(size(100));
+                until("等完", &|| text().contains("waited-42"));
+                assert!(t.elapsed().as_secs() >= 5, "{program}：wait 提早回来了");
+            }
+            keys.write_all(b"exit\rexit\r").unwrap();
+            drop((peek, keys, pty));
+            let _ = std::fs::remove_dir_all(home.parent().unwrap());
+        };
+        std::thread::scope(|all| {
+            for program in ["/bin/zsh", "/bin/bash", "/usr/bin/fish"].into_iter().filter(|p| std::path::Path::new(p).exists()) {
+                let watch = &watch;
+                all.spawn(move || untorn(|said| watch(program, said)));
             }
         });
     }
