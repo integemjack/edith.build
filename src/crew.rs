@@ -75,6 +75,10 @@ impl Aide {
     }
 
     pub fn tell_agent(&mut self, id: &str, text: &str) {
+        if !self.connected() {
+            self.crew.told = Some(Err((text.into(), crate::brain::LATER.into())));
+            return;
+        }
         self.ask("assistant.agents.send", json!({ "id": id, "text": text }), Ask::Tell(text.into()));
     }
 

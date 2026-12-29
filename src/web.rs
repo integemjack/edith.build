@@ -24,6 +24,8 @@ const RESIZE: Duration = Duration::from_millis(120);
 /// 下载最多列几个
 const MOST: usize = 3;
 const MAC: bool = cfg!(target_os = "macos");
+/// 断着时跟在标签后面
+const CUT: &str = "（断开了）";
 /// 键盘归谁：网页，或者卡片上的哪个框（地址栏、网页问你一句时填的）
 #[derive(Clone, Copy, PartialEq)]
 pub enum Keys {
@@ -174,9 +176,9 @@ fn key_name(key: &Key, code: PhysicalKey, typed: Option<&str>) -> Option<(String
 }
 
 impl State {
-    /// 有网页可看，或者能自己开一页
+    /// 有网页可看，或者能自己开一页。断着的照上回说的
     pub fn can_web(&self) -> bool {
-        !self.web_tabs().is_empty() || self.brain.current().is_some() && self.aide.linked() && self.aide.browser["available"] == true
+        !self.web_tabs().is_empty() || self.brain.current().is_some() && !self.aide.absent() && self.aide.browser["available"] == true
     }
 
     pub fn at_web(&self) -> bool {
@@ -212,7 +214,7 @@ impl State {
     fn input(&mut self, mut event: Value) {
         let Some((tab, ..)) = self.aide.watching.clone() else { return };
         event["tab"] = json!(tab);
-        self.aide.tell("操作网页", "browser.input", event);
+        self.aide.ask("browser.input", event, Ask::Do("操作网页"));
     }
 
     /// 屏上的一点是网页里哪一点
@@ -335,7 +337,7 @@ impl State {
             self.web.fields.push(Composer::new(&mut self.text.fs, 13.0));
         }
         (self.web.shown, self.web.address, self.web.asked) = (true, Default::default(), None);
-        if let Some((id, _)) = self.handed() {
+        if let Some((id, _)) = self.handed().filter(|_| self.aide.connected()) {
             self.aide.tell("换网页", "browser.select", json!({ "tab": id }));
         }
         self.enter_web();
@@ -347,57 +349,61 @@ impl State {
     fn new_web(&mut self) {
         let Some(id) = self.brain.current().map(str::to_string) else { return };
         if self.web.asked_tab.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            if !self.aide.order("开网页", "browser.open", json!({ "conversationID": id, "url": "about:blank" })) {
+                return;
+            }
             self.web.asked_tab = Some(Instant::now());
-            self.aide.tell("开网页", "browser.open", json!({ "conversationID": id, "url": "about:blank" }));
         }
         self.web.keys = Some(Keys::Field(URL));
     }
 
     pub fn press_web(&mut self, what: Do) {
         match what {
+            // 一页都没有的要那台去开
+            Do::Toggle if self.web_tabs().is_empty() && !self.cards.out.contains(&Card::Web) && !self.aide.connected() => self.aide.put_off(),
             Do::Toggle => self.toggle_card(Card::Web),
             Do::New => {
                 self.web.asked_tab = None;
                 self.new_web();
             }
             Do::Shut => {
+                let Some(id) = self.web_tab().map(|t| t["id"].clone()) else { return };
                 // 最后一页也关了：卡片收起，下次智能体开网页不自己冒出来
-                if self.web_tabs().len() == 1 && self.cards.only.is_none() {
+                if self.aide.order("关掉网页", "browser.close", json!({ "tab": id })) && self.web_tabs().len() == 1 && self.cards.only.is_none() {
                     self.shut_card(Card::Web);
-                }
-                if let Some(id) = self.web_tab().map(|t| t["id"].clone()) {
-                    self.aide.tell("关掉网页", "browser.close", json!({ "tab": id }));
                 }
             }
             Do::Page => {}
             Do::Tab(i) => {
-                if let Some(id) = self.web_tabs().get(i).map(|t| t["id"].clone()) {
-                    self.aide.tell("换网页", "browser.select", json!({ "tab": id }));
+                let Some(id) = self.web_tabs().get(i).map(|t| t["id"].clone()) else { return };
+                if self.aide.order("换网页", "browser.select", json!({ "tab": id })) {
+                    self.enter_web();
                 }
-                self.enter_web();
             }
             Do::Back | Do::Reload => {
                 let Some(tab) = self.web_tab() else { return };
                 let action = if what == Do::Back { "back" } else if tab["loading"] == true { "stop" } else { "reload" };
                 let params = json!({ "tab": tab["id"], "action": action });
-                self.aide.tell("操作网页", "browser.navigate", params);
-                self.enter_web();
+                if self.aide.order("操作网页", "browser.navigate", params) {
+                    self.enter_web();
+                }
             }
             Do::Done => {
                 let Some((id, _)) = self.handed() else { return };
-                self.aide.tell("告诉它好了", "browser.handOverDone", json!({ "tab": id }));
+                if !self.aide.order("告诉它好了", "browser.handOverDone", json!({ "tab": id })) {
+                    return;
+                }
                 if self.card_full() && self.cards.only.is_none() {
                     self.shut_card(Card::Web);
                 }
                 self.web.keys = None;
                 self.chat.at_bottom = true;
             }
-            Do::Halt(_) if !self.aide.connected() => self.say("那台的助手程序还没连上，现在停不了".into()),
             Do::Halt(i) => {
-                let Some(l) = self.aide.loads.get_mut(i) else { return };
-                l.halted = true;
-                let id = l.id.clone();
-                self.aide.tell("停下这个下载", "browser.cancelDownload", json!({ "id": id }));
+                let Some(id) = self.aide.loads.get(i).map(|l| l.id.clone()) else { return };
+                if self.aide.order("停下这个下载", "browser.cancelDownload", json!({ "id": id })) {
+                    self.aide.loads[i].halted = true;
+                }
             }
             Do::Open(i) | Do::Find(i) => {
                 let Some(l) = self.aide.loads.get(i) else { return };
@@ -414,8 +420,9 @@ impl State {
                 let Some(tab) = self.web_tab() else { return };
                 let said = self.web.fields.get(REPLY - URL).map_or("", |f| &f.text);
                 let params = json!({ "tab": tab["id"], "accept": yes, "text": said });
-                self.aide.tell("回网页弹的框", "browser.dialog", params);
-                self.enter_web();
+                if self.aide.order("回网页弹的框", "browser.dialog", params) {
+                    self.enter_web();
+                }
             }
         }
     }
@@ -426,10 +433,11 @@ impl State {
             return self.press_web(Do::Answer(true));
         }
         let Some(url) = self.web.fields.first().map(|f| f.text.trim().to_string()) else { return };
-        if let Some(id) = self.web_tab().map(|t| t["id"].clone()).filter(|_| !url.is_empty()) {
-            self.aide.tell("打开网页", "browser.navigate", json!({ "tab": id, "url": url }));
+        let id = self.web_tab().map(|t| t["id"].clone()).filter(|_| !url.is_empty());
+        // 没送出去：打的网址留着
+        if id.is_none_or(|id| self.aide.order("打开网页", "browser.navigate", json!({ "tab": id, "url": url }))) {
+            self.enter_web();
         }
-        self.enter_web();
     }
 
     // ---------------- 鼠标 ----------------
@@ -491,6 +499,10 @@ impl State {
                     if let Some(text) = crate::copied() {
                         self.type_web(text);
                     }
+                    return true;
+                }
+                "c" | "x" if down && !self.aide.connected() => {
+                    self.aide.put_off();
                     return true;
                 }
                 "c" | "x" if down => {
@@ -594,6 +606,7 @@ impl State {
         let tabs: Vec<(String, bool)> = self.web_tabs().iter().map(|t| (text(t, "title").to_string(), t["id"] == now["id"])).collect();
         let (mut x, y) = (self.bar_left(r) + 8.0, r[1] + self.bar() / 2.0);
         let each = ((right - x - 34.0) / tabs.len() as f32).min(200.0);
+        let cut = !self.aide.linked();
         for (i, (title, on)) in tabs.iter().enumerate() {
             let t = [x, y - 13.0, each - 4.0, 26.0];
             let over = self.over(t);
@@ -602,8 +615,16 @@ impl State {
             }
             let title = if title.is_empty() { "新网页" } else { title };
             let shut = if *on && t[2] > 60.0 { 24.0 } else { 0.0 };
-            self.words(title, 12.0, false, t[0] + 10.0, t[1] + 5.0, t[2] - 16.0 - shut, NO_CLIP, if *on { look::INK } else { look::DIM });
-            self.name(title, t, None);
+            let room = t[2] - 16.0 - shut;
+            // 断着：画面停在断开前的样子（写法同终端的标签）
+            let tail = if *on && cut { self.text.label(CUT, 12.0, false, None).1 } else { 0.0 };
+            let used = self.words(title, 12.0, false, t[0] + 10.0, t[1] + 5.0, (room - tail).max(12.0), NO_CLIP, if *on { look::INK } else { look::DIM });
+            if tail > 0.0 {
+                self.words(CUT, 12.0, false, t[0] + 10.0 + used, t[1] + 5.0, tail, NO_CLIP, look::DIM);
+                self.explain(&format!("{title}\n断开前的样子，连上了接着看"), t, NO_CLIP);
+            } else {
+                self.name(title, t, None);
+            }
             self.hits.push((t, Hit::Web(Do::Tab(i))));
             if shut > 0.0 {
                 let b = [t[0] + t[2] - 25.0, t[1] + 1.0, 24.0, 24.0];
@@ -621,8 +642,8 @@ impl State {
         let only = self.cards.only.is_some();
         let (x, w, mut y) = (area[0] + 10.0, area[2] - 20.0, area[1] + self.bar() + if only { 8.0 } else { 0.0 });
         let Some(tab) = self.web_tab().cloned() else {
-            let says = if self.linked() && self.aide.linked() { "这段会话没有开着的网页" } else { "正在连…" };
-            self.words(says, 13.0, false, x + 14.0, y + 10.0, w - 28.0, NO_CLIP, look::DIM);
+            let says = self.aide.awaits(if self.brain.current().is_some() { "这段会话没有开着的网页" } else { "正在连…" });
+            self.words(&says, 13.0, false, x + 14.0, y + 10.0, w - 28.0, NO_CLIP, look::DIM);
             return;
         };
         self.draw_web_tabs(area, right, &tab, quads);
@@ -694,8 +715,8 @@ impl State {
         if self.pictures.live_size().is_some() {
             self.pictures.push(LIVE, false, body, NO_CLIP, round);
         } else {
-            let says = if self.aide.connected() { "正在等网页的画面…" } else { "后台程序断开了，正在重新连…" };
-            self.words(says, 13.0, false, body[0] + 20.0, body[1] + 18.0, body[2] - 40.0, NO_CLIP, look::DIM);
+            let says = self.aide.awaits("正在等网页的画面…");
+            self.words(&says, 13.0, false, body[0] + 20.0, body[1] + 18.0, body[2] - 40.0, NO_CLIP, look::DIM);
         }
         self.name("网页的画面", body, None);
         self.hits.push((body, Hit::Web(Do::Page)));

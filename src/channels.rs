@@ -115,6 +115,7 @@ impl State {
                 p.fields.last_mut().unwrap().secret = true;
                 self.sheet(p);
             }
+            Hit::ChannelScan if !self.aide.connected() => self.aide.put_off(),
             Hit::ChannelScan => {
                 let server = self.page.as_ref().map_or(String::new(), |p| p.fields[0].text.trim().to_string());
                 if !server.is_empty() {
@@ -157,7 +158,7 @@ impl State {
 
     fn stop_scan(&mut self) {
         // 没成的、接好了的那头已经停了
-        if !["failed", "done", ""].contains(&text(&self.aide.scan, "stage")) {
+        if self.aide.connected() && !["failed", "done", ""].contains(&text(&self.aide.scan, "stage")) {
             self.aide.tell("不扫了", "assistant.channels.scan.cancel", json!({}));
         }
         self.aide.scan = Value::Null;
@@ -193,8 +194,9 @@ impl State {
         }
         match kind {
             Kind::Room(id) => {
-                self.aide.tell("换 token", "assistant.channels.update", json!({ "id": id, "token": token }));
-                self.page.as_mut().unwrap().fields[0].set("");
+                if self.aide.order("换 token", "assistant.channels.update", json!({ "id": id, "token": token })) {
+                    self.page.as_mut().unwrap().fields[0].set("");
+                }
             }
             Kind::Channel(kind) => {
                 let server = if *kind == "schat" { fields[0].text.trim() } else { "" };
@@ -202,8 +204,9 @@ impl State {
                     return;
                 }
                 let options = if server.is_empty() { json!({}) } else { json!({ "server": server }) };
-                self.aide.tell("加聊天工具", "assistant.channels.add", json!({ "kind": kind, "options": options, "token": token }));
-                self.open_tab(crate::settings::Tab::Aide);
+                if self.aide.order("加聊天工具", "assistant.channels.add", json!({ "kind": kind, "options": options, "token": token })) {
+                    self.open_tab(crate::settings::Tab::Aide);
+                }
             }
             _ => {}
         }

@@ -692,6 +692,8 @@ pub const FADE: Duration = Duration::from_secs(5);
 const READ_MAX: usize = 40 << 20;
 /// 断着时点了要大脑去做的
 pub const COMING: &str = "正在连回来，连上了再点一下";
+/// 断着时给子智能体补的一句
+pub const LATER: &str = "正在连回来，连上了再交";
 pub const TOO_BIG: &str = "太大了";
 
 pub struct Conv {
@@ -2640,7 +2642,7 @@ impl Brain {
     /// 给在跑的子智能体补一句
     pub fn tell_agent(&mut self, id: &str, text: &str) {
         if !self.connected() {
-            self.told = Some(Err((text.to_string(), "正在连回来，连上了再交".into())));
+            self.told = Some(Err((text.to_string(), LATER.into())));
         }
         self.request("agents.send", json!({ "id": id, "text": text }), Req::Tell { text: text.to_string() });
     }

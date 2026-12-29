@@ -2814,7 +2814,7 @@ impl State {
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
-        if let Some(why) = self.brain.refused.take() {
+        if let Some(why) = self.brain.refused.take().or_else(|| self.aide.note.take()) {
             self.say(why); // 刚点的那下没做成
         }
         self.zones.clear();
@@ -2858,7 +2858,7 @@ impl State {
             let (label, busy) = self.crew_label();
             right = self.corner(right, HEAD_Y, &label, Hit::Tree, if busy > 0 { look::BLUE } else { on(Card::Tree) }, &mut under);
         }
-        if self.linked() && self.brain.manage && !only {
+        if self.brain.manage && !only {
             let n = if self.brain.conv.is_some() { self.brain.changes.len() } else { 0 };
             let label = if n > 0 { format!("文件 · 改了 {n}") } else { "文件".into() };
             right = self.corner(right, HEAD_Y, &label, Hit::Changes, on(Card::Files), &mut under);

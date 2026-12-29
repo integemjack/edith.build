@@ -1058,7 +1058,35 @@ impl Aide {
     }
 
     pub fn tell(&mut self, what: &'static str, method: &str, params: Value) {
-        self.ask(method, params, Ask::Do(what));
+        self.order(what, method, params);
+    }
+
+    /// 点了要后台程序去做的一件事：断着的不悄悄丢，说一声，回 false（同 Brain::order）
+    pub fn order(&mut self, what: &'static str, method: &str, params: Value) -> bool {
+        let sent = self.connected();
+        match sent {
+            true => self.ask(method, params, Ask::Do(what)),
+            false => self.put_off(),
+        }
+        sent
+    }
+
+    /// 刚点的那下做不了：说为什么；连过的马上再去连（它自己退了的本来不追着连）
+    pub fn put_off(&mut self) {
+        if self.met && !self.missing && self.conn.is_none() {
+            self.again = Some(Instant::now());
+        }
+        self.note = Some(if self.refused() { self.status.clone() } else { crate::brain::COMING.into() });
+    }
+
+    /// 要它那边给的还没来，写什么；now：连着的时候写的
+    pub fn awaits(&self, now: &str) -> String {
+        match () {
+            _ if self.linked() => now.into(),
+            _ if self.met && !self.missing => "断着，连上了接着看".into(),
+            _ if self.refused() => self.status.clone(),
+            _ => "正在连…".into(),
+        }
     }
 
     fn attach(&mut self, conn: std::io::Result<Conn>) {
@@ -2098,7 +2126,7 @@ impl State {
         // 派出去的还没交回也能停：停下时它们一起停
         let reacting = connected && (self.aide.reacting() || self.aide.helpers().is_some());
         let mut left = self.corner(right, y, "关闭", Hit::ClosePicker, look::SOFT, quads);
-        if connected {
+        if usable {
             left = self.corner(left, y, "设置", Hit::Settings(Tab::Aide), look::SOFT, quads);
         }
         if self.has_board() {
@@ -2480,6 +2508,7 @@ for line in sys.stdin:
     fn what_a_helper_was_told_comes_back_when_cut_off() {
         let mut a = Aide::default();
         a.attach(Conn::spawn("sh", &["-c".into(), "read a; read b; read c".into()], &[], "没回就断".into(), || {}));
+        a.status.clear();
         a.tell_agent("k1", "快点");
         a.tell_agent("k1", "再看看乙");
         until(&mut a, "断了", |a| a.crew.told.is_some());
@@ -2863,6 +2892,31 @@ for line in sys.stdin:
         let dead = "Timeout, server 10.0.0.1 not responding.";
         assert!(after(dead, 20).is_some_and(|s| s <= 5));
         assert_eq!((after(dead, 90), after("panicked", 20)), (None, None));
+    }
+
+    /// 断着时点了要它做的：说一声，不悄悄丢；不再连的说为什么
+    #[test]
+    fn says_what_cannot_be_done_now() {
+        use crate::brain::{COMING, LATER};
+        let mut a = Aide::default();
+        let mut press = |a: &mut Aide| (a.order("改设置", "x", json!({})), a.note.take());
+        assert_eq!(press(&mut a), (false, Some(COMING.into())));
+        assert_eq!(a.awaits("空的"), "正在连…");
+        // 它自己退了，没在连：点一下就去连
+        (a.met, a.status) = (true, "后台程序断开了".into());
+        assert_eq!((a.awaits("空的").as_str(), a.refused()), ("断着，连上了接着看", true));
+        assert_eq!((press(&mut a), a.again.is_some()), ((false, Some(COMING.into())), true));
+        // 只闪一下：写的不变，点了照样说
+        a.cut = Some(Instant::now());
+        assert_eq!((a.awaits("空的").as_str(), press(&mut a)), ("空的", (false, Some(COMING.into()))));
+        a.tell_agent("k1", "快点");
+        assert_eq!(a.crew.told, Some(Err(("快点".into(), LATER.into()))));
+        // 连不成的、那台没有的：说为什么，不去连
+        for (met, missing) in [(false, false), (true, true)] {
+            (a.met, a.missing, a.cut, a.again, a.status) = (met, missing, None, None, "那台的 edith 太旧".into());
+            let why = a.status.clone();
+            assert_eq!((a.awaits("空的"), press(&mut a), a.again), (why.clone(), (false, Some(why)), None));
+        }
     }
 
     /// 断线时没应的几句：连上了照先后再交，编号不变；答过的卡片不再答；说不准的还给输入框
