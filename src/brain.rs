@@ -93,7 +93,7 @@ pub enum Block {
 }
 
 /// 一次工具调用
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tool {
     pub id: String,
     pub name: String,
@@ -1373,6 +1373,11 @@ impl Brain {
         let said = |b: &'_ &Block| matches!(b, Block::Tool(t) if t.name == crate::next::TOOL && t.status == "完成");
         let Some(Block::Tool(t)) = blocks.into_iter().find(said) else { return None };
         t.arguments["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|text| (text, t.arguments["apart"] == true))
+    }
+
+    /// 正在跑的这一步从什么时候起（毫秒）
+    pub fn running_since(&self, call: &str) -> Option<i64> {
+        self.live.get(self.current()?)?.track.began(call)
     }
 
     /// 打开着的会话停在那儿等你：等你做什么、从什么时候起（毫秒，不知道是 0）。主智能体说完了、派出去的在等也算
@@ -4219,6 +4224,10 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
                     say(m, &text[from..at]);
                     from = at;
                     apply(m, "external", t);
+                    // 一轮都完了还记着在跑的：做到一半断了
+                    if let Some(Block::Tool(t)) = m.blocks.last_mut().filter(|b| matches!(b, Block::Tool(t) if matches!(t.status, "在跑" | "等你确认"))) {
+                        t.status = "没做完";
+                    }
                 }
                 say(m, &text[from..]);
                 torn = false;
@@ -4428,22 +4437,26 @@ pub struct How<'a> {
     pub asks: Vec<(String, &'static str)>,
 }
 
+/// 还没完的：在跑、等着、等你点头。对话里只写做完了的，它写在最下面「正在处理」那里（doing.rs）
+pub fn going(t: &Tool, how: &How) -> bool {
+    matches!(t.status, "在跑" | "等着" | "等你确认") || how.asks.iter().any(|a| a.0 == t.id)
+}
+
 /// 连着的几步收成一行（和 Friday 的 quietRuns 一样）：每一行收着第几块到第几块的哪几步。
-/// 精简时在跑的也收、中间的思考不隔开；完整时这一轮写完了才收。要你答的、派出去的、画出来的图不收
+/// 精简时中间的思考不隔开；完整时这一轮写完了才收。还没完的不隔开，派出去的、画出来的图、等你答过的不收
 pub fn runs(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> Vec<Vec<usize>> {
     if writing && how.full {
         return Vec::new();
     }
     let folds = |n: usize, t: &Tool| {
-        let settled = matches!(t.status, "完成" | "失败" | "没批准" | "没做完" | "停掉了" | "用了工具") || t.status == "在跑" && !how.asks.iter().any(|a| a.0 == t.id);
-        settled && !matches!(shapes::of_tool(&t.name), Shape::Team | Shape::Wait | Shape::Key | Shape::Image) && t.name != "read_session" && !crate::crew::leads(&t.id) && !agents.iter().any(|a| a.0 == n)
+        !matches!(shapes::of_tool(&t.name), Shape::Team | Shape::Wait | Shape::Key | Shape::Image) && t.name != "read_session" && !crate::crew::leads(&t.id) && !agents.iter().any(|a| a.0 == n)
     };
     let mut runs = vec![Vec::new()];
     for (n, b) in m.blocks.iter().enumerate() {
         match b {
             Block::Text(t) if t.trim().is_empty() => {}
             Block::Think(_) if !how.full => {}
-            Block::Tool(t) if t.name == crate::next::TOOL => {}
+            Block::Tool(t) if t.name == crate::next::TOOL || going(t, how) => {}
             Block::Tool(t) if folds(n, t) => runs.last_mut().unwrap().push(n),
             _ => runs.push(Vec::new()),
         }
@@ -4461,15 +4474,12 @@ fn step(m: &Msg, n: usize) -> Option<&Tool> {
     if let Block::Tool(t) = &m.blocks[n] { Some(t) } else { None }
 }
 
-/// 收着的这几步那行：还在做的写最后一步（前面还有几步），做完了的写做了哪几样、几步
-fn folded(m: &Msg, run: &[usize], live: bool, how: &How) -> Row {
+/// 收着的这几步那行：做了哪几样、几步
+fn folded(m: &Msg, run: &[usize], how: &How) -> Row {
     let steps: Vec<&Tool> = run.iter().filter_map(|n| step(m, *n)).collect();
     let changed = steps.iter().filter_map(|t| t.lines).reduce(|a, b| (a.0 + b.0, a.1 + b.1));
     let key = run_key(m, run);
     let open = how.open.contains(&key);
-    if live && let Some(last) = steps.last() {
-        return Row { key, open, lines: changed, count: format!("+{}", steps.len() - 1), ..row(last, how) };
-    }
     let mut kinds: Vec<(String, usize)> = Vec::new();
     for t in &steps {
         let name = tool_title(&t.name);
@@ -4490,17 +4500,11 @@ pub fn hidden(m: &Msg, run: &[usize]) -> impl Iterator<Item = String> {
     run.iter().filter_map(|n| step(m, *n)).map(says).map(|(title, text)| format!("{title}  {text}"))
 }
 
-/// 一条消息 → 要画的行：正文按 Markdown；工具、思考一样一行，连着的几步收成一行；点开的（open 里有它的键）把内容接在下面
+/// 一条消息 → 要画的行：正文按 Markdown；做完了的工具、想完了的一样一行，连着的几步收成一行；点开的（open 里有它的键）把内容接在下面
 pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgView {
     let mut lines: Vec<Line> = Vec::new();
     let runs = runs(m, agents, writing, how);
-    // 最后露着的是第几块：还在写的这条，它后面没有别的就是正在做的
-    let last = m.blocks.iter().rposition(|b| match b {
-        Block::Text(t) => !t.trim().is_empty(),
-        Block::Think(_) => how.full,
-        Block::Tool(t) => t.name != crate::next::TOOL,
-        _ => true,
-    });
+    let thought = thinking(m).filter(|_| writing);
     let gap = |lines: &mut Vec<Line>| {
         if lines.last().is_some_and(|l| !matches!(l, Line::Body(t) if t.is_empty())) {
             lines.push(Line::Body(String::new()));
@@ -4513,9 +4517,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
                 }
-                // 后面跟着一句「没有网，等……」的，那一步还没做完
-                let live = writing && (run.last().copied() == last || run.iter().any(|n| step(m, *n).is_some_and(|t| t.status == "在跑")));
-                lines.push(Line::Row(Box::new(folded(m, run, live, how))));
+                lines.push(Line::Row(Box::new(folded(m, run, how))));
             }
             if !how.open.contains(&run_key(m, run)) {
                 continue;
@@ -4549,23 +4551,20 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                     body(&mut lines, t.trim_matches('\n'));
                 }
             }
-            Block::Think(_) if !how.full => {}
+            Block::Think(_) if !how.full || thought == Some(n) => {}
             Block::Think(t) => {
-                let key = format!("{}#{n}", m.id);
-                let (open, now) = (how.open.contains(&key), writing && last == Some(n));
+                let key = thought_key(m, n);
+                let open = how.open.contains(&key);
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
                 }
-                // 收着的时候旁边是最新的一行
-                let newest = t.lines().rev().map(str::trim).find(|l| !l.is_empty()).filter(|_| now && !open).unwrap_or("");
-                let (title, state) = if now { ("思考中…", State::Thinking) } else { ("思考过程", State::Quiet) };
-                lines.push(Line::Row(Box::new(Row { key, icon: Icon::Brain, title: title.into(), text: newest.into(), state, open, ..Row::default() })));
+                lines.push(Line::Row(Box::new(Row { key, icon: Icon::Brain, title: "思考过程".into(), open, ..Row::default() })));
                 if open {
                     detail(&mut lines, t, Tone::Plain);
                 }
             }
             // 接着做哪一块写在对话最后的卡片里
-            Block::Tool(t) if t.name == crate::next::TOOL => {}
+            Block::Tool(t) if t.name == crate::next::TOOL || going(t, how) => {}
             // 派出去了的写在它自己那行上（和 Friday 一样一个一行），派的那步不再写一遍
             Block::Tool(t) if t.name == "delegate_task" && t.status == "完成" && agents.iter().any(|a| t.result.contains(a.1.name.trim_start_matches("子智能体"))) => {}
             Block::Tool(t) => {
@@ -4595,7 +4594,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
             }
             Block::Note(t) => lines.push(Line::Note(t.lines().next().unwrap_or("").to_string())),
         }
-        for (_, t) in agents.iter().filter(|a| a.0 == n) {
+        for (_, t) in agents.iter().filter(|a| a.0 == n && !going(&a.1, how)) {
             if matches!(lines.last(), Some(Line::Body(_))) {
                 gap(&mut lines);
             }
@@ -4641,8 +4640,19 @@ fn says(t: &Tool) -> (String, String) {
     }
 }
 
+/// 正在想的是第几块：后面还没有别的
+pub fn thinking(m: &Msg) -> Option<usize> {
+    let last = m.blocks.iter().rposition(|b| !matches!(b, Block::Text(t) if t.trim().is_empty()))?;
+    matches!(m.blocks[last], Block::Think(_)).then_some(last)
+}
+
+/// 第 n 块想的那段的键（点开、收起认它）
+pub fn thought_key(m: &Msg, n: usize) -> String {
+    format!("{}#{n}", m.id)
+}
+
 /// 那行怎么画
-fn row(t: &Tool, how: &How) -> Row {
+pub fn row(t: &Tool, how: &How) -> Row {
     let (title, text) = says(t);
     let asks = how.asks.iter().find(|a| a.0 == t.id).map(|a| a.1);
     let state = match t.status {
@@ -5043,22 +5053,31 @@ pub mod tests {
             view(m, agents, writing, &how).lines.into_iter().filter_map(|l| if let Line::Row(r) = l { Some(*r) } else { None }).collect()
         };
         let says = |rows: Vec<Row>| rows.iter().map(|r| format!("{} {}", r.says(), r.count).trim().to_string()).collect::<Vec<_>>();
-        // 还在做：最后一步，前面还有几步
-        let live = draw(&m, &[], true, false, &none, &[]);
-        assert_eq!((live.len(), live[0].title.as_str(), live[0].state, live[0].count.as_str(), live[0].key.as_str()), (1, "跑命令", State::Going, "+2", "a…"));
-        // 没有网、停在那一步上等着：后面跟着一句，也还没做完
-        m.blocks.push(Block::Note("没有网，搜不了网页——等连上了自己接着做".into()));
-        let waits = draw(&m, &[], true, false, &none, &[]);
-        assert_eq!((waits.len(), waits[0].title.as_str(), waits[0].state, waits[0].count.as_str()), (1, "跑命令", State::Going, "+2"));
+        // 还没完的不在这里：在跑的、等你点头的都写在最下面
+        assert_eq!(says(draw(&m, &[], true, false, &none, &[])), ["读文件 ×2 2 步"]);
+        if let Block::Tool(t) = &mut m.blocks[3] {
+            t.status = "没做完";
+        }
+        assert_eq!(says(draw(&m, &[], true, false, &none, &["b"])), ["读文件  a.rs"]);
+        if let Block::Tool(t) = &mut m.blocks[3] {
+            t.status = "完成";
+        }
+        // 夹在中间的还在跑，两边做完了的照样收成一行
+        m.blocks.push(tool("d", "read_file", "d.rs", "完成"));
+        assert_eq!(says(draw(&m, &[], true, false, &none, &[])), ["读文件 ×3 3 步"]);
         m.blocks.pop();
-        // 等你点头的那步自己一行，前面的照样收
-        assert_eq!(says(draw(&m, &[], true, false, &none, &["c"])), ["读文件 ×2 2 步", "跑命令  ls · 待确认"]);
-        // 完整：一步一行，正在想的写最新一行
-        assert_eq!(says(draw(&m, &[], true, true, &none, &[])), ["思考过程", "读文件  a.rs", "思考过程", "读文件  b.rs", "跑命令  ls · 在跑"]);
+        // 派出去的、排着队的也一样，交回了才在这里
+        for (status, seen) in [("在跑", 0), ("等着", 0), ("等你确认", 0), ("交回了", 1), ("没做成", 1), ("停掉了", 1)] {
+            let sent = Tool { id: "agent:1".into(), name: "子智能体「甲」".into(), status, ..Tool::default() };
+            assert_eq!(draw(&m, &[(4, sent)], true, false, &none, &[]).iter().filter(|r| r.key == "agent:1").count(), seen, "{status}");
+        }
+        // 完整：一步一行；正在想的也写在最下面，想完了才在这里
+        assert_eq!(says(draw(&m, &[], true, true, &none, &[])), ["思考过程", "读文件  a.rs", "思考过程", "读文件  b.rs"]);
         m.blocks.push(Block::Think("跑完了\n\n该改了 \n".into()));
-        let rows = draw(&m, &[], true, true, &none, &[]);
-        assert_eq!((rows[5].title.as_str(), rows[5].text.as_str(), rows[5].state), ("思考中…", "该改了", State::Thinking));
-        m.blocks.pop();
+        assert_eq!((thinking(&m), draw(&m, &[], true, true, &none, &[]).len(), draw(&m, &[], false, true, &none, &[]).len()), (Some(5), 4, 5));
+        m.blocks.push(Block::Text("好".into()));
+        assert_eq!((thinking(&m), draw(&m, &[], true, true, &none, &[]).len()), (None, 5));
+        m.blocks.truncate(5);
         // 做完了：做了哪几样、几步；有没成的标红，改了几行加起来
         for (n, status, lines) in [(1, "完成", Some((2, 1))), (4, "失败", Some((1, 0)))] {
             let Block::Tool(t) = &mut m.blocks[n] else { unreachable!() };
@@ -5098,6 +5117,13 @@ pub mod tests {
             history(&[one], 0)[0].blocks.iter().map(name).collect()
         };
         assert_eq!(kinds(one), ["a", "先数一下。", "b", "c", "一共 12 个。", "d"]);
+        // 一轮都完了还记着在跑、等着点头的：没做完，不然哪儿都看不到
+        let left = |status: &str| {
+            let one = json!({ "role": "assistant", "content": "好", "x_edith_tools": [{ "id": "a", "name": "Bash", "status": status, "offset": 0 }] });
+            let Block::Tool(t) = &history(&[one], 0)[0].blocks[0] else { panic!() };
+            t.status
+        };
+        assert_eq!(["running", "waiting", "success", "error"].map(left), ["没做完", "没做完", "完成", "失败"]);
         // 以前没记说到哪的：都在前面
         assert_eq!(kinds(json!({ "role": "assistant", "content": "好", "x_edith_tools": [{ "id": "a", "name": "Bash" }] })), ["a", "好"]);
     }

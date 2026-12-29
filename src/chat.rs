@@ -138,15 +138,13 @@ pub struct Chat {
     pub bubbles: Vec<(usize, [f32; 4])>,
     /// 上一帧看得见的图：路径、留给它的框
     pub pictures: Vec<(String, [f32; 4])>,
-    /// 上一帧看得见的在跑的几行：转圈放在哪
-    pub spins: Vec<[f32; 4]>,
-    /// 正在想的那行露着：立体的环放在哪
-    pub ring: Option<[f32; 4]>,
     /// 最后一条的下沿、正文从哪开始（最后一条露着才有）
     pub end: Option<[f32; 2]>,
-    /// 最后一条下面留多高（放按钮、它在干什么）；再下面那张卡片多高（inset.rs）
+    /// 最后一条下面留多高：先是它那排按钮，再是卡片（inset.rs）和「正在处理」（doing.rs）
     pub foot: f32,
     pub low: f32,
+    /// low 里卡片那部分多高
+    pub cards: f32,
     /// 鼠标在哪（指着的那行亮一点）
     pub mouse: (f32, f32),
     /// 屏幕放大几倍：细边要对到像素上
@@ -184,11 +182,10 @@ impl Chat {
             clip: [0.0; 4],
             bubbles: Vec::new(),
             pictures: Vec::new(),
-            spins: Vec::new(),
-            ring: None,
             end: None,
             foot: 24.0,
             low: 0.0,
+            cards: 0.0,
             scale: 1.0,
             mouse: (-1.0, -1.0),
             sel: None,
@@ -678,7 +675,7 @@ impl Chat {
         }
         self.opened = None;
         let seg = &self.segs[i];
-        let last = seg.pieces[k + 1..].iter().take_while(|p| p.carded() == Some(true)).last().unwrap_or(&seg.pieces[k]);
+        let last = seg.pieces[k + 1..].iter().take_while(|p| p.boxed()).last().unwrap_or(&seg.pieces[k]);
         let y = (near.start..i).map(|i| self.h(i)).sum::<f32>() - self.off + Self::pads(seg).0;
         let over = y + last.y + last.h + 14.0 - room;
         let give = over.min(y + seg.pieces[k].y - 12.0);
@@ -730,8 +727,6 @@ impl Chat {
         self.shown.clear();
         self.bubbles.clear();
         self.pictures.clear();
-        self.spins.clear();
-        self.ring = None;
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let [x0, tw] = column(rect);
         self.clip = clip;
@@ -772,9 +767,9 @@ impl Chat {
             if ready {
                 self.shown.push((i, tx, body_y));
                 // 太长分在几段里的：接着上一段、下面还有的那头不封口
-                let joined = |p: Option<&Piece>| p.is_some_and(|p| p.carded() == Some(true));
-                let more = joined(seg.pieces.first());
-                let on = joined(self.segs.get(i + 1).and_then(|s| s.pieces.first()));
+                let boxed = |p: Option<&Piece>| p.is_some_and(Piece::boxed);
+                let more = i > 0 && boxed(self.segs[i - 1].pieces.last()) && boxed(seg.pieces.first());
+                let on = boxed(seg.pieces.last()) && boxed(self.segs.get(i + 1).and_then(|s| s.pieces.first()));
                 cards(&seg.pieces, [tx, body_y, tw], [more, on], self.scale, clip, quads);
                 for p in seg.pieces.iter().filter(|p| matches!(p.kind, Kind::Press)) {
                     let [x, y, w, h] = press(p, self.text_w(seg));
@@ -787,9 +782,8 @@ impl Chat {
                 draw_seg(i, seg, tx, body_y, self.text_w(seg), clip, range, found, self.here.map(|h| h.1), text, quads);
                 for p in &seg.pieces {
                     if let Kind::Row(row) = &p.kind {
-                        let [spin, ring] = draw_row(row, [tx, body_y + p.y - doc::ROW_V, tw, p.h + 2.0 * doc::ROW_V], clip, self.mouse, self.scale, text, quads);
-                        self.spins.extend(spin);
-                        self.ring = self.ring.or(ring);
+                        let [x, y, w, h] = row_at(p);
+                        draw_row(row, true, [tx + x, body_y + y, w, h], clip, self.mouse, text, quads);
                     }
                     let y = body_y + p.y - doc::PIC_H - 6.0;
                     if let Kind::Picture(path) = &p.kind
@@ -905,7 +899,10 @@ impl Chat {
                 }
                 if let Some(key) = &p.action {
                     match p.kind {
-                        Kind::Row(_) => add(0.0, p.y - doc::ROW_V, w, p.h + 2.0 * doc::ROW_V, Target::Toggle(key.clone())),
+                        Kind::Row(ref row) => {
+                            let [x, y, w, h] = row_area(row, row_at(p));
+                            add(x, y, w, h, Target::Toggle(key.clone()));
+                        }
                         Kind::Press => {
                             let [x, y, w, h] = press(p, w);
                             add(x, y, w, h, Target::Toggle(key.clone()));
@@ -1070,73 +1067,58 @@ fn press(p: &Piece, w: f32) -> [f32; 4] {
     [x, p.y - 5.0, w, p.h + 10.0]
 }
 
-/// 点开的那几行连同里面的内容：圈成一张卡片。open：头一张接着上一段、最后一张下一段还有
+/// 点开了的那行下面，里面的内容圈一个框。open：头一个接着上一段、最后一个下一段还有
 fn cards(pieces: &[Piece], [x, y, w]: [f32; 3], open: [bool; 2], s: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
     let mut from = None;
-    for (k, p) in pieces.iter().enumerate() {
-        let Some(joins) = p.carded() else { continue };
-        let start = from.filter(|_| joins).unwrap_or(k);
-        from = Some(start);
-        if pieces.get(k + 1).is_some_and(|n| n.carded() == Some(true)) {
+    for (k, p) in pieces.iter().enumerate().filter(|p| p.1.boxed()) {
+        let start = *from.get_or_insert(k);
+        if pieces.get(k + 1).is_some_and(Piece::boxed) {
             continue;
         }
-        let (a, b) = (y + pieces[start].y - pieces[start].pads().0, y + p.y + p.h + p.pads().1);
+        from = None;
+        let air = |p: &Piece| if matches!(p.kind, Kind::Row(_)) { doc::AIR } else { 0.0 };
+        let (a, b) = (y + pieces[start].y - pieces[start].pads().0 - air(&pieces[start]), y + p.y + p.h + p.pads().1 + air(p));
         // 不封口的那头画到外面去，切掉
         let [up, down] = [open[0] && start == 0, open[1] && k + 1 == pieces.len()].map(|o| if o { 20.0 } else { 0.0 });
         let cut = [clip[0], if up > 0.0 { clip[1].max(a) } else { clip[1] }, clip[2], if down > 0.0 { clip[3].min(b) } else { clip[3] }];
         if cut[1] < cut[3] && a < clip[3] && b > clip[1] {
-            quads.push(crate::gfx::ring([x, a - up, w, b - a + up + down], s, 8.0, cut));
+            quads.push(crate::gfx::ring([x, a - up, w, b - a + up + down], s, 10.0, cut));
         }
     }
 }
 
-/// 一次操作的那行：除了字都在这里。回来的是转的圈、立体的环放在哪
-fn draw_row(row: &doc::Row, r: [f32; 4], clip: [f32; 4], mouse: (f32, f32), s: f32, text: &mut TextSys, quads: &mut Vec<Quad>) -> [Option<[f32; 4]>; 2] {
-    let ([x, y, w, h], [mut spin, mut ring]) = (r, [None; 2]);
+/// 一次操作的那行：除了字都在这里（字从 x + ROW_TEXT 起，words 宽）。平时只有字，指着的才亮一点。icon：前面的图标画不画（在跑的换成立体的环）
+pub fn draw_row(row: &doc::Row, icon: bool, [x, y, words, h]: [f32; 4], clip: [f32; 4], mouse: (f32, f32), text: &mut TextSys, quads: &mut Vec<Quad>) {
     if y > clip[3] || y + h < clip[1] {
-        return [spin, ring];
+        return;
     }
-    let over = inside(r, mouse.0, mouse.1) && mouse.1 >= clip[1] && mouse.1 < clip[3];
-    // 平时什么都不画；没成的红边，等你的橙边（已经圈在卡片里的不再套一圈）；指着的亮一点
-    if let Some(color) = match row.state {
-        _ if row.open || row.joined => None,
-        doc::State::Fail | doc::State::Denied => Some(look::RED),
-        doc::State::Asks(_) => Some(look::AMBER),
-        _ => None,
-    } {
-        quads.push(Quad { line: crate::gfx::hair(s), ..Quad::new(x, y, w, h, rgba(color, 0.45), 8.0, clip) });
-    }
-    if over && !row.key.is_empty() {
-        quads.push(Quad::new(x, y, w, h, rgba(look::FILL2, 0.7), 8.0, clip));
-    }
-    if row.joined {
-        quads.push(Quad::new(x + doc::ROW_PAD, y, w - doc::ROW_PAD * 2.0, 1.0, rgba(look::FILL2, 1.0), 0.0, clip));
+    let r = row_area(row, [x, y, words, h]);
+    if !row.key.is_empty() && inside(r, mouse.0, mouse.1) && mouse.1 >= clip[1] && mouse.1 < clip[3] {
+        quads.push(Quad::new(r[0], r[1], r[2], r[3], rgba(look::FILL2, 0.7), 6.0, clip));
     }
     let mid = |size: f32| y + (h - size) / 2.0;
-    let mut icon = |icon: Icon, size: u8, x: f32, color: u32| text.push(Src::Icon(icon, size), x, mid(size as f32), clip, color);
-    let mut right = x + w - doc::ROW_PAD - 14.0;
-    if row.key.is_empty() {
-        right += 14.0;
-    } else {
-        icon(if row.open { Icon::Expand } else { Icon::Right }, 14, right, look::FAINT);
+    if icon {
+        let bad = row.state == doc::State::Fail && row.title.is_empty();
+        text.push(Src::Icon(row.icon, 16), x, mid(16.0), clip, if bad { look::RED } else { look::DIM });
     }
-    match row.state {
-        doc::State::Thinking => ring = Some([x + 6.0, mid(24.0), 24.0, 24.0]),
-        state => icon(row.icon, 16, x + doc::ROW_PAD, if state == doc::State::Fail && row.title.is_empty() { look::RED } else { look::DIM }),
+    // 从左往右：改了几行、怎么样了、几步、能不能点开
+    let mut at = x + doc::ROW_TEXT + words;
+    for (sign, n, color) in row.lines.map_or([('+', 0, 0), ('−', 0, 0)], |(a, r)| [('+', a, look::GREEN), ('−', r, look::RED)]) {
+        if n > 0 {
+            let (k, lw, lh) = text.label(&format!("{sign}{n}"), 11.0, false, None);
+            quads.push(Quad::new(at + 8.0, mid(17.0), lw + 8.0, 17.0, tint(color, 0.12), 5.0, clip));
+            text.push(Src::Label(k), at + 12.0, mid(lh), clip, color);
+            at += lw + 16.0;
+        }
     }
-    // 从右往左：几步、怎么样了、改了几行
-    let mut word = |t: &str, size: f32, color: u32, gap: f32| {
+    let mut word = |t: &str, size: f32, color: u32| {
         let (k, lw, lh) = text.label(t, size, false, None);
-        right -= lw + gap;
-        text.push(Src::Label(k), right, mid(lh), clip, color);
-        lw
+        text.push(Src::Label(k), at + 8.0, mid(lh), clip, color);
+        at += lw + 8.0;
     };
-    if !row.count.is_empty() {
-        word(&row.count, 11.5, look::FAINT, 8.0);
-    }
     match row.state {
-        doc::State::Asks(what) => drop(word(what, 12.0, look::AMBER, 8.0)),
-        doc::State::Denied => drop(word("没批准", 12.0, look::RED, 8.0)),
+        doc::State::Asks(what) => word(what, 12.0, look::AMBER),
+        doc::State::Denied => word("没批准", 12.0, look::RED),
         _ => {}
     }
     let mark = match row.state {
@@ -1147,23 +1129,28 @@ fn draw_row(row: &doc::Row, r: [f32; 4], clip: [f32; 4], mouse: (f32, f32), s: f
         doc::State::Fail if !row.title.is_empty() => Some((Icon::Close, look::RED)),
         _ => None,
     };
-    if mark.is_some() || row.state == doc::State::Going {
-        right -= 24.0;
+    if let Some((icon, color)) = mark {
+        text.push(Src::Icon(icon, 15), at + 7.0, mid(15.0), clip, color);
+        at += 22.0;
     }
-    match mark {
-        Some((icon, color)) => text.push(Src::Icon(icon, 15), right, mid(15.0), clip, color),
-        None if row.state == doc::State::Going => spin = Some([right, mid(15.0), 15.0, 15.0]),
-        None => {}
+    if !row.count.is_empty() {
+        let (k, lw, lh) = text.label(&row.count, 11.5, false, None);
+        text.push(Src::Label(k), at + 8.0, mid(lh), clip, look::FAINT);
+        at += lw + 8.0;
     }
-    for (sign, n, color) in row.lines.map_or([('−', 0, 0), ('+', 0, 0)], |(a, r)| [('−', r, look::RED), ('+', a, look::GREEN)]) {
-        if n > 0 {
-            let (k, lw, lh) = text.label(&format!("{sign}{n}"), 11.0, false, None);
-            right -= lw + if sign == '−' || row.lines.is_some_and(|l| l.1 == 0) { 16.0 } else { 11.0 };
-            quads.push(Quad::new(right, mid(17.0), lw + 8.0, 17.0, tint(color, 0.12), 5.0, clip));
-            text.push(Src::Label(k), right + 4.0, mid(lh), clip, color);
-        }
+    if !row.key.is_empty() {
+        text.push(Src::Icon(if row.open { Icon::Expand } else { Icon::Right }, 14), at + 4.0, mid(14.0), clip, look::FAINT);
     }
-    [spin, ring]
+}
+
+/// 段里的一行：图标从哪起、字多宽
+fn row_at(p: &Piece) -> [f32; 4] {
+    [p.x - doc::ROW_TEXT, p.y - doc::ROW_V, p.line_w, p.h + 2.0 * doc::ROW_V]
+}
+
+/// 那行点得到的地方：字和后面跟着的，两头各多一点。words：字多宽
+pub fn row_area(row: &doc::Row, [x, y, words, h]: [f32; 4]) -> [f32; 4] {
+    [x - 6.0, y, doc::ROW_TEXT + words + row.tail() + 10.0, h]
 }
 
 /// 一段的底板、记号、选中的底色和文字
@@ -1288,6 +1275,24 @@ mod tests {
 
     /// 点开的那行和里面的内容圈成一张；太长分在两段里的，接头那里不封口
     #[test]
+    fn steps_sit_close_and_the_box_has_room() {
+        let mut fs = FontSystem::new();
+        let mut chat = Chat::new();
+        chat.width = 800.0;
+        let row = |joined| Line::Row(Box::new(doc::Row { key: "k".into(), title: "读文件".into(), joined, open: !joined, ..Default::default() }));
+        let more = || Line::Detail { text: "里面的".into(), tone: doc::Tone::Mono };
+        chat.push_message(MsgView { id: "m".into(), user: false, lines: vec![row(false), row(false), row(true), row(true), more(), row(true), row(false)] }, false);
+        chat.layout_sync(0, &mut fs, 700.0);
+        // 每一块上面空多少：并排的两行挨着，框里的贴着，框的边上多空一点
+        let ends = |p: &Piece| [p.y - p.pads().0, p.y + p.h + p.pads().1];
+        let gaps: Vec<_> = chat.segs[0].pieces.windows(2).map(|w| (ends(&w[1])[0] - ends(&w[0])[1]).round()).collect();
+        assert_eq!(gaps, [2.0, 2.0 + doc::AIR, 0.0, 0.0, 0.0, 2.0 + doc::AIR]);
+        // 收起来的几步没做成：红叉在前面，后面不再留地方
+        let tail = |title: &str, state| doc::Row { title: title.into(), state, ..Default::default() }.tail();
+        assert_eq!([tail("", doc::State::Fail), tail("读文件", doc::State::Fail)], [0.0, 23.0]);
+    }
+
+    #[test]
     fn an_opened_step_is_one_card() {
         let piece = |kind: Kind, y: f32| doc::blank(kind, y, 20.0);
         let of = |open: [bool; 2], pieces: &[Piece]| {
@@ -1295,11 +1300,14 @@ mod tests {
             cards(pieces, [10.0, 100.0, 300.0], open, 2.0, [0.0, 0.0, 400.0, 900.0], &mut quads);
             quads.iter().map(|q| (q.rect[1], q.rect[1] + q.rect[3], q.clip[1], q.clip[3], q.line)).collect::<Vec<_>>()
         };
-        let two = [piece(Kind::Detail, 10.0), piece(Kind::Detail, 40.0)];
-        // 一张：从头一块的上边到最后一块的下边
-        assert_eq!(of([false; 2], &two), [(108.0, 168.0, 0.0, 900.0, 1.0)]);
-        assert_eq!(of([true, false], &two), [(88.0, 168.0, 108.0, 900.0, 1.0)]);
-        assert_eq!(of([false, true], &two), [(108.0, 188.0, 0.0, 168.0, 1.0)]);
+        let row = |joined| Kind::Row(Box::new(doc::Row { joined, open: true, ..Default::default() }));
+        // 一张：从头一块的上边到最后一块的下边；点开了的那行自己在上面，不圈
+        let two = [piece(Kind::Detail { first: true }, 10.0), piece(Kind::Detail { first: false }, 40.0)];
+        assert_eq!(of([false; 2], &two), [(102.0, 168.0, 0.0, 900.0, 1.0)]);
+        assert_eq!(of([true, false], &two), [(82.0, 168.0, 102.0, 900.0, 1.0)]);
+        assert_eq!(of([false, true], &two), [(102.0, 188.0, 0.0, 168.0, 1.0)]);
+        let [a, b] = [10.0, 110.0].map(|y| [piece(row(false), y), piece(row(true), y + 30.0), piece(Kind::Detail { first: false }, y + 60.0)]);
+        assert_eq!(of([false; 2], &[a, b].concat()).iter().map(|q| (q.0, q.1)).collect::<Vec<_>>(), [(131.0, 198.0), (231.0, 298.0)]);
         assert!(of([false; 2], &[piece(Kind::Rule, 0.0)]).is_empty());
     }
 
@@ -1412,6 +1420,8 @@ mod tests {
         chat.layout_sync(0, &mut fs, 700.0);
         chat.shown = vec![(0, 10.0, 20.0)];
         let areas = chat.areas();
+        // 那行只有字那么宽，图标和正文左边对齐
+        assert!(areas[0].0[0] == 10.0 - 6.0 && areas[0].0[2] < 200.0 && chat.segs[0].pieces[0].x == doc::ROW_TEXT, "{areas:?}");
         let link = Target::Link("https://a.example/x".into());
         assert!(matches!(&areas[..], [(_, Target::Toggle(k)), (_, l), (_, Target::CopyCode(0, _))] if k == "t1" && *l == link), "{areas:?}");
         for (r, t) in &areas {

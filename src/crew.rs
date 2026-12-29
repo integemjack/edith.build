@@ -183,9 +183,11 @@ impl State {
         if self.crewed() { self.aide.untell_agent(id, item) } else { self.brain.untell_agent(id, item) }
     }
 
-    /// 开着助手页就叫那头说（卡片也开着的要每一步），离开了就不用说了
+    /// 开着助手页就叫那头说（卡片也开着、有在干的要每一步，要了就一直要），离开了就不用说了
     pub fn follow_crew(&mut self) {
-        let want = (self.crewed() && self.aide.crew.able).then_some(self.panel.shown);
+        let crew = &self.aide.crew;
+        let every = self.panel.shown || crew.watching == Some(true) || crew.all.iter().any(Rec::running);
+        let want = (self.crewed() && crew.able).then_some(every);
         self.aide.watch_crew(want);
         if want != Some(true) {
             self.aide.crew.seek = None;

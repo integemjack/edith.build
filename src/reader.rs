@@ -414,8 +414,12 @@ impl State {
                     if own.is_empty() && on.is_none() {
                         continue;
                     }
-                    if matches!(hit, Hit::Said(_) | Hit::Leaf(_) | Hit::Files(crate::files::Do::Fold)) && raw.starts_with(['▸', '▾']) {
-                        let open = raw.starts_with('▾');
+                    let open = match hit {
+                        Hit::Going(n) => self.strip.open(n),
+                        Hit::Said(_) | Hit::Leaf(_) | Hit::Files(crate::files::Do::Fold) => raw.starts_with(['▸', '▾']).then(|| raw.starts_with('▾')),
+                        _ => None,
+                    };
+                    if let Some(open) = open {
                         // macOS 上这个库不报展开没有，写成说明
                         if cfg!(target_os = "macos") {
                             n.set_description(if open { "展开着" } else { "收着" });

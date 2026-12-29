@@ -243,12 +243,12 @@ impl State {
     }
 
     /// 它要做的事在等用户点头
-    fn asking_for(&self, r: &Rec) -> Option<String> {
+    pub fn asking_for(&self, r: &Rec) -> Option<String> {
         self.crew_asks(&r.id)
     }
 
     /// 第二行：在做什么、交回了什么，和它的颜色
-    fn doing_now(&self, r: &Rec) -> (String, u32) {
+    pub fn doing_now(&self, r: &Rec) -> (String, u32) {
         if let Some(what) = self.asking_for(r) {
             return (format!("等你批准：{what}"), look::AMBER);
         }

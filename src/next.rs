@@ -214,6 +214,7 @@ impl State {
                     self.visit(&raw(&kid.id).to_lowercase(), o);
                 }
             }
+            Hit::Going(n) => self.open_going(n),
             Hit::KidWaits => {
                 if let Some(id) = self.kids_doing().into_iter().find(|k| k.1).map(|k| raw(k.0).to_lowercase()) {
                     self.visit(&id, o);

@@ -22,7 +22,7 @@ use crate::pages::{Kind, Page};
 use crate::parley::{self, In, Parley};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::settings::Tab;
-use crate::shapes::{self, Shape, Sign};
+use crate::shapes::{Shape, Sign};
 use crate::text::Src;
 use crate::timeline::{self, Track};
 use crate::usage::Rest;
@@ -635,9 +635,9 @@ impl Aide {
     }
 
     /// 正在用的工具：编号、哪一类
-    pub fn using(&self) -> Option<(String, Shape)> {
-        let s = |k: &str| self.state["doing"][k].as_str().unwrap_or("");
-        (!s("name").is_empty()).then(|| (s("id").to_string(), shapes::of_tool(s("name"))))
+    pub fn using(&self) -> Option<Tool> {
+        let s = |k: &str| self.state["doing"][k].as_str().unwrap_or("").to_string();
+        (!s("name").is_empty()).then(|| Tool { id: s("id"), name: s("name"), brief: s("brief"), status: "在跑", ..Tool::default() })
     }
 
     /// 正在写回答

@@ -7,8 +7,9 @@
 use crate::look;
 use super::*;
 
-/// 离上面多远
-const GAP: f32 = 4.0;
+/// 离上面多远、离下面「正在处理」多远
+const GAP: f32 = 8.0;
+const LOW: f32 = 6.0;
 
 /// 摆在哪：左上角、看得见的范围（左、上、右、下）。None 是在量高
 pub type Seat = Option<([f32; 2], [f32; 4])>;
@@ -92,16 +93,20 @@ impl State {
         }
     }
 
-    /// 排版前：给它留多高
+    /// 排版前：给卡片、「正在处理」留多高
     pub fn seat_inset(&mut self, list: [f32; 4], shown: bool) {
-        let high = if shown { self.inset(chat::column(list)[1], None, &mut Vec::new()) } else { 0.0 };
-        self.chat.low = if high > 0.0 { GAP + high + 10.0 } else { 0.0 };
+        let w = chat::column(list)[1];
+        let high = if shown { self.inset(w, None, &mut Vec::new()) } else { 0.0 };
+        self.chat.cards = if high > 0.0 { GAP + high + LOW } else { 0.0 };
+        let doing = if shown { self.seat_doing(w) } else { 0.0 };
+        // 卡片在最下面的，离输入框再远一点
+        self.chat.low = self.chat.cards + if doing == 0.0 && high > 0.0 { 4.0 } else { doing };
     }
 
-    /// 画在最后一条（和它下面那排按钮、在干什么）下面
+    /// 画在最后一条（和它下面那排按钮）下面，「正在处理」在它下面
     pub fn draw_inset(&mut self, list: [f32; 4], quads: &mut Vec<Quad>) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
-        if let Some([x, y]) = self.chat.end.map(|[x, y]| [x, y + self.chat.foot + GAP]).filter(|e| self.chat.low > 0.0 && e[1] < clip[3]) {
+        if let Some([x, y]) = self.chat.end.map(|[x, y]| [x, y + self.chat.foot + GAP]).filter(|e| self.chat.cards > 0.0 && e[1] < clip[3]) {
             self.inset(chat::column(list)[1], Some(([x, y], clip)), quads);
         }
     }

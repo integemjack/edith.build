@@ -1313,7 +1313,7 @@ mod tests {
             let one = |running: bool| peek.behind().into_iter().find(|d| d.running == running && d.due != running);
             let debug = || std::fs::read_to_string(home.join("debug")).unwrap_or_default();
             // 管道看最后一个；它早就完了的也是
-            for (line, code) in [("sleep 1 | sh -c 'sleep 2.5; exit 5' &", 5), ("sleep 2.5 | sh -c 'exit 6' &", 6), ("sh -c 'sleep 2.5; exit 0' &", 0)] {
+            for (line, code) in [("sleep 1 | sh -c 'sleep 3.5; exit 5' &", 5), ("sleep 3.5 | sh -c 'exit 6' &", 6), ("sh -c 'sleep 3.5; exit 0' &", 0)] {
                 keys.write_all(format!("{line}\r").as_bytes()).unwrap();
                 until("放到后台", &|| one(true).is_some());
                 keys.write_all(b"echo h").unwrap();
@@ -1337,9 +1337,9 @@ mod tests {
                 }
             }
             // 前台正忙着时完的：先说跑完了，闲下来再补上
-            keys.write_all(b"sh -c 'sleep 2; exit 7' &\r").unwrap();
+            keys.write_all(b"sh -c 'sleep 4; exit 7' &\r").unwrap();
             until("放到后台", &|| one(true).is_some());
-            keys.write_all(b"sleep 9\r").unwrap();
+            keys.write_all(b"sleep 11\r").unwrap();
             until("前台忙时跑完", &|| one(false).is_some());
             assert!(peek.front.look(None).is_some(), "{program}");
             until("补上", &|| one(false).is_some_and(|d| d.code == Some(7)));
@@ -1361,13 +1361,13 @@ mod tests {
             // 拖窗口、里面哪个先完了，都打断不了 wait
             if !fish {
                 let t = Instant::now();
-                keys.write_all(b"sh -c 'sleep 2; exit 3' & sleep 5 &\r").unwrap();
+                keys.write_all(b"sh -c 'sleep 3; exit 3' & sleep 6 &\r").unwrap();
                 until("放到后台", &|| one(true).is_some());
                 keys.write_all(b"wait; echo waited-$((40+2))\r").unwrap();
                 until("在等", &|| peek.front.look(None).is_some());
                 pty.on_resize(size(100));
                 until("等完", &|| text().contains("waited-42"));
-                assert!(t.elapsed().as_secs() >= 5, "{program}：wait 提早回来了");
+                assert!(t.elapsed().as_secs() >= 6, "{program}：wait 提早回来了");
             }
             keys.write_all(b"exit\rexit\r").unwrap();
             drop((peek, keys, pty));

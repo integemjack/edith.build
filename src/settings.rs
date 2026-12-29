@@ -504,7 +504,7 @@ impl State {
         y += part;
         self.card([x, y, w, row], row, clip, quads);
         let full = self.kept.borrow().full();
-        let (now, detail) = if full { ("完整", "显示思考过程；连着的几步都做完了收成一行") } else { ("精简", "不显示思考过程；连着的几步收成一行，还在做时是最后一步") };
+        let (now, detail) = if full { ("完整", "显示思考过程；连着的几步都做完了收成一行") } else { ("精简", "不显示思考过程；连着的几步收成一行") };
         let on = |on: bool| if on { look::TINT } else { look::FILL3 };
         let left = self.buttons(x + w - 14.0, y + 12.0, &[("完整", on(full), Hit::Full(true)), ("精简", on(!full), Hit::Full(false))], clip, quads);
         self.words(now, 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);

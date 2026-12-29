@@ -425,6 +425,8 @@ enum Hit {
     Field(usize),
     /// Agent 树：开关、停掉选中的
     Tree,
+    /// 在跑的第几件（doing.rs）
+    Going(usize),
     /// 右边卡片标题栏上的（cards.rs）
     Card(cards::Do),
     StopAgent,
@@ -3093,7 +3095,7 @@ impl State {
             over.push(Quad::fill(r, if over_it { look::FILL2 } else { look::BG }, 17.0, NO_CLIP));
             self.text.top = true;
             // 下面有张卡片等着你
-            self.text.push(Src::Icon(icon::Icon::Down, 16), r[0] + 9.0, r[1] + 9.0, NO_CLIP, if self.chat.low > 0.0 { look::AMBER } else { look::SOFT });
+            self.text.push(Src::Icon(icon::Icon::Down, 16), r[0] + 9.0, r[1] + 9.0, NO_CLIP, if self.chat.cards > 0.0 { look::AMBER } else { look::SOFT });
             self.text.top = false;
             self.hits.push((r, Hit::Bottom));
         }

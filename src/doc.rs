@@ -64,7 +64,7 @@ pub enum Line {
     Picture { path: String, alt: String },
 }
 
-/// 一次操作的那行，和 Friday 的一个样：图标、加粗的名字、说明（放不下的省略），右边是改了几行、怎么样了、几步、›
+/// 一次操作的那行：图标、加粗的名字、说明（放不下的省略），后面跟着改了几行、怎么样了、几步、›。和正文左边对齐，字多宽就多宽，不画底
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     /// 点了切换它
@@ -77,7 +77,7 @@ pub struct Row {
     /// 收起来的几步：「3 步」，还在做的是「+2」
     pub count: String,
     pub open: bool,
-    /// 几步收在一起、点开了的：和上面那行连成一块
+    /// 几步收在一起、点开了的：在下面那个框里
     pub joined: bool,
     /// 点了到卡片里看，不在这里展开
     pub leads: bool,
@@ -88,9 +88,8 @@ pub enum State {
     /// 做完了、没什么要说的
     #[default]
     Quiet,
+    /// 还在跑：写在最下面「正在处理」那里（doing.rs），图标是立体的环
     Going,
-    /// 正在想：图标换成立体的环
-    Thinking,
     Queued,
     /// 等你：点头、回答、填密钥
     Asks(&'static str),
@@ -109,7 +108,7 @@ impl Row {
     /// 念出来的（读屏软件）
     pub fn says(&self) -> String {
         let state = match self.state {
-            State::Quiet | State::Thinking => "",
+            State::Quiet => "",
             State::Going => " · 在跑",
             // 等额度、等网、等服务的，说明里已经写着
             State::Queued if crate::usage::waits(&self.text) => "",
@@ -123,24 +122,28 @@ impl Row {
         self.words() + state
     }
 
-    /// 右边那些占多宽
-    fn tail(&self) -> f32 {
+    /// 字后面跟着的那些占多宽
+    pub fn tail(&self) -> f32 {
         let state = match self.state {
-            State::Quiet | State::Thinking => 0.0,
-            State::Asks(what) => measure(what, 12.0, false) + 8.0,
-            State::Denied => 44.0,
-            _ => 24.0,
+            State::Quiet | State::Going => 0.0,
+            // 收起来的几步：前面已经是红叉了
+            State::Fail if self.title.is_empty() => 0.0,
+            State::Asks(what) => measure(what, 12.0, false) + 10.0,
+            State::Denied => 46.0,
+            _ => 23.0,
         };
-        let changed = self.lines.map_or(0.0, |(a, r)| [a, r].into_iter().filter(|n| *n > 0).map(|n| measure(&n.to_string(), 11.0, false) + 20.0).sum::<f32>() + 8.0);
+        let changed = self.lines.map_or(0.0, |(a, r)| [a, r].into_iter().filter(|n| *n > 0).map(|n| measure(&n.to_string(), 11.0, false) + 22.0).sum::<f32>());
         let count = if self.count.is_empty() { 0.0 } else { measure(&self.count, 11.5, false) + 10.0 };
-        ROW_PAD + 14.0 + 8.0 + state + changed + count
+        state + changed + count + if self.key.is_empty() { 0.0 } else { 20.0 }
     }
 }
 
-/// 那行的字从哪开始（前面是图标）、离边多远、字上下留多少
-pub const ROW_TEXT: f32 = 34.0;
-pub const ROW_PAD: f32 = 10.0;
+/// 那行的字从哪开始（前面是图标，图标和正文左边对齐）、字上下留多少；点开的在下面的框里，离框多远
+pub const ROW_TEXT: f32 = 24.0;
 pub const ROW_V: f32 = 5.0;
+pub const BOX: f32 = 12.0;
+/// 框的头尾是一行操作的，上下再空一点
+pub const AIR: f32 = 4.0;
 
 /// 气泡里的字离边多远；上面那行标注离气泡里的字多远
 pub const BUBBLE_PAD: [f32; 2] = [14.0, 9.0];
@@ -223,8 +226,8 @@ pub enum Kind {
     Picture(String),
     /// 一次操作的那行
     Row(Box<Row>),
-    /// 那行点开了，下面的内容
-    Detail,
+    /// 那行点开了，下面框里的内容；first：框从这里开始
+    Detail { first: bool },
     /// 气泡上面的标注
     Cap,
     /// 居中的一行，两边带不带线
@@ -281,8 +284,11 @@ impl Piece {
                 (q + x, cw + 1.0)
             }
             Kind::Rule | Kind::Cap | Kind::Middle(_) | Kind::Press => (q, w - q),
-            Kind::Row(row) => (ROW_TEXT, w - ROW_TEXT - row.tail()),
-            Kind::Detail => (ROW_TEXT, w - ROW_TEXT - ROW_PAD),
+            Kind::Row(row) => {
+                let pad = if row.joined { BOX } else { 0.0 };
+                (pad + ROW_TEXT, w - pad * 2.0 - ROW_TEXT - row.tail())
+            }
+            Kind::Detail { .. } => (BOX, w - BOX * 2.0),
         };
         (x, pw.max(40.0))
     }
@@ -293,7 +299,7 @@ impl Piece {
             Kind::Cell { .. } => (CELL_GAP, CELL_GAP),
             Kind::Picture(_) => (PIC_H + 10.0, 2.0),
             Kind::Row(_) => (ROW_V, ROW_V),
-            Kind::Detail => (2.0, 8.0),
+            Kind::Detail { first } => (if *first { 8.0 } else { 2.0 }, 8.0),
             Kind::Cap => (0.0, CAP_GAP),
             Kind::Press => (10.0, 6.0),
             _ => (0.0, 0.0),
@@ -312,13 +318,9 @@ impl Piece {
         }
     }
 
-    /// 在一张卡片里吗（点开的那行、收在一起的几步、里面的内容）；接着上面那块的是 Some(true)
-    pub fn carded(&self) -> Option<bool> {
-        match &self.kind {
-            Kind::Detail => Some(true),
-            Kind::Row(row) => (row.open || row.joined).then_some(row.joined),
-            _ => None,
-        }
+    /// 在点开的那个框里吗（收在一起的几步、里面的内容）；点了的那行自己在框上面
+    pub fn boxed(&self) -> bool {
+        matches!(&self.kind, Kind::Detail { .. }) || matches!(&self.kind, Kind::Row(row) if row.joined)
     }
 
     /// 占满整行宽的（代码、表格、横线、能展开的行）：气泡里有它就不缩
@@ -828,6 +830,11 @@ pub fn restart(lines: &[Line], ctx: &[Ctx], k: usize) -> usize {
     k
 }
 
+/// 这一行上面就是点开了的那行：框从这里开始
+fn heads(lines: &[Line], i: usize) -> bool {
+    matches!(i.checked_sub(1).map(|i| &lines[i]), Some(Line::Row(row)) if !row.joined)
+}
+
 /// 独立成段的公式最多几行
 const MATH_LINES: usize = 80;
 
@@ -985,7 +992,15 @@ impl<'a> Builder<'a> {
         match &lines[i] {
             Line::Row(row) => {
                 let base = sans(SMALL, 18.0, if row.icon == Icon::Warn { look::RED } else { look::DIM });
-                let d = self.start(Kind::Row(row.clone()), if row.joined { 0.0 } else { 2.0 }, 0);
+                let joined = |i: usize| matches!(&lines[i], Line::Row(row) if row.joined);
+                let gap = match (i > 0 && joined(i - 1), row.joined) {
+                    (false, false) => 2.0,
+                    (true, true) => 0.0,
+                    (false, true) if !heads(lines, i) => 0.0,
+                    // 框的边上
+                    _ => 2.0 + AIR,
+                };
+                let d = self.start(Kind::Row(row.clone()), gap, 0);
                 d.action = Some(row.key.clone()).filter(|k| !k.is_empty());
                 // 名字加粗、深一点
                 let name = crate::kin::mentions(&row.title).0.len();
@@ -1037,8 +1052,9 @@ impl<'a> Builder<'a> {
                     Tone::Add => mono(12.0, 18.0, look::GREEN),
                     Tone::Del => mono(12.0, 18.0, look::RED),
                 };
-                if !matches!(self.draft, Some(Draft { kind: Kind::Detail, .. })) {
-                    self.start(Kind::Detail, 0.0, 0);
+                if !matches!(self.draft, Some(Draft { kind: Kind::Detail { .. }, .. })) {
+                    let first = heads(lines, i);
+                    self.start(Kind::Detail { first }, if first { 2.0 } else { 0.0 }, 0);
                 }
                 self.draft.as_mut().unwrap().lines.push((text.clone(), AttrsList::new(&base), None));
                 Ctx::None
