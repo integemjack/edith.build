@@ -44,6 +44,24 @@ pub struct Over {
     pub name: String,
     /// 跑了几秒
     pub took: i64,
+    pub code: Option<i32>,
+}
+
+impl Over {
+    /// 成没成、用了多久
+    fn words(&self) -> String {
+        let how = how(self.code);
+        if self.took > 0 { format!("终端里{how}，用了 {}", usage::countdown(self.took)) } else { format!("终端里{how}") }
+    }
+}
+
+/// 跑完了的怎么说。shell 没说退出码的只说跑完了
+pub fn how(code: Option<i32>) -> String {
+    match code {
+        Some(c) if crate::codes::failed(c) => format!("出错了（退出码 {c}）"),
+        Some(0) => "跑完了，没出错".into(),
+        _ => "跑完了".into(),
+    }
 }
 
 impl Left {
@@ -59,7 +77,7 @@ impl Left {
         let Entry::Occupied(mut w) = was else { return None };
         let told = std::mem::replace(&mut w.get_mut().1, true);
         let tell = tell && crate::term::halted(&a).is_none();
-        (!told && tell).then(|| Over { took: a.since - w.get().0, place: a.place, id: a.id, name: a.name })
+        (!told && tell).then(|| Over { took: a.since - w.get().0, place: a.place, id: a.id, name: a.name, code: a.code })
     }
 
     /// host 那台现在有哪些；ours：这个程序自己开着的。别的电脑上停掉的（stopped）不说
@@ -120,7 +138,7 @@ impl App {
         for o in over {
             let at = o.place.host.as_ref().map_or_else(|| o.place.name(), |h| machines::title(h));
             let title = format!("{} · {at}", notify::short(&o.name, 40));
-            let words = if o.took > 0 { format!("终端里跑完了，用了 {}", usage::countdown(o.took)) } else { "终端里跑完了".into() };
+            let words = o.words();
             if notify::show(&title, &words, notify::To { place: Some(o.place), id: o.id, shell: true }) {
                 st.window.request_user_attention(Some(UserAttentionType::Informational));
             }
@@ -230,6 +248,19 @@ mod tests {
         // 会话的后台命令、旧的后台程序（没说在跑什么）、退掉了的不算
         let odd = |busy: bool, since: i64| [with(one("丁", busy, since), "conversationID", json!("S")), with(one("戊", busy, since), "doing", Value::Null), with(one("己", busy, since), "running", json!(busy))];
         assert_eq!([hear(&odd(true, 1)), hear(&odd(false, 9))], [none.clone(), none]);
+    }
+
+    #[test]
+    fn says_how_it_went() {
+        let words = |code: Option<i32>, took: i64| Over { place: Place { host: None, dir: "/w".into() }, id: "x".into(), name: "make".into(), took, code }.words();
+        assert_eq!([words(None, 0), words(Some(0), 65), words(Some(2), 65)], ["终端里跑完了", "终端里跑完了，没出错，用了 1 分 5 秒", "终端里出错了（退出码 2），用了 1 分 5 秒"]);
+        // 自己按 Ctrl+C、Ctrl+Z 弄停的不算出错；被人杀掉的算
+        assert_eq!([130, 146, 148, -1073741510, 137, -1].map(crate::codes::failed), [false, false, false, false, true, true]);
+        assert_eq!(words(Some(130), 0), "终端里跑完了");
+        // 远程的由那台说；在跑的没有
+        let t = |busy: bool, code: Value| json!({ "id": "a", "conversationID": "", "running": true, "directory": "/w", "doing": "make", "busy": busy, "code": code });
+        let of = |t: &Value| Afoot::of(Some("x"), t).remove(0).0.failed();
+        assert_eq!([of(&t(false, json!(2))), of(&t(false, json!(0))), of(&t(false, Value::Null)), of(&t(true, json!(2)))], [Some(2), None, None, None]);
     }
 
     #[test]

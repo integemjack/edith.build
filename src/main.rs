@@ -28,6 +28,7 @@ mod crew;
 mod channels;
 mod chat;
 mod code;
+mod codes;
 mod composer;
 mod context;
 mod crash;

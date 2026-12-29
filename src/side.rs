@@ -783,19 +783,22 @@ impl State {
         if over {
             quads.push(self.tint(r, look::FILL1, 6.0, list));
         }
-        self.text.push(Src::Icon(Icon::Terminal, 14), 16.0, y + 7.0, list, if a.running { look::ACCENT } else { look::GREEN });
+        self.text.push(Src::Icon(Icon::Terminal, 14), 16.0, y + 7.0, list, if a.running { look::ACCENT } else if a.failed().is_some() { look::RED } else { look::GREEN });
         // 让它停了的：过一阵还在跑，就是没理会
         let halted = halted(&a).filter(|_| a.running);
         let stopping = halted.and_then(|t| STUBBORN.checked_sub(t));
+        let ended = format!("终端里{}，还没看", crate::news::how(a.code));
         let (says, short) = match halted {
             Some(_) if stopping.is_some() => ("正在停", Some("正在停")),
             Some(_) => ("没停下来，还在跑", Some("没停下")),
             None if a.running => (if a.group > 0 { "终端里放到后台在跑" } else { "终端里在跑" }, None),
-            None => (if a.group > 0 { "终端里放到后台的跑完了，还没看" } else { "终端里跑完了，还没看" }, None),
+            None if a.group > 0 => ("终端里放到后台的跑完了，还没看", None),
+            None => (&*ended, a.failed().map(|_| "出错了")),
         };
         if let Some(left) = stopping {
             self.wake_by(Instant::now() + left);
         }
+        let failed = a.failed().is_some();
         let says = format!("{says}：{}\n{}", a.name, a.place.detail());
         self.name(&says, r, None);
         self.hint(&says, [14.0, y + 5.0, 18.0, 18.0], list);
@@ -812,7 +815,7 @@ impl State {
         } else {
             let since = when::since(a.since, now);
             let (key, lw, lh) = self.text.label(short.unwrap_or(&since), 11.0, false, None);
-            self.text.push(Src::Label(key), right - lw, y + (ROW_H - lh) / 2.0, list, look::FAINT);
+            self.text.push(Src::Label(key), right - lw, y + (ROW_H - lh) / 2.0, list, if failed { look::RED } else { look::FAINT });
             right - lw
         };
         self.words(&a.name, 13.5, false, TEXT, y + 4.0, left - 8.0 - TEXT, list, look::SOFT);

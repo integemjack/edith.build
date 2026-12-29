@@ -26,6 +26,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::brain::parse_iso;
 use crate::cards::Card;
+use crate::codes::Kit;
 use crate::rail::Of;
 use crate::gfx::{Quad, rgba};
 use crate::look;
@@ -159,15 +160,32 @@ pub fn far_shell(place: &Place) -> Option<(String, Vec<String>)> {
     Some((crate::install::program(), args))
 }
 
-/// 起什么：本机是默认的登录 shell；远程 ssh 过去
-fn shell_for(place: &Place) -> (Option<Shell>, Option<std::path::PathBuf>) {
-    match far_shell(place) {
-        Some((program, args)) => (Some(Shell::new(program, args)), None),
-        None => {
-            let given = std::env::var("EDITH_SHELL").ok().map(|s| Shell::new(s, Vec::new()));
-            (given, Some(place.dir.clone().into()))
-        }
+/// 起什么、是不是 /usr/bin/login 起的、带了什么：本机是默认的登录 shell；远程 ssh 过去
+fn shell_for(place: &Place) -> (Option<Shell>, bool, Option<Kit>) {
+    if let Some((program, args)) = far_shell(place) {
+        return (Some(Shell::new(program, args)), false, None);
     }
+    let given = std::env::var("EDITH_SHELL").ok();
+    // macOS 上默认的那种由 /usr/bin/login 起，是登录的
+    let login = cfg!(target_os = "macos") && given.is_none();
+    let default = || if cfg!(windows) { Some("powershell".into()) } else { std::env::var("SHELL").ok() };
+    let kit = given.clone().or_else(default).and_then(|program| Some((crate::codes::kit(&program, login)?, program)));
+    let shell = match &kit {
+        Some((k, program)) if !login => Some(Shell::new(program.clone(), k.args.clone())),
+        // 只多一个环境变量的（zsh）照默认的起
+        Some((k, program)) if k.env.is_none() => login_shell(program, &k.args),
+        _ => given.map(|s| Shell::new(s, Vec::new())),
+    };
+    (shell, login, kit.map(|k| k.0))
+}
+
+/// alacritty 在 macOS 上默认那样起，多带几个参数
+fn login_shell(program: &str, args: &[String]) -> Option<Shell> {
+    let (user, home) = (std::env::var("USER").ok()?, std::env::var("HOME").ok()?);
+    let quiet = std::path::Path::new(&home).join(".hushlogin").exists();
+    let line: Vec<String> = std::iter::once(program).chain(args.iter().map(String::as_str)).map(|a| format!("'{}'", a.replace('\'', r"'\''"))).collect();
+    let args = [if quiet { "-qflp" } else { "-flp" }, &user, "/bin/zsh", "-fc", &format!("exec {}", line.join(" "))].map(str::to_string);
+    Some(Shell::new("/usr/bin/login".into(), args.to_vec()))
 }
 
 impl Terminal {
@@ -178,12 +196,14 @@ impl Terminal {
         if place.host.is_none() && !std::path::Path::new(&place.dir).is_dir() {
             return Err(std::io::Error::other(format!("工作目录找不到了：{}", place.dir)));
         }
-        let (shell, working_directory) = shell_for(place);
+        let (shell, login, kit) = shell_for(place);
+        let working_directory = place.host.is_none().then(|| place.dir.clone().into());
         let mut env = HashMap::from([("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "EDITH")].map(|(k, v)| (k.to_string(), v.to_string())));
         // 从访达打开的没有语言设置：shell 会把汉字当一个个字节
         if cfg!(unix) && ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|k| std::env::var_os(k).is_none_or(|v| v.is_empty())) {
             env.insert("LC_CTYPE".into(), if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }.into());
         }
+        env.extend(kit.as_ref().and_then(|k| k.env.clone()));
         let options = Options { shell, working_directory, env, ..Default::default() };
         // 起它的那边不理会 Ctrl+C（单独成组起的），会一路传下去：里面的命令会停不掉
         #[cfg(windows)]
@@ -191,8 +211,7 @@ impl Terminal {
             _ = windows::Win32::System::Console::SetConsoleCtrlHandler(None, false);
         }
         let pty = crate::net::alone(|| tty::new(&options, window(size), 0))?;
-        let login = cfg!(target_os = "macos") && options.shell.is_none();
-        let peek = if place.host.is_none() { Peek::start(&pty, login, place.name(), ears.wake.clone()) } else { None };
+        let peek = if place.host.is_none() { Peek::start(&pty, login, kit.map(|k| k.codes), place.name(), ears.wake.clone()) } else { None };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, ears.clone())));
         // true：shell 退了，先把它最后说的读完
         let run = EventLoop::new(term.clone(), ears.clone(), pty, true, false)?;
@@ -588,7 +607,7 @@ impl Mine {
     fn doing(&self) -> Vec<(Afoot, bool)> {
         let Some(p) = self.t.peek.as_ref().filter(|_| !self.t.ended) else { return Vec::new() };
         let one = |d: Doing| {
-            let a = Afoot { place: self.place.clone(), id: p.id.clone(), group: d.group, stops: true, name: d.name, since: d.since, running: d.running };
+            let a = Afoot { place: self.place.clone(), id: p.id.clone(), group: d.group, stops: true, name: d.name, since: d.since, running: d.running, code: d.code };
             let due = d.due && halted(&a).is_none();
             (a, due)
         };
@@ -667,6 +686,8 @@ pub struct Afoot {
     /// 从什么时候起在跑、什么时候跑完的
     pub since: i64,
     pub running: bool,
+    /// 跑完了的：退出码。不知道是 None
+    pub code: Option<i32>,
 }
 
 impl Afoot {
@@ -675,7 +696,7 @@ impl Afoot {
         let (Some(id), Some(dir)) = (t["id"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true), t["directory"].as_str()) else { return Vec::new() };
         let one = |v: &Value, name: &str, group: u32, running: bool| {
             let place = Place { host: host.map(str::to_string), dir: dir.into() };
-            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: name.into(), since: parse_iso(v["since"].as_str().unwrap_or("")), running }, v["unseen"] == true)
+            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: name.into(), since: parse_iso(v["since"].as_str().unwrap_or("")), running, code: v["code"].as_i64().map(|c| c as i32).filter(|_| !running) }, v["unseen"] == true)
         };
         let front = t["doing"].as_str().map(|name| one(t, name, 0, t["busy"] == true));
         let behind = |key: &str, running: bool| {
@@ -683,6 +704,11 @@ impl Afoot {
             all.filter_map(|b| Some(one(b, b["name"].as_str()?, b["group"].as_u64()? as u32, running))).collect::<Vec<_>>()
         };
         front.into_iter().chain(behind("background", true)).chain(behind("finished", false)).collect()
+    }
+
+    /// 跑完了、出错了：退出码是几
+    pub fn failed(&self) -> Option<i32> {
+        self.code.filter(|c| crate::codes::failed(*c))
     }
 
     /// 是同一件
@@ -2133,12 +2159,13 @@ mod tests {
         let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
         // Windows 上问不到参数
         let (brief, long, short, name) = if cfg!(windows) { ("ping -n 6 127.0.0.1", "ping -n 300 127.0.0.1", "ping", "ping") } else { ("sleep 4", "sleep 300", "sleep 4", "sleep 300") };
-        if cfg!(unix) {
-            unsafe { std::env::set_var("EDITH_SHELL", "/bin/sh") };
-        }
         let place = Place { host: None, dir: std::env::temp_dir().to_string_lossy().into_owned() };
         let mut terms = Terminals::default();
-        for _ in 0..2 {
+        for shell in ["/bin/sh", "/bin/bash"] {
+            // 不认识的 shell 说不出成没成
+            if cfg!(unix) {
+                unsafe { std::env::set_var("EDITH_SHELL", shell) };
+            }
             let t = Terminal::open(&place, || {}).unwrap();
             terms.all.push(Mine { place: place.clone(), win: Default::default(), seen: 1, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: None });
         }
@@ -2150,7 +2177,7 @@ mod tests {
             let t = Instant::now();
             loop {
                 let list = terms.afoot_here(None);
-                rang.extend(terms.doing().filter_map(|a| left.note(a, true)).map(|o| (o.id, o.name, o.place, o.took)));
+                rang.extend(terms.doing().filter_map(|a| left.note(a, true)).map(|o| (o.id, o.name, o.place, o.took, o.code)));
                 if done(&list) {
                     return std::mem::take(&mut rang);
                 }
@@ -2162,9 +2189,14 @@ mod tests {
         let on = until(&terms, "在跑", &|l| l.iter().any(|a| a.running && a.name == short && a.id == id && a.place == place));
         assert!(on.is_empty() && terms.afoot_here(None).len() == 1 && terms.afoot_here(Some(&place)).is_empty());
         let over = until(&terms, "跑完了", &|l| l.iter().any(|a| !a.running));
-        assert!(over.len() == 1 && over[0].0 == id && over[0].1 == short && over[0].2 == place && (1..60).contains(&over[0].3), "{over:?}");
+        assert!(over.len() == 1 && over[0].0 == id && over[0].1 == short && over[0].2 == place && (1..60).contains(&over[0].3) && over[0].4 == Some(0), "{over:?}");
         terms.all[1].t.peek.as_ref().unwrap().seen();
         assert!(until(&terms, "看过了", &|l| l.is_empty()).is_empty());
+        // 出错的
+        terms.all[1].t.write(if cfg!(windows) { "ping -n 6 127.0.0.1; cmd /c exit 3\r" } else { "sleep 4; (exit 3)\r" });
+        let over = until(&terms, "出错了", &|l| l.iter().any(|a| a.failed() == Some(3)));
+        assert!(over.len() == 1 && over[0].1 == short && over[0].4 == Some(3), "{over:?}");
+        terms.all[1].t.peek.as_ref().unwrap().seen();
         // 从左边让它停：停了就不列了，也不叫
         terms.all[1].t.write(format!("{long}\r"));
         until(&terms, "跑个久的", &|l| l.iter().any(|a| a.running && a.name == name));

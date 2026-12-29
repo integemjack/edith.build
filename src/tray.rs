@@ -56,6 +56,7 @@ struct Shown {
     done: Vec<Row>,
     /// 终端里的
     running: Vec<Row>,
+    broke: Vec<Row>,
     over: Vec<Row>,
     update: Option<String>,
 }
@@ -180,10 +181,15 @@ fn put(icon: &mut Option<TrayIcon>, now: &Shown) -> tray_icon::Result<()> {
 }
 
 impl Shown {
-    fn groups(&self) -> [(&'static str, &Vec<Row>); 5] {
-        let shells = [("终端里在跑", &self.running), ("终端里跑完了，还没看", &self.over)];
-        let [running, over] = shells;
-        [("等你", &self.waiting), ("在跑", &self.working), running, ("做完了，还没看", &self.done), over]
+    fn groups(&self) -> [(&'static str, &Vec<Row>); 6] {
+        [
+            ("等你", &self.waiting),
+            ("在跑", &self.working),
+            ("终端里在跑", &self.running),
+            ("终端里出错了，还没看", &self.broke),
+            ("做完了，还没看", &self.done),
+            ("终端里跑完了，还没看", &self.over),
+        ]
     }
 
     fn menu(&self) -> Menu {
@@ -416,7 +422,8 @@ impl App {
             let here = self.windows.iter().any(|s| s.at_place(&a.place));
             let title = if a.name.is_empty() { VAGUE.into() } else { a.name.clone() };
             let row = Row { place: Some(a.place.clone()), id: a.id.clone(), shell: true, title, at: if here { String::new() } else { at(&a.place) } };
-            if a.running { &mut now.running } else { &mut now.over }.push(row);
+            let group = if a.running { &mut now.running } else if a.failed().is_some() { &mut now.broke } else { &mut now.over };
+            group.push(row);
             shells.push(a);
         }
         now
@@ -701,8 +708,9 @@ mod tests {
         now.running.push(Row { shell: true, ..row("d", "make") });
         assert_eq!(now.title(), "3");
         now.over.push(Row { shell: true, ..row("e", "sleep 9") });
+        now.broke = vec![Row { shell: true, ..row("g", "make 坏") }; 2];
         now.done.push(row("f", "己"));
-        assert_eq!((now.title(), now.tip()), ("3".into(), "EDITH：在跑 2，终端里在跑 1，做完了，还没看 1，终端里跑完了，还没看 1".into()));
+        assert_eq!((now.title(), now.tip()), ("3".into(), "EDITH：在跑 2，终端里在跑 1，终端里出错了，还没看 2，做完了，还没看 1，终端里跑完了，还没看 1".into()));
         assert_eq!((short(" 改 A&B\n两处 "), short("")), ("改 A&&B 两处".into(), "没有标题".into()));
         assert_eq!(short(&"长".repeat(40)).chars().count(), 29);
         assert!(picture(true).is_some());

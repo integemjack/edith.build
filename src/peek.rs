@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use alacritty_terminal::tty::Pty;
 
+use crate::codes::Codes;
 use crate::usage;
 
 const LOOK: Duration = Duration::from_secs(1);
@@ -20,6 +21,8 @@ pub struct Peek {
     /// 开在哪个目录
     at: String,
     front: Front,
+    /// 记着每条命令退出码的：不认识的 shell 没有
+    codes: Option<Codes>,
     job: Mutex<Job>,
     behind: Mutex<Behind>,
 }
@@ -34,12 +37,14 @@ pub struct Doing {
     pub running: bool,
     /// 跑完了还没看
     pub due: bool,
+    /// 退出码。放到后台的 shell 不说
+    pub code: Option<i32>,
 }
 
 impl Peek {
     /// login：shell 是 /usr/bin/login 起的（macOS 上默认的那种），不是我们直接起的
-    pub fn start(pty: &Pty, login: bool, at: String, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Arc<Peek>> {
-        let peek = Arc::new(Peek { id: crate::proto::new_id(), at, front: Front::of(pty, login)?, job: Default::default(), behind: Default::default() });
+    pub fn start(pty: &Pty, login: bool, codes: Option<Codes>, at: String, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Arc<Peek>> {
+        let peek = Arc::new(Peek { id: crate::proto::new_id(), at, front: Front::of(pty, login)?, codes, job: Default::default(), behind: Default::default() });
         let weak = Arc::downgrade(&peek);
         let mut all = ALL.lock().unwrap();
         all.retain(|p| p.strong_count() > 0);
@@ -49,9 +54,17 @@ impl Peek {
                 std::thread::sleep(LOOK);
                 // 终端关了：不看了
                 let Some(peek) = weak.upgrade() else { return };
+                // 先看记到哪了：前台还有东西的话，它的还没记上
+                let told = peek.told();
                 let front = peek.front.look();
                 let behind = peek.behind.lock().unwrap().look(peek.front.behind(), usage::now());
-                if peek.job.lock().unwrap().look(front, command_of, peek.front.shell()) || behind {
+                let mut job = peek.job.lock().unwrap();
+                let turned = job.look(front, command_of, peek.front.shell());
+                if turned {
+                    job.hear(told, |at| peek.codes.as_ref()?.after(at));
+                }
+                drop(job);
+                if turned || behind {
                     wake();
                 }
             }
@@ -59,16 +72,20 @@ impl Peek {
         Some(peek)
     }
 
+    fn told(&self) -> u64 {
+        self.codes.as_ref().map_or(0, Codes::len)
+    }
+
     /// 一打开还没跑过什么久的：没有
     pub fn now(&self) -> Option<Doing> {
         let job = self.job.lock().unwrap();
-        (!job.name.is_empty()).then(|| Doing { group: 0, name: job.name.clone(), since: job.since, running: job.busy, due: job.due })
+        (!job.name.is_empty()).then(|| Doing { group: 0, name: job.name.clone(), since: job.since, running: job.busy, due: job.due, code: job.code })
     }
 
     /// 放到后台的：在跑的，最近跑完的几条
     pub fn behind(&self) -> Vec<Doing> {
         let behind = self.behind.lock().unwrap();
-        let one = |b: &Back, running: bool| Doing { group: b.group, name: b.name.clone(), since: b.since, running, due: b.due };
+        let one = |b: &Back, running: bool| Doing { group: b.group, name: b.name.clone(), since: b.since, running, due: b.due, code: None };
         behind.said.iter().filter(|b| !b.paused).map(|b| one(b, true)).chain(behind.done.iter().map(|b| one(b, false))).collect()
     }
 
@@ -87,9 +104,10 @@ impl Peek {
 
     /// 要关了，现看一眼在不在跑：刚开始的也算，放到后台的、Ctrl+Z 停着的也算
     pub fn check(&self) -> bool {
+        let told = self.told();
         let front = self.front.look();
         if let Some(front) = front {
-            self.job.lock().unwrap().count(|| command_of(front));
+            self.job.lock().unwrap().count(told, || Some(plain(command_of(front)?, self.front.shell())));
         }
         let mut behind = self.behind.lock().unwrap();
         behind.count(self.front.behind(), usage::now());
@@ -214,6 +232,9 @@ struct Job {
     name: String,
     since: i64,
     due: bool,
+    /// 起这条的时候记到哪了；它完了记的
+    from: u64,
+    code: Option<i32>,
 }
 
 impl Job {
@@ -242,17 +263,32 @@ impl Job {
             return turned || nameless;
         };
         self.vague = name == shell;
+        let name = plain(name, shell);
         let renamed = name != self.name;
         self.name = name;
         turned || renamed
     }
 
-    /// 不等第二眼，这会儿就算在跑；叫什么下一眼看清了再换
-    fn count(&mut self, name: impl Fn() -> Option<String>) {
-        if !self.busy {
-            *self = Job { busy: true, vague: true, name: name().unwrap_or_else(|| VAGUE.into()), since: usage::now(), front: self.front, ..Default::default() };
+    /// 变了：起了一条的，从这儿往后头一个是它的；完了的去拿来
+    fn hear(&mut self, told: u64, code: impl Fn(u64) -> Option<i32>) {
+        if self.busy {
+            (self.from, self.code) = (told, None);
+        } else {
+            self.code = code(self.from);
         }
     }
+
+    /// 不等第二眼，这会儿就算在跑；叫什么下一眼看清了再换
+    fn count(&mut self, told: u64, name: impl Fn() -> Option<String>) {
+        if !self.busy {
+            *self = Job { busy: true, vague: true, name: name().unwrap_or_else(|| VAGUE.into()), since: usage::now(), front: self.front, from: told, ..Default::default() };
+        }
+    }
+}
+
+/// 看到的是 shell 自己：只写它的名字，起它带的那些不写
+fn plain(name: String, shell: &str) -> String {
+    if name == shell { name.split(' ').next().unwrap_or_default().into() } else { name }
 }
 
 /// 命令行写成一行：程序只留名字，太长的截断。打的是 ./build.sh，系统报的是 sh ./build.sh：照打的写
@@ -612,10 +648,10 @@ mod tests {
         assert_eq!([9, 9, 9, 9, 8, 8].map(|pid| (job.look(Some(pid), known, "sh"), job.name.clone())), [(false, ""), (true, ""), (true, VAGUE), (false, VAGUE), (true, "看清了"), (false, "看清了")].map(|(told, name)| (told, name.to_string())));
         // 要关了现看的：停着的马上算在跑，叫什么下一眼再看清；本来在跑的不动它
         let mut job = Job { due: true, name: "以前那条".into(), ..Default::default() };
-        job.count(|| Some("sh".into()));
+        job.count(0, || Some("sh".into()));
         assert_eq!((job.busy, job.due, job.name.as_str()), (true, false, "sh"));
         assert!(job.look(Some(3), name, "sh") && job.name == "第3条");
-        job.count(|| Some("别的".into()));
+        job.count(0, || Some("别的".into()));
         assert_eq!(job.name, "第3条");
         let args = |all: &[&str]| one_line(&all.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
         assert_eq!(args(&["/usr/bin/python3", "train.py", "--说明", "两\n行"]).as_deref(), Some("python3 train.py --说明 两 行"));
@@ -623,6 +659,42 @@ mod tests {
         assert_eq!(args(&["/bin/sh", "-c", "a; b"]).as_deref(), Some("sh -c a; b"));
         assert_eq!((args(&["-zsh"]).as_deref(), args(&[]), args(&[""])), (Some("zsh"), None, None));
         assert_eq!(args(&["echo", &"长".repeat(300)]).unwrap().chars().count(), 121);
+    }
+
+    #[test]
+    fn hears_how_it_went() {
+        let mut job = Job::default();
+        // 记到了哪几个；看之前的长度、前台是谁
+        let mut look = |codes: &[i32], front: Option<u32>| {
+            if job.look(front, |pid| Some(format!("第{pid}条")), "sh") {
+                job.hear(codes.len() as u64, |at| codes.get(at as usize).copied());
+            }
+            (job.name.clone(), job.busy, job.code)
+        };
+        let was = |n: u32, busy: bool, code: Option<i32>| (format!("第{n}条"), busy, code);
+        look(&[0], Some(1));
+        assert_eq!([look(&[0], Some(1)), look(&[0], None)], [was(1, true, None), was(1, true, None)]);
+        // 完了以后又打了别的：头一个才是它的
+        assert_eq!([look(&[0, 2, 0], None), look(&[0, 2, 0, 5], None)].map(|l| l.2), [Some(2); 2]);
+        // 接着起的一条：上一条的不算它的；中间插了一条很快的，还是上一条的
+        look(&[0, 2, 0, 5], Some(2));
+        look(&[0, 2, 0, 5, 6], Some(3));
+        assert_eq!([Some(3), Some(4), None, None].map(|front| look(&[0, 2, 0, 5, 6], front)), [was(3, true, None), was(3, true, None), was(3, true, None), was(3, false, None)]);
+        look(&[1], Some(5));
+        look(&[1], Some(5));
+        // 站住了的下一条
+        assert_eq!([Some(6), Some(6), None].map(|front| look(&[1, 7], front)), [was(5, true, None), was(6, true, None), was(6, true, None)]);
+        assert_eq!(look(&[1, 7, 8], None), was(6, false, Some(8)));
+        // 要关了现看的那条也从那会儿往后找
+        let mut job = Job::default();
+        job.count(2, || Some("刚起".into()));
+        for _ in 0..2 {
+            if job.look(None, |_| None, "sh") {
+                job.hear(9, |at| Some(at as i32));
+            }
+        }
+        assert_eq!((job.busy, job.code), (false, Some(2)));
+        assert_eq!((plain("bash --rcfile /x".into(), "bash --rcfile /x"), plain("bash a.sh".into(), "bash")), ("bash".into(), "bash a.sh".into()));
     }
 
     #[test]
@@ -712,7 +784,7 @@ mod tests {
                         }
                     });
                     let woke = Arc::new(AtomicU32::new(0));
-                    let peek = Peek::start(&pty, login, shell.into(), Arc::new({ let woke = woke.clone(); move || _ = woke.fetch_add(1, Ordering::Relaxed) })).unwrap();
+                    let peek = Peek::start(&pty, login, None, shell.into(), Arc::new({ let woke = woke.clone(); move || _ = woke.fetch_add(1, Ordering::Relaxed) })).unwrap();
                     let until = |what: &str, done: &dyn Fn() -> bool| {
                         let t = Instant::now();
                         while !done() {
