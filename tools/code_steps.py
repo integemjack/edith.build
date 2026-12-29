@@ -70,3 +70,14 @@ end = time.time() + 20
 while left & kept() and time.time() < end:
     time.sleep(1)
 right("强行结束留下的，再打开就清掉", was and left == was and typed and not left & kept(), "\n", was, left, bool(typed), kept())
+
+# 正常退的自己删（Mac 上叫它退走的是系统那条路）
+if not MAC:
+    do("press:终端", "sleep:9000")
+    was = kept()
+    subprocess.run([APP, "--config", os.path.join(ROOT, "config"), "--quit"], timeout=90)
+    end = time.time() + 20
+    while app.poll() is None and time.time() < end:
+        time.sleep(0.5)
+    time.sleep(1)
+    right("正常退的不留", was and app.poll() is not None and not kept(), "\n", was, app.poll(), kept())

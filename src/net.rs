@@ -254,6 +254,10 @@ pub fn here() -> Option<String> {
 #[cfg(all(test, unix))]
 pub static FAKE_SSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 刚起来的机器上 PowerShell 头一次要半分钟才出提示符，几个一起头一次起一分多钟：先起一个，要用它的测试都等这个
+#[cfg(all(test, windows))]
+pub static POWERSHELL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| output(std::process::Command::new("powershell").args(["-NoLogo", "-Command", "exit"])).is_ok());
+
 #[cfg(test)]
 mod tests {
     use super::*;

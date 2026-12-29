@@ -243,6 +243,11 @@ mod tests {
         let before = under();
         stop(me, plain.id());
         stop(me, window.id());
+        // 说了结束，过一会儿才从表里去掉
+        let since = std::time::Instant::now();
+        while under() > 0 && since.elapsed().as_secs() < 10 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let left = under();
         let still = window.try_wait().unwrap().is_none();
         for one in [&mut plain, &mut window, &mut own, &mut job] {

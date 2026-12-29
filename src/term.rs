@@ -2168,6 +2168,7 @@ mod tests {
     #[cfg(windows)]
     impl Shell {
         fn open() -> Shell {
+            assert!(*crate::net::POWERSHELL);
             let place = Place { host: None, dir: std::env::temp_dir().to_string_lossy().into_owned() };
             let t = Terminal::open(&place, || {}).unwrap();
             let mut terms = Terminals::default();
@@ -2186,7 +2187,7 @@ mod tests {
         fn is(&self, want: &[(&str, bool, bool)]) {
             let t = Instant::now();
             while !self.list().iter().map(|(name, running, behind)| (name.as_str(), *running, *behind)).eq(want.iter().copied()) {
-                assert!(t.elapsed().as_secs() < 60, "等不到 {want:?}：{:?}\n{}", self.list(), self.0.all[0].t.screen());
+                assert!(t.elapsed().as_secs() < 120, "等不到 {want:?}：{:?}\n{}", self.list(), self.0.all[0].t.screen());
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -2198,7 +2199,7 @@ mod tests {
         fn shows(&self, done: impl Fn(&str) -> bool) {
             let t = Instant::now();
             while !done(self.0.all[0].t.screen().trim_end()) {
-                assert!(t.elapsed().as_secs() < 60, "{}", self.0.all[0].t.screen());
+                assert!(t.elapsed().as_secs() < 120, "还没好：{}", self.0.all[0].t.screen());
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -2266,10 +2267,12 @@ mod tests {
         shell.is(&[(ping, false, false), (job, true, true)]);
         shell.seen();
         shell.is(&[(job, true, true)]);
+        let group = shell.0.afoot_here(None)[0].group;
+        assert!(crate::kids::name(group).is_some());
         shell.halt();
         shell.is(&[]);
-        shell.write("$j.State");
-        shell.shows(|screen| screen.contains("Failed"));
+        // 不问 $j.State：PowerShell 偶尔发觉不了它没了，一直说在跑
+        assert_eq!(crate::kids::name(group), None);
         assert!(!shell.check());
     }
 
@@ -2281,7 +2284,9 @@ mod tests {
             let profile = std::env::temp_dir().join(format!("edith-profile-{}.ps1", crate::proto::new_id()));
             std::fs::write(&profile, text).unwrap();
             let shell = Shell::open();
-            shell.write(&format!("Set-ExecutionPolicy -Scope Process Bypass -Force; . '{}'", profile.display()));
+            // 慢的机器上这一行要好几秒：打出字来才算跑完
+            shell.write(&format!("Set-ExecutionPolicy -Scope Process Bypass -Force; . '{}'; 'do' + 'ne'", profile.display()));
+            shell.shows(|screen| screen.contains("\ndone"));
             shell.ready();
             let running = |want: bool| {
                 let t = Instant::now();
@@ -2308,6 +2313,8 @@ mod tests {
     fn a_command_here_is_listed_and_rings() {
         #[cfg(unix)]
         let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        assert!(*crate::net::POWERSHELL);
         // 照打的整行写：循环、一串的都是
         let (brief, long) = if cfg!(windows) { ("ping -n 6 127.0.0.1 > $null", "ping -n 300 127.0.0.1") } else { ("for i in 1 2 3; do sleep 1.5; done", "sleep 300") };
         // macOS 自带的 bash 太老，说不出打了什么；zsh 别读这台机器上人自己的配置
@@ -2337,7 +2344,7 @@ mod tests {
                 if done(&list) {
                     return std::mem::take(&mut rang);
                 }
-                assert!(t.elapsed().as_secs() < 60, "等不到：{what} {list:?}");
+                assert!(t.elapsed().as_secs() < 120, "等不到：{what} {list:?}");
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
