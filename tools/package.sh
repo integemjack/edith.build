@@ -98,7 +98,17 @@ PLIST
 ID="${CODE_SIGN_IDENTITY:--}"
 SIGN=(codesign --force --sign "$ID")
 [ "$ID" = - ] || SIGN+=(--options runtime --timestamp)
-"${SIGN[@]}" --identifier com.integem.edith "$APP/Contents/MacOS/edith"
+# 苹果盖时间戳的服务偶尔不应：等一会儿再签
+sign() {
+  local n
+  for n in 5 10 20 40; do
+    "$@" && return
+    echo "没签成，$n 秒后再签"
+    sleep "$n"
+  done
+  "$@"
+}
+sign "${SIGN[@]}" --identifier com.integem.edith "$APP/Contents/MacOS/edith"
 # 加固的程序要点明才能用麦克风、让会话里的 osascript 操作别的程序（系统照样会问）
 cat > "$WORK/entitlements.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -108,13 +118,13 @@ cat > "$WORK/entitlements.plist" <<PLIST
   <key>com.apple.security.automation.apple-events</key><true/>
 </dict></plist>
 PLIST
-"${SIGN[@]}" --entitlements "$WORK/entitlements.plist" "$APP"
+sign "${SIGN[@]}" --entitlements "$WORK/entitlements.plist" "$APP"
 codesign --verify --strict --deep "$APP"
 if [ -n "${NOTARIZE:-}" ]; then "$NOTARIZE" "$APP"; fi # 公证要在压包之前：票据钉在 .app 上
 rm -f "dist/$NAME.zip" "dist/$NAME.dmg"
 ditto -c -k --keepParent "$APP" "dist/$NAME.zip"
 tools/dmg.sh "$APP" "dist/$NAME.dmg"
-[ "$ID" = - ] || codesign --force --sign "$ID" --timestamp "dist/$NAME.dmg"
+[ "$ID" = - ] || sign codesign --force --sign "$ID" --timestamp "dist/$NAME.dmg"
 if [ -n "${NOTARIZE:-}" ]; then
   "$NOTARIZE" "dist/$NAME.dmg"
   # 系统的门禁认不认：别人下载了打开时问的就是这两句

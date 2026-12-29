@@ -360,6 +360,19 @@ impl Prefs {
         Prefs { mode: text("mode"), thinking: text("thinking"), engine: text("engine"), team: text("team"), dirs, allowed: r["allowed"].as_array().cloned().unwrap_or_default() }
     }
 
+    /// 改一样
+    fn put(&mut self, one: &Chosen) {
+        let new = Prefs::read(&json!({ one.key: one.value }));
+        match one.key {
+            "mode" => self.mode = new.mode,
+            "thinking" => self.thinking = new.thinking,
+            "engine" => self.engine = new.engine,
+            "team" => self.team = new.team,
+            "dirs" => self.dirs = new.dirs,
+            _ => self.allowed = new.allowed,
+        }
+    }
+
     /// 那份里选了的盖上来
     fn over(&mut self, new: &Prefs) {
         for (old, new) in [(&mut self.mode, &new.mode), (&mut self.thinking, &new.thinking), (&mut self.engine, &new.engine), (&mut self.team, &new.team)] {
@@ -368,6 +381,13 @@ impl Prefs {
             }
         }
     }
+}
+
+/// 改了哪段会话的哪一样、改成什么
+struct Chosen {
+    id: String,
+    key: &'static str,
+    value: Value,
 }
 
 /// 选了哪一样
@@ -687,8 +707,6 @@ pub struct Conv {
     under: Option<String>,
     pub loaded: bool,
     pub prefs: Prefs,
-    /// 改了、还没告诉大脑的
-    unsaved: Vec<(&'static str, String)>,
     /// prefs 是那边报来的（没报来之前是空的，只有这会儿选的）
     known: bool,
     /// 在干的这一轮用的是哪些（做完了是 None）
@@ -699,7 +717,7 @@ pub struct Conv {
 
 impl Conv {
     fn new(id: String, blank: bool) -> Conv {
-        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, ended: None, blank, under: None, loaded: blank, prefs: Prefs::default(), unsaved: Vec::new(), known: false, ran: None, forks: Vec::new(), usage: None }
+        Conv { id, history: Vec::new(), from: 0, fetching: false, refetch: false, ended: None, blank, under: None, loaded: blank, prefs: Prefs::default(), known: false, ran: None, forks: Vec::new(), usage: None }
     }
 }
 
@@ -920,9 +938,8 @@ enum Req {
     Models,
     /// 同上，打开着模型菜单
     Look,
-    Prefs { id: String },
-    /// 另外加、去掉目录
-    Dirs { id: String },
+    /// sent：一起送去存的
+    Prefs { id: String, sent: Vec<Chosen> },
     /// 工作目录在 git 的哪个分支
     Git,
     Forks { id: String },
@@ -1080,6 +1097,8 @@ pub struct Brain {
     clock: Option<(i64, Instant)>,
     /// 忙时补充的话已经交给它、还没塞进去
     pub hint: String,
+    /// 会话上改了、还没存到大脑那里的，先改的在前
+    unsaved: Vec<Chosen>,
     /// 没发成的原因：左下角那行放不下，弹出来说
     pub refused: Option<String>,
     /// 撤不开的改动：(会话, 路径)
@@ -1222,6 +1241,7 @@ impl Brain {
             timeline: 0,
             clock: None,
             hint: String::new(),
+            unsaved: Vec::new(),
             refused: None,
             mixed: Vec::new(),
             returned: None,
@@ -1610,6 +1630,7 @@ impl Brain {
 
     pub fn open(&mut self, id: &str) {
         self.conv = Some(Conv::new(id.to_string(), false));
+        self.over_prefs(id);
         self.unseen.remove(id);
         self.hint.clear();
         self.agents.clear();
@@ -1648,11 +1669,7 @@ impl Brain {
         if !self.modern {
             return; // 还没报、或者不会：报了再要（Req::Models）
         }
-        let mut params = json!({ "id": id });
-        if let Some(parent) = self.conv.as_ref().filter(|c| c.id == id).and_then(|c| c.under.as_ref()) {
-            params["parent"] = json!(parent); // 还没建出来也看得到会照上级带哪些目录
-        }
-        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string() });
+        self.ask_prefs(id);
         if self.conv.as_ref().is_some_and(|c| !c.blank) {
             self.request("sessions.branches", json!({ "id": id }), Req::Forks { id: id.to_string() });
         }
@@ -1685,20 +1702,60 @@ impl Brain {
             self.new_conversation();
         }
         let conv = self.conv.as_mut().unwrap();
-        let slot = match pref {
-            Pref::Mode => &mut conv.prefs.mode,
-            Pref::Thinking => &mut conv.prefs.thinking,
-            Pref::Engine => &mut conv.prefs.engine,
-            Pref::Team => &mut conv.prefs.team,
-            Pref::Context | Pref::Plus | Pref::Machine | Pref::Dir | Pref::Here | Pref::For(_) => return,
-        };
-        *slot = value.to_string();
-        // 新对话的也记：id 已经定了，发第一句时就用它。大脑不按先后答，所以一次只问一个
-        conv.unsaved.push((pref.key(), value.to_string()));
-        let id = conv.id.clone();
-        if !self.pending.values().any(|req| matches!(req, Req::Prefs { id: other } if *other == id)) {
-            self.save_prefs(&id);
+        if matches!(pref, Pref::Mode | Pref::Thinking | Pref::Engine | Pref::Team) {
+            // 新对话的也记：id 已经定了，发第一句时就用它
+            let id = conv.id.clone();
+            self.save(id, pref.key(), json!(value));
         }
+    }
+
+    /// 改这段会话上选的一样：马上照它显示，存到大脑那里。断着的先留着，连上了送去
+    fn save(&mut self, id: String, key: &'static str, value: Value) {
+        self.unsaved.push(Chosen { id: id.clone(), key, value });
+        self.over_prefs(&id);
+        self.ask_prefs(&id);
+    }
+
+    /// 现在走开的话，有改了还没存上的（没说过话的那段不算）
+    pub fn loses(&self) -> bool {
+        self.unsaved.iter().any(|c| self.summaries.iter().any(|s| s.id == c.id))
+    }
+
+    /// 还没存好的盖在问来的上面
+    fn over_prefs(&mut self, id: &str) {
+        if let Some(c) = self.conv.as_mut().filter(|c| c.id == id) {
+            self.unsaved.iter().filter(|one| one.id == id).for_each(|one| c.prefs.put(one));
+        }
+    }
+
+    /// 问来要用的：刚选的可能还在存，盖上去。已经翻到别的会话的也算
+    fn over_with(&self, id: &str, prefs: &mut Prefs) {
+        let sent = self.pending.values().filter_map(|req| if let Req::Prefs { sent, .. } = req { Some(sent) } else { None }).flatten();
+        sent.chain(&self.unsaved).filter(|one| one.id == id).for_each(|one| prefs.put(one));
+        if let Some(c) = self.conv.as_ref().filter(|c| c.id == id) {
+            prefs.over(&c.prefs);
+        }
+    }
+
+    /// 问这段会话上选的，还没存的一起送去。大脑不按先后答：存的一段一次只送一回。目录不对的话它整份不收：另外送
+    fn ask_prefs(&mut self, id: &str) {
+        if !self.ready {
+            return;
+        }
+        let mut sent = Vec::new();
+        if self.unsaved.iter().any(|c| c.id == id) {
+            if self.pending.values().any(|req| matches!(req, Req::Prefs { id: other, .. } if other == id)) {
+                return; // 应了再送
+            }
+            let alone = self.unsaved.iter().all(|c| c.id != id || c.key == "dirs");
+            sent.extend(self.unsaved.extract_if(.., |c| c.id == id && (alone || c.key != "dirs")));
+        }
+        let mut params = json!({ "id": id });
+        if let Some(parent) = self.conv.as_ref().filter(|c| c.id == id).and_then(|c| c.under.as_ref()) {
+            params["parent"] = json!(parent); // 还没建出来也看得到会照上级带哪些目录
+        }
+        sent.iter().for_each(|c| params[c.key] = c.value.clone());
+        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string(), sent });
     }
 
     /// 在干的这一轮还用着原来的、下一轮才换的：哪几样、原来是哪个（权限马上算数，不在里面）
@@ -1730,16 +1787,15 @@ impl Brain {
         let Some(mut all) = self.conv.as_ref().filter(|c| c.id == id).and_then(|c| c.prefs.dirs.clone()) else { return };
         if !all.contains(&dir) {
             all.push(dir);
-            self.request("sessions.prefs", json!({ "id": id, "dirs": all }), Req::Dirs { id: id.to_string() });
+            self.save(id.to_string(), "dirs", json!(all));
         }
     }
 
     pub fn drop_dir(&mut self, i: usize) {
-        let Some(c) = self.conv.as_mut() else { return };
-        let Some(all) = c.prefs.dirs.as_mut().filter(|all| i < all.len()) else { return };
+        let Some(c) = &self.conv else { return };
+        let Some(mut all) = c.prefs.dirs.clone().filter(|all| i < all.len()) else { return };
         all.remove(i);
-        let (id, all) = (c.id.clone(), all.clone());
-        self.request("sessions.prefs", json!({ "id": id, "dirs": all }), Req::Dirs { id });
+        self.save(c.id.clone(), "dirs", json!(all));
     }
 
     /// 打开着的会话里不再问的，每条一句
@@ -1749,20 +1805,10 @@ impl Brain {
 
     /// 收回一条：以后再问
     pub fn unsay(&mut self, i: usize) {
-        let Some(c) = self.conv.as_mut().filter(|c| i < c.prefs.allowed.len()) else { return };
-        c.prefs.allowed.remove(i);
-        let (id, all) = (c.id.clone(), c.prefs.allowed.clone());
-        self.request("sessions.prefs", json!({ "id": id, "allowed": all }), Req::Dirs { id });
-    }
-
-    /// 没连上时改的先留着：连上了问来以前的，就会把它们送去
-    fn save_prefs(&mut self, id: &str) {
-        let Some(conv) = self.conv.as_mut().filter(|c| c.id == id && self.ready) else { return };
-        let mut params = json!({ "id": id });
-        for (key, value) in conv.unsaved.drain(..) {
-            params[key] = json!(value);
-        }
-        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string() });
+        let Some(c) = self.conv.as_ref().filter(|c| i < c.prefs.allowed.len()) else { return };
+        let mut all = c.prefs.allowed.clone();
+        all.remove(i);
+        self.save(c.id.clone(), "allowed", json!(all));
     }
 
     // ---------------- 附件 ----------------
@@ -2115,6 +2161,7 @@ impl Brain {
         self.approvals.retain(|a| a.session != id);
         self.questions.retain(|q| q.session != id);
         self.given.retain(|g| g.card.session() != id);
+        self.unsaved.retain(|c| c.id != id);
         self.live.remove(id);
         if self.current() == Some(id) {
             self.conv = None;
@@ -2870,6 +2917,9 @@ impl Brain {
             return;
         }
         self.status.clear();
+        // 断着时改的先存：收回了「都行」的，排着的话再说就得问了
+        let ids: HashSet<String> = self.unsaved.iter().map(|c| c.id.clone()).collect();
+        ids.iter().for_each(|id| self.ask_prefs(id));
         self.list();
         self.look_models();
         self.look_commands();
@@ -2959,6 +3009,8 @@ impl Brain {
                         match req {
                             Req::Made { text, .. } => self.returned = Some(text),
                             Req::Tell { text } => told.push(text),
+                            // 存没存上不知道：连上了再送一回，后来又改的在它后面
+                            Req::Prefs { sent, .. } => drop(self.unsaved.splice(0..0, sent)),
                             _ => {}
                         }
                     }
@@ -3054,7 +3106,7 @@ impl Brain {
         let r = match result {
             Ok(r) => r,
             // 老的 edith 不会报：不能选，别的照旧
-            Err(_) if matches!(req, Req::Git | Req::Models | Req::Look | Req::News | Req::Prefs { .. } | Req::Forks { .. } | Req::Changes { .. }) => return,
+            Err(_) if matches!(req, Req::Git | Req::Models | Req::Look | Req::News | Req::Forks { .. } | Req::Changes { .. }) => return,
             Err(_) if matches!(req, Req::Search { .. } | Req::Commands | Req::Named { .. } | Req::Seek { .. }) => {
                 match req {
                     Req::Seek { name } => self.sought = Some((name, None)),
@@ -3064,7 +3116,17 @@ impl Brain {
                 }
                 return;
             }
-            Err((_, msg)) if matches!(req, Req::Dirs { .. }) => return self.refused = Some(msg),
+            Err((code, msg)) if matches!(req, Req::Prefs { .. }) => {
+                let Req::Prefs { id, sent } = req else { return };
+                // 没存成：说一声（老的 edith 不会的不说），排着的接着送，照那边的写回来
+                if !sent.is_empty() && code != -32601 {
+                    self.refused = Some(msg);
+                }
+                if !sent.is_empty() || self.unsaved.iter().any(|c| c.id == id) {
+                    self.ask_prefs(&id);
+                }
+                return;
+            }
             // 各写在自己那页上
             Err((code, msg)) if matches!(req, Req::SaveModel | Req::SetModel | Req::Offered | Req::Usual { new: true } | Req::Own { new: true } | Req::Stops { new: true } | Req::Tools | Req::Defs | Req::Def | Req::Bring | Req::Take | Req::Scan | Req::Sweep | Req::SaveDef { .. } | Req::Memos { .. } | Req::Change | Req::AddServer | Req::SaveMemo) => {
                 self.waiting = false;
@@ -3300,9 +3362,7 @@ impl Brain {
             Req::Settle(mut f) => {
                 let mut prefs = Prefs::read(&r);
                 // 刚选的可能还在存
-                if let Some(c) = self.conv.as_ref().filter(|c| c.id == f.id) {
-                    prefs.over(&c.prefs);
-                }
+                self.over_with(&f.id, &mut prefs);
                 f.prefs = Some(prefs);
                 self.send_off(f);
             }
@@ -3315,7 +3375,7 @@ impl Brain {
                     params["session"] = json!(f.id);
                     if !prefs.engine.is_empty() {
                         // 后面在那段里接着说也用它
-                        self.request("sessions.prefs", json!({ "id": f.id, "engine": prefs.engine }), Req::Prefs { id: f.id.clone() });
+                        self.save(f.id.clone(), "engine", json!(prefs.engine));
                     }
                     self.request("sense", params, Req::Spawned { id: f.id });
                 }
@@ -3392,21 +3452,19 @@ impl Brain {
                 self.look_usual();
             }
             Req::Git => self.branch = r["branch"].as_str().map(str::to_string),
-            Req::Prefs { id } | Req::Dirs { id } => {
-                let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
+            Req::Prefs { id, .. } => {
                 // 这期间又改了：这份是旧的，把改的送去再说
-                if !c.unsaved.is_empty() {
-                    return self.save_prefs(&id);
+                if self.unsaved.iter().any(|c| c.id == id) {
+                    return self.ask_prefs(&id);
                 }
+                let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
                 c.prefs = Prefs::read(&r);
                 c.known = true;
             }
             Req::Ready(l) => {
                 let mut prefs = Prefs::read(&r);
                 // 刚选的可能还在存
-                if let Some(c) = self.conv.as_ref().filter(|c| c.id == l.id) {
-                    prefs.over(&c.prefs);
-                }
+                self.over_with(&l.id, &mut prefs);
                 self.speak(l, &prefs);
             }
             Req::Forks { id } => self.forked(&id, &r),
@@ -5942,6 +6000,83 @@ pub mod tests {
         assert!(b.lost == [id.clone()] && b.refused.is_some() && !b.summaries.iter().any(|s| s.id == id));
     }
 
+    /// 改了还没存好的：接着说的话照它；删掉的会话不留；一段一次只送一回；没存成说一声，旧的大脑不会的不说
+    #[test]
+    fn keeps_what_is_not_saved_yet() {
+        let mut b = Brain::new();
+        b.save("s".into(), "mode", json!("plan"));
+        b.save("s".into(), "thinking", json!(""));
+        let mut p = Prefs { mode: "full".into(), thinking: "high".into(), ..Prefs::default() };
+        b.over_with("s", &mut p);
+        assert_eq!((p.mode.as_str(), p.thinking.as_str()), ("plan", ""));
+        let (id, sent) = ("s".to_string(), std::mem::take(&mut b.unsaved));
+        b.pending.insert(1, Req::Prefs { id: id.clone(), sent });
+        p.mode = "full".into();
+        b.over_with("s", &mut p);
+        assert_eq!(p.mode, "plan");
+        b.ready = true;
+        b.save(id.clone(), "mode", json!("auto"));
+        assert_eq!(b.unsaved.len(), 1);
+        b.gone("s");
+        assert!(b.unsaved.is_empty());
+        for (code, told) in [(-32601, None), (-32602, Some("没有这个目录"))] {
+            let sent = vec![Chosen { id: id.clone(), key: "dirs", value: json!([]) }];
+            b.on_reply(Req::Prefs { id: id.clone(), sent }, Err((code, "没有这个目录".into())));
+            assert_eq!(b.refused.take().as_deref(), told);
+            b.on_reply(Req::Prefs { id: id.clone(), sent: Vec::new() }, Err((code, "读不了".into())));
+            assert!(b.refused.is_none());
+        }
+    }
+
+    /// 断着时换的模型、权限、加的目录：马上写着，翻到别的会话也不丢，连上了存；存不成的说一声，别的照样存
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_you_change_survives_a_break() {
+        let w = World::new("change");
+        let dir = |name: &str| w.root.join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir("另一个")).unwrap();
+        let (mut b, mut other) = (w.client(), w.client());
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        say(&mut b, "只聊天");
+        until(&mut [&mut b], "说完", |b| idle(b[0]) && shows(b[0]).len() == 2 && b[0].dirs().is_some());
+        let (id, more) = (b.current().unwrap().to_string(), vec![dir("另一个")]);
+        other.open(&id);
+        let is = |b: &Brain, mode: &str, thinking: &str, dirs: &[String]| {
+            b.conv.as_ref().is_some_and(|c| (c.prefs.mode.as_str(), c.prefs.thinking.as_str(), c.prefs.dirs.as_deref()) == (mode, thinking, Some(dirs)))
+        };
+        cut_off(&w, &mut b);
+        b.add_dir(&id, more[0].clone());
+        b.choose(Pref::Mode, "full");
+        b.choose(Pref::Thinking, "low");
+        b.choose(Pref::Thinking, "high");
+        assert!(is(&b, "full", "high", &more), "马上写着");
+        b.new_conversation();
+        b.open(&id);
+        assert!(is(&b, "full", "high", &more) && b.loses(), "翻走了再回来还写着");
+        b.new_conversation();
+        b.attach(w.conn());
+        until(&mut [&mut b, &mut other], "没打开着也存上了", |b| is(b[1], "full", "high", &more) && !b[0].loses());
+        // 没有的那个目录加不上：说一声，写回来；一起改的权限照样存
+        b.open(&id);
+        until(&mut [&mut b], "读来了", |b| is(b[0], "full", "high", &more) && idle(b[0]));
+        cut_off(&w, &mut b);
+        b.add_dir(&id, dir("没有"));
+        b.choose(Pref::Mode, "plan");
+        b.attach(w.conn());
+        until(&mut [&mut b, &mut other], "权限存上了", |b| b[0].refused.is_some() && b.iter().all(|b| is(b, "plan", "high", &more)));
+        assert!(b.refused.take().unwrap().contains("没有这个目录"));
+        // 送出去了、它还没收就没了
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+        b.drop_dir(0);
+        b.choose(Pref::Mode, "auto");
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+        until(&mut [&mut b, &mut other], "断开", |b| b.iter().all(|b| !b.has_conn()));
+        b.attach(w.conn());
+        other.attach(w.conn());
+        until(&mut [&mut b, &mut other], "再送一回", |b| b.iter().all(|b| b.connected() && is(b, "auto", "high", &[])) && !b[0].loses());
+        assert!(b.refused.is_none(), "{:?}", b.refused);
+    }
+
     /// 目录旁边的分支换了跟着换；给这段会话另外加一个目录，@ 找得到，另开一段带过去，再去掉
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -6637,8 +6772,12 @@ pub mod tests {
         until(&mut [&mut b, &mut other], "连上", |b| b.iter().all(|b| b.connected() && idle(b)));
         b.send(run.into(), false);
         until(&mut [&mut b, &mut other], "没再问就做完了", |b| done(b[0], 4));
+        // 断着收回的也算：连上了就收回，不又冒出来
+        cut_off(&w, &mut other);
         other.unsay(0);
-        until(&mut [&mut b, &mut other], "收回了", |b| b.iter().all(|b| b.allowed().next().is_none() && idle(b)));
+        assert!(other.allowed().next().is_none() && b.allowed().count() == 1);
+        other.attach(w.conn());
+        until(&mut [&mut b, &mut other], "收回了", |b| b.iter().all(|b| b.connected() && b.allowed().next().is_none() && idle(b)));
         b.send(run.into(), false);
         until(&mut [&mut b], "又问", |b| b[0].asking().is_some());
         b.answer("deny");

@@ -1396,6 +1396,9 @@ impl State {
     /// 换到另一个目录：断开这边的，从头来。没给的是哪也不在了：回到选目录那页
     fn go_to(&mut self, place: impl Into<Option<Place>>, o: &Opts, proxy: &Post) {
         let place = place.into();
+        if self.brain.loses() {
+            self.say("没等连上就走开了，刚才在会话里改的没存上".into());
+        }
         self.put_back_held();
         self.park();
         self.wanted = None;
@@ -1949,6 +1952,10 @@ impl State {
             return self.open_tab(settings::Tab::Models);
         }
         if list.get(i).is_some_and(|c| c.0 == CONSOLE) {
+            // 令牌是助手的程序存的
+            if !self.aide.connected() {
+                return self.say("正在连回来，连上了再点一下".into());
+            }
             let m = self.brain.model().cloned().unwrap_or_default();
             return self.sign_in_console(&m);
         }
@@ -2028,12 +2035,10 @@ impl State {
 
     /// 输入框下面那排：上下文用了多少，用哪个模型
     fn draw_options(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
-        if self.brain.modern() {
-            self.draw_held(|st| st.draw_options_row(cr, quads));
+        // 断着的时候也能选：记着，连上了存
+        if !self.brain.modern() {
+            return;
         }
-    }
-
-    fn draw_options_row(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
         let y = cr[1] + cr[3] + 5.0;
         let under = |st: &State, r: [f32; 4], hit: Hit, quads: &mut Vec<Quad>| {
             let open = matches!((hit, &st.menu), (Hit::Menu(p), Some(m)) if m.is_from(p, r) && p != Pref::Plus);
