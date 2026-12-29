@@ -14,7 +14,7 @@ use crate::State;
 use crate::brain::Attachment;
 use crate::roster::Look;
 
-/// 最多记几段会话的草稿（旧的先丢）
+/// 最多记几段会话的（旧的先丢）
 const MOST: usize = 100;
 /// 能放大、缩小到的几档
 const ZOOMS: [f32; 7] = [0.85, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
@@ -107,6 +107,8 @@ struct Data {
     /// 从「新建会话」的卡片开出去的；做完了、关掉了卡片的那几段
     started: Vec<Started>,
     done: Vec<String>,
+    /// 点开着的几行（opened.rs）：哪段会话的、哪几行；刚点过的在后
+    open: Vec<(String, Vec<String>)>,
     /// 这台电脑：留在别的机器上的终端编号都是它开头，下回认得出是自己的
     me: String,
 }
@@ -302,6 +304,24 @@ impl Kept {
         self.data.closed.push((session.into(), text.into()));
         let extra = self.data.closed.len().saturating_sub(MOST);
         self.data.closed.drain(..extra);
+        self.save();
+    }
+
+    pub fn opened(&self, session: &str) -> &[String] {
+        self.data.open.iter().find(|o| o.0 == session).map_or(&[], |o| &o.1)
+    }
+
+    pub fn open_row(&mut self, session: &str, mark: String, on: bool) {
+        let mut marks = self.opened(session).to_vec();
+        marks.retain(|m| *m != mark);
+        marks.extend(on.then_some(mark));
+        marks.drain(..marks.len().saturating_sub(MOST));
+        self.data.open.retain(|o| o.0 != session);
+        if !marks.is_empty() {
+            self.data.open.push((session.into(), marks));
+        }
+        let extra = self.data.open.len().saturating_sub(MOST);
+        self.data.open.drain(..extra);
         self.save();
     }
 
@@ -573,7 +593,7 @@ impl State {
     }
 
     /// 跟这台的助手写了一半的记在哪
-    fn aide_key(&self) -> String {
+    pub fn aide_key(&self) -> String {
         format!("@{}", self.place.as_ref().and_then(|p| p.host.as_deref()).unwrap_or(""))
     }
 
@@ -692,6 +712,25 @@ mod tests {
         assert_eq!(fit(Some((1512.0, 950.0)), first, Some((1512.0, 982.0))), (1512.0, 950.0));
         assert_eq!(fit(Some((2560.0, 1300.0)), first, Some((1280.0, 720.0))), (1280.0, 720.0));
         assert_eq!((fit(None, first, None), fit(None, first, Some((640.0, 400.0)))), (first, LEAST));
+    }
+
+    #[test]
+    fn remembers_what_was_opened() {
+        let dir = std::env::temp_dir().join(format!("edith-opened-{}", crate::proto::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut k = Kept::load(&dir);
+        for (session, row, on) in [("a", "1", true), ("b", "1", true), ("a", "2", true), ("a", "1", false), ("b", "1", false)] {
+            k.open_row(session, row.into(), on);
+        }
+        // 重开程序还在；都收起来了的不留
+        let mut k = Kept::load(&dir);
+        assert_eq!((k.opened("a"), k.opened("b"), k.data.open.len()), (&["2".to_string()][..], &[][..], 1));
+        // 太多了丢旧的
+        (0..=MOST).for_each(|n| k.open_row("a", format!("行{n}"), true));
+        assert_eq!((k.opened("a").len(), k.opened("a")[0].as_str()), (MOST, "行1"));
+        (0..MOST).for_each(|n| k.open_row(&format!("会话{n}"), "1".into(), true));
+        assert_eq!((k.data.open.len(), k.opened("a").len()), (MOST, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -143,6 +143,11 @@ impl Msg {
         Msg { files, ..Msg::new(id, true, vec![Block::Text(text.to_string())]) }
     }
 
+    /// 一轮是这句话起的：干活时补充的不算
+    pub fn starts(&self) -> bool {
+        self.user && self.from.as_deref() != Some(ADDED)
+    }
+
     pub fn text(&self) -> &str {
         self.blocks.iter().find_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).unwrap_or("")
     }
@@ -4533,7 +4538,7 @@ pub fn runs(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> Vec<
 
 /// 收着的这几步的键（点开、收起认它）：跟着第一步，后面再接上几步也不变
 pub fn run_key(m: &Msg, run: &[usize]) -> String {
-    step(m, run[0]).map_or(String::new(), |t| format!("{}…", t.key()))
+    format!("{}{}", key(m, run[0]), crate::opened::RUN)
 }
 
 fn step(m: &Msg, n: usize) -> Option<&Tool> {
@@ -4606,7 +4611,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 body(&mut lines, t);
             }
             Block::Fold(title, t) => {
-                let key = format!("{}#{n}", m.id);
+                let key = key(m, n);
                 let open = how.open.contains(&key);
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
@@ -4619,7 +4624,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
             }
             Block::Think(_) if !how.full || thought == Some(n) => {}
             Block::Think(t) => {
-                let key = thought_key(m, n);
+                let key = key(m, n);
                 let open = how.open.contains(&key);
                 if matches!(lines.last(), Some(Line::Body(_))) {
                     gap(&mut lines);
@@ -4651,7 +4656,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 // 原话在下面有的、一行放得下的不再说一遍
                 let told = brief == first && (rest.contains("\n服务回的（") || brief.chars().count() <= 40);
                 let why = if told { rest } else { why };
-                let key = if why.is_empty() { String::new() } else { format!("{}#{n}", m.id) };
+                let key = if why.is_empty() { String::new() } else { key(m, n) };
                 let open = how.open.contains(&key);
                 lines.push(Line::Row(Box::new(Row { key, icon: Icon::Warn, text: brief.into(), state: State::Fail, open, ..Row::default() })));
                 if open {
@@ -4712,9 +4717,9 @@ pub fn thinking(m: &Msg) -> Option<usize> {
     matches!(m.blocks[last], Block::Think(_)).then_some(last)
 }
 
-/// 第 n 块想的那段的键（点开、收起认它）
-pub fn thought_key(m: &Msg, n: usize) -> String {
-    format!("{}#{n}", m.id)
+/// 第 n 块那行的键（点开、收起认它）
+pub fn key(m: &Msg, n: usize) -> String {
+    step(m, n).map_or_else(|| format!("{}#{n}", m.id), Tool::key)
 }
 
 /// 那行怎么画
@@ -5390,11 +5395,14 @@ pub mod tests {
 
     /// 边收边拼的和重新打开从存档读的一样
     fn same_after_reopen(b: &mut Brain) {
-        let live = stored(b);
+        let marks = |b: &Brain| crate::opened::tests::marks(&b.messages().0);
+        let (live, rows) = (stored(b), marks(b).0);
         let id = b.current().unwrap().to_string();
         b.open(&id);
         until(&mut [b], "重新打开", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().loaded);
         assert_eq!(live, stored(b));
+        // 点开过的每一行都还认得出
+        assert_eq!(rows, marks(b).0);
     }
 
     /// 套餐出了新模型：胶囊上标「新」，新对话换成它，聊着的那段不动；打开菜单看过就不标了

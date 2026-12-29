@@ -443,6 +443,8 @@ pub enum Ask {
 #[derive(Default)]
 pub struct Aide {
     conn: Option<Conn>,
+    /// 它那页点开着的几行（opened.rs）
+    pub open: std::collections::HashSet<String>,
     /// 一连几次进不去了，什么时候再试
     turned: u32,
     again: Option<Instant>,
@@ -1712,9 +1714,10 @@ impl State {
         }
         if changed == Changed::Reset {
             self.chat.clear();
+            self.aide.open.extend(self.kept.borrow().opened(&self.aide_key()).iter().cloned());
         }
         let view = |st: &State, m: &Msg, writing: bool| {
-            let mut view = brain::view(m, &[], writing, &brain::How { open: &st.open, full: false, asks: Vec::new() });
+            let mut view = brain::view(m, &[], writing, &brain::How { open: &st.aide.open, full: false, asks: Vec::new() });
             st.aide.board.linked(&mut view.lines);
             view
         };

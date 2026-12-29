@@ -211,7 +211,7 @@ impl State {
         let shown = self.card_on(Card::Tree);
         // 会话的那张可能在另一个窗口里开着
         let away = !self.crewed() && (self.kept.borrow().full() || self.cards.out.contains(&Card::Tree));
-        if !leads(key) || away || self.open.contains(key) {
+        if !leads(key) || away || self.opened_here().contains(key) {
             return false;
         }
         if !shown {

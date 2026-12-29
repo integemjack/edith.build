@@ -89,6 +89,7 @@ mod news;
 mod next;
 mod notify;
 mod offers;
+mod opened;
 mod opener;
 mod pages;
 mod peek;
@@ -1010,8 +1011,9 @@ struct State {
     asked_model: bool,
     /// 命令行里要自动打开 / 发的，只管头一个目录
     autos: bool,
-    /// 展开着的工具、思考
+    /// 这段会话里展开着的工具、思考；点开时还在想、没记下的（opened.rs）
     open: HashSet<String>,
+    unnoted: Vec<String>,
     hold: Hold,
     /// 连着点了几下：时刻、哪里、几下
     clicks: (Instant, (f32, f32), u32),
@@ -1729,7 +1731,10 @@ impl State {
         }
         if changed == Changed::Reset {
             self.chat.clear();
+            self.open.clear();
+            self.unnoted.clear();
         }
+        self.open_again();
         let how = brain::How { open: &self.open, full: self.kept.borrow().full(), asks };
         let t = Instant::now();
         let live = self.brain.generating();
@@ -3739,9 +3744,8 @@ impl State {
 
     /// 对话里的一行：收着的展开，展开着的收起
     pub fn flip_row(&mut self, key: String) {
-        if !self.open.remove(&key) {
-            self.chat.opened = Some(key.clone());
-            self.open.insert(key);
+        if self.turn_row(&key) {
+            self.chat.opened = Some(key);
         }
         // 点的那行留在原处，内容往下撑开
         self.chat.at_bottom = false;
@@ -3991,6 +3995,7 @@ impl App {
             asked_model: false,
             autos: from.is_none(),
             open: HashSet::new(),
+            unnoted: Vec::new(),
             hold: Hold::None,
             clicks: (Instant::now(), (-9.0, -9.0), 0),
             grab: None,

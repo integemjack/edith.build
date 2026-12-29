@@ -208,7 +208,7 @@ fn lasting(own: Vec<Step>) -> Vec<Step> {
 impl State {
     /// 派出去还没交回的，一个一行：它这会儿在做什么；要做的那件等你点头的，卡片里写着
     fn out(&self) -> Vec<Step> {
-        let how = How { open: &self.open, full: !self.at_aide() && self.kept.borrow().full(), asks: Vec::new() };
+        let how = How { open: self.opened_here(), full: !self.at_aide() && self.kept.borrow().full(), asks: Vec::new() };
         let now = self.brain.now();
         let step = |r: &Rec| {
             let row = r.row();
@@ -297,7 +297,7 @@ impl State {
             && let Some(n) = brain::thinking(m).filter(|_| self.kept.borrow().full())
             && let Block::Think(t) = &m.blocks[n]
         {
-            let key = brain::thought_key(m, n);
+            let key = brain::key(m, n);
             let open = self.open.contains(&key);
             return Some(Doing::just(vec![Step::thought(key, t, open, secs)]));
         }
@@ -338,7 +338,7 @@ impl State {
         let told = self.strip.told(&id, Some(""));
         if let Some(t) = using {
             self.strip.last_used = of_tool(&t.name);
-            let how = How { open: &self.open, full: false, asks: Vec::new() };
+            let how = How { open: &a.open, full: false, asks: Vec::new() };
             // 给了它什么要等用完了才知道，没有可点开的
             let mut step = Step::of(&t, &how, self.strip.last_used, self.strip.used.1.map_or(secs, |at| at.elapsed().as_secs_f32()));
             step.row.key.clear();
@@ -380,8 +380,8 @@ impl State {
     /// 点了在跑的第几件：派出去的到卡片里看，别的在原地展开、收起
     pub fn open_going(&mut self, n: usize) {
         let Some(key) = self.strip.now.as_ref().and_then(|now| Some(now.steps.get(n)?.row.key.clone())) else { return };
-        if !self.visit_crew(&key) && !self.open.remove(&key) {
-            self.open.insert(key);
+        if !self.visit_crew(&key) {
+            self.turn_row(&key);
         }
     }
 
