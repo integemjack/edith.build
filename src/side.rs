@@ -155,6 +155,11 @@ impl Brain {
         self.far(i)?.0
     }
 
+    /// 那台没连着写什么（连着的、本机是空的）、为什么
+    pub fn lost(&self, host: Option<&str>) -> (&str, &str) {
+        self.afar.1.iter().find(|t| host.is_some() && t.host.as_deref() == host).map_or(("", ""), |t| (t.lost(), &t.trouble))
+    }
+
     /// 按第几段的先后，全部
     pub fn all_listed(&self) -> impl Iterator<Item = &Summary> {
         self.summaries.iter().chain(self.beyond().flat_map(|o| o.2))
@@ -737,12 +742,16 @@ impl State {
         let (title, place, shut, asks) = (title.clone(), place.clone(), *shut, *asks);
         let r = [8.0, y + 6.0, wide - 17.0, HEAD_H - 6.0];
         let over = self.over_in(r, list);
-        let lw = self.words(&title, 12.0, false, 16.0, y + 10.0, wide - 104.0, list, look::DIM);
+        let (lost, why) = self.brain.lost(place.as_ref().and_then(|p| p.host.as_deref()));
+        let (lost, why) = (lost.to_string(), if why == lost { String::new() } else { format!("\n{why}") });
+        let lw = self.words(&title, 12.0, false, 16.0, y + 10.0, wide - if lost.is_empty() { 104.0 } else { 148.0 }, list, look::DIM);
         self.text.push(Src::Icon(if shut { Icon::Right } else { Icon::Expand }, 12), 20.0 + lw, y + 13.0, list, look::DIM);
-        self.name(&title, r, Some(!shut));
+        // 断了的写一声，下面几段是上次看到的
+        self.words(&lost, 11.0, false, 38.0 + lw, y + 11.0, wide - 100.0 - lw, list, look::FAINT);
+        self.name(&if lost.is_empty() { title.clone() } else { format!("{title}，{lost}") }, r, Some(!shut));
         self.hit_in(r, list, Hit::Group(n));
         if let Some(place) = &place {
-            self.hint(&place.detail(), [16.0, y + 8.0, lw, 20.0], list);
+            self.hint(&format!("{}{why}", place.detail()), [16.0, y + 8.0, lw, 20.0], list);
         }
         // 键盘在走的时候鼠标跟着；读屏软件那边没画也能按
         let mut x = right + 2.0;
@@ -863,8 +872,15 @@ impl State {
             self.hint(says, cell, list);
         } else if let Some(host) = self.place_of(k.at).host {
             // 远程的前面是朵云；做完了还没看的是绿的
-            self.text.push(Src::Icon(Icon::Cloud, 14), cell[0] + 2.0, cell[1] + 2.0, list, if mark.done { look::GREEN } else { look::FAINT });
-            self.hint(&format!("{} 上的会话{}", machines::title(&host), if mark.done { "，做完了，还没看" } else { "" }), cell, list);
+            let lost = self.brain.lost(Some(&host)).0;
+            let icon = if lost.is_empty() { Icon::Cloud } else { Icon::CloudOff };
+            let more = match () {
+                _ if !lost.is_empty() => format!("，{lost}，不知道现在怎样了"),
+                _ if mark.done => "，做完了，还没看".into(),
+                _ => String::new(),
+            };
+            self.text.push(Src::Icon(icon, 14), cell[0] + 2.0, cell[1] + 2.0, list, if mark.done { look::GREEN } else { look::FAINT });
+            self.hint(&format!("{} 上的会话{more}", machines::title(&host)), cell, list);
         } else if mark.done {
             quads.push(Quad::fill(dot, look::GREEN, 3.5, list));
             self.hint("做完了，还没看", cell, list);

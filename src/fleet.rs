@@ -35,6 +35,11 @@ const EACH: usize = 50;
 
 pub const BARE: &str = "还没装 EDITH";
 
+/// 看着那几台的线多久没动静就问一声，两次没回就是断了：平时没人在上面说话，早点知道。只有状态在上面走，不怕堵
+const ASK: &str = "ServerAliveInterval=5";
+/// 没网、没回应的没登录进去过，多试几次不会被挡：最多隔这么久，网通了早点连回来
+const OFFLINE: Duration = Duration::from_secs(60);
+
 /// 第几次没连上：隔多久再试
 pub fn later(tries: u32) -> Duration {
     Duration::from_secs((5 << tries.min(7)).min(600))
@@ -50,6 +55,18 @@ pub struct There {
     pub board: Rc<Board>,
     /// 人自己在那里开的终端（term.rs 的 own）
     pub shells: Rc<Vec<Value>>,
+    /// 为什么没连上；连着的、还没试过的是空的
+    pub trouble: String,
+}
+
+impl There {
+    /// 没连着写什么；连着的是空的
+    pub fn lost(&self) -> &str {
+        match self.trouble.as_str() {
+            "" | BARE => &self.trouble,
+            _ => "没连上",
+        }
+    }
 }
 
 /// 别的机器上的会话编号后面写上是哪台：带到别的机器去的那段两边编号一样
@@ -81,8 +98,7 @@ struct Line {
     /// 什么时候（再）去问；一连几次没连上了
     due: Option<Instant>,
     tries: u32,
-    /// 为什么没连上；人不管就好不了的（不认密钥、那台没装 EDITH）不再自己试
-    trouble: String,
+    /// 人不管就好不了的（不认密钥、那台没装 EDITH）不再自己试
     stuck: bool,
 }
 
@@ -148,7 +164,10 @@ impl Line {
     /// 接上那台的助手程序：只要状态板
     fn attach(&mut self, o: &Opts, post: Post) {
         let place = Place { host: self.there.host.clone(), dir: String::new() };
-        let (program, args, envs) = crate::edith_command(o, &place, &["tools", "run", "edith-friday", "--attach"]);
+        let (program, mut args, envs) = crate::edith_command(o, &place, &["tools", "run", "edith-friday", "--attach"]);
+        if place.host.is_some() {
+            args.splice(0..0, ["-o".into(), ASK.into()]); // ssh 只认头一个
+        }
         self.conn = Conn::spawn(&program, &args, &envs, "别的机器".into(), move || _ = post.send_event(UserEvent::Fleet)).ok();
         if let Some(c) = &mut self.conn {
             c.request("hello", crate::aide::greeting());
@@ -185,7 +204,11 @@ impl Line {
                     changed = true;
                     self.bare = why.contains("没装 edith-friday") || why.contains("[install <工具>");
                     if !self.bare {
-                        self.fail();
+                        self.fail(&why);
+                    }
+                    // 线断了马上说；程序自己退的（换新版），过几秒连回来就好
+                    if let Some(host) = self.there.host.as_ref().filter(|_| install::passing(&why)) {
+                        self.there.trouble = install::explain(host, &why).unwrap_or(why);
                     }
                 }
                 _ => {}
@@ -202,8 +225,9 @@ impl Line {
         new
     }
 
-    fn fail(&mut self) {
-        self.due = Some(Instant::now() + later(self.tries));
+    fn fail(&mut self, why: &str) {
+        let most = if install::passing(why) && !install::turned_away(why) { OFFLINE } else { Duration::MAX };
+        self.due = Some(Instant::now() + later(self.tries).min(most));
         self.tries += 1;
     }
 }
@@ -239,7 +263,7 @@ impl Fleet {
             let line = self.line(host);
             if on != std::mem::replace(&mut line.on, on) {
                 // 窗口刚从那台走开的，可能在那里装好了助手程序
-                (line.conn, line.tries, line.trouble, line.stuck, line.bare) = (None, 0, String::new(), false, false);
+                (line.conn, line.tries, line.there.trouble, line.stuck, line.bare) = (None, 0, String::new(), false, false);
                 line.due = on.then(Instant::now);
                 self.rev += 1;
             }
@@ -267,8 +291,8 @@ impl Fleet {
                 Ok(lists) => {
                     let lists = name_all(lists, |id| tagged(id, host.as_deref()));
                     (line.looked, line.stuck) = (Some(Instant::now()), false);
-                    let same = *line.there.dirs == lists && line.trouble.is_empty();
-                    line.trouble.clear();
+                    let same = *line.there.dirs == lists && line.there.trouble.is_empty();
+                    line.there.trouble.clear();
                     line.there.dirs = Rc::new(lists);
                     if line.on
                         && line.conn.is_none()
@@ -282,11 +306,11 @@ impl Fleet {
                 Err(why) if look => {
                     let host = host.unwrap_or_default();
                     let lacking = install::lacking(&why);
-                    line.trouble = if lacking { BARE.into() } else { install::explain(&host, &why).unwrap_or(why) };
+                    line.fail(&why);
+                    line.there.trouble = if lacking { BARE.into() } else { install::explain(&host, &why).unwrap_or(why) };
                     line.looked = Some(Instant::now());
                     // 不认密钥、主机密钥对不上：再试也一样，试多了那台还会把人挡在外面。没装的（从 Friday 搬来的常这样）等人过去装
-                    line.stuck = lacking || line.trouble.contains(install::DENIED) || line.trouble.contains("known_hosts");
-                    line.fail();
+                    line.stuck = lacking || line.there.trouble.contains(install::DENIED) || line.there.trouble.contains("known_hosts");
                     if line.stuck {
                         line.due = None;
                     }
@@ -309,7 +333,7 @@ impl Fleet {
     pub fn nudge(&mut self) {
         for l in self.lines.iter_mut().filter(|l| l.on && !l.asking && !l.stuck) {
             let old = l.looked.is_none_or(|t| t.elapsed() > STALE);
-            if old && (l.bare || !l.trouble.is_empty()) {
+            if old && (l.bare || !l.there.trouble.is_empty()) {
                 l.due = Some(Instant::now());
             }
         }
@@ -339,9 +363,9 @@ impl Fleet {
         }
     }
 
-    /// 没连上的为什么；连着的、还没试过的是空的
-    pub fn trouble(&self, host: &str) -> &str {
-        self.lines.iter().find(|l| l.on && l.there.host.as_deref().unwrap_or("") == host).map_or("", |l| &l.trouble)
+    /// 那台没连着写什么（There::lost）
+    pub fn lost(&self, host: &str) -> &str {
+        self.lines.iter().find(|l| l.on && l.there.host.as_deref().unwrap_or("") == host).map_or("", |l| l.there.lost())
     }
 
     /// 点了「断开」
@@ -468,7 +492,7 @@ mod tests {
         // 连不上：列表留着，过一会儿再试
         say(&mut f, "x", Err("ssh: connect to host x port 22: Operation timed out".into()));
         f.poll(&o);
-        assert!(f.due().is_some() && !f.trouble("x").is_empty() && f.seen(None)[0].dirs.len() == 1);
+        assert!(f.due().is_some() && f.lost("x") == "没连上" && f.seen(None)[0].lost() == "没连上" && f.seen(None)[0].dirs.len() == 1);
         // 不认密钥：不再试，人回来了也不试
         say(&mut f, "y", Err("me@y: Permission denied (publickey).".into()));
         f.poll(&o);
@@ -487,7 +511,7 @@ mod tests {
         f.poll(&o);
         f.lines[0].looked = None;
         f.nudge();
-        assert_eq!((f.trouble("x"), f.lines[0].due), (BARE, None));
+        assert_eq!((f.lost("x"), f.lines[0].due), (BARE, None));
         // 断开的：窗口再过去才又连
         f.leave("x");
         assert!(f.away.contains("x"));
@@ -552,6 +576,37 @@ mod tests {
         // 断了：不知道了
         line.conn.as_mut().unwrap().request("x", json!({}));
         until(&mut line, 0);
+    }
+
+    /// 线断了马上写「没连上」，连回来就去掉；那头自己退的（换新版）先不说
+    #[cfg(unix)]
+    #[test]
+    fn says_when_the_line_is_gone() {
+        let gone = |why: &str, tries| {
+            let conn = Conn::spawn("sh", &["-c".into(), format!("echo '{why}' >&2")], &[], "那台".into(), || {}).unwrap();
+            let mut f = Fleet { lines: vec![Line { conn: Some(conn), tries, asking: false, ..on("x") }], ..Fleet::default() };
+            let t = Instant::now();
+            while f.lines[0].conn.is_some() {
+                assert!(t.elapsed().as_secs() < 10);
+                std::thread::sleep(Duration::from_millis(5));
+                f.poll(&Opts::default());
+            }
+            f
+        };
+        let wait = |f: &Fleet| f.due().unwrap().duration_since(Instant::now()).as_secs_f32().round();
+        let mut f = gone("Timeout, server x not responding.", 0);
+        assert_eq!((f.lost("x"), wait(&f), f.rev), ("没连上", 5.0, 1));
+        assert!(f.seen(None)[0].trouble.contains("没回应"), "{}", f.seen(None)[0].trouble);
+        f.told().0.send((Some("x".into()), true, Ok(Lists::new()))).unwrap();
+        f.lines[0].bare = true; // 不真的去连
+        f.poll(&Opts::default());
+        assert_eq!((f.lost("x"), f.rev), ("", 2));
+        let f = gone("换了新版本", 0);
+        assert_eq!((f.lost("x"), wait(&f)), ("", 5.0));
+        // 没回应的试多少次都不过隔一分钟；被那台挡掉的越隔越久
+        assert_eq!(wait(&gone("client_loop: send disconnect: Broken pipe", 9)), 60.0);
+        let f = gone("Connection closed by 10.0.0.1 port 22", 9);
+        assert_eq!((f.lost("x"), wait(&f)), ("没连上", 600.0));
     }
 
     /// 窗口在那台时装好了助手程序：走开以后重新问一遍，不当它还没装

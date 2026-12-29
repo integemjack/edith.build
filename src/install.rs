@@ -236,7 +236,9 @@ pub fn explain(host: &str, why: &str) -> Option<String> {
         // 限次数的防火墙也这么说
         _ if has(&["Connection refused"]) && machines::known(host) => format!("{host} 没让连：连得太快、太多被它挡了，或者那台的 SSH 没开着"),
         _ if has(&["Connection refused"]) => format!("{host} 没开 SSH，或者端口不对（端口写在地址后面：主机:端口）"),
-        _ if has(&["timed out", "No route to host", "Network is unreachable", "Host is down"]) => format!("{host} 没回应：看看它开着没有，是不是在同一个网里"),
+        // 后两个是用着用着断的
+        _ if has(&["timed out", "No route to host", "Network is unreachable", "Host is down", "not responding", "send disconnect"]) => format!("{host} 没回应：看看它开着没有，是不是在同一个网里"),
+        _ if has(&["closed by remote host"]) => format!("{host} 把连接关了：多半在重启"),
         _ if turned_away(why) => format!("{host} 一连上就断了：连得太快、太多被它挡了，或者端口后面不是 SSH（{why}）"),
         _ if has(&["Host key verification failed"]) => format!("{host} 的主机密钥和上次记下的不一样，没有连。那台重装过系统的话，从 ~/.ssh/known_hosts 里删掉它那一行再连；没重装过，可能不是原来那台"),
         _ if denied(why) => {
