@@ -1,5 +1,9 @@
 # 终端里的命令出错了：没看着的时候左边那一行是红的、写明退出码，照打的整行写、密钥遮住；点它就到那个终端。
-# Windows 上再看 PowerShell 自己的命令也列着、打开的窗口不列。STEPS=code_steps.py
+# Windows 上再看 PowerShell 自己的命令也列着、打开的窗口不列。最后强行结束，看留下的临时文件再打开时清没清。STEPS=code_steps.py
+import glob
+import tempfile
+
+
 def right(what, ok, *more):
     print("◆", what, "：对" if ok else "：✗ 不对", *more, flush=True)
 
@@ -49,3 +53,20 @@ if WIN:
     said = rows()
     right("自己的命令和后台的各一行", "Start-Sleep 40" in said and "$j = Start-Job { Start-Sleep 300 }" in said, "\n" + said)
     shot("自己的命令")
+
+
+def kept():
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "edith-shell-*")))
+
+
+# 强行结束：来不及删，里面还有打的那一行
+was = kept()
+app.kill()
+time.sleep(3)
+left = kept()
+typed = "".join(open(os.path.join(one, "typed"), encoding="utf-8", errors="replace").read() for one in left if os.path.exists(os.path.join(one, "typed")))
+start()
+end = time.time() + 20
+while left & kept() and time.time() < end:
+    time.sleep(1)
+right("强行结束留下的，再打开就清掉", was and left == was and typed and not left & kept(), "\n", was, left, bool(typed), kept())

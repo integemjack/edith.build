@@ -608,7 +608,7 @@ impl Mine {
     fn doing(&self) -> Vec<(Afoot, bool)> {
         let Some(p) = self.t.peek.as_ref().filter(|_| !self.t.ended) else { return Vec::new() };
         let one = |d: Doing| {
-            let a = Afoot { place: self.place.clone(), id: p.id.clone(), group: d.group, stops: true, name: d.name, since: d.since, running: d.running, code: d.code };
+            let a = Afoot { place: self.place.clone(), id: p.id.clone(), group: d.group, stops: true, name: d.name, since: d.since, running: d.running, code: d.code, asked: None };
             let due = d.due && halted(&a).is_none();
             (a, due)
         };
@@ -653,24 +653,30 @@ pub fn opened(id: &str) -> bool {
     OPEN.lock().unwrap().contains(id)
 }
 
-/// 从左边让它停的（哪个终端、哪一组）：在跑的那件是什么时候起的、什么时候让它停的
+/// 从左边让它停的（哪个终端、哪一组）：在跑的那件是什么时候起的、什么时候让它停的、那台说是什么时候。别的电脑上让它停的也在这儿：
+/// 两台的钟可能差着，从头一回听说算
 static HALTED: LazyLock<Mutex<Halts>> = LazyLock::new(Default::default);
-type Halts = HashMap<(String, u32), (i64, Instant)>;
+type Halts = HashMap<(String, u32), (i64, Instant, Option<i64>)>;
 
 fn note_halt(a: &Afoot) {
-    HALTED.lock().unwrap().insert((a.id.clone(), a.group), (a.since, Instant::now()));
+    HALTED.lock().unwrap().insert((a.id.clone(), a.group), (a.since, Instant::now(), None));
 }
 
 /// 让它停了多久。没让它停、又跑起别的来了是 None
 pub fn halted(a: &Afoot) -> Option<Duration> {
     let mut all = HALTED.lock().unwrap();
     let key = (a.id.clone(), a.group);
-    let (since, at) = *all.get(&key)?;
-    if a.running && a.since != since {
+    if a.running && all.get(&key).is_some_and(|h| h.0 != a.since) {
         all.remove(&key);
-        return None;
     }
-    Some(at.elapsed())
+    if a.asked.is_some() {
+        let h = all.entry(key.clone()).or_insert((a.since, Instant::now(), None));
+        // 自己刚让它停的，那台说回来的就是这一回；后来又让停了一回的从头算
+        if h.2.replace(a.asked?).is_some_and(|was| Some(was) != a.asked) {
+            h.1 = Instant::now();
+        }
+    }
+    Some(all.get(&key)?.1.elapsed())
 }
 
 /// 终端里在跑的、跑完了的一件：没看着的列在左边（side.rs），跑完了叫一声（news.rs）
@@ -689,6 +695,8 @@ pub struct Afoot {
     pub running: bool,
     /// 跑完了的：退出码。不知道是 None
     pub code: Option<i32>,
+    /// 在跑的：什么时候让它停的，那台说的（不管在哪台电脑上点的）
+    pub asked: Option<i64>,
 }
 
 impl Afoot {
@@ -697,7 +705,7 @@ impl Afoot {
         let (Some(id), Some(dir)) = (t["id"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true), t["directory"].as_str()) else { return Vec::new() };
         let one = |v: &Value, name: &str, group: u32, running: bool| {
             let place = Place { host: host.map(str::to_string), dir: dir.into() };
-            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: short(name), since: parse_iso(v["since"].as_str().unwrap_or("")), running, code: v["code"].as_i64().map(|c| c as i32).filter(|_| !running) }, v["unseen"] == true)
+            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: short(name), since: parse_iso(v["since"].as_str().unwrap_or("")), running, code: v["code"].as_i64().map(|c| c as i32).filter(|_| !running), asked: v["stopping"].as_str().filter(|_| running).map(parse_iso) }, v["unseen"] == true)
         };
         let front = t["doing"].as_str().map(|name| one(t, name, 0, t["busy"] == true));
         let behind = |key: &str, running: bool| {
@@ -986,7 +994,7 @@ impl Terminals {
             Some(m) if a.group > 0 => m.t.peek.iter().for_each(|p| p.stop(a.group)),
             Some(m) => m.t.write(CTRL_C),
             None if a.group > 0 => return Some(("term.stop", json!({ "id": a.id, "group": a.group }))),
-            None => return Some(("term.write", json!({ "id": a.id, "data": BASE64_STANDARD.encode(CTRL_C) }))),
+            None => return Some(("term.write", json!({ "id": a.id, "data": BASE64_STANDARD.encode(CTRL_C), "halt": true }))),
         }
         None
     }
@@ -2498,6 +2506,39 @@ mod tests {
         let mut list = with(json!([one(5, 1, false)]), json!([one(3, 2, false), one(4, 3, true)]));
         (list[0]["id"], list[0]["watched"]) = (json!("我-7"), json!(false));
         assert_eq!(lists(&other, &list), [(5, true), (4, false)]);
+    }
+
+    /// 别的电脑上让它停的，这边也知道正在停、没停下
+    #[test]
+    fn hears_a_stop_from_elsewhere() {
+        let id = crate::proto::new_id();
+        let now = |busy: bool, since: u32, asked: Value| {
+            let t = json!({ "id": id, "conversationID": "", "directory": "/w", "running": true, "busy": busy, "doing": "make", "stopping": asked,
+                "since": format!("2026-12-28T10:00:{since:02}Z"), "stops": true, "background": [{ "group": 5, "name": "npm run dev", "since": "2026-12-28T10:00:01Z", "stopping": asked }] });
+            Afoot::of(Some("那台"), &t).into_iter().map(|a| a.0).collect::<Vec<_>>()
+        };
+        let long = |a: &Afoot, back: u64| {
+            let key = (a.id.clone(), a.group);
+            HALTED.lock().unwrap().get_mut(&key).unwrap().1 -= Duration::from_secs(back);
+        };
+        for n in [0, 1] {
+            assert_eq!(halted(&now(true, 1, Value::Null)[n]), None);
+            let a = &now(true, 1, json!("2026-12-28T10:00:03Z"))[n];
+            assert!(halted(a).is_some_and(|t| t.as_secs() < 5));
+            // 还是那一回：接着算；又让停了一回：从头算
+            long(a, 20);
+            assert!(halted(a).is_some_and(|t| t.as_secs() >= 20));
+            let again = &now(true, 1, json!("2026-12-28T10:00:30Z"))[n];
+            assert!(halted(again).is_some_and(|t| t.as_secs() < 5));
+            // 自己让它停的，那台说回来：是同一回
+            note_halt(a);
+            long(a, 20);
+            assert!(halted(again).is_some_and(|t| t.as_secs() >= 20));
+        }
+        // 停下了不提；又跑起一条，那是另一件
+        assert!(halted(&now(false, 40, Value::Null)[0]).is_some());
+        assert_eq!(halted(&now(true, 50, Value::Null)[0]), None);
+        assert_eq!(halted(&now(false, 55, Value::Null)[0]), None);
     }
 
     /// 远程的没连上、用着用着断了：说清楚，也分得出过一会儿再连有没有用

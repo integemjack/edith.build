@@ -3,17 +3,21 @@
 //! 写看到的那个进程；老的 bash（4.4 以前，macOS 自带的）只有退出码。
 //! 规则同 edith-friday 的 mod codes（远程的由那边记，改了两处一起改）。
 
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::typed::Typed;
 
 /// 停在提示符上是 Some(None)
 pub type On = Option<Option<SystemTime>>;
 
-/// 一个终端的：放在自己的临时目录里，关了就删
-pub struct Codes(PathBuf);
+/// 临时目录叫什么开头
+const NAME: &str = "edith-shell-";
+
+/// 一个终端的：放在自己的临时目录里，关了就删。开着的时候锁着里面的 held：程序怎么没的锁都会松，别的看得出这个目录没人要了
+pub struct Codes(PathBuf, Option<File>);
 
 /// 起这个 shell 要带的
 pub struct Kit {
@@ -23,8 +27,30 @@ pub struct Kit {
 }
 
 impl Codes {
+    /// 先锁好再放 codes：有 codes 又锁得上的才是没人要的
+    fn new(temp: &Path, id: &str) -> Option<Codes> {
+        let mut codes = Codes(temp.join(format!("{NAME}{id}")), None);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut maker = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
+        maker.create(&codes.0).ok()?;
+        let held = codes.0.join("held");
+        // 有的网络盘不会锁：当没有
+        match File::create(&held).and_then(|f| f.lock().map(|()| f)) {
+            Ok(f) => codes.1 = Some(f),
+            Err(_) => _ = std::fs::remove_file(held),
+        }
+        std::fs::write(codes.file(), "").ok()?;
+        Some(codes)
+    }
+
     fn file(&self) -> PathBuf {
         self.0.join("codes")
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 
     /// 记到哪了
@@ -66,7 +92,44 @@ impl Codes {
 
 impl Drop for Codes {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.1 = None;
+        self.clear();
+    }
+}
+
+/// 上次闪退、被强行结束、关机时没来得及删的：里面有终端里最后打的那一行原文
+pub fn sweep() {
+    std::thread::spawn(|| sweep_in(&std::env::temp_dir()));
+}
+
+fn sweep_in(temp: &Path) {
+    let ours = |e: &std::fs::DirEntry| e.file_name().to_str().is_some_and(|n| n.starts_with(NAME));
+    for dir in std::fs::read_dir(temp).into_iter().flatten().flatten().filter(ours).map(|e| e.path()) {
+        if own(&dir) && left(&dir) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 是目录（不是指到别处的），是自己的：Linux 上 /tmp 大家一起用
+fn own(dir: &Path) -> bool {
+    dir.symlink_metadata().is_ok_and(|m| {
+        #[cfg(unix)]
+        let mine = std::os::unix::fs::MetadataExt::uid(&m) == unsafe { libc::geteuid() };
+        #[cfg(windows)]
+        let mine = true;
+        mine && m.is_dir()
+    })
+}
+
+/// 没人要了：锁得上。老版本的没有锁，刚建的还没锁上，说不准：一星期没动过才算
+fn left(dir: &Path) -> bool {
+    match File::options().write(true).open(dir.join("held")) {
+        Ok(held) if dir.join("codes").exists() => held.try_lock().is_ok(),
+        _ => {
+            let old = |m: std::io::Result<std::fs::Metadata>| m.and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t > Duration::from_secs(7 * 86400)));
+            old(dir.metadata()) && std::fs::read_dir(dir).is_ok_and(|mut all| all.all(|e| old(e.and_then(|e| e.metadata()))))
+        }
     }
 }
 
@@ -83,12 +146,9 @@ pub fn kit(program: &str, login: bool) -> Option<Kit> {
 /// was：原来就有的 ZDOTDIR
 fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     let name = Path::new(program).file_stem()?.to_str()?.to_lowercase();
-    let codes = Codes(std::env::temp_dir().join(format!("edith-shell-{}", crate::proto::new_id())));
-    let dir = codes.0.to_str()?.to_string();
-    let file = codes.file().to_str()?.to_string();
-    let typed = codes.0.join("typed").to_str()?.to_string();
-    let before = codes.0.join("before").to_str()?.to_string();
-    let on = codes.0.join("on").to_str()?.to_string();
+    let (temp, id) = (std::env::temp_dir(), crate::proto::new_id());
+    let dir = temp.join(format!("{NAME}{id}")).to_str()?.to_string();
+    let [file, typed, before, on] = ["codes", "typed", "before", "on"].map(|name| format!("{dir}{}{name}", std::path::MAIN_SEPARATOR));
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let own = login.then(|| "-l".to_string());
     let (script, args, env) = match name.as_str() {
@@ -116,12 +176,7 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
         }
         _ => return None,
     };
-    #[cfg_attr(windows, allow(unused_mut))]
-    let mut maker = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
-    maker.create(&codes.0).ok()?;
-    std::fs::write(codes.file(), "").ok()?;
+    let codes = Codes::new(&temp, &id)?;
     if let Some((name, script)) = script {
         std::fs::write(codes.0.join(name), script.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed)).replace("@BEFORE@", &quoted(&before))).ok()?;
     }
@@ -327,5 +382,70 @@ mod tests {
         let told = std::fs::read_to_string(kit.codes.file()).unwrap();
         assert_eq!(told.lines().collect::<Vec<_>>(), ["3", "0", "?", "0"]);
         assert_eq!((kit.codes.after(0), kit.codes.after(3), kit.codes.after(6), kit.codes.after(kit.codes.len())), (Some(3), Some(0), None, None));
+    }
+}
+
+#[cfg(test)]
+mod left_tests {
+    use super::*;
+
+    /// 别的程序还开着的、刚建的、说不准的不动；没人要的删掉，它自己关的时候也删
+    #[test]
+    fn sweeps_what_was_left() {
+        let temp = std::env::temp_dir().join(format!("edith-sweep-{}", crate::proto::new_id()));
+        // 不是我们的：样子一样也不动
+        std::fs::create_dir_all(temp.join("other")).unwrap();
+        ["held", "codes"].iter().for_each(|name| std::fs::write(temp.join("other").join(name), "").unwrap());
+        let there = || {
+            let mut all: Vec<String> = std::fs::read_dir(&temp).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all.iter().map(|n| n.trim_start_matches(NAME).to_string()).collect::<Vec<_>>()
+        };
+        let live = Codes::new(&temp, "live").unwrap();
+        // 程序没了：锁松了，目录还在
+        let mut gone = Codes::new(&temp, "gone").unwrap();
+        std::fs::write(gone.0.join("typed"), "deploy --password abc").unwrap();
+        gone.1 = None;
+        std::mem::forget(gone);
+        // 老版本的：没有锁
+        let long = SystemTime::now() - Duration::from_secs(8 * 86400);
+        for (name, files, all) in [("old", &["codes", "typed"][..], true), ("odd", &["codes", "typed"], false), ("new", &["codes"], false), ("making", &["held"], false), ("bare", &[], false)] {
+            let dir = temp.join(format!("{NAME}{name}"));
+            std::fs::create_dir(&dir).unwrap();
+            for (n, file) in files.iter().enumerate() {
+                let f = File::create(dir.join(file)).unwrap();
+                // odd 的只有头一个是老的：还在用
+                if all || name == "odd" && n == 0 {
+                    f.set_modified(long).unwrap();
+                }
+            }
+            age(&dir, if all || name == "odd" { long } else { SystemTime::now() });
+        }
+        std::fs::write(temp.join(format!("{NAME}file")), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.join("other"), temp.join(format!("{NAME}link"))).unwrap();
+        let link = if cfg!(unix) { &["link"][..] } else { &[] };
+        sweep_in(&temp);
+        let kept = |all: &[&str]| {
+            let mut all: Vec<&str> = all.iter().chain(link).copied().collect();
+            all.sort_by_key(|n| if *n == "other" { n.to_string() } else { format!("{NAME}{n}") });
+            all.into_iter().map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(there(), kept(&["bare", "file", "live", "making", "new", "odd", "other"]));
+        assert!(live.file().exists());
+        drop(live);
+        assert_eq!(there(), kept(&["bare", "file", "making", "new", "odd", "other"]));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// 目录自己的时刻
+    fn age(dir: &Path, at: SystemTime) {
+        let mut how = File::options();
+        #[cfg(unix)]
+        how.read(true);
+        // 打开目录、改时刻要这两样（FILE_FLAG_BACKUP_SEMANTICS、FILE_WRITE_ATTRIBUTES）
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(std::os::windows::fs::OpenOptionsExt::access_mode(&mut how, 0x100), 0x0200_0000);
+        how.open(dir).unwrap().set_modified(at).unwrap();
     }
 }

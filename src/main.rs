@@ -5045,6 +5045,7 @@ fn main() {
         return;
     }
     fonts::start();
+    codes::sweep();
     // 没有桌面（Linux 上从 ssh 里开、DISPLAY 不对）：不是崩了，说一声
     #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
     let mut el = EventLoop::<(u32, UserEvent)>::with_user_event().build().unwrap_or_else(|e| {
