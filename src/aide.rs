@@ -15,6 +15,7 @@ use crate::brain::{self, Attachment, Block, Changed, Command, Job, Msg, Pref, To
 use crate::chat::{self, Chat};
 use crate::composer::Composer;
 use crate::dictate::Wave;
+use crate::doing::{THINKING, WORKING, WRITING};
 use crate::gfx::{Quad, NO_CLIP};
 use crate::icon::Icon;
 use crate::inset::Seat;
@@ -649,6 +650,15 @@ impl Aide {
 
     pub fn reacting(&self) -> bool {
         self.state["reacting"] == true
+    }
+
+    /// 它这会儿在干什么。没人跟它说话、自己看起来的写在看什么（旧的后台程序不说，写「思考中」）
+    pub fn at_it(&self) -> (Shape, String) {
+        match (self.using(), self.writing()) {
+            (Some(t), _) => (crate::shapes::of_tool(&t.name), WORKING.into()),
+            (_, true) => (Shape::Text, WRITING.into()),
+            _ => (Shape::Think, self.state["about"].as_str().filter(|a| !a.is_empty()).map_or(THINKING.into(), |a| format!("在看{a}…"))),
+        }
     }
 
     /// 最后露着的是它说的（用的工具算在那条里）：是哪条、写完了没有
@@ -2392,6 +2402,26 @@ for line in sys.stdin:
         assert_eq!(a.resting().unwrap().words(), "模型服务忙，好了接着做");
         a.state["helpers"] = json!([{ "started": at(9) }, { "started": null }]);
         assert_eq!(a.at_work(), "正在回的这句、派出去的 2 个子智能体会停掉。\n");
+    }
+
+    #[test]
+    fn says_what_it_is_looking_at() {
+        let mut a = Aide::default();
+        let entry = |text: &str, streaming: bool| json!({ "entry": { "id": "r", "kind": "assistant", "text": text, "streaming": streaming } });
+        a.event("assistant.state", json!({ "reacting": true }));
+        assert_eq!(a.at_it(), (Shape::Think, THINKING.into()));
+        a.event("assistant.state", json!({ "reacting": true, "about": "「跑单测」的结果" }));
+        assert_eq!(a.at_it(), (Shape::Think, "在看「跑单测」的结果…".into()));
+        // 去用工具、开始写了就说那个
+        a.event("assistant.state", json!({ "reacting": true, "about": "「跑单测」的结果", "doing": { "id": "c", "name": "run_shell", "brief": "ls" } }));
+        assert_eq!(a.at_it(), (Shape::Run, WORKING.into()));
+        a.event("assistant.state", json!({ "reacting": true, "about": "「跑单测」的结果" }));
+        a.event("assistant.entry", entry("单测", true));
+        assert_eq!(a.at_it(), (Shape::Text, WRITING.into()));
+        // 下一轮是人说话引起的
+        a.event("assistant.entry", entry("单测过了。", false));
+        a.event("assistant.state", json!({ "reacting": true }));
+        assert_eq!(a.at_it(), (Shape::Think, THINKING.into()));
     }
 
     /// 助手页上那张智能体卡片：先来整份，后面一步步接着；要你点头的认得出是哪个

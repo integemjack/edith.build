@@ -710,6 +710,8 @@ impl State {
             _ if busy > 0 => (Shape::Text, format!("{busy} 段在跑")),
             _ if self.aide.connected() => match (self.aide.resting(), self.aide.helpers()) {
                 (Some(rest), _) => (Shape::Wait, rest.words()),
+                // 它自己在干
+                _ if self.aide.reacting() => self.aide.at_it(),
                 (_, Some((all, rests, _))) => crate::doing::team(all, rests),
                 _ => (Shape::Text, "没有在跑的".into()),
             },

@@ -160,9 +160,9 @@ impl Doing {
     }
 }
 
-const THINKING: &str = "思考中…";
-const WORKING: &str = "正在处理";
-const WRITING: &str = "写回答";
+pub const THINKING: &str = "思考中…";
+pub const WORKING: &str = "正在处理";
+pub const WRITING: &str = "写回答";
 
 /// 派出去的几个还没交回，里面停在那儿的几个、等什么
 pub fn team(all: usize, rests: Option<(usize, Rest)>) -> (Shape, String) {
@@ -333,7 +333,7 @@ impl State {
         if let Some(rest) = a.resting() {
             return wait(rest.words(), secs);
         }
-        let (using, writing) = (a.using(), a.writing());
+        let using = a.using();
         let id = using.as_ref().map_or(self.strip.used.0.clone(), |t| t.id.clone());
         let told = self.strip.told(&id, Some(""));
         if let Some(t) = using {
@@ -352,8 +352,7 @@ impl State {
                 self.wake_by(at + TOLD);
                 Doing::new((self.strip.last_used, WORKING.into()), secs)
             }
-            _ if writing => Doing::new((Shape::Text, WRITING.into()), secs),
-            _ => Doing::new((Shape::Think, THINKING.into()), secs),
+            _ => Doing::new(self.aide.at_it(), secs),
         })
     }
 
@@ -446,8 +445,10 @@ impl State {
         self.shapes.put("now", Sign { shape: now.shape, run: true, bad: false }, [x - 4.0, y + (HIGH - RING) / 2.0, RING, RING], clip, 1.0);
         let at = x + ROW_TEXT;
         // 派出去的在干：点它看每一个在做什么
-        let team = words.contains("个子智能体") && self.crew_known();
-        let (person, kid) = (words.contains("等你"), words.ends_with("在等你"));
+        // 在看什么里带着会话的标题，里面写着什么都不算
+        let looks = now.shape == Shape::Think;
+        let team = !looks && words.contains("个子智能体") && self.crew_known();
+        let (person, kid) = (!looks && words.contains("等你"), !looks && words.ends_with("在等你"));
         let wide = self.text.label(words, 12.5, false, None).1;
         let r = [x - 6.0, y, ROW_TEXT + wide + 12.0, HIGH];
         let color = match () {
