@@ -296,13 +296,13 @@ mod dock {
         Bool::YES
     }
 
-    /// ⌘Q、菜单和程序坞里的「退出」不经过事件循环：终端里还有在跑的，先不退（0），去问一声。注销、关机不拦（那时带着为什么退）
+    /// ⌘Q、菜单和程序坞里的「退出」不经过事件循环：丢得了东西的（ask.rs），先不退（0），去问一声。注销、关机不拦（那时带着为什么退）
     unsafe extern "C-unwind" fn quit(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
         let leaving = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent().is_some_and(|e| {
             let why: *mut AnyObject = unsafe { objc2::msg_send![&*e, attributeDescriptorForKeyword: u32::from_be_bytes(*b"why?")] };
             !why.is_null()
         });
-        let Some(p) = TO.get().filter(|_| !leaving && crate::peek::check()) else { return 1 };
+        let Some(p) = TO.get().filter(|_| !leaving && crate::ask::holds()) else { return 1 };
         let _ = p.send_event((0, UserEvent::Tray("quit".into())));
         0
     }

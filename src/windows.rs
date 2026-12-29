@@ -224,6 +224,11 @@ impl App {
         for st in &mut self.windows {
             st.closing |= st.orphaned();
         }
+        let lost = self.windows.iter().flat_map(|s| s.brain.loses()).collect();
+        if crate::ask::unsaved(lost) {
+            // 正问着的跟着变
+            self.windows.iter().filter(|s| s.asking.is_some()).for_each(|s| s.window.request_redraw());
+        }
         // 最后一个完整的：有图标在就藏起来
         let sized = self.o.sized;
         if self.windows.iter().filter(|s| s.alone.is_none()).all(|s| s.closing)
@@ -236,6 +241,11 @@ impl App {
             // 最后一个：留着它，退之前还要存。要问的先不关；那段会话没了的不留
             let Some(st) = self.windows.iter_mut().find(|s| !s.orphaned()) else { return el.exit() };
             (st.closing, st.quits) = (false, st.quits.or(Some((false, false))));
+        }
+        // 别的还开着，关的这个里有没存上的：先问
+        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && !s.brain.loses().is_empty()) {
+            st.closing = false;
+            st.ask_first(Hit::Leave);
         }
         if self.quits() {
             return el.exit();
@@ -387,19 +397,14 @@ impl App {
         let Some(asked) = self.windows.iter().position(|s| s.quits.is_some()) else { return false };
         let all = self.windows.iter_mut().filter_map(|s| s.quits.take());
         let (again, sure) = all.fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
-        if sure || !crate::peek::check() {
+        if sure || !crate::ask::holds() {
             self.windows[asked].relaunch |= again;
             self.asks_quit = false; // 说了要走，还会再转几圈
             self.told_asker(crate::tray::YES);
             return true;
         }
         let at = self.windows.iter().position(|s| s.focused).unwrap_or(asked);
-        let st = &mut self.windows[at];
-        if !st.focused {
-            st.come_back();
-        }
-        st.ask(Hit::Quit(again));
-        st.window.request_redraw();
+        self.windows[at].ask_first(Hit::Quit(again));
         self.asks_quit = true;
         self.told_asker(crate::tray::ASKING);
         false

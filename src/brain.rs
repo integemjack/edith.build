@@ -1741,9 +1741,38 @@ impl Brain {
         self.ask_prefs(&id);
     }
 
-    /// 现在走开的话，有改了还没存上的（没说过话的那段不算）
-    pub fn loses(&self) -> bool {
-        self.unsaved.iter().any(|c| self.summaries.iter().any(|s| s.id == c.id))
+    /// 改了还没存上的：送出去还没回话的（线断了没发觉时也是这样）、等着送的
+    fn unsure(&self) -> impl Iterator<Item = &Chosen> {
+        let sent = self.pending.values().filter_map(|req| if let Req::Prefs { sent, .. } = req { Some(sent) } else { None }).flatten();
+        sent.chain(&self.unsaved)
+    }
+
+    /// 现在关掉就没了的：哪段会话改了什么（没说过话的那段不算）
+    pub fn loses(&self) -> Vec<String> {
+        let of = |id: &str| {
+            let mut all = Vec::new();
+            for c in self.unsure().filter(|c| c.id == id) {
+                let what = match c.key {
+                    "engine" => "模型",
+                    "mode" => "权限",
+                    "thinking" => "思考",
+                    "team" => "模式",
+                    _ => "目录",
+                };
+                if !all.contains(&what) {
+                    all.push(what);
+                }
+            }
+            all.join("、")
+        };
+        let lost = self.summaries.iter().filter(|s| self.unsure().any(|c| c.id == s.id));
+        lost.map(|s| format!("{} · {}", of(&s.id), s.title)).collect()
+    }
+
+    /// 没存上的不要了
+    pub fn give_up(&mut self) {
+        self.unsaved.clear();
+        self.pending.values_mut().for_each(|req| if let Req::Prefs { sent, .. } = req { sent.clear() });
     }
 
     /// 还没存好的盖在问来的上面
@@ -1755,8 +1784,7 @@ impl Brain {
 
     /// 问来要用的：刚选的可能还在存，盖上去。已经翻到别的会话的也算
     fn over_with(&self, id: &str, prefs: &mut Prefs) {
-        let sent = self.pending.values().filter_map(|req| if let Req::Prefs { sent, .. } = req { Some(sent) } else { None }).flatten();
-        sent.chain(&self.unsaved).filter(|one| one.id == id).for_each(|one| prefs.put(one));
+        self.unsure().filter(|one| one.id == id).for_each(|one| prefs.put(one));
         if let Some(c) = self.conv.as_ref().filter(|c| c.id == id) {
             prefs.over(&c.prefs);
         }
@@ -6086,6 +6114,27 @@ pub mod tests {
         }
     }
 
+    /// 关窗口、退出之前说得出丢什么：送出去没回话的也算，同一样改了几回算一样，没说过话的那段不算
+    #[test]
+    fn tells_what_closing_loses() {
+        let mut b = Brain::new();
+        b.summaries = ["甲", "乙", "丙"].map(|id| Summary { id: id.into(), title: format!("说{id}"), ..Summary::default() }).into();
+        b.save("乙".into(), "mode", json!("plan"));
+        b.save("新的".into(), "mode", json!("plan"));
+        let sent = std::mem::take(&mut b.unsaved);
+        b.pending.insert(1, Req::Prefs { id: "乙".into(), sent, again: false });
+        b.pending.insert(2, Req::Prefs { id: "丙".into(), sent: Vec::new(), again: false });
+        for (id, key) in [("乙", "engine"), ("乙", "mode"), ("甲", "dirs"), ("甲", "team"), ("甲", "thinking")] {
+            b.save(id.into(), key, json!(""));
+        }
+        assert_eq!(b.loses(), ["目录、模式、思考 · 说甲", "权限、模型 · 说乙"]);
+        b.gone("甲");
+        assert_eq!(b.loses(), ["权限、模型 · 说乙"]);
+        // 答应了不要：不再问第二遍
+        b.give_up();
+        assert!(b.loses().is_empty());
+    }
+
     /// 断着时换的模型、权限、加的目录：马上写着，翻到别的会话也不丢，连上了存；存不成的说一声，别的照样存
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -6110,10 +6159,10 @@ pub mod tests {
         assert!(is(&b, "full", "high", &more), "马上写着");
         b.new_conversation();
         b.open(&id);
-        assert!(is(&b, "full", "high", &more) && b.loses(), "翻走了再回来还写着");
+        assert!(is(&b, "full", "high", &more) && b.loses() == ["目录、权限、思考 · 只聊天"], "翻走了再回来还写着：{:?}", b.loses());
         b.new_conversation();
         b.attach(w.conn());
-        until(&mut [&mut b, &mut other], "没打开着也存上了", |b| is(b[1], "full", "high", &more) && !b[0].loses());
+        until(&mut [&mut b, &mut other], "没打开着也存上了", |b| is(b[1], "full", "high", &more) && b[0].loses().is_empty());
         // 没有的那个目录加不上：说一声，写回来；一起改的权限照样存
         b.open(&id);
         until(&mut [&mut b], "读来了", |b| is(b[0], "full", "high", &more) && idle(b[0]));
@@ -6146,7 +6195,7 @@ pub mod tests {
         until(&mut [&mut b, &mut other], "断开", |b| b.iter().all(|b| !b.has_conn()));
         b.attach(w.conn());
         other.attach(w.conn());
-        until(&mut [&mut b, &mut other], "再送一回", |b| b.iter().all(|b| b.connected() && is(b, "auto", "high", &[])) && !b[0].loses());
+        until(&mut [&mut b, &mut other], "再送一回", |b| b.iter().all(|b| b.connected() && is(b, "auto", "high", &[])) && b[0].loses().is_empty());
         assert!(b.refused.is_none(), "{:?}", b.refused);
     }
 

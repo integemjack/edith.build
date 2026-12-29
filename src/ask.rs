@@ -1,6 +1,9 @@
 //! 要问一声再做的（删掉、撤回、推送……）：点了先弹出来问，盖住整个窗口（设置开着也盖），答应了才做。
 //! 各页的按钮带的就是要做的那件事；哪些要问、问什么都在这里。
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
 use serde_json::json;
 
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
@@ -13,6 +16,22 @@ const PAD: f32 = 22.0;
 const NAME: usize = 60;
 /// 技能、子智能体、命令删了去哪
 const ASIDE: &str = "文件先挪到一边，在「设置 › 通用 › 存储」里清掉之前还找得回来。";
+
+/// 会话上改了、还没存上的（断着），哪个窗口的都算
+static UNSAVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// 现在有哪些没存上；变了没有
+pub fn unsaved(now: BTreeSet<String>) -> bool {
+    let mut was = UNSAVED.lock().unwrap();
+    let new = *was != now;
+    *was = now;
+    new
+}
+
+/// 退出会丢东西，要先问：终端里还有在跑的、有没存上的
+pub fn holds() -> bool {
+    peek::check() || !UNSAVED.lock().unwrap().is_empty()
+}
 
 /// 问的一句。who 认的是哪一个：列表自己会变，第几个对不上人就不问了
 pub struct Question {
@@ -44,18 +63,21 @@ fn question(who: impl Into<String>, title: String, said: impl Into<String>, does
     Question { who: who.into(), title, said: said.into(), buttons: vec![("取消", look::FILL3, Hit::Unsure), (does, look::RED_BG, Hit::Sure(false))] }
 }
 
-/// 关了就停的：all 是在跑的各条，问着的时候跑完了就没有了
-fn stops(does: &str, all: &[String]) -> String {
+/// 关了就没了的：在跑的各条、没存上的各段。问着的时候跑完了、存上了就没有了
+fn stops(does: &str, running: &[String], unsaved: &[String]) -> String {
     const MOST: usize = 4;
-    if all.is_empty() {
-        return "刚才在跑的已经跑完了。".into();
+    let mut said = Vec::new();
+    for (why, all) in [(format!("终端里还没完，{does}就停了："), running), (format!("刚改的还没存上，{does}就没了："), unsaved)] {
+        if all.is_empty() {
+            continue;
+        }
+        said.push(why);
+        said.extend(all.iter().take(MOST).map(|name| short(name)));
+        if all.len() > MOST {
+            said.push(format!("还有 {} 条", all.len() - MOST));
+        }
     }
-    let mut said = vec![format!("终端里还没完，{does}就停了：")];
-    said.extend(all.iter().take(MOST).map(|name| short(name)));
-    if all.len() > MOST {
-        said.push(format!("还有 {} 条", all.len() - MOST));
-    }
-    said.join("\n")
+    if said.is_empty() { "刚才没完的已经好了。".into() } else { said.join("\n") }
 }
 
 /// 删一段会话。kids：下面有几段子会话
@@ -177,12 +199,14 @@ impl State {
             }
             Hit::EndShell => {
                 let (id, going) = self.ending()?;
-                question(id, "关掉这个终端？".into(), stops("关掉", &going), "关掉")
+                question(id, "关掉这个终端？".into(), stops("关掉", &going, &[]), "关掉")
             }
             Hit::Quit(again) => {
                 let (title, does) = if again { ("重启换上新版？", "重启") } else { ("退出 EDITH？", "退出") };
-                question("", title.into(), stops(does, &peek::running()), does)
+                let unsaved = UNSAVED.lock().unwrap().iter().cloned().collect::<Vec<_>>();
+                question("", title.into(), stops(does, &peek::running(), &unsaved), does)
             }
+            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], &b.loses()), "关掉"),
             Hit::Fit => {
                 let (title, said, does) = self.fit_question()?;
                 let mut q = question(self.host(), title.into(), said, does);
@@ -229,6 +253,15 @@ impl State {
         self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 
+    /// 要关、要退了才问的：窗口藏着、在后面的话先叫出来
+    pub fn ask_first(&mut self, hit: Hit) {
+        if !self.focused {
+            self.come_back();
+        }
+        self.ask(hit);
+        self.window.request_redraw();
+    }
+
     /// 弹窗后面暗下去多少
     pub fn shade(&self) -> f32 {
         if self.dark { 0.5 } else { 0.28 }
@@ -257,6 +290,10 @@ impl State {
                 (Hit::Fit, _) if kids => self.go_other_way(),
                 (Hit::EndShell, _) => self.end_asked(),
                 (Hit::Quit(again), _) => self.quits = Some((again, true)),
+                (Hit::Leave, _) => {
+                    self.brain.give_up();
+                    self.closing = true;
+                }
                 (hit, _) => return Some(hit),
             },
             _ => {}
@@ -324,9 +361,12 @@ mod tests {
         assert_eq!(labels(0, false), "删除「甲」？删掉不能恢复。取消/删除");
         assert_eq!(labels(2, true), "删除「甲」？它下面有 2 段子会话，可以一起删，也可以留着。\n还在干活的会先停下。\n删掉不能恢复。取消/只删它/一起删");
         let names = |n: usize| (1..=n).map(|i| format!("第 {i} 条 · 甲")).collect::<Vec<_>>();
-        assert_eq!(stops("退出", &names(1)), "终端里还没完，退出就停了：\n第 1 条 · 甲");
-        assert_eq!(stops("关掉", &names(6)), "终端里还没完，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
-        assert_eq!(stops("关掉", &[]), "刚才在跑的已经跑完了。");
+        assert_eq!(stops("退出", &names(1), &[]), "终端里还没完，退出就停了：\n第 1 条 · 甲");
+        assert_eq!(stops("关掉", &names(6), &[]), "终端里还没完，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
+        let lost = ["权限、模型 · 甲".to_string()];
+        assert_eq!(stops("关掉", &[], &lost), "刚改的还没存上，关掉就没了：\n权限、模型 · 甲");
+        assert_eq!(stops("退出", &names(1), &lost), "终端里还没完，退出就停了：\n第 1 条 · 甲\n刚改的还没存上，退出就没了：\n权限、模型 · 甲");
+        assert_eq!(stops("退出", &[], &[]), "刚才没完的已经好了。");
         // 一起删的那个才带下面的
         assert!(session("1", "甲", 2, false).buttons.iter().all(|b| (b.0 == "一起删") == (b.2 == Hit::Sure(true))));
         assert_eq!((short(&"长".repeat(80)), short("看看邮件\n再说"), short(" 短 ")), ("长".repeat(NAME) + "…", "看看邮件…".into(), "短".into()));

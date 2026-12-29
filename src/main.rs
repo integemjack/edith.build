@@ -496,6 +496,8 @@ enum Hit {
     Unsure,
     /// 退出；换上新版再开（真）。只在弹窗里用
     Quit(bool),
+    /// 关掉这个窗口，别的还开着。只在弹窗里用
+    Leave,
     /// 文件卡片：开、收；里面的几个按钮
     Changes,
     Files(files::Do),
@@ -1396,7 +1398,7 @@ impl State {
     /// 换到另一个目录：断开这边的，从头来。没给的是哪也不在了：回到选目录那页
     fn go_to(&mut self, place: impl Into<Option<Place>>, o: &Opts, proxy: &Post) {
         let place = place.into();
-        if self.brain.loses() {
+        if !self.brain.connected() && !self.brain.loses().is_empty() {
             self.say("没等连上就走开了，刚才在会话里改的没存上".into());
         }
         self.put_back_held();
