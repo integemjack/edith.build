@@ -78,8 +78,17 @@ pub struct Name {
     pub on: Option<bool>,
     /// 几个里挑一个的：选着没有
     pub picked: Option<bool>,
-    /// 弹窗里的（下面那层的别认错）
+    /// 弹窗里的、浮在上面的（菜单）：下面那层的别认错
     pub sheet: bool,
+    pub top: bool,
+}
+
+impl Name {
+    /// 说的是不是 r 这个：大小差不多、在一块儿。sheet：弹窗开着；menu：r 是菜单里的一项
+    fn fits(&self, r: [f32; 4], sheet: bool, menu: bool) -> bool {
+        let n = self.r;
+        (self.sheet || !sheet) && (self.top || !menu) && inside(r, n[0] + n[2] / 2.0, n[1] + n[3] / 2.0) && n[2] * n[3] > r[2] * r[3] * 0.4
+    }
 }
 
 /// 一样东西：在哪、归哪组
@@ -351,7 +360,7 @@ impl State {
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };
-            let mut known = self.names.iter().rev().filter(|n| !self.in_popup(r) && (n.sheet || floor == 0) && inside(r, n.r[0] + n.r[2] / 2.0, n.r[1] + n.r[3] / 2.0) && n.r[2] * n.r[3] > r[2] * r[3] * 0.4);
+            let mut known = self.names.iter().rev().filter(|n| !self.in_popup(r) && n.fits(r, floor > 0, in_menu[i]));
             let chosen = match hit {
                 Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
                 Hit::Fallback(switch) => Some(switch == (self.brain.fallback == "switch")),
@@ -622,6 +631,17 @@ mod tests {
         assert_eq!(made("你好a", [7, 0]), (vec!["你好a".into()], [(0, 3), (0, 0)]));
         // 换行后面是下一行的开头
         assert_eq!(made("一\n二\n", [4, 8]), (vec!["一\n".into(), "二\n".into(), "".into()], [(1, 0), (2, 0)]));
+    }
+
+    /// 菜单盖着一行有名字的：念的是菜单里的那项
+    #[test]
+    fn a_menu_is_read_by_its_own_names() {
+        let name = |sheet, top| Name { r: [0.0, 0.0, 200.0, 28.0], word: "跑命令".into(), on: None, picked: None, sheet, top };
+        let item = [10.0, 2.0, 180.0, 30.0];
+        let fits = |sheet, top, open, menu| name(sheet, top).fits(item, open, menu);
+        assert_eq!([fits(false, false, false, false), fits(false, false, false, true), fits(false, true, false, true)], [true, false, true]);
+        assert_eq!([fits(false, false, true, false), fits(true, false, true, false), fits(true, true, true, true)], [false, true, true]);
+        assert!(!name(false, false).fits([300.0, 0.0, 180.0, 30.0], false, false) && !name(false, false).fits([0.0, 0.0, 400.0, 200.0], false, false));
     }
 
     #[test]

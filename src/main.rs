@@ -1789,7 +1789,7 @@ impl State {
             return;
         }
         // 正等着你批准：打的是「可以」「不行」，就是点了那个按钮。别的话照常发，大脑先看话、这件先不做
-        let over = self.brain.asking().is_some_and(|a| self.quiz.over.as_deref() == Some(&a.call));
+        let over = self.brain.asking().is_some_and(|a| self.quiz.over == Some(a.card));
         if over && !later && self.editing.is_none() && self.brain.files.is_empty() && let Some(decision) = quiz::nod(&text) {
             self.composer.take();
             self.done_with(&self.draft_key());
@@ -3023,7 +3023,7 @@ impl State {
             let cclip = [cr[0], cr[1] + 6.0, cr[0] + cr[2] - keys_w(cr[2], self.brain.moving(), self.dictation.is_some() || self.fitting_note().is_some()), cr[1] + cr[3] - 6.0];
             let typing = self.focus_id().is_none() && !self.in_terminal() && !self.in_web() && !self.on_file();
             if self.composer.text.is_empty() && self.composer.preedit.is_none() {
-                self.quiz.over = self.brain.asking().map(|a| a.call.clone());
+                self.quiz.over = self.brain.asking().map(|a| a.card);
             }
             let hint = match self.brain.asking().is_none() && self.brain.questioned().is_some() {
                 _ if self.brain.asking().is_some_and(|a| a.agent.is_some()) => "说「可以」就是批准，「不行」就是拒绝",

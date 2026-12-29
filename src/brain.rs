@@ -707,6 +707,8 @@ struct Say {
 }
 
 pub struct Approval {
+    /// 哪一张卡片
+    pub card: u64,
     request: Value,
     pub session: String,
     pub call: String,
@@ -736,12 +738,20 @@ pub struct Secret {
 }
 
 pub struct Question {
+    /// 哪一张卡片
+    pub card: u64,
     request: Value,
     pub session: String,
     pub call: String,
     pub asks: Vec<Ask>,
     /// 要的是一个密钥：叫什么（asks 里那题写着做什么用）
     pub secret: Option<String>,
+}
+
+/// 一张新卡片的号。调用的编号认不出是哪一张：有的服务每回都从头编，几个子智能体的、前后两轮的会一样
+fn card_no() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 impl Approval {
@@ -2967,17 +2977,17 @@ impl Brain {
                 let summary = text("summary");
                 let summary = if summary.is_empty() { format!("{} {}", text("tool"), text("target")) } else { summary };
                 let alert = format!("等你确认：{summary}");
-                let a = Approval { request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, always: text("always"), arguments: p["arguments"].clone() };
+                let a = Approval { card: card_no(), request: id, session: text("session"), call: text("call"), agent: p["agent"].as_str().map(str::to_string), tool: text("tool"), summary, always: text("always"), arguments: p["arguments"].clone() };
                 return self.raise(Card::Nod(a), alert);
             }
             "question" => {
                 let asks = asks(&p["questions"]);
                 let alert = format!("问你：{}", asks.first().map_or("", |a| &a.text));
-                return self.raise(Card::Ask(Question { request: id, session: text("session"), call: text("call"), asks, secret: None }), alert);
+                return self.raise(Card::Ask(Question { card: card_no(), request: id, session: text("session"), call: text("call"), asks, secret: None }), alert);
             }
             "secret" => {
                 let ask = Ask { text: text("reason"), options: Vec::new(), multiple: false, recommended: None };
-                let q = Question { request: id, session: text("session"), call: text("call"), asks: vec![ask], secret: Some(text("name")) };
+                let q = Question { card: card_no(), request: id, session: text("session"), call: text("call"), asks: vec![ask], secret: Some(text("name")) };
                 return self.raise(Card::Ask(q), format!("要你填密钥 {}", text("name")));
             }
             _ => Err((-32601, "没有这个方法")),
@@ -4439,7 +4449,13 @@ pub struct How<'a> {
 
 /// 还没完的：在跑、等着、等你点头。对话里只写做完了的，它写在最下面「正在处理」那里（doing.rs）
 pub fn going(t: &Tool, how: &How) -> bool {
-    matches!(t.status, "在跑" | "等着" | "等你确认") || how.asks.iter().any(|a| a.0 == t.id)
+    matches!(t.status, "在跑" | "等着" | "等你确认") || wants_you(t, how).is_some()
+}
+
+/// 这一步在等你做什么。有的服务每回都从头编号，前面做完了的那步会和在等的同号：有结果的不算
+fn wants_you(t: &Tool, how: &How) -> Option<&'static str> {
+    let over = matches!(t.status, "完成" | "失败" | "没批准" | "没做成" | "交回了");
+    how.asks.iter().find(|a| !over && a.0 == t.id).map(|a| a.1)
 }
 
 /// 连着的几步收成一行（和 Friday 的 quietRuns 一样）：每一行收着第几块到第几块的哪几步。
@@ -4654,7 +4670,7 @@ pub fn thought_key(m: &Msg, n: usize) -> String {
 /// 那行怎么画
 pub fn row(t: &Tool, how: &How) -> Row {
     let (title, text) = says(t);
-    let asks = how.asks.iter().find(|a| a.0 == t.id).map(|a| a.1);
+    let asks = wants_you(t, how);
     let state = match t.status {
         _ if asks.is_some() => State::Asks(asks.unwrap()),
         "在跑" => State::Going,
@@ -4928,7 +4944,7 @@ pub mod tests {
     #[test]
     fn shows_all_that_waits_for_a_nod() {
         let lines = |arguments: Value, said: &str| {
-            let a = Approval { request: json!(1), session: "s".into(), call: "c".into(), agent: None, tool: "x".into(), summary: String::new(), always: String::new(), arguments };
+            let a = Approval { card: 1, request: json!(1), session: "s".into(), call: "c".into(), agent: None, tool: "x".into(), summary: String::new(), always: String::new(), arguments };
             asked_lines(&a, said).into_iter().map(|l| l.0).collect::<Vec<_>>()
         };
         let long = "echo 一\n".repeat(60) + "rm -rf /";
@@ -6459,6 +6475,35 @@ pub mod tests {
         assert!(shows(&b).join("\n").contains("哪种 → 乙"), "{:?}", shows(&b));
     }
 
+    /// 卡片还等着时改选了权限：照新的不用问的，卡片自己收起来、直接做；哪边改的都算
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_waiting_card_goes_when_the_mode_lets_it() {
+        let w = World::new("let");
+        let (mut b, mut other) = (w.client(), w.client());
+        until(&mut [&mut b, &mut other], "模型", |b| b.iter().all(|b| !b.models.is_empty() && idle(b)));
+        let file = |n: &str| w.root.join("work").join(n);
+        for (n, name, mode, near) in [(1, "自动.txt", "auto", true), (2, "那边.txt", "full", false)] {
+            b.choose(Pref::Mode, "plan");
+            let write = json!([{ "name": "write_file", "arguments": { "path": name, "content": "x" } }]);
+            b.send(format!("按活派活 {}", json!([{ "name": "甲", "task": format!("一起做 {write}") }])), false);
+            until(&mut [&mut b, &mut other], "两边都问", |b| b[0].asking().is_some() && b[1].approvals.len() == 1);
+            let id = b.current().unwrap().to_string();
+            if near {
+                b.choose(Pref::Mode, mode);
+            } else {
+                other.open(&id);
+                other.choose(Pref::Mode, mode);
+            }
+            let over = |b: &Brain| b.approvals.is_empty() && idle(b) && shows(b).join("\n").matches("验收通过").count() == n;
+            until(&mut [&mut b, &mut other], "收掉、做完", |c| over(c[0]) && c[1].approvals.is_empty() && file(name).exists());
+            assert!(b.refused.is_none() && b.given.is_empty() && b.stuck().is_err());
+            // 子智能体什么时候开始只记到秒：两轮挤在同一秒里，分不清是哪一轮派的
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        same_after_reopen(&mut b);
+    }
+
     /// 停在那儿等你时大脑没了（被杀、断电）：连上新起的，还是那张卡片、那一轮，做过的不重做；排着的照旧排着。它没了的时候答的也算数
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -6832,6 +6877,33 @@ pub mod tests {
         b.on_reply(Req::Others, Ok(json!([{ "dir": "/w", "sessions": all }])));
         let told: Vec<_> = (0..3).map(|i| b.listed(i).map(|s| (s.asks, s.rests)).unwrap()).collect();
         assert_eq!(told, [(Some(false), false), (None, true), (None, false)]);
+    }
+
+    /// 有的服务每回都从头编号：几个子智能体、前后几轮的调用会同号，不能认成一件
+    #[test]
+    fn calls_with_the_same_number_are_told_apart() {
+        let mut b = Brain::new();
+        let ask = |b: &mut Brain, request: i64, agent: &str, command: &str| {
+            let p = json!({ "session": "s", "call": "call_0", "agent": agent, "tool": "run_shell", "summary": format!("跑命令：{command}"), "arguments": { "command": command } });
+            b.on_request(json!(request), "approve", &p);
+        };
+        ask(&mut b, 1, "a", "ls");
+        ask(&mut b, 2, "b", "rm -rf x");
+        let cards = |b: &Brain| b.approvals.iter().map(|a| (a.card, asked_lines(a, "")[0].0.clone())).collect::<Vec<_>>();
+        let first = cards(&b);
+        assert!(first.len() == 2 && first[0].0 != first[1].0 && first[1].1 == "rm -rf x", "{first:?}");
+        // 断开又问起的还是那张
+        b.unhook();
+        ask(&mut b, 3, "a", "ls");
+        ask(&mut b, 4, "b", "rm -rf x");
+        assert_eq!(cards(&b), first);
+        // 前面一轮做完了的同号的，不是在等的那步
+        let how = How { open: &HashSet::new(), full: false, asks: vec![("call_0".into(), "待确认")] };
+        let step = |status: &'static str| Tool { id: "call_0".into(), name: "run_shell".into(), status, ..Tool::default() };
+        for (status, waits) in [("完成", false), ("失败", false), ("没批准", false), ("在跑", true), ("没做完", true)] {
+            let t = step(status);
+            assert_eq!((going(&t, &how), matches!(row(&t, &how).state, State::Asks(_))), (waits, waits), "{status}");
+        }
     }
 
     #[test]

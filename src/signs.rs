@@ -176,14 +176,14 @@ impl State {
     /// 给读屏软件记下来：这里是什么、开着没有
     pub fn name(&mut self, word: &str, r: [f32; 4], on: Option<bool>) {
         if self.heard() {
-            self.names.push(Name { r, word: word.to_string(), on, picked: None, sheet: self.text.sheet });
+            self.names.push(Name { r, word: word.to_string(), on, picked: None, sheet: self.text.sheet, top: self.text.top });
         }
     }
 
     /// 几个里挑一个的：这个选着没有
     pub fn picked(&mut self, r: [f32; 4], on: bool) {
         if self.heard() {
-            self.names.push(Name { r, word: String::new(), on: None, picked: Some(on), sheet: self.text.sheet });
+            self.names.push(Name { r, word: String::new(), on: None, picked: Some(on), sheet: self.text.sheet, top: self.text.top });
         }
     }
 

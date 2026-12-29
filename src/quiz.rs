@@ -9,14 +9,15 @@ use crate::pages::KEY;
 /// 答到哪了
 #[derive(Default)]
 pub struct Quiz {
-    call: String,
+    /// 答的是哪一张卡片（Question.card）
+    card: u64,
     answers: Vec<String>,
     /// 多选勾着的
     picked: Vec<usize>,
     /// 等批准的内容折好了的行（哪件、多宽折的）
-    asked: (String, f32, Vec<(String, u32)>),
+    asked: (u64, f32, Vec<(String, u32)>),
     /// 开始打这句的时候等着批准的是哪件：打到一半才冒出来的不算，那句不是冲它说的
-    pub over: Option<String>,
+    pub over: Option<u64>,
 }
 
 /// 打的字就是点哪个按钮：整句只有这一个意思才算（同 Friday 的 AgentPowers.isApproval）
@@ -71,8 +72,8 @@ impl State {
     /// 正在问的是第几题；换了一张就从头答
     fn quiz_at(&mut self) -> Option<(usize, brain::Ask, usize)> {
         let q = self.brain.questioned()?;
-        if self.quiz.call != q.call {
-            self.quiz = Quiz { call: q.call.clone(), ..Quiz::default() };
+        if self.quiz.card != q.card {
+            self.quiz = Quiz { card: q.card, ..Quiz::default() };
             self.side.key.take();
             self.side.keying = false;
         }
@@ -155,12 +156,12 @@ impl State {
         let who = a.agent.as_ref().map(|id| self.brain.agents.iter().find(|r| r.id == *id).map_or("子智能体", |r| r.name.as_str()));
         let note = [who.map(|w| format!("{w} 要做的")), (more > 0).then(|| format!("后面还有 {more} 件"))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let icon = brain::icon_of(&a.tool);
-        if (self.quiz.asked.0.as_str(), self.quiz.asked.1) != (&a.call, w) {
+        if (self.quiz.asked.0, self.quiz.asked.1) != (a.card, w) {
             let all = brain::asked_lines(a, &body).into_iter().flat_map(|(line, color)| match line.is_empty() {
                 true => vec![(line, color)],
                 false => wrap(&line, 12.5, w - 56.0).into_iter().map(|l| (l, color)).collect(),
             });
-            self.quiz.asked = (a.call.clone(), w, all.collect());
+            self.quiz.asked = (a.card, w, all.collect());
         }
         let block = self.quiz.asked.2.len() as f32 * 18.0 + 16.0;
         let h = 40.0 + block + if at.is_empty() { 0.0 } else { 22.0 } + 48.0;
