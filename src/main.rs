@@ -122,6 +122,7 @@ mod toolbox;
 #[cfg(target_os = "macos")]
 mod topbar;
 mod tray;
+mod typed;
 mod update;
 mod usage;
 mod viewer;

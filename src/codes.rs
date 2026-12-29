@@ -1,8 +1,12 @@
-//! 终端里的命令成没成，只有 shell 自己知道：起它的时候带一小段，每条命令完了往临时文件里记一个退出码。
-//! 人自己的配置照常读、一个字不改。不认识的 shell、配置里把提示符钩子整个换掉的没有，照旧只说跑完了。
+//! 终端里的命令成没成、人打的整行是什么，只有 shell 自己知道：起它的时候带一小段，打了一行记下这一行，完了记一个退出码，
+//! 都在临时文件里。人自己的配置照常读、一个字不改。不认识的 shell、配置里把提示符钩子整个换掉的没有，照旧只说跑完了、
+//! 写看到的那个进程；老的 bash（4.4 以前，macOS 自带的）只有退出码。
 //! 规则同 edith-friday 的 mod codes（远程的由那边记，改了两处一起改）。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use crate::typed::Typed;
 
 /// 一个终端的：放在自己的临时目录里，关了就删
 pub struct Codes(PathBuf);
@@ -28,6 +32,26 @@ impl Codes {
     pub fn after(&self, at: u64) -> Option<i32> {
         std::fs::read_to_string(self.file()).ok()?.get(at as usize..)?.lines().next()?.trim().parse().ok()
     }
+
+    /// 刚打的那一行：since（Unix 秒）以后打的才算。早就打了的是别的命令：shell 换成别的了，没人再记
+    pub fn line(&self, since: i64) -> Option<Typed> {
+        let path = self.0.join("typed");
+        let at = path.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        // 差一两秒是取整的
+        if (at.as_secs() as i64) < since - 1 {
+            return None;
+        }
+        let mut text = Vec::new();
+        std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut text).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        if !self.0.join("before").exists() {
+            return Typed::of(&text, true);
+        }
+        // bash 说的是历史里最后一条（「  12  make」）。带问号的和打之前一样：是又打了一遍，还是没记上，分不出来
+        let line = text.trim_start_matches('?');
+        let said = line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
+        Typed::of(said.get(2..)?, line.len() == text.len())
+    }
 }
 
 impl Drop for Codes {
@@ -52,6 +76,8 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     let codes = Codes(std::env::temp_dir().join(format!("edith-shell-{}", crate::proto::new_id())));
     let dir = codes.0.to_str()?.to_string();
     let file = codes.file().to_str()?.to_string();
+    let typed = codes.0.join("typed").to_str()?.to_string();
+    let before = codes.0.join("before").to_str()?.to_string();
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let own = login.then(|| "-l".to_string());
     let (script, args, env) = match name.as_str() {
@@ -66,12 +92,14 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
             (Some(("bashrc", BASH.replace("@READ@", read))), vec!["--rcfile".into(), format!("{dir}/bashrc")], None)
         }
         "fish" => {
-            let file = file.replace('\\', r"\\").replace('\'', r"\'");
-            (None, own.into_iter().chain(["-C".into(), FISH.replace("@FILE@", &format!("'{file}'"))]).collect(), None)
+            let quoted = |text: &str| format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'"));
+            (None, own.into_iter().chain(["-C".into(), FISH.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed))]).collect(), None)
         }
         "powershell" | "pwsh" => {
             use base64::Engine;
-            let script: Vec<u8> = POWERSHELL.replace("@FILE@", &format!("'{}'", file.replace('\'', "''"))).encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
+            let script = POWERSHELL.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed));
+            let script: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let script = base64::engine::general_purpose::STANDARD.encode(script);
             (None, ["-NoLogo", "-NoExit", "-EncodedCommand", &script].map(str::to_string).to_vec(), None)
         }
@@ -84,29 +112,40 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     maker.create(&codes.0).ok()?;
     std::fs::write(codes.file(), "").ok()?;
     if let Some((name, script)) = script {
-        std::fs::write(codes.0.join(name), script.replace("@FILE@", &quoted(&file))).ok()?;
+        std::fs::write(codes.0.join(name), script.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed)).replace("@BEFORE@", &quoted(&before))).ok()?;
     }
     Some(Kit { args, env, codes })
 }
 
-const ZSH: &str = r#"# EDITH 的终端：每条命令完了记一下退出码，好说它成没成。你自己的配置照常读
+const ZSH: &str = r#"# EDITH 的终端：打了一行记下是什么，完了记下退出码，好说哪条成没成。你自己的配置照常读
 @BACK@
 _edith_said() {
   { builtin print -r -- $? >> @FILE@ } 2>/dev/null
 }
+_edith_typed() {
+  { builtin print -rn -- "${1##[[:space:]]*}" >| @TYPED@ } 2>/dev/null
+}
 precmd_functions=(_edith_said $precmd_functions)
+preexec_functions=(_edith_typed $preexec_functions)
 [[ ! -r ${ZDOTDIR-$HOME}/.zshenv ]] || source ${ZDOTDIR-$HOME}/.zshenv
 "#;
 
-/// 里面再开的 bash 不记（set -a 会把函数也传下去）
-const BASH: &str = r#"# EDITH 的终端：每条命令完了记一下退出码，好说它成没成。你自己的配置照常读
+/// 里面再开的 bash 不记（set -a 会把函数也传下去）。PS0 是打了一行、还没跑的时候
+const BASH: &str = r#"# EDITH 的终端：打了一行记下是什么，完了记下退出码，好说哪条成没成。你自己的配置照常读
 @READ@
 _edith_pid=$$
 _edith_said() {
   local code=$?
-  [ $$ != "$_edith_pid" ] || builtin echo $code >>@FILE@
+  [ $$ != "$_edith_pid" ] || { builtin echo $code >>@FILE@; HISTTIMEFORMAT= builtin history 1 >|@BEFORE@; }
   return $code
 }
+_edith_typed() {
+  [ $$ = "$_edith_pid" ] || return
+  local line=$(HISTTIMEFORMAT= builtin history 1)
+  [ "$line" != "$(<@BEFORE@)" ] || line=?$line
+  builtin printf %s "$line" >|@TYPED@
+}
+{ PS0='$({ _edith_typed; } 2>/dev/null)'${PS0-}; } 2>/dev/null
 { PROMPT_COMMAND="{ _edith_said; } 2>/dev/null"${PROMPT_COMMAND:+$'\n'$PROMPT_COMMAND}; } 2>/dev/null
 "#;
 
@@ -116,7 +155,8 @@ elif [ -r ~/.bash_login ]; then . ~/.bash_login
 elif [ -r ~/.profile ]; then . ~/.profile
 fi"#;
 
-const FISH: &str = "function _edith_said --on-event fish_postexec; set -l code $status; test -w @FILE@; and echo $code >>@FILE@; end";
+const FISH: &str = "function _edith_said --on-event fish_postexec; set -l code $status; test -w @FILE@; and echo $code >>@FILE@; end
+function _edith_typed --on-event fish_preexec; test -w @FILE@; and string match -rv '^\\s' -- \"$argv[1]\" >@TYPED@; end";
 
 /// $? 说没成、退出码又是 0 的说不准：写个问号，当不知道
 const POWERSHELL: &str = r#"$global:_edith_prompt = $function:prompt
@@ -126,6 +166,14 @@ function global:prompt {
   Add-Content -LiteralPath @FILE@ -Value $code -ErrorAction Ignore
   if (!$ok) { Write-Error '-' -ErrorAction Ignore }
   & $global:_edith_prompt
+}
+if ($function:PSConsoleHostReadLine) {
+  $global:_edith_read = $function:PSConsoleHostReadLine
+  function global:PSConsoleHostReadLine {
+    $line = & $global:_edith_read
+    try { [IO.File]::WriteAllText(@TYPED@, $line) } catch {}
+    $line
+  }
 }"#;
 
 #[cfg(all(test, unix))]
@@ -138,8 +186,8 @@ mod tests {
 
     use super::*;
 
-    /// 在一个只有这几个配置文件的家目录里起一个，一行行打进去。回：记下的退出码、屏幕上的字
-    fn run(program: &str, login: bool, zdotdir: Option<&str>, files: &[(&str, &str)], lines: &[&str]) -> (Vec<i32>, String) {
+    /// 在一个只有这几个配置文件的家目录里起一个，一行行打进去。回：记下的退出码、打的各行、屏幕上的字
+    fn run(program: &str, login: bool, zdotdir: Option<&str>, files: &[(&str, &str)], lines: &[&str]) -> (Vec<i32>, Vec<Option<Typed>>, String) {
         let home = std::env::temp_dir().join(format!("edith-codes-{}", crate::proto::new_id()));
         for (name, text) in [("cfg/x", "")].iter().chain(files) {
             let path = home.join(name);
@@ -154,7 +202,7 @@ mod tests {
         let options = Options { shell: Some(Shell::new(program.into(), kit.args.clone())), working_directory: Some(home.clone()), env, ..Default::default() };
         let pty = tty::new(&options, WindowSize { num_lines: 24, num_cols: 200, cell_width: 1, cell_height: 1 }, 0).unwrap();
         let mut put = pty.file().try_clone().unwrap();
-        let (mut text, mut buf) = (Vec::new(), [0; 4096]);
+        let (mut text, mut buf, mut typed, mut kept) = (Vec::new(), [0; 4096], Vec::new(), false);
         // fish 打过一行才开始记
         if program.ends_with("fish") {
             put.write_all(b"true\r").unwrap();
@@ -170,14 +218,19 @@ mod tests {
                     _ => break,
                 }
             }
+            if (1..=lines.len()).contains(&n) {
+                typed.push(kit.codes.line(0));
+                kept |= !program.ends_with("bash") && std::fs::read_to_string(kit.codes.0.join("typed")).unwrap().starts_with(' ');
+            }
             let _ = write!(put, "{}\r", lines.get(n).unwrap_or(&"exit"));
         }
         let all = codes(&kit);
         let dir = kit.codes.0.clone();
         drop((pty, kit));
         assert!(!dir.exists());
+        assert!(!kept, "空格开头的，文件里也不留");
         let _ = std::fs::remove_dir_all(home);
-        (all, String::from_utf8_lossy(&text).into_owned())
+        (all, typed, String::from_utf8_lossy(&text).into_owned())
     }
 
     fn codes(kit: &Kit) -> Vec<i32> {
@@ -188,9 +241,9 @@ mod tests {
     #[test]
     fn shells_say_how_it_went() {
         let mine = "my() { builtin echo \"我看到 $?\"; }\n";
-        let zsh = format!("{mine}precmd_functions+=(my)\nprint() {{ echo 坏了; }}\nsetopt noclobber ksh_arrays\n");
+        let zsh = format!("{mine}precmd_functions+=(my)\nprint() {{ echo 坏了; }}\nsetopt noclobber ksh_arrays hist_ignore_space\n");
         let bash = |more: &str| format!("{mine}PROMPT_COMMAND=${{PROMPT_COMMAND-my}}\nalias echo='printf 坏了'\n{more}\n");
-        let (plain, strict, passing) = (bash(""), bash("set -u -o noclobber"), bash("set -a"));
+        let (plain, strict, passing) = (bash(""), bash("set -u -o noclobber\nHISTCONTROL=ignoreboth"), bash("set -a"));
         let wrong = "echo 不该读\n";
         type Case<'a> = (&'a str, bool, Option<&'a str>, &'a [(&'a str, &'a str)]);
         let cases: [Case; 7] = [
@@ -208,13 +261,31 @@ mod tests {
             // 里面再开一层的不混进来；环境里什么都不留
             let inside = format!("{program} -i\rexit 9");
             let left = "printf 'left-%s' $(env | grep -c edith-shell)";
-            let (all, text) = run(program, login, zdotdir, files, &["false", "true", "sh -c 'exit 3'", &inside, left, "sleep 0.1; sh -c 'exit 7'", "set -x; true", "false"]);
-            assert_eq!(all[1..9], [1, 0, 3, 9, 0, 7, 0, 1], "第 {n} 种\n{text}");
-            assert!(["我看到 1", "我看到 3", "我看到 7"].iter().all(|w| text.contains(w)) && (n == 5 || text.contains("left-0")), "第 {n} 种\n{text}");
+            let still = format!("builtin echo \"still ${}\"", if program.ends_with("fish") { "status" } else { "?" });
+            let lines = ["false", &still, "sh -c 'exit 3'", &inside, left, "sleep 0.1; sh -c 'exit 7'", "set -x; true", "false", "false", " true", "true 'a\rb'"];
+            let (all, typed, text) = run(program, login, zdotdir, files, &lines);
+            assert_eq!(all[1..12], [1, 0, 3, 9, 0, 7, 0, 1, 1, 0, 0], "第 {n} 种\n{text}");
+            assert!(["我看到 1", "我看到 3", "我看到 7", "still 1"].iter().all(|w| text.contains(w)) && (n == 5 || text.contains("left-0")), "第 {n} 种\n{text}");
+            // 打了什么。老的 bash 说不出来；空格开头的不写；又开了一层的由里面的说
+            let old = program.ends_with("bash") && String::from_utf8_lossy(&crate::net::output(std::process::Command::new(program).args(["-c", "echo ${BASH_VERSINFO[0]}"])).unwrap().stdout).starts_with('3');
+            let same = n == 3;
+            let want = |n: usize| match lines[n] {
+                _ if old || n == 3 => None,
+                // 和上一条一样的、没记进历史的：bash 分不出来，看着是上一条
+                "false" if n == 8 => Some(("false".to_string(), !same)),
+                " true" => same.then(|| ("false".to_string(), false)),
+                line => Some((line.replace('\r', " "), true)),
+            };
+            assert_eq!(typed.into_iter().map(|t| t.map(|t| (t.line, t.sure))).collect::<Vec<_>>(), (0..lines.len()).map(want).collect::<Vec<_>>(), "第 {n} 种\n{text}");
             // 开着 set -x 也看不到我们的那几行
             assert!(["坏了\r", "不该读", "_edith"].iter().all(|w| !text.contains(w)), "第 {n} 种\n{text}");
         }
         assert!(kit("/bin/dash", false).is_none() && kit("C:\\cmd.exe", false).is_none());
+        // 早就打了的那一行不是在跑的这条
+        let kit = make("/bin/zsh", false, None).unwrap();
+        assert!(kit.codes.line(0).is_none());
+        std::fs::write(kit.codes.0.join("typed"), "make").unwrap();
+        assert!(kit.codes.line(crate::usage::now()).is_some() && kit.codes.line(crate::usage::now() + 5).is_none());
     }
 }
 

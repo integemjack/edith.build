@@ -34,6 +34,7 @@ use crate::peek::{Doing, Peek};
 use crate::places::Place;
 use crate::icon::Icon;
 use crate::text::{Src, TextSys};
+use crate::typed::short;
 use crate::{Hit, Hold, NO_CLIP, State, inside};
 
 const FONT: f32 = 13.0;
@@ -691,12 +692,12 @@ pub struct Afoot {
 }
 
 impl Afoot {
-    /// host 那台说的这个终端里的几件，和没人看着时跑完的是不是。旧的后台程序不说在跑什么，没有；不说是哪一组的停不了，不列
+    /// host 那台说的这个终端里的几件，和没人看着时跑完的是不是。旧的后台程序不遮密钥，到这儿再遮一遍；不说在跑什么的没有；不说是哪一组的停不了，不列
     pub fn of(host: Option<&str>, t: &Value) -> Vec<(Afoot, bool)> {
         let (Some(id), Some(dir)) = (t["id"].as_str().filter(|_| t["conversationID"] == "" && t["running"] == true), t["directory"].as_str()) else { return Vec::new() };
         let one = |v: &Value, name: &str, group: u32, running: bool| {
             let place = Place { host: host.map(str::to_string), dir: dir.into() };
-            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: name.into(), since: parse_iso(v["since"].as_str().unwrap_or("")), running, code: v["code"].as_i64().map(|c| c as i32).filter(|_| !running) }, v["unseen"] == true)
+            (Afoot { place, id: id.into(), group, stops: group == 0 || t["stops"] == true, name: short(name), since: parse_iso(v["since"].as_str().unwrap_or("")), running, code: v["code"].as_i64().map(|c| c as i32).filter(|_| !running) }, v["unseen"] == true)
         };
         let front = t["doing"].as_str().map(|name| one(t, name, 0, t["busy"] == true));
         let behind = |key: &str, running: bool| {
@@ -730,8 +731,8 @@ fn busy(there: &[Value], id: &str) -> Vec<Afoot> {
 /// 那台说的这个里面关了就停的：在跑的、放到后台的、Ctrl+Z 停着的
 fn going(there: &[Value], id: &str) -> Vec<String> {
     let Some(t) = there.iter().find(|t| t["id"] == id && t["running"] == true) else { return Vec::new() };
-    let behind = t["background"].as_array().into_iter().flatten().filter_map(|b| Some(crate::peek::said(b["name"].as_str()?, b["paused"] == true)));
-    t["doing"].as_str().filter(|_| t["busy"] == true).map(str::to_string).into_iter().chain(behind).collect()
+    let behind = t["background"].as_array().into_iter().flatten().filter_map(|b| Some(crate::peek::said(&short(b["name"].as_str()?), b["paused"] == true)));
+    t["doing"].as_str().filter(|_| t["busy"] == true).map(short).into_iter().chain(behind).collect()
 }
 
 /// 不归哪段会话的那些：人自己开的
@@ -2157,16 +2158,21 @@ mod tests {
     fn a_command_here_is_listed_and_rings() {
         #[cfg(unix)]
         let _alone = crate::net::FAKE_SSH.lock().unwrap_or_else(|e| e.into_inner());
-        // Windows 上问不到参数
-        let (brief, long, short, name) = if cfg!(windows) { ("ping -n 6 127.0.0.1", "ping -n 300 127.0.0.1", "ping", "ping") } else { ("sleep 4", "sleep 300", "sleep 4", "sleep 300") };
+        // 照打的整行写：循环、一串的都是
+        let (brief, long) = if cfg!(windows) { ("ping -n 6 127.0.0.1 > $null", "ping -n 300 127.0.0.1") } else { ("for i in 1 2 3; do sleep 1.5; done", "sleep 300") };
+        // macOS 自带的 bash 太老，说不出打了什么；zsh 别读这台机器上人自己的配置
+        let (second, empty) = (if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" }, std::env::temp_dir().join(format!("edith-term-{}", crate::proto::new_id())));
+        std::fs::create_dir_all(&empty).unwrap();
         let place = Place { host: None, dir: std::env::temp_dir().to_string_lossy().into_owned() };
         let mut terms = Terminals::default();
-        for shell in ["/bin/sh", "/bin/bash"] {
+        for shell in ["/bin/sh", second] {
             // 不认识的 shell 说不出成没成
             if cfg!(unix) {
                 unsafe { std::env::set_var("EDITH_SHELL", shell) };
+                unsafe { std::env::set_var("ZDOTDIR", &empty) };
             }
             let t = Terminal::open(&place, || {}).unwrap();
+            unsafe { std::env::remove_var("ZDOTDIR") };
             terms.all.push(Mine { place: place.clone(), win: Default::default(), seen: 1, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: None });
         }
         let id = terms.all[1].id().unwrap().to_string();
@@ -2186,31 +2192,66 @@ mod tests {
             }
         };
         terms.all[1].t.write(format!("{brief}\r"));
-        let on = until(&terms, "在跑", &|l| l.iter().any(|a| a.running && a.name == short && a.id == id && a.place == place));
+        let on = until(&terms, "在跑", &|l| l.iter().any(|a| a.running && a.name == brief && a.id == id && a.place == place));
         assert!(on.is_empty() && terms.afoot_here(None).len() == 1 && terms.afoot_here(Some(&place)).is_empty());
         let over = until(&terms, "跑完了", &|l| l.iter().any(|a| !a.running));
-        assert!(over.len() == 1 && over[0].0 == id && over[0].1 == short && over[0].2 == place && (1..60).contains(&over[0].3) && over[0].4 == Some(0), "{over:?}");
+        assert!(over.len() == 1 && over[0].0 == id && over[0].1 == brief && over[0].2 == place && (1..60).contains(&over[0].3) && over[0].4 == Some(0), "{over:?}");
         terms.all[1].t.peek.as_ref().unwrap().seen();
         assert!(until(&terms, "看过了", &|l| l.is_empty()).is_empty());
         // 出错的
-        terms.all[1].t.write(if cfg!(windows) { "ping -n 6 127.0.0.1; cmd /c exit 3\r" } else { "sleep 4; (exit 3)\r" });
+        let (typed, want) = if cfg!(windows) { ("$env:FOO_TOKEN = 'abc'; ping -n 6 127.0.0.1; cmd /c exit 3", "$env:FOO_TOKEN = '••••'; ping -n 6 127.0.0.1; cmd /c exit 3") } else { ("FOO_TOKEN=abc sleep 4; (exit 3)", "FOO_TOKEN=•••• sleep 4; (exit 3)") };
+        terms.all[1].t.write(format!("{typed}\r"));
         let over = until(&terms, "出错了", &|l| l.iter().any(|a| a.failed() == Some(3)));
-        assert!(over.len() == 1 && over[0].1 == short && over[0].4 == Some(3), "{over:?}");
+        assert!(over.len() == 1 && over[0].1 == want && over[0].4 == Some(3), "{over:?}");
         terms.all[1].t.peek.as_ref().unwrap().seen();
+        // 人自己看到的退出码还是原来的
+        let (ask, want) = if cfg!(windows) { ("\"still $?\"", "still False") } else { ("echo \"still $?\"", "still 3") };
+        terms.all[1].t.write(format!("{ask}\r"));
+        until(&terms, "还是出错了", &|_| terms.all[1].t.screen().contains(want));
         // 从左边让它停：停了就不列了，也不叫
         terms.all[1].t.write(format!("{long}\r"));
-        until(&terms, "跑个久的", &|l| l.iter().any(|a| a.running && a.name == name));
+        until(&terms, "跑个久的", &|l| l.iter().any(|a| a.running && a.name == long));
         let a = terms.afoot_here(None).remove(0);
         assert!(halted(&a).is_none() && terms.halt(&a).is_none());
         note_halt(&a);
         assert!(halted(&a).is_some() && terms.afoot_here(None).len() == 1);
         assert!(until(&terms, "停了", &|l| l.is_empty()).is_empty());
         assert!(terms.doing().any(|a| !a.running) && terms.leave().is_empty() && !terms.all[1].check(&[]), "停了的还算没看过");
+        #[cfg(unix)]
+        {
+            // 放到后台的循环也写整行；按 Ctrl+Z 停下的还叫原来的
+            terms.all[1].t.write("while :; do sleep 0.5; done &\r");
+            until(&terms, "后台的循环", &|l| l.iter().any(|a| a.running && a.group > 0));
+            for _ in 0..150 {
+                assert_eq!(terms.afoot_here(None).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["while :; do sleep 0.5; done"]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let a = terms.afoot_here(None).remove(0);
+            terms.halt(&a);
+            note_halt(&a);
+            until(&terms, "循环停了", &|l| l.is_empty());
+            let until = |what: &str, done: &dyn Fn(&[String]) -> bool| {
+                let t = Instant::now();
+                while !done(&terms.all[1].going(&[])) {
+                    assert!(t.elapsed().as_secs() < 60, "等不到：{what} {:?}", terms.all[1].going(&[]));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            terms.all[1].t.write("FOO=1 sleep 300\r");
+            until("又跑", &|g| g == ["FOO=1 sleep 300"]);
+            terms.all[1].t.write("\x1a");
+            until("停着", &|g| g == ["停着：FOO=1 sleep 300"]);
+            // 叫回来的那行是 fg：写它是什么
+            terms.all[1].t.write("fg\r");
+            until("回来", &|g| g == ["sleep 300"]);
+            terms.all[1].t.write("\x03");
+            until("都没了", &|g| g.is_empty());
+        }
         // 正跑着就关了、退了：又跑起来的是另一件
         terms.all[1].t.write(format!("{long}\r"));
-        until(&terms, "又在跑", &|l| l.iter().any(|a| a.running && a.name == name));
+        until(&terms, "又在跑", &|l| l.iter().any(|a| a.running && a.name == long));
         let now = terms.running(&[], &id).remove(0);
-        assert!(halted(&now).is_none() && now.name == name && now.since > a.since && terms.all[1].check(&[]), "{now:?} {a:?}");
+        assert!(halted(&now).is_none() && now.name == long && now.since > a.since && terms.all[1].check(&[]), "{now:?} {a:?}");
         assert_eq!((terms.all[0].running(&[]), terms.all[0].check(&[])), (Vec::new(), false));
         // 窗口要关了：只交在跑的，接过去还是那一个
         let mut other = Terminals { all: terms.leave(), ..Default::default() };
@@ -2263,6 +2304,12 @@ mod tests {
         // 不说是哪一组的（旧的后台程序）：关之前照问，左边不列
         assert!(far.check(&[behind(false)]) && far.running(&[behind(false)]).is_empty());
         assert_eq!(far.going(&[behind(true)]), ["make", "后台：npm run dev", "停着：vim a"]);
+        // 旧的后台程序不遮密钥：这边再遮一遍
+        let mut open = behind(true);
+        (open["doing"], open["background"][0]["name"]) = (json!("A_TOKEN=abc make"), json!("run --api-key=abc"));
+        (open["background"][0]["group"], open["stops"]) = (json!(5), json!(true));
+        assert_eq!(far.going(std::slice::from_ref(&open)), ["A_TOKEN=•••• make", "后台：run --api-key=••••", "停着：vim a"]);
+        assert_eq!(Afoot::of(None, &open).iter().map(|a| a.0.name.as_str()).collect::<Vec<_>>(), ["A_TOKEN=•••• make", "run --api-key=••••"]);
         other.all.push(far);
         assert!(other.leave().is_empty());
 
