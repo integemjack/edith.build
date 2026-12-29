@@ -2297,12 +2297,16 @@ mod tests {
             shell.seen();
         }
         // 前台正忙时完的：先说跑完了，闲下来再补上
-        let (job, front) = ("$j = Start-Job { Start-Sleep 8; throw 'no' }", "Start-Sleep 25");
+        // 前台等我们说了才完：慢的机器上后台那个要二十几秒
+        let word = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = &format!("$x = [Net.Sockets.TcpClient]::new('127.0.0.1',{}).GetStream().ReadByte()", word.local_addr().unwrap().port());
+        let job = "$j = Start-Job { Start-Sleep 8; throw 'no' }";
         shell.write(job);
         shell.is(&[(job, true, true)]);
         shell.write(front);
         shell.is(&[(front, true, false), (job, true, true)]);
         shell.is(&[(front, true, false), (job, false, true)]);
+        std::io::Write::write_all(&mut word.accept().unwrap().0, b"x").unwrap();
         shell.is(&[(front, false, false), (job, false, true)]);
         let t = Instant::now();
         while peek.behind()[0].code != Some(1) {
