@@ -158,6 +158,11 @@ impl Viewer {
         self.since.filter(|_| self.diff.as_ref().map_or(self.note.as_str(), |d| d.note()) == READING)
     }
 
+    /// 断着：从连上了才算在读
+    pub fn wait(&mut self) {
+        self.since = Some(std::time::Instant::now());
+    }
+
     /// 几行、多大
     pub fn count(&self) -> usize {
         self.lines.len()

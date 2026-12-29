@@ -424,7 +424,7 @@ impl State {
         let count = match at {
             Some(i) => format!("{} / {n}{}", i + 1, if all { "…" } else { "" }),
             None if self.find.asked.is_empty() => String::new(),
-            None if all => "正在找…".into(),
+            None if all => if self.awaiting("").is_empty() { "正在找…" } else { "没找全" }.into(),
             None => "没有".into(),
         };
         let (k, lw, lh) = self.text.label(&count, 12.0, false, Some(74.0));

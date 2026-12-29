@@ -690,6 +690,8 @@ pub const FADE: Duration = Duration::from_secs(5);
 
 /// 图片最多读这么大
 const READ_MAX: usize = 40 << 20;
+/// 断着时点了要大脑去做的
+pub const COMING: &str = "正在连回来，连上了再点一下";
 pub const TOO_BIG: &str = "太大了";
 
 pub struct Conv {
@@ -939,7 +941,8 @@ enum Req {
     /// 同上，打开着模型菜单
     Look,
     /// sent：一起送去存的
-    Prefs { id: String, sent: Vec<Chosen> },
+    /// again：回来了再问一回
+    Prefs { id: String, sent: Vec<Chosen>, again: bool },
     /// 工作目录在 git 的哪个分支
     Git,
     Forks { id: String },
@@ -1144,6 +1147,9 @@ pub struct Brain {
     /// 读着的文件、读完的（没读成的写着原因）
     reading: HashMap<String, Vec<u8>>,
     pub read: Vec<(String, Result<Vec<u8>, String>)>,
+    /// 在问哪段会话的哪个文件改了什么、在照名字找谁：断了的连上再问
+    comparing: Option<(String, String)>,
+    seeking: Option<String>,
     /// 照名字找的那个文件：找谁、在哪
     pub sought: Option<(String, Option<String>)>,
     /// 随下一句发的；跟助手说的那句带的
@@ -1267,6 +1273,8 @@ impl Brain {
             away: false,
             removed: Vec::new(),
             reading: HashMap::new(),
+            comparing: None,
+            seeking: None,
             read: Vec::new(),
             sought: None,
             files: Vec::new(),
@@ -1292,7 +1300,12 @@ impl Brain {
         self.relisting = true;
         self.pace = Pace(64 << 10); // 换了线路
         self.unhook();
-        self.looked = (String::new(), true);
+        // 上一条线路上问的不会有回信了
+        if !self.looked.1 {
+            self.looked = (String::new(), true);
+        }
+        self.memoing = (None, true);
+        (self.naming.0, self.naming.1) = (None, true);
         // 打开着的这段正在干的先照样画着
         self.live.retain(|id, _| self.conv.as_ref().is_some_and(|c| c.id == *id));
         for l in self.live.values_mut() {
@@ -1586,6 +1599,16 @@ impl Brain {
         }
     }
 
+    /// 点了要大脑去做的一件事：断着的不悄悄丢，说一声
+    fn order(&mut self, method: &str, params: Value, req: Req) -> bool {
+        let sent = self.connected();
+        match sent {
+            true => self.request(method, params, req),
+            false => self.refused = Some(COMING.into()),
+        }
+        sent
+    }
+
     fn list(&mut self) {
         if !self.ready {
             return;
@@ -1620,9 +1643,9 @@ impl Brain {
 
     /// 把找不到了的那个目录的会话接到这里
     pub fn adopt(&mut self, i: usize) {
-        if i < self.strays.len() {
-            let dir = std::mem::take(&mut self.strays).swap_remove(i).0;
-            self.request("sessions.adopt", json!({ "dir": dir }), Req::Adopt);
+        let Some(dir) = self.strays.get(i).map(|s| s.0.clone()) else { return };
+        if self.order("sessions.adopt", json!({ "dir": dir }), Req::Adopt) {
+            self.strays.clear();
         }
     }
 
@@ -1737,25 +1760,23 @@ impl Brain {
         }
     }
 
-    /// 问这段会话上选的，还没存的一起送去。大脑不按先后答：存的一段一次只送一回。目录不对的话它整份不收：另外送
+    /// 问这段会话上选的，还没存的一起送去。大脑不按先后答，先读的后到会把新的盖掉：一段同时只问一个。目录不对的话它整份不收：另外送
     fn ask_prefs(&mut self, id: &str) {
         if !self.ready {
             return;
         }
-        let mut sent = Vec::new();
-        if self.unsaved.iter().any(|c| c.id == id) {
-            if self.pending.values().any(|req| matches!(req, Req::Prefs { id: other, .. } if other == id)) {
-                return; // 应了再送
-            }
-            let alone = self.unsaved.iter().all(|c| c.id != id || c.key == "dirs");
-            sent.extend(self.unsaved.extract_if(.., |c| c.id == id && (alone || c.key != "dirs")));
+        let going = self.pending.values_mut().find_map(|req| if let Req::Prefs { id: other, again, .. } = req { (other == id).then_some(again) } else { None });
+        if let Some(again) = going {
+            return *again = true;
         }
+        let alone = self.unsaved.iter().all(|c| c.id != id || c.key == "dirs");
+        let sent = self.unsaved.extract_if(.., |c| c.id == id && (alone || c.key != "dirs")).collect::<Vec<_>>();
         let mut params = json!({ "id": id });
         if let Some(parent) = self.conv.as_ref().filter(|c| c.id == id).and_then(|c| c.under.as_ref()) {
             params["parent"] = json!(parent); // 还没建出来也看得到会照上级带哪些目录
         }
         sent.iter().for_each(|c| params[c.key] = c.value.clone());
-        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string(), sent });
+        self.request("sessions.prefs", params, Req::Prefs { id: id.to_string(), sent, again: false });
     }
 
     /// 在干的这一轮还用着原来的、下一轮才换的：哪几样、原来是哪个（权限马上算数，不在里面）
@@ -1921,7 +1942,7 @@ impl Brain {
         if let Some(keep) = keep {
             params["keep"] = json!(keep);
         }
-        self.request("sessions.fork", params, Req::Part { title, prefs, offer });
+        self.order("sessions.fork", params, Req::Part { title, prefs, offer });
     }
 
     /// 切到第 at 条那里的前一支 / 后一支
@@ -1930,7 +1951,7 @@ impl Brain {
         let Some(fork) = conv.forks.iter().find(|f| f.at == at) else { return };
         let Some(Some(branch)) = fork.index.checked_add_signed(step).and_then(|i| fork.choices.get(i)) else { return };
         let (id, branch) = (conv.id.clone(), branch.clone());
-        self.request("sessions.select", json!({ "id": id, "branch": branch }), Req::Select { id });
+        self.order("sessions.select", json!({ "id": id, "branch": branch }), Req::Select { id });
     }
 
     /// 刚分出去、新的那句还没发成：第几条那里（能切回去）
@@ -2151,7 +2172,7 @@ impl Brain {
     pub fn unqueue(&mut self, i: usize) {
         let Some(word) = self.waiting().get(i).cloned().filter(|w| !w.item.is_empty()) else { return };
         let Some(id) = self.current().map(str::to_string) else { return };
-        self.request("sessions.dequeue", json!({ "id": id, "turn": word.item }), Req::Unqueue { text: word.text });
+        self.order("sessions.dequeue", json!({ "id": id, "turn": word.item }), Req::Unqueue { text: word.text });
     }
 
     /// 这段删掉了（这里删的，或者这个程序别的窗口里删的）
@@ -2381,14 +2402,14 @@ impl Brain {
     /// 等额度、等网的现在就再试（派出去的也是）
     pub fn retry_now(&mut self) {
         if let Some(id) = self.current().map(str::to_string) {
-            self.request("sessions.retry", json!({ "id": id }), Req::Other);
+            self.order("sessions.retry", json!({ "id": id }), Req::Other);
         }
     }
 
     /// 只叫派出去的这一个再试
     pub fn retry_agent(&mut self, agent: &str) {
         if let Some(id) = self.current().map(str::to_string) {
-            self.request("sessions.retry", json!({ "id": id, "agent": agent }), Req::Other);
+            self.order("sessions.retry", json!({ "id": id, "agent": agent }), Req::Other);
         }
     }
 
@@ -2618,19 +2639,22 @@ impl Brain {
 
     /// 给在跑的子智能体补一句
     pub fn tell_agent(&mut self, id: &str, text: &str) {
+        if !self.connected() {
+            self.told = Some(Err((text.to_string(), "正在连回来，连上了再交".into())));
+        }
         self.request("agents.send", json!({ "id": id, "text": text }), Req::Tell { text: text.to_string() });
     }
 
     /// 补的那句它还没看到：不要了
     pub fn untell_agent(&mut self, id: &str, item: &str) {
-        self.request("agents.dequeue", json!({ "id": id, "item": item }), Req::Other);
+        self.order("agents.dequeue", json!({ "id": id, "item": item }), Req::Other);
     }
 
     // ---------------- 改名、删除、文件改动、读文件 ----------------
 
     /// 改名、置顶、删掉一段会话
     pub fn manage(&mut self, id: &str, method: &str, params: Value) {
-        self.request(method, params, if method == "sessions.remove" { Req::Remove { id: id.to_string() } } else { Req::Rename });
+        self.order(method, params, if method == "sessions.remove" { Req::Remove { id: id.to_string() } } else { Req::Rename });
     }
 
     pub fn rename(&mut self, id: &str, title: &str) {
@@ -2646,6 +2670,7 @@ impl Brain {
 
     /// 照名字找一个文件在哪
     pub fn seek_file(&mut self, name: &str) {
+        self.seeking = Some(name.to_string());
         self.request("files.find", json!({ "query": name.trim_start_matches("./") }), Req::Seek { name: name.to_string() });
     }
 
@@ -2731,6 +2756,7 @@ impl Brain {
     pub fn look_diff(&mut self, path: &str) {
         self.diff = None;
         if let Some(id) = self.current().map(str::to_string) {
+            self.comparing = Some((id.clone(), path.to_string()));
             self.request("changes.diff", json!({ "session": id, "path": self.noted(path) }), Req::Diff { id, path: path.to_string() });
         }
     }
@@ -2739,8 +2765,9 @@ impl Brain {
     pub fn revert(&mut self, path: Option<&str>) {
         if let Some(id) = self.current().map(str::to_string) {
             let force = path.is_some_and(|path| self.is_mixed(path));
-            self.mixed.retain(|(_, had)| path != Some(had));
-            self.request("changes.revert", json!({ "session": id, "path": path.map(|path| self.noted(path)), "force": force }), Req::Revert { id });
+            if self.order("changes.revert", json!({ "session": id, "path": path.map(|path| self.noted(path)), "force": force }), Req::Revert { id }) {
+                self.mixed.retain(|(_, had)| path != Some(had));
+            }
         }
     }
 
@@ -2749,9 +2776,11 @@ impl Brain {
         self.mixed.iter().any(|(id, had)| self.current() == Some(id) && had == path)
     }
 
-    /// 读大脑那台的一个文件，读完放进 read
+    /// 读大脑那台的一个文件，读完放进 read。断着的先记着，连上了读
     pub fn read_file(&mut self, path: &str) {
-        if self.reading.insert(path.to_string(), Vec::new()).is_none() {
+        // 正在读的不从头来：在路上的那截会接错
+        if !self.reading.contains_key(path) {
+            self.reading.insert(path.to_string(), Vec::new());
             self.read_on(path);
         }
     }
@@ -2777,9 +2806,9 @@ impl Brain {
 
     /// 打开着的这段连下面的子会话都停下
     pub fn stop_all(&mut self) {
-        if let Some(id) = self.current().map(str::to_string) {
-            (self.stopping, self.halting) = (Some(id.clone()), true);
-            self.request("sessions.stop", json!({ "id": id, "kids": true }), Req::Stop);
+        let Some(id) = self.current().map(str::to_string) else { return };
+        if self.order("sessions.stop", json!({ "id": id, "kids": true }), Req::Stop) {
+            (self.stopping, self.halting) = (Some(id), true);
         }
     }
 
@@ -2792,7 +2821,7 @@ impl Brain {
     }
 
     pub fn stop_agent(&mut self, id: &str) {
-        self.request("agents.stop", json!({ "id": id }), Req::Other);
+        self.order("agents.stop", json!({ "id": id }), Req::Other);
     }
 
     /// 答打开着的会话里等着的第一件：allow / always / deny
@@ -2899,8 +2928,9 @@ impl Brain {
         self.request("files.find", json!({ "query": query, "session": self.current() }), Req::Named { query: query.to_string() });
     }
 
-    pub fn looking(&self) -> bool {
-        !self.looked.1
+    /// 这个词在会话内容里找完了
+    pub fn searched(&self, query: &str) -> bool {
+        self.looked.1 && self.looked.0 == query
     }
 
     /// 在大脑那台上的全路径（回答里的图多半写相对的）
@@ -2910,6 +2940,18 @@ impl Brain {
     }
 
     // ---------------- 大脑说的 ----------------
+
+    /// 断着时要看的、看到一半断了的：从头再要一遍
+    fn look_on(&mut self) {
+        let left: Vec<String> = self.reading.keys().cloned().collect();
+        left.iter().for_each(|path| self.read_on(path));
+        if let Some((_, path)) = self.comparing.take().filter(|c| self.current() == Some(&c.0)) {
+            self.look_diff(&path);
+        }
+        if let Some(name) = self.seeking.take() {
+            self.seek_file(&name);
+        }
+    }
 
     /// 握完手了：要列表、模型这些。新的大脑收到回话就算（early），老的等它说 initialized
     fn begin(&mut self) {
@@ -2931,8 +2973,9 @@ impl Brain {
         // 没传完的附件接着传
         let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
         self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
-        // 正在重连时点了要取的
+        // 正在重连时点了要取的、要看的
         self.fetch_on();
+        self.look_on();
         // 断开时正在开的几段：到底开没开成，拿同一个编号再来一遍就知道，开过了的大脑不会开两遍
         std::mem::take(&mut self.held).into_iter().for_each(|f| self.send_off(f));
         // 断开时没应的几句也是；换成了旧的大脑，问不出说没说过的还回来
@@ -2962,7 +3005,7 @@ impl Brain {
         while let Some(m) = self.conn.as_mut().and_then(Conn::next) {
             got.push(m);
         }
-        if let Some(back) = self.signing.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+        if let Some(back) = self.signing.as_ref().filter(|_| self.ready).and_then(|(_, rx)| rx.try_recv().ok()) {
             let (name, _) = self.signing.take().unwrap();
             match back {
                 Ok((state, code)) => self.request("mcp.login.finish", json!({ "state": state, "code": code }), Req::LoggedIn { name }),
@@ -3011,6 +3054,11 @@ impl Brain {
                             Req::Tell { text } => told.push(text),
                             // 存没存上不知道：连上了再送一回，后来又改的在它后面
                             Req::Prefs { sent, .. } => drop(self.unsaved.splice(0..0, sent)),
+                            Req::Check { name } => drop(self.checked.remove(&name)),
+                            Req::Login { name } | Req::LoggedIn { name } => {
+                                self.signing.take_if(|s| s.0 == name);
+                                self.checked.insert(name, Some(Err("没登录成：断开了".into())));
+                            }
                             _ => {}
                         }
                     }
@@ -3018,7 +3066,7 @@ impl Brain {
                         self.told = Some(Err((told.join(" "), crate::crew::UNSURE.into())));
                     }
                     self.waiting = false;
-                    self.read.extend(self.reading.drain().map(|(path, _)| (path, Err("断开了".into()))));
+                    self.reading.values_mut().for_each(Vec::clear);
                     self.fetch_got(Err("断开了，没取完".into()));
                     let was = std::mem::take(&mut self.ready);
                     let mut conn = self.conn.take();
@@ -3109,7 +3157,7 @@ impl Brain {
             Err(_) if matches!(req, Req::Git | Req::Models | Req::Look | Req::News | Req::Forks { .. } | Req::Changes { .. }) => return,
             Err(_) if matches!(req, Req::Search { .. } | Req::Commands | Req::Named { .. } | Req::Seek { .. }) => {
                 match req {
-                    Req::Seek { name } => self.sought = Some((name, None)),
+                    Req::Seek { name } => (self.sought, self.seeking) = (Some((name, None)), None),
                     Req::Search { .. } => self.looked.1 = true,
                     Req::Named { .. } => self.naming.1 = true,
                     _ => {} // 旧的 edith 不会
@@ -3117,12 +3165,12 @@ impl Brain {
                 return;
             }
             Err((code, msg)) if matches!(req, Req::Prefs { .. }) => {
-                let Req::Prefs { id, sent } = req else { return };
+                let Req::Prefs { id, sent, again } = req else { return };
                 // 没存成：说一声（老的 edith 不会的不说），排着的接着送，照那边的写回来
                 if !sent.is_empty() && code != -32601 {
                     self.refused = Some(msg);
                 }
-                if !sent.is_empty() || self.unsaved.iter().any(|c| c.id == id) {
+                if again || !sent.is_empty() || self.unsaved.iter().any(|c| c.id == id) {
                     self.ask_prefs(&id);
                 }
                 return;
@@ -3185,7 +3233,10 @@ impl Brain {
             }
             Err((_, msg)) if matches!(req, Req::Diff { .. } | Req::File { .. }) => {
                 match req {
-                    Req::Diff { id, path } if self.current() == Some(&id) => self.diff = Some((path, Err(msg))),
+                    Req::Diff { id, path } if self.current() == Some(&id) => {
+                        self.comparing.take_if(|c| c.1 == path);
+                        self.diff = Some((path, Err(msg)));
+                    }
                     Req::File { path, .. } => {
                         self.reading.remove(&path);
                         self.read.push((path, Err(msg)));
@@ -3452,10 +3503,14 @@ impl Brain {
                 self.look_usual();
             }
             Req::Git => self.branch = r["branch"].as_str().map(str::to_string),
-            Req::Prefs { id, .. } => {
+            Req::Prefs { id, again, .. } => {
                 // 这期间又改了：这份是旧的，把改的送去再说
-                if self.unsaved.iter().any(|c| c.id == id) {
-                    return self.ask_prefs(&id);
+                let old = self.unsaved.iter().any(|c| c.id == id);
+                if old || again {
+                    self.ask_prefs(&id);
+                }
+                if old {
+                    return;
                 }
                 let Some(c) = self.conv.as_mut().filter(|c| c.id == id) else { return };
                 c.prefs = Prefs::read(&r);
@@ -3525,7 +3580,7 @@ impl Brain {
                 let tail = format!("/{}", name.trim_start_matches("./"));
                 let all = r.as_array().into_iter().flatten().filter_map(|p| p.as_str());
                 let found = all.filter(|p| format!("/{p}").ends_with(&tail)).min_by_key(|p| p.len()).map(str::to_string);
-                self.sought = Some((name, found));
+                (self.sought, self.seeking) = (Some((name, found)), None);
             }
             Req::Tools => {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
@@ -3729,6 +3784,7 @@ impl Brain {
             }
             Req::Diff { id, path } => {
                 if self.current() == Some(&id) {
+                    self.comparing.take_if(|c| c.1 == path);
                     self.diff = Some((path, Ok(r)));
                 }
             }
@@ -6010,20 +6066,20 @@ pub mod tests {
         b.over_with("s", &mut p);
         assert_eq!((p.mode.as_str(), p.thinking.as_str()), ("plan", ""));
         let (id, sent) = ("s".to_string(), std::mem::take(&mut b.unsaved));
-        b.pending.insert(1, Req::Prefs { id: id.clone(), sent });
+        b.pending.insert(1, Req::Prefs { id: id.clone(), sent, again: false });
         p.mode = "full".into();
         b.over_with("s", &mut p);
         assert_eq!(p.mode, "plan");
         b.ready = true;
         b.save(id.clone(), "mode", json!("auto"));
-        assert_eq!(b.unsaved.len(), 1);
+        assert!(b.unsaved.len() == 1 && matches!(b.pending[&1], Req::Prefs { again: true, .. }));
         b.gone("s");
         assert!(b.unsaved.is_empty());
         for (code, told) in [(-32601, None), (-32602, Some("没有这个目录"))] {
             let sent = vec![Chosen { id: id.clone(), key: "dirs", value: json!([]) }];
-            b.on_reply(Req::Prefs { id: id.clone(), sent }, Err((code, "没有这个目录".into())));
+            b.on_reply(Req::Prefs { id: id.clone(), sent, again: false }, Err((code, "没有这个目录".into())));
             assert_eq!(b.refused.take().as_deref(), told);
-            b.on_reply(Req::Prefs { id: id.clone(), sent: Vec::new() }, Err((code, "读不了".into())));
+            b.on_reply(Req::Prefs { id: id.clone(), sent: Vec::new(), again: false }, Err((code, "读不了".into())));
             assert!(b.refused.is_none());
         }
     }
@@ -6059,6 +6115,21 @@ pub mod tests {
         // 没有的那个目录加不上：说一声，写回来；一起改的权限照样存
         b.open(&id);
         until(&mut [&mut b], "读来了", |b| is(b[0], "full", "high", &more) && idle(b[0]));
+        // 它不按先后答：同时只问一个，回来了再问一回
+        let asked = |b: &Brain| b.pending.values().filter(|r| matches!(r, Req::Prefs { .. })).count();
+        b.ask_prefs(&id);
+        b.ask_prefs(&id);
+        assert_eq!(asked(&b), 1);
+        until(&mut [&mut b], "问完", |b| idle(b[0]));
+        let now = json!({ "mode": "full", "thinking": "high", "dirs": more });
+        b.on_reply(Req::Prefs { id: id.clone(), sent: Vec::new(), again: true }, Ok(now.clone()));
+        assert_eq!(asked(&b), 1);
+        // 还在路上又改了：回来的那份是旧的，不写上去
+        b.choose(Pref::Thinking, "low");
+        b.on_reply(Req::Prefs { id: id.clone(), sent: Vec::new(), again: false }, Ok(now));
+        assert!(is(&b, "full", "low", &more));
+        b.choose(Pref::Thinking, "high");
+        until(&mut [&mut b], "又问完", |b| is(b[0], "full", "high", &more) && idle(b[0]));
         cut_off(&w, &mut b);
         b.add_dir(&id, dir("没有"));
         b.choose(Pref::Mode, "plan");
@@ -6075,6 +6146,91 @@ pub mod tests {
         other.attach(w.conn());
         until(&mut [&mut b, &mut other], "再送一回", |b| b.iter().all(|b| b.connected() && is(b, "auto", "high", &[])) && !b[0].loses());
         assert!(b.refused.is_none(), "{:?}", b.refused);
+    }
+
+    /// 断着时点开的文件、改动，读到一半断了的，连上了自己读出来；点了要它做的说一声，不悄悄丢
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_you_ask_to_see_survives_a_break() {
+        let w = World::new("see");
+        std::fs::create_dir_all(w.root.join("work/深/里")).unwrap();
+        std::fs::write(w.root.join("work/深/里/说明.md"), "").unwrap();
+        std::fs::write(w.root.join("work/a.txt"), "一\n").unwrap();
+        let big: Vec<u8> = (0..(3usize << 20) + 77).map(|i| (i / 251) as u8).collect();
+        std::fs::write(w.root.join("work/big.png"), &big).unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        b.choose(Pref::Mode, "full");
+        say(&mut b, r#"调用工具 write_file 参数 {"path":"新的.txt","content":"二\n"}"#);
+        until(&mut [&mut b], "看到改动", |b| idle(b[0]) && b[0].changes.len() == 1);
+        let path = b.changes[0].path.clone();
+        let see = |b: &mut Brain| {
+            (b.diff, b.sought) = (None, None);
+            b.read.clear();
+            b.read_file("a.txt");
+            b.look_diff(&path);
+            b.seek_file("说明.md");
+        };
+        let seen = |b: &Brain| {
+            let diff = b.diff.as_ref().is_some_and(|d| d.0 == path && d.1.as_ref().is_ok_and(|d| d["new"] == "二\n"));
+            let sought = b.sought.as_ref().is_some_and(|s| s.1.as_deref().is_some_and(|at| at.ends_with("说明.md")));
+            diff && sought && matches!(b.read.as_slice(), [(path, Ok(all))] if path == "a.txt" && all == "一\n".as_bytes())
+        };
+        // 断着点的；中间又没连成过一次
+        cut_off(&w, &mut b);
+        see(&mut b);
+        cut_off(&w, &mut b);
+        assert!(b.read.is_empty(), "还在等，不算没读成");
+        // 要它做的：说一声，摆着的不动
+        b.strays = vec![("/旧的".into(), 2)];
+        let acts: [fn(&mut Brain); 6] = [|b| b.revert(None), |b| b.stop_all(), |b| b.adopt(0), |b| b.stop_agent("x"), |b| b.retry_now(), |b| b.rename("x", "y")];
+        for act in acts {
+            act(&mut b);
+            assert_eq!(b.refused.take().as_deref(), Some(COMING));
+        }
+        b.tell_agent("x", "补一句");
+        assert!(b.stopping.is_none() && b.strays.len() == 1 && matches!(b.told.take(), Some(Err((text, _))) if text == "补一句"));
+        b.strays.clear();
+        b.attach(w.conn());
+        until(&mut [&mut b], "连上了都读出来", |b| seen(b[0]));
+        assert!(b.reading.is_empty() && b.comparing.is_none() && b.seeking.is_none() && b.refused.is_none());
+        // 送出去了、还没回就没了
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+        see(&mut b);
+        b.find_files("说明");
+        b.look_memos("", false);
+        b.look_inside("二");
+        b.check_server("s");
+        w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+        until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+        assert!(!b.checked.contains_key("s"), "不一直写着正在连");
+        b.attach(w.conn());
+        assert!(!b.asking_memos() && b.looked.1);
+        until(&mut [&mut b], "再要一遍", |b| seen(b[0]));
+        b.find_files("说明");
+        until(&mut [&mut b], "@ 还找得到", |b| b[0].named.iter().any(|n| n.ends_with("说明.md")));
+        // 找过的词断一下还算找过
+        b.look_inside("二");
+        until(&mut [&mut b], "找完", |b| b[0].searched("二"));
+        b.read.clear();
+        // 读到一半又点了一次；断开时文件换过了，从头来，不拼出两截
+        b.read_file("big.png");
+        until(&mut [&mut b], "读了一些", |b| b[0].reading.get("big.png").is_some_and(|all| !all.is_empty()));
+        b.read_file("big.png");
+        until(&mut [&mut b], "读完", |b| !b[0].read.is_empty());
+        assert!(matches!(b.read.as_slice(), [(_, Ok(all))] if *all == big), "接错了");
+        b.read_file("big.png");
+        until(&mut [&mut b], "读了一些", |b| b[0].reading.get("big.png").is_some_and(|all| !all.is_empty()));
+        b.conn.as_ref().unwrap().cut();
+        until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+        assert!(b.reading.contains_key("big.png"), "没读完就断了");
+        b.read.clear();
+        let big: Vec<u8> = big.iter().map(|x| !x).collect();
+        std::fs::write(w.root.join("work/big.png"), &big).unwrap();
+        b.attach(w.conn());
+        assert!(b.searched("二"));
+        until(&mut [&mut b], "读完", |b| !b[0].read.is_empty());
+        assert!(matches!(b.read.as_slice(), [(_, Ok(all))] if *all == big));
     }
 
     /// 目录旁边的分支换了跟着换；给这段会话另外加一个目录，@ 找得到，另开一段带过去，再去掉
@@ -6502,10 +6658,10 @@ pub mod tests {
         // 名字里没有的词，内容里找得到
         let id = a.current().unwrap().to_string();
         a.look_inside("瀑布流");
-        until(&mut [&mut a], "找到", |c| !c[0].looking());
+        until(&mut [&mut a], "找到", |c| c[0].looked.1);
         assert_eq!(a.inside.first().map(|h| h.0.as_str()), Some(id.as_str()), "{:?}", a.inside);
         a.look_inside("没有这种词");
-        until(&mut [&mut a], "找完", |c| !c[0].looking());
+        until(&mut [&mut a], "找完", |c| c[0].looked.1);
         assert!(a.inside.is_empty());
     }
 

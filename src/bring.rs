@@ -567,7 +567,7 @@ impl State {
         if carry {
             self.carry(o, None);
         } else {
-            self.brain.look_bring();
+            self.look_page();
         }
     }
 

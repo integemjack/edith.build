@@ -113,7 +113,6 @@ impl State {
             }
             Tab::Agents | Tab::Loops | Tab::Improve => self.list_agents(),
             Tab::Tools | Tab::Hooks | Tab::Plugins => {
-                self.brain.look_tools();
                 self.retry_aide();
                 self.aide.plugged = false;
                 self.list_tools();
@@ -127,18 +126,35 @@ impl State {
     fn list_tools(&mut self) {
         self.brain.page_error.clear();
         self.brain.def = None;
-        self.brain.look_defs();
         self.sheet(Page::new(Kind::Tools { form: None }));
+        self.look_page();
+    }
+
+    /// 开着的这页要问大脑的：打开时问；断着打开的、问到一半断了的，连上了再问
+    pub fn look_page(&mut self) {
+        let b = &mut self.brain;
+        match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Agents | Kind::Improve(_)) => {
+                b.look_usual();
+                b.look_own();
+                b.look_stops();
+            }
+            Some(Kind::Tools { .. }) => {
+                b.look_tools();
+                b.look_defs();
+            }
+            Some(Kind::Sweep(None)) => b.look_sweep(),
+            Some(Kind::Bring { carry: false, found: None }) => b.look_bring(),
+            _ => {}
+        }
     }
 
     /// 智能体那几页
     fn list_agents(&mut self) {
         self.brain.page_error.clear();
-        self.brain.look_usual();
-        self.brain.look_own();
-        self.brain.look_stops();
         self.retry_aide();
         self.sheet(Page::new(if self.tab == Tab::Improve { Kind::Improve(Default::default()) } else { Kind::Agents }));
+        self.look_page();
     }
 
     /// 填一个子智能体、命令、技能；old 是原来的样子，没有是新加。最后一个框是内容
@@ -952,6 +968,7 @@ impl State {
         if !text.is_empty() {
             self.tell_helper(&id, &text);
             self.tell.take();
+            self.follow_told();
         }
     }
 

@@ -1643,6 +1643,7 @@ impl State {
                     later(SETTLE, UserEvent::Wake, proxy);
                 }
                 self.pictures.retry();
+                self.look_page();
             }
             if !was && let Some(place) = &self.place {
                 self.places.opened(place);
@@ -1954,7 +1955,7 @@ impl State {
         if list.get(i).is_some_and(|c| c.0 == CONSOLE) {
             // 令牌是助手的程序存的
             if !self.aide.connected() {
-                return self.say("正在连回来，连上了再点一下".into());
+                return self.say(brain::COMING.into());
             }
             let m = self.brain.model().cloned().unwrap_or_default();
             return self.sign_in_console(&m);
@@ -1982,6 +1983,11 @@ impl State {
     /// 连着，或者只是闪了一下：画什么看这个，做什么看 brain.connected()
     pub fn linked(&self) -> bool {
         self.brain.connected() || install::blinks(self.cut.map(|t| t.elapsed()), self.retries)
+    }
+
+    /// 还没拿到的那里写什么：断着的是在等连上。闪了一下的、头一回正在连的照写 now
+    pub fn awaiting(&self, now: &'static str) -> &'static str {
+        if self.linked() || self.retries == 0 && self.brain.has_conn() { now } else { "断着，连上了就读" }
     }
 
     /// 画连着才点得了的：断着的照样写着，只是点不了
@@ -2808,6 +2814,9 @@ impl State {
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
+        if let Some(why) = self.brain.refused.take() {
+            self.say(why); // 刚点的那下没做成
+        }
         self.zones.clear();
         self.rails.clear();
         self.names.clear();
@@ -3001,7 +3010,7 @@ impl State {
                 self.brain.load_older(all);
             }
             if !picking && self.chat.near_top(0.0) {
-                let (k, lw, _) = self.text.label("正在读前面的…", 12.0, false, None);
+                let (k, lw, _) = self.text.label(self.awaiting("正在读前面的…"), 12.0, false, None);
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, head + 4.0, NO_CLIP, look::DIM);
             }
         }
@@ -4669,7 +4678,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                     st.stop_helper(&id);
                                 }
                             }
-                            Some(Hit::Stop) if !st.brain.connected() => st.say("正在连回来，连上了再点一下".into()),
+                            Some(Hit::Stop) if !st.brain.connected() => st.say(brain::COMING.into()),
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::StopKids) => st.brain.stop_all(),
                             Some(Hit::RetryNow) if st.at_aide() => st.aide.tell("再试", "assistant.retry", serde_json::json!({})),

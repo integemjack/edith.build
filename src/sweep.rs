@@ -79,7 +79,7 @@ fn done(v: &Value) -> (String, String) {
 impl State {
     fn look_sweep(&mut self) {
         self.sheet(Page::new(Kind::Sweep(None)));
-        self.brain.look_sweep();
+        self.look_page();
     }
 
     pub fn press_sweep(&mut self, hit: Hit) -> bool {

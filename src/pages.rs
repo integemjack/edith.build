@@ -804,7 +804,7 @@ impl State {
                 }
                 look => {
                     quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
-                    let text = if matches!(look, Look::Failed) { "图看不了" } else { "正在读图…" };
+                    let text = if matches!(look, Look::Failed) { "图看不了" } else { self.awaiting("正在读图…") };
                     self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, look::FAINT);
                 }
             }
@@ -844,7 +844,7 @@ impl State {
                 }
             }
             Look::Wait => {
-                self.words("正在读图…", 14.0, false, w / 2.0 - 34.0, h / 2.0, 200.0, NO_CLIP, look::DIM);
+                self.words(self.awaiting("正在读图…"), 14.0, false, w / 2.0 - 34.0, h / 2.0, 200.0, NO_CLIP, look::DIM);
             }
             Look::Failed => {
                 self.words("图看不了", 14.0, false, w / 2.0 - 30.0, h / 2.0, 200.0, NO_CLIP, look::DIM);

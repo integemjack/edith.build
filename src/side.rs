@@ -659,7 +659,12 @@ impl State {
         let (heads, lines) = self.side_lines();
         (self.side.heads, self.side.afoot) = (heads, Vec::new());
         if lines.is_empty() && !self.query().is_empty() {
-            self.words(if self.brain.looking() { "正在找…" } else { "没有搜到" }, 12.5, false, 18.0, top + 10.0, wide - 36.0, list, look::FAINT);
+            let says = match () {
+                _ if self.brain.searched(&self.query()) => "没有搜到",
+                _ if self.awaiting("").is_empty() => "正在找…",
+                _ => "标题里没有，连上了再找里面的",
+            };
+            self.words(says, 12.5, false, 18.0, top + 10.0, wide - 36.0, list, look::FAINT);
         } else if lines.is_empty() && !self.brain.listed && self.brain.has_conn() {
             // 列表还没到
             self.bones(crate::bones::Kind::List, [18.0, top, right - 18.0, bottom - top], list);

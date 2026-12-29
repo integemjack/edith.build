@@ -222,6 +222,10 @@ impl State {
     }
 
     pub fn ask(&mut self, hit: Hit) {
+        // 断着：答应了也做不了，先不问
+        if matches!(hit, Hit::Revert(_) | Hit::RevertAll) && !self.brain.connected() {
+            return self.say(crate::brain::COMING.into());
+        }
         self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 

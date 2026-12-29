@@ -89,6 +89,8 @@ pub struct Files {
     folded: bool,
     /// 画着的目录的每一行
     rows: Vec<Row>,
+    /// 还没拿到的那层写什么
+    wait: &'static str,
     scroll: f32,
     /// 看着的文件
     pub file: Option<Box<Viewer>>,
@@ -205,7 +207,7 @@ impl Files {
         want.push(dir.to_string());
         let said = |text: String| Row { depth, path: String::new(), item: Item { name: text, dir: false, size: 0, modified: 0 } };
         match brain.levels.get(dir) {
-            None => self.rows.push(said("正在读…".into())),
+            None => self.rows.push(said(self.wait.into())),
             Some(Err(why)) => self.rows.push(said(why.clone())),
             Some(Ok((items, more))) => {
                 let (mut any, hidden) = (false, self.hidden);
@@ -636,6 +638,7 @@ impl State {
         let mut files = std::mem::take(&mut self.files);
         let mut want = Vec::new();
         files.rows.clear();
+        files.wait = self.awaiting(crate::viewer::READING);
         files.lay(&root, 0, &self.brain, &mut want);
         let more: Vec<String> = self.brain.dirs().into_iter().flatten().map(|dir| self.brain.native(dir)).collect();
         files.lay_more(&more, &self.brain, &mut want);
@@ -914,8 +917,12 @@ impl State {
         quads.push(Quad::new(r[0], r[1] + STRIP, r[2], 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
         let body = [r[0], r[1] + STRIP + 1.0, r[2], r[3] - STRIP - 1.0];
         if let Some(since) = self.files.file.as_ref().and_then(|v| v.reading()).filter(|_| !brain::is_image(&path)) {
-            // 一眨眼就读到的不闪一下
-            if self.late(since) {
+            let note = self.awaiting("");
+            if !note.is_empty() {
+                self.files.file.as_mut().unwrap().wait();
+                self.middle(note, body);
+            } else if self.late(since) {
+                // 一眨眼就读到的不闪一下
                 self.bones(crate::bones::Kind::Lines, [body[0] + 12.0, body[1], body[2] - 24.0, body[3]], [body[0], body[1], body[0] + body[2], body[1] + body[3]]);
             }
         } else if diff {
@@ -944,9 +951,7 @@ impl State {
         let (note, opens, path, n, size) = (v.note.clone(), v.opens, v.path().to_string(), v.count(), v.size());
         let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
         if !note.is_empty() {
-            let y = r[1] + (r[3] * 0.36).max(20.0);
-            let (k, lw, _) = self.text.label(&note, 13.0, false, Some(r[2] - 30.0));
-            self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, y, NO_CLIP, look::DIM);
+            let y = self.middle(&note, r);
             if let Some(label) = opens.then(|| self.open_label(&path)).flatten() {
                 let w = self.button_w(&label, Hit::OpenFile, look::TINT);
                 self.button(r[0] + (r[2] - w) / 2.0, y + 32.0, &label, look::TINT, look::INK, Hit::OpenFile, quads);
@@ -976,11 +981,18 @@ impl State {
                 self.name("放大看", at, None);
                 return;
             }
-            crate::pictures::Look::Wait => "正在读图…",
+            crate::pictures::Look::Wait => self.awaiting("正在读图…"),
             crate::pictures::Look::Failed => "图看不了",
         };
-        let (k, lw, _) = self.text.label(text, 13.0, false, None);
-        self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + r[3] * 0.36, NO_CLIP, look::DIM);
+        self.middle(text, r);
+    }
+
+    /// 没东西可看时写在中间偏上的一句。回写在哪么高
+    fn middle(&mut self, text: &str, r: [f32; 4]) -> f32 {
+        let y = r[1] + (r[3] * 0.36).max(20.0);
+        let (k, lw, _) = self.text.label(text, 13.0, false, Some(r[2] - 30.0));
+        self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, y, NO_CLIP, look::DIM);
+        y
     }
 
     /// 改动：两列行号（改之前、改之后）、+ / −、正文；没变的收成一行，点了展开
@@ -988,8 +1000,9 @@ impl State {
         let v = self.files.file.as_mut().unwrap();
         let (d, had) = (v.diff.as_mut().unwrap(), v.scroll);
         if d.rows.is_empty() {
-            let (k, lw, _) = self.text.label(&d.note, 13.0, false, Some(r[2] - 30.0));
-            return self.text.push(Src::Label(k), r[0] + (r[2] - lw) / 2.0, r[1] + (r[3] * 0.36).max(20.0), NO_CLIP, look::DIM);
+            let note = d.note.clone();
+            self.middle(&note, r);
+            return;
         }
         let most = d.rows.iter().map(|l| match l {
             Line::Gap { old, new, n } => old.max(new) + n,
@@ -1076,7 +1089,7 @@ mod tests {
         let got = serde_json::json!({ "items": [{ "name": ".git", "dir": true }, { "name": "src", "dir": true }, { "name": "a.txt", "size": 2048 }], "more": 3 });
         b.levels.insert("/w".into(), level(&got));
         b.levels.insert("/w/src".into(), Err("打不开".into()));
-        let mut files = Files { open: ["/w/src".to_string(), "/w/别处".into()].into(), ..Files::default() };
+        let mut files = Files { open: ["/w/src".to_string(), "/w/别处".into()].into(), wait: "等着", ..Files::default() };
         let mut want = Vec::new();
         files.lay("/w", 0, &b, &mut want);
         let rows: Vec<String> = files.rows.iter().map(|r| format!("{}{}", " ".repeat(r.depth), r.item.name)).collect();
@@ -1088,7 +1101,7 @@ mod tests {
         files.open.insert("/别处/图".into());
         files.lay_more(&["/别处/图".to_string(), "/别处/文".into()], &b, &mut want);
         let rows: Vec<_> = files.rows.iter().map(|r| (r.depth, r.path.as_str(), r.item.name.as_str())).collect();
-        assert_eq!((rows, want), (vec![(0, "", "另外加的目录"), (0, "/别处/图", "图"), (1, "", "正在读…"), (0, "/别处/文", "文")], vec!["/别处/图".to_string()]));
+        assert_eq!((rows, want), (vec![(0, "", "另外加的目录"), (0, "/别处/图", "图"), (1, "", "等着"), (0, "/别处/文", "文")], vec!["/别处/图".to_string()]));
         assert!(under("/w/src/a", "/w/src") && !under("/w/src2/a", "/w/src") && !under("/w/src", "/w/src"));
     }
 

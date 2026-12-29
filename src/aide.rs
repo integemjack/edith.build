@@ -1885,7 +1885,7 @@ impl State {
                     self.say_to_aide();
                 }
             }
-            Hit::AideStop if !self.aide.connected() => self.say("正在连回来，连上了再点一下".into()),
+            Hit::AideStop if !self.aide.connected() => self.say(crate::brain::COMING.into()),
             Hit::AideStop => {
                 self.aide.talk.iter().for_each(Talk::clear);
                 self.aide.parley.iter().for_each(Parley::hush);
