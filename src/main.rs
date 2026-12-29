@@ -946,8 +946,9 @@ struct State {
     on_rail: Option<rail::Of>,
     brain: Brain,
     retries: u32,
-    /// 断着的什么时候再连
+    /// 断着的什么时候再连；好好的什么时候断的
     redial: Option<Instant>,
+    cut: Option<Instant>,
     /// 换到同一台的另一个目录：接着用的那条连接；现在这条是不是这样换过来的、还没连上
     line: Option<Conn>,
     moved: bool,
@@ -1619,7 +1620,10 @@ impl State {
         if closed && !was && std::mem::take(&mut self.moved) {
             self.connect(o, proxy); // 接着用的那条早断了：正经连一次
         } else if closed && (self.retries < 8 || install::passing(&self.brain.why)) && (was || self.retries > 0 || known()) {
-            if !was {
+            if was {
+                self.cut = Some(t);
+                later(install::BLINK, UserEvent::Wake, proxy);
+            } else {
                 self.brain.status += "。过一会儿自己再连";
             }
             self.retry_later(proxy);
@@ -1968,6 +1972,20 @@ impl State {
         self.window.request_redraw();
     }
 
+    /// 连着，或者只是闪了一下：画什么看这个，做什么看 brain.connected()
+    pub fn linked(&self) -> bool {
+        self.brain.connected() || install::blinks(self.cut.map(|t| t.elapsed()), self.retries)
+    }
+
+    /// 画连着才点得了的：断着的照样写着，只是点不了
+    pub fn draw_held(&mut self, draw: impl FnOnce(&mut Self)) {
+        let from = self.hits.len();
+        draw(self);
+        if !self.brain.connected() {
+            self.hits.truncate(from);
+        }
+    }
+
     /// 输入框里面：左边加号（附件、权限、模式；助手的只有附件），右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
     pub fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, aide: bool, quads: &mut Vec<Quad>) {
         let (word, talk, on) = match aide {
@@ -1986,7 +2004,7 @@ impl State {
             let (k, w, h) = self.text.label(word, 12.5, false, Some(w));
             self.text.push(Src::Label(k), mic - 8.0 - w, y + (KEY - h) / 2.0, NO_CLIP, look::DIM);
         }
-        let (plus, add) = if aide || !self.brain.connected() || !self.brain.modern() { ("附件", Hit::Attach) } else { ("附件、权限、模式", Hit::Menu(Pref::Plus)) };
+        let (plus, add) = if aide || !self.brain.modern() { ("附件", Hit::Attach) } else { ("附件、权限、模式", Hit::Menu(Pref::Plus)) };
         for (x, icon, label, hit, on) in [(cr[0] + 9.0, icon::Icon::Plus, plus, add, false), (mic, icon::Icon::Mic, word, talk, on)] {
             let r = [x, y, KEY, KEY];
             // 加号的菜单开着：加号亮着
@@ -2010,14 +2028,8 @@ impl State {
 
     /// 输入框下面那排：上下文用了多少，用哪个模型
     fn draw_options(&mut self, cr: [f32; 4], quads: &mut Vec<Quad>) {
-        if !self.brain.modern() {
-            return;
-        }
-        // 断了正在重连：照样写着，只是点不了
-        let from = self.hits.len();
-        self.draw_options_row(cr, quads);
-        if !self.brain.connected() {
-            self.hits.truncate(from);
+        if self.brain.modern() {
+            self.draw_held(|st| st.draw_options_row(cr, quads));
         }
     }
 
@@ -2675,10 +2687,10 @@ impl State {
         let line = match &self.place {
             None => "还没打开目录".into(),
             _ if self.setup.is_some() => self.setup.clone().unwrap(),
-            _ if !self.brain.status.is_empty() => self.brain.status.clone(),
+            _ if !self.brain.status.is_empty() && !self.linked() => self.brain.status.clone(),
             _ => format!("已连接 · {}", self.brain.server.rsplit(" · ").next().unwrap_or("")),
         };
-        (line, self.brain.connected() && self.brain.status.is_empty())
+        (line, self.linked())
     }
 
     /// 侧边栏里块、线的颜色：底是微透的就也透一点
@@ -2832,7 +2844,7 @@ impl State {
             let (label, busy) = self.crew_label();
             right = self.corner(right, HEAD_Y, &label, Hit::Tree, if busy > 0 { look::BLUE } else { on(Card::Tree) }, &mut under);
         }
-        if self.brain.connected() && self.brain.manage && !only {
+        if self.linked() && self.brain.manage && !only {
             let n = if self.brain.conv.is_some() { self.brain.changes.len() } else { 0 };
             let label = if n > 0 { format!("文件 · 改了 {n}") } else { "文件".into() };
             right = self.corner(right, HEAD_Y, &label, Hit::Changes, on(Card::Files), &mut under);
@@ -3007,7 +3019,7 @@ impl State {
             }
         }
         // 连不上：原因整段写在中间（左下角那行放不下）
-        if !picking && (self.brain.fresh() || self.brain.unread()) && !self.brain.has_conn() {
+        if !picking && (self.brain.fresh() || self.brain.unread()) && !self.brain.has_conn() && !self.linked() {
             let text = self.setup.clone().unwrap_or_else(|| self.brain.status.clone());
             let lines = wrap(&text, 14.0, (cw - 80.0).min(620.0));
             if self.setup.is_none() {
@@ -3027,7 +3039,7 @@ impl State {
                 self.text.push(Src::Label(k), cx + (cw - lw) / 2.0, low + (h - low) * 0.4 + i as f32 * 23.0, NO_CLIP, look::AMBER);
             }
         }
-        if !picking && self.brain.fresh() && self.brain.connected() {
+        if !picking && self.brain.fresh() && self.linked() {
             self.draw_empty([cx, head, cw, above - head], &mut under);
         }
         if !picking {
@@ -3051,11 +3063,9 @@ impl State {
             self.hits.push((cr, Hit::Composer));
             let c = &self.composer;
             let can = self.eager.is_none() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
-            let stop = (self.brain.connected() && self.brain.moving()).then(|| (Hit::Stop, self.brain.stopping()));
+            let stop = (self.linked() && self.brain.moving()).then(|| (Hit::Stop, self.brain.stopping()));
             self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
-            if self.brain.connected() {
-                self.draw_box_keys(cr, stop.is_some(), false, &mut under);
-            }
+            self.draw_box_keys(cr, stop.is_some(), false, &mut under);
             self.draw_options(cr, &mut under);
             self.text.top = true;
             // 设置里、侧边栏上弹的在最上面那层画
@@ -3951,6 +3961,7 @@ impl App {
             brain: Brain::new(),
             retries: 0,
             redial: None,
+            cut: None,
             line: None,
             moved: false,
             met: None,
@@ -4653,6 +4664,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                                     st.stop_helper(&id);
                                 }
                             }
+                            Some(Hit::Stop) if !st.brain.connected() => st.say("正在连回来，连上了再点一下".into()),
                             Some(Hit::Stop) => st.brain.stop(),
                             Some(Hit::StopKids) => st.brain.stop_all(),
                             Some(Hit::RetryNow) if st.at_aide() => st.aide.tell("再试", "assistant.retry", serde_json::json!({})),

@@ -293,7 +293,7 @@ impl State {
         let error = self.aide.powers["indexError"].as_str().unwrap_or("").to_string();
         let looking = self.aide.powers["refreshing"] == true;
         let lw = self.words("本地能力", 13.0, true, x, y + 14.0, w, clip, look::SOFT);
-        if self.aide.connected() {
+        if self.aide.linked() {
             let left = self.buttons(x + w, y + 8.0, &[("看有没有新版本", look::FILL3, Hit::PowersAgain), ("看图、画图、语音用哪个", look::FILL3, Hit::Abilities)], clip, quads);
             let (note, color) = if looking { ("正在看有没有新版本…".into(), look::FAINT) } else if error.is_empty() { (String::new(), look::FAINT) } else { (format!("没查成：{error}"), look::AMBER) };
             if !powers.is_empty() {
@@ -303,7 +303,7 @@ impl State {
         y += PART;
         if powers.is_empty() {
             let note = match () {
-                _ if !self.aide.connected() => self.aide_note(),
+                _ if !self.aide.linked() => self.aide_note(),
                 _ if self.aide.powers.is_null() || looking => "正在看那台能装哪些…".into(),
                 _ if error.is_empty() => self.aide.lacks().unwrap_or("没有给那种机器的").into(),
                 _ => format!("列不出来：{error}"),

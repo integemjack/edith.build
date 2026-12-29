@@ -525,8 +525,9 @@ pub struct Aide {
     pub missing: bool,
     /// 大脑这回连上后招呼过它了
     hailed: bool,
-    /// 什么时候连稳的
+    /// 什么时候连稳的；好好的什么时候断的
     since: Option<Instant>,
+    cut: Option<Instant>,
     pub installing: Option<Receiver<Result<(), String>>>,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     pub talk: Option<Talk>,
@@ -618,6 +619,11 @@ impl Aide {
 
     pub fn connected(&self) -> bool {
         self.conn.is_some() && self.status.is_empty()
+    }
+
+    /// 连着，或者只是闪了一下（同 State::linked）：画什么看这个
+    pub fn linked(&self) -> bool {
+        self.connected() || !self.missing && self.cut.is_some_and(|t| t.elapsed() < crate::install::BLINK)
     }
 
     /// 没连成，也没打算再试
@@ -1113,6 +1119,7 @@ impl Aide {
                     }
                 }
                 Incoming::Closed(why) => {
+                    self.cut = self.connected().then(Instant::now);
                     self.conn = None;
                     // 连稳过的由 hail_aide 马上再接；刚连上又断了网的也得再来，不然一直断着。它自己退的不追
                     let brief = self.since.is_some();
@@ -1550,6 +1557,9 @@ impl State {
                 (self.aide.again, self.aide.hailed) = (None, false);
             }
         }
+        if !self.aide.connected() && self.aide.linked() {
+            self.wake_by(self.aide.cut.unwrap() + crate::install::BLINK);
+        }
         if !self.brain.connected() {
             self.aide.hailed = false;
         } else if self.aide.moving || self.aide.hailed {
@@ -1875,6 +1885,7 @@ impl State {
                     self.say_to_aide();
                 }
             }
+            Hit::AideStop if !self.aide.connected() => self.say("正在连回来，连上了再点一下".into()),
             Hit::AideStop => {
                 self.aide.talk.iter().for_each(Talk::clear);
                 self.aide.parley.iter().for_each(Parley::hush);
@@ -2083,7 +2094,7 @@ impl State {
         let r = self.aide_field(area);
         let (x, right) = (r[0], r[0] + r[2]);
         let y = area[1] + 10.0;
-        let (connected, usable) = (self.aide.connected(), self.aide.usable());
+        let (connected, usable) = (self.aide.linked(), self.aide.usable());
         // 派出去的还没交回也能停：停下时它们一起停
         let reacting = connected && (self.aide.reacting() || self.aide.helpers().is_some());
         let mut left = self.corner(right, y, "关闭", Hit::ClosePicker, look::SOFT, quads);
@@ -2099,7 +2110,7 @@ impl State {
         let narrow = left - x < 130.0;
         if off {
             left = self.buttons(left - 6.0, y, &[(if narrow { "打开" } else { "打开助手" }, look::TINT, Hit::AideSwitch("enabled"))], NO_CLIP, quads);
-        } else if usable && self.aide.cold() {
+        } else if usable && !connected && self.aide.cold() {
             let next = if self.aide.missing { ("装上", look::TINT, Hit::AideInstall) } else { (if narrow { "再连" } else { "再连一次" }, look::TINT, Hit::AideRetry) };
             left = self.buttons(left - 6.0, y, &[next], NO_CLIP, quads);
         }
@@ -2207,7 +2218,7 @@ impl State {
     /// 设置里它的那页
     pub fn draw_aide_settings(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, y) = self.draw_head(area, 640.0, "", "住在那台机器上，和 Friday 里的是同一个", quads);
-        if !self.aide.connected() {
+        if !self.aide.linked() {
             self.words(&self.aide.status.clone(), 13.0, false, x, y, w, NO_CLIP, look::DIM);
             if self.aide.absent() {
                 self.button(x, y + 30.0, "装上", look::TINT, look::INK, Hit::AideInstall, quads);
@@ -2875,7 +2886,7 @@ for line in sys.stdin:
         };
         let say = |a: &mut Aide, text: &str| a.put(text.into(), Vec::new());
         join(&mut a);
-        assert!(a.unsent() == Err(None));
+        assert!(a.unsent() == Err(None) && !Aide::default().linked());
 
         on("cut");
         say(&mut a, "头一句");
@@ -2883,6 +2894,14 @@ for line in sys.stdin:
         assert!(matches!(a.unsent(), Err(Some(_))), "刚交出去的先不说");
         until(&mut a, "断开", |a| a.conn.is_none());
         assert_eq!((a.unsent(), a.usable(), a.again.is_some()), (Ok("头一句  第二句".into()), true, true));
+        // 头几秒照连着的画；头一下没连成、隔久了就写出来
+        assert!(a.linked() && !a.connected());
+        a.cut = Instant::now().checked_sub(crate::install::BLINK);
+        assert!(!a.linked());
+        a.cut = Some(Instant::now());
+        a.attach(Conn::spawn("sh", &["-c".into(), "exit 1".into()], &[], "测试".into(), || {}));
+        until(&mut a, "没连成", |a| a.conn.is_none());
+        assert!(!a.linked());
         off("cut");
         join(&mut a);
         until(&mut a, "都交了", |a| a.words.is_empty());

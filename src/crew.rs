@@ -98,7 +98,7 @@ impl State {
     pub fn crew_void(&self) -> String {
         match () {
             _ if !self.crewed() => "还没有后台任务".into(),
-            _ if !self.aide.connected() => self.aide_note(),
+            _ if !self.aide.linked() => self.aide_note(),
             _ if !self.aide.crew.able => "那台的助手程序太旧，看不了，等它自己升级".into(),
             _ if !self.aide.crew.whole => "正在问…".into(),
             _ => "还没派过子智能体".into(),

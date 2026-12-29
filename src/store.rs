@@ -103,7 +103,7 @@ impl State {
         if let Some(why) = self.aide.unmoved.take() {
             self.brain.page_error = why;
         }
-        // 断过的：占多少重新问
+        // 占多少还没问过
         if self.brain.space.is_none() && self.reachable() && !std::mem::replace(&mut self.aide.sized, true) {
             self.brain.look_space();
         }

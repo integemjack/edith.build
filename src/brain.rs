@@ -1282,7 +1282,6 @@ impl Brain {
         self.hint.clear();
         self.waiting = false;
         self.missing = false;
-        self.branch = None;
         match conn {
             Ok(c) => {
                 self.status = format!("正在连 {}…", c.label);
@@ -2875,6 +2874,10 @@ impl Brain {
         self.look_models();
         self.look_commands();
         self.request("workspace.branch", json!({}), Req::Git);
+        // 断过的：占多少重新问
+        if self.space.is_some() {
+            self.look_space();
+        }
         // 没传完的附件接着传
         let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
         self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
@@ -2972,10 +2975,8 @@ impl Brain {
                     // 没问过那台用的是哪种 shell、它又不认这句的（Windows 的 cmd 退出码是 1）：也去装，装之前会先问清
                     let odd = |h: &String| code == Some(1) && crate::machines::shell(h).plain() && !why.starts_with("edith：");
                     self.missing = !was && (matches!(code, Some(126 | 127)) || why.contains("--stdio") || host.as_ref().is_some_and(odd));
-                    self.server.clear();
                     self.unhook();
                     self.leveling.clear();
-                    self.space = None;
                     self.stale = true;
                     let why = why.trim_start_matches("edith：");
                     self.why = why.into();
@@ -5955,9 +5956,23 @@ pub mod tests {
         until(&mut [&mut b], "分支", |b| b[0].branch.as_deref() == Some("main"));
         std::fs::write(git.join("HEAD"), "ref: refs/heads/登录\n").unwrap();
         until(&mut [&mut b], "换了分支", |b| b[0].branch.as_deref() == Some("登录"));
+        // 断开的那一下照样写着，连上了再换成新的
+        b.look_space();
+        until(&mut [&mut b], "占多少", |b| b[0].space.is_some());
+        let server = b.server.clone();
+        cut_off(&w, &mut b);
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/发布\n").unwrap();
+        b.space.as_mut().unwrap().path = "旧的".into();
+        b.choose(Pref::Mode, "plan");
+        b.attach(w.conn());
+        assert!(b.branch.as_deref() == Some("登录") && b.space.is_some() && b.server == server && !server.is_empty(), "{:?} {}", b.branch, b.server);
+        until(&mut [&mut b], "都是新的了", |b| b[0].branch.as_deref() == Some("发布") && b[0].space.as_ref().is_some_and(|s| s.path != "旧的"));
         say(&mut b, "只聊天");
         until(&mut [&mut b], "会不会加", |b| b[0].dirs().is_some());
         let (id, dir) = (b.current().unwrap().to_string(), other.to_string_lossy().into_owned());
+        let mut late = w.client();
+        late.open(&id);
+        until(&mut [&mut b, &mut late], "断着时换的权限存上了", |b| b[1].conv.as_ref().is_some_and(|c| c.known && c.prefs.mode == "plan"));
         b.add_dir(&id, dir.clone());
         until(&mut [&mut b], "加上了", |b| b[0].dirs() == Some(std::slice::from_ref(&dir)));
         b.add_dir(&id, w.root.join("没有").to_string_lossy().into_owned());

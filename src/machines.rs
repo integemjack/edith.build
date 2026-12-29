@@ -234,7 +234,7 @@ impl State {
     pub fn machine_choices(&self) -> (Vec<Choice>, usize) {
         let here = self.host();
         // 为什么没连着写在窗口中间，这里只说一声
-        let cut = self.place.is_some() && !self.brain.has_conn() && self.setup.is_none();
+        let cut = self.place.is_some() && !self.brain.has_conn() && !self.linked() && self.setup.is_none();
         let fleet = self.fleet.borrow();
         let about = |host: &str| match () {
             _ if host == here && cut => "没连着".into(),

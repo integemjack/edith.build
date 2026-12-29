@@ -208,6 +208,14 @@ pub fn turned_away(why: &str) -> bool {
     ["Connection refused", "Connection closed by", "Connection reset", "kex_exchange_identification"].iter().any(|w| why.contains(w))
 }
 
+/// 断开了，这么久里头一下就连得回来的（大脑换新版、网闪了一下）不当断了画：东西别没一下又回来
+pub const BLINK: Duration = Duration::from_secs(4);
+
+/// 断了多久、连过几下：还算只是闪了一下
+pub fn blinks(cut: Option<Duration>, tries: u32) -> bool {
+    tries == 1 && cut.is_some_and(|t| t < BLINK)
+}
+
 /// 没连上，但过一会儿再连也许就行：没网、没回应、被挡了一下。不认密钥、没装 EDITH 这些再连也一样
 pub fn passing(why: &str) -> bool {
     let away = ["Could not resolve hostname", "Name or service not known", "timed out", "No route to host", "Network is unreachable", "Host is down", "not responding", "send disconnect", "closed by remote host"];
@@ -442,6 +450,14 @@ mod tests {
             assert!(passing(why), "{why}");
         }
         assert!(!passing(no) && !passing("Host key verification failed.") && !passing("sh: /root/.edith/bin/edith: No such file or directory"));
+    }
+
+    /// 头一下、几秒里的才算闪了一下：头一下没连成、隔久了、没断过的都不算
+    #[test]
+    fn a_blink_is_short_and_only_the_first_try() {
+        let at = |ms| Some(Duration::from_millis(ms));
+        assert!(blinks(at(0), 1) && blinks(at(3900), 1));
+        assert!(!blinks(at(4100), 1) && !blinks(at(1500), 2) && !blinks(None, 1) && !blinks(at(0), 0));
     }
 
     #[test]

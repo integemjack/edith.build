@@ -244,7 +244,7 @@ impl State {
     }
 
     fn says_now(&mut self, own: &[Step], out: bool) -> Option<Doing> {
-        let (stopping, away) = (self.brain.stopping(), !self.brain.connected());
+        let (stopping, away) = (self.brain.stopping(), !self.linked());
         let team = || team(self.brain.hands(), self.brain.team_resting());
         let since = |at: i64| (self.brain.now() - at).max(0) as f32 / 1000.0;
         let gone = || (Shape::Wait, "断开了，那边可能还在干".to_string());

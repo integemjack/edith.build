@@ -720,7 +720,7 @@ impl State {
             _ if self.aide.begs() => (Shape::Wait, "在等你确认".into()),
             _ if waits > 0 => (Shape::Wait, format!("{waits} 段在等你")),
             _ if busy > 0 => (Shape::Text, format!("{busy} 段在跑")),
-            _ if self.aide.connected() => match (self.aide.resting(), self.aide.helpers()) {
+            _ if self.aide.linked() => match (self.aide.resting(), self.aide.helpers()) {
                 (Some(rest), _) => (Shape::Wait, rest.words()),
                 // 它自己在干
                 _ if self.aide.reacting() => self.aide.at_it(),

@@ -89,6 +89,11 @@ impl State {
         self.brain.manage && self.brain.connected()
     }
 
+    /// 画的时候看这个：只是闪了一下的还照着画
+    fn in_reach(&self) -> bool {
+        self.brain.manage && self.linked()
+    }
+
     pub fn open_tab(&mut self, tab: Tab) {
         self.drop_plugin();
         self.tab = tab;
@@ -405,13 +410,18 @@ impl State {
         self.corner(x + sw - 14.0, y + 12.0, "关闭", Hit::ClosePicker, look::SOFT, quads);
 
         let area = [split + 1.0, y + HEAD + 1.0, sw - LEFT - 1.0, sh - HEAD - 2.0];
-        if self.tab != Tab::General && !self.reachable() {
+        let near = self.tab == Tab::General;
+        if !near && !self.in_reach() {
             let why = if self.place.is_none() { "先打开一个目录，连上那里的 EDITH 才看得到" } else if self.brain.connected() { "那台机器上的 EDITH 旧了，还不会这个：等它更新" } else { "还没连上那里的 EDITH，连上了才看得到" };
             self.words(why, 13.0, false, area[0] + 24.0, area[1] + 20.0, area[2] - 48.0, NO_CLIP, look::DIM);
             return;
         }
         let rails = self.rail_count();
-        self.draw_page(area, quads);
+        if near {
+            self.draw_page(area, quads);
+        } else {
+            self.draw_held(|st| st.draw_page(area, quads));
+        }
         self.draw_rails(rails, quads);
     }
 
@@ -486,7 +496,7 @@ impl State {
             self.switch(x + w - 14.0, y + 16.0, on, Hit::AutoUpdate, clip, quads);
             y += row;
         }
-        let brain = if self.brain.connected() { self.brain.server.clone() } else { "没连着".into() };
+        let brain = if self.linked() { self.brain.server.clone() } else { "没连着".into() };
         self.words("连着的大脑", 14.0, false, x + 14.0, y + 7.0, w - 28.0, clip, look::INK);
         self.words(&brain, 11.5, false, x + 14.0, y + 28.0, w - 28.0, clip, look::FAINT);
         y += row;
@@ -565,10 +575,10 @@ impl State {
             self.words("模型、在线服务和密钥（换过的能更新）、记忆、MCP 服务、插件、技能、命令、子智能体；别的已经有的不动", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
             y += row;
         }
-        let left = match self.brain.connected() {
-            true => self.buttons(x + w - 14.0, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads),
-            false => x + w - 14.0,
-        };
+        let mut left = x + w - 14.0;
+        if self.linked() {
+            self.draw_held(|st| left = st.buttons(left, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads));
+        }
         self.words("从 Friday、Claude Code、Codex 这些导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
         self.words("对话、模型、记忆、设置、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
         y += row;
@@ -583,17 +593,17 @@ impl State {
         };
         self.words("它们里头有新的时", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
         self.words(detail, 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
-        self.draw_space(x, y + row, w, clip, quads);
+        self.draw_held(|st| st.draw_space(x, y + row, w, clip, quads));
     }
 
     fn space_height(&self) -> f32 {
-        let shown = self.brain.space.as_ref().filter(|_| self.reachable());
+        let shown = self.brain.space.as_ref().filter(|_| self.in_reach());
         shown.map_or(0.0, |s| 40.0 + (1 + s.items.iter().filter(|item| item.1 > 0).count()) as f32 * 52.0) + if self.brain.page_error.is_empty() { 0.0 } else { 24.0 }
     }
 
     /// 大脑那台的数据目录里各样东西占多少，没用的能清
     fn draw_space(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(space) = self.brain.space.clone().filter(|_| self.reachable()) else { return };
+        let Some(space) = self.brain.space.clone().filter(|_| self.in_reach()) else { return };
         let row = 52.0;
         let rows: Vec<_> = space.items.iter().enumerate().filter(|(_, item)| item.1 > 0).collect();
         let host = self.place.as_ref().and_then(|p| p.host.clone());

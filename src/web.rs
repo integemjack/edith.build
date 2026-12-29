@@ -176,7 +176,7 @@ fn key_name(key: &Key, code: PhysicalKey, typed: Option<&str>) -> Option<(String
 impl State {
     /// 有网页可看，或者能自己开一页
     pub fn can_web(&self) -> bool {
-        !self.web_tabs().is_empty() || self.brain.current().is_some() && self.aide.connected() && self.aide.browser["available"] == true
+        !self.web_tabs().is_empty() || self.brain.current().is_some() && self.aide.linked() && self.aide.browser["available"] == true
     }
 
     pub fn at_web(&self) -> bool {
@@ -621,7 +621,7 @@ impl State {
         let only = self.cards.only.is_some();
         let (x, w, mut y) = (area[0] + 10.0, area[2] - 20.0, area[1] + self.bar() + if only { 8.0 } else { 0.0 });
         let Some(tab) = self.web_tab().cloned() else {
-            let says = if self.brain.connected() && self.aide.connected() { "这段会话没有开着的网页" } else { "正在连…" };
+            let says = if self.linked() && self.aide.linked() { "这段会话没有开着的网页" } else { "正在连…" };
             self.words(says, 13.0, false, x + 14.0, y + 10.0, w - 28.0, NO_CLIP, look::DIM);
             return;
         };
