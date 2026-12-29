@@ -291,10 +291,12 @@ impl State {
             // 不在这个目录的只有状态板知道
             let finished = &self.brain.there(k.at).map_or(&self.aide.board, |t| &t.board).finished;
             let done = |s: &Summary| finished.contains(&raw(&s.id).to_lowercase()) && !self.elsewhere.contains(&s.id);
+            // 那台没连着：在跑是断之前的事，位置先不挪，前面画「没连上」
+            let lost = self.brain.there(k.at).is_some_and(|t| !t.lost().is_empty());
             return match told {
-                Some(shape) => mark(shape),
-                None if k.hidden.iter().any(|i| self.busy_row(*i)) => mark(Shape::Team),
-                None => Mark { done: done(s) || below(&done), ..Mark::default() },
+                Some(shape) if !lost || shape == Shape::Clock => mark(shape),
+                None if !lost && k.hidden.iter().any(|i| self.busy_row(*i)) => mark(Shape::Team),
+                _ => Mark { done: done(s) || below(&done), ..Mark::default() },
             };
         }
         if self.brain.at_work(s) {

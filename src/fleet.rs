@@ -98,6 +98,8 @@ struct Line {
     /// 那台的助手程序；没装的是 bare：只列会话
     conn: Option<Conn>,
     bare: bool,
+    /// 这回连上后说过那台在干什么了
+    heard: bool,
     /// 正在问有哪些会话、上次什么时候问完的（没连上也算：不能人一回来就连一次）
     asking: bool,
     looked: Option<Instant>,
@@ -172,6 +174,7 @@ impl Line {
         if place.host.is_some() {
             args.splice(0..0, ["-o".into(), ASK.into()]); // ssh 只认头一个
         }
+        self.heard = false;
         self.conn = Conn::spawn(&program, &args, &envs, "别的机器".into(), move || _ = post.send_event(UserEvent::Fleet)).ok();
         if let Some(c) = &mut self.conn {
             c.request("hello", crate::aide::greeting());
@@ -196,15 +199,17 @@ impl Line {
             match message {
                 Incoming::Reply { result: Ok(v), .. } if v["board"].is_object() => {
                     board(&v["board"], true);
-                    self.tries = 0;
+                    (self.tries, self.heard) = (0, true);
                 }
                 Incoming::Event { method, params } if method == "assistant.board" => board(&params["board"], false),
                 Incoming::Reply { result: Ok(v), .. } if v["state"]["terminals"].is_object() => changed |= self.shells(crate::term::own(&v["state"]["terminals"])),
                 Incoming::Event { method, params } if method == "terminals" => changed |= self.shells(crate::term::own(&params)),
                 Incoming::Closed(why) => {
                     self.conn = None;
-                    self.shells(Vec::new());
-                    Rc::make_mut(&mut self.there.board).clear();
+                    // 多半几秒就连回来：在跑的先照断之前的列着，不挪过去又挪回来。再连没连上（poll）、连上了什么都没说又断，才当不知道了
+                    if !self.heard {
+                        self.forget();
+                    }
                     changed = true;
                     self.bare = why.contains("没装 edith-friday") || why.contains("[install <工具>");
                     if !self.bare {
@@ -227,6 +232,12 @@ impl Line {
             self.there.shells = Rc::new(now);
         }
         new
+    }
+
+    /// 那台在干什么不知道了
+    fn forget(&mut self) {
+        self.shells(Vec::new());
+        Rc::make_mut(&mut self.there.board).clear();
     }
 
     fn fail(&mut self, why: &str) {
@@ -309,11 +320,16 @@ impl Fleet {
                     self.rev += !same as u64;
                 }
                 Err(why) if look => {
+                    line.fail(&why);
+                    line.looked = Some(Instant::now());
+                    // 看着那台的线还通着，只是这回没登进去（登录多了被挡）：不算没连上
+                    if line.conn.is_some() {
+                        continue;
+                    }
+                    line.forget();
                     let host = host.unwrap_or_default();
                     let lacking = install::lacking(&why);
-                    line.fail(&why);
                     line.there.trouble = if lacking { BARE.into() } else { install::explain(&host, &why).unwrap_or(why) };
-                    line.looked = Some(Instant::now());
                     // 不认密钥、主机密钥对不上：再试也一样，试多了那台还会把人挡在外面。没装的（从 Friday 搬来的常这样）等人过去装
                     line.there.stuck = lacking || line.there.trouble.contains(install::DENIED) || line.there.trouble.contains("known_hosts");
                     if line.there.stuck {
@@ -605,9 +621,70 @@ mod tests {
         line.conn.as_mut().unwrap().request("x", json!({}));
         until(&mut line, 2);
         assert_eq!(line.there.shells[1]["id"], "乙");
-        // 断了：不知道了
+        // 说过在干什么的断了先照旧列着；没说过就断的，不知道了
+        line.heard = true;
         line.conn.as_mut().unwrap().request("x", json!({}));
+        let t = Instant::now();
+        while line.conn.is_some() {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(Duration::from_millis(5));
+            line.hear();
+        }
+        assert_eq!(line.there.shells.len(), 2);
+        line.conn = Some(Conn::spawn("sh", &["-c".into(), "exit 1".into()], &[], "那台".into(), || {}).unwrap());
+        line.heard = false;
         until(&mut line, 0);
+    }
+
+    /// 断一下就连回来的，在跑的一直列着；再连也没连上才不知道了。线还通着、只是没问成列表的不算断
+    #[cfg(unix)]
+    #[test]
+    fn a_blink_moves_nothing() {
+        let board = json!({ "machines": [{ "entries": [{ "conversationID": "a", "title": "一段", "status": "running" }] }] });
+        let sub = json!({ "jsonrpc": "2.0", "id": 1, "result": { "board": board, "state": {} } });
+        let script = format!("read a; echo '{sub}'; read a; echo 换了新版本 >&2");
+        let mut f = Fleet { lines: vec![on("x")], ..Fleet::default() };
+        let o = Opts::default();
+        let until = |f: &mut Fleet, what: &str, is: &dyn Fn(&Line) -> bool| {
+            let t = Instant::now();
+            while !is(&f.lines[0]) {
+                assert!(t.elapsed().as_secs() < 10, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+                f.poll(&o);
+            }
+        };
+        let join = |f: &mut Fleet, script: &str| {
+            let mut conn = Conn::spawn("sh", &["-c".into(), script.into()], &[], "那台".into(), || {}).unwrap();
+            conn.request("assistant.subscribe", json!({}));
+            (f.lines[0].conn, f.lines[0].heard) = (Some(conn), false);
+        };
+        let busy = |f: &Fleet| f.seen(None)[0].board.working().0;
+        let fail = |f: &mut Fleet| {
+            f.told().0.send((Some("x".into()), true, Err("Connection closed by 10.0.0.1 port 22".into()))).unwrap();
+            f.poll(&Opts::default());
+        };
+        join(&mut f, &script);
+        until(&mut f, "在跑", &|l| l.there.board.working().0 == 1);
+        fail(&mut f);
+        assert_eq!((busy(&f), f.lost("x"), f.due().is_some()), (1, "", true));
+        for _ in 0..2 {
+            f.lines[0].conn.as_mut().unwrap().request("x", json!({}));
+            until(&mut f, "断开", &|l| l.conn.is_none());
+            assert_eq!((busy(&f), f.lost("x")), (1, ""));
+            join(&mut f, &script);
+            until(&mut f, "又连上", &|l| l.heard);
+        }
+        assert!(f.news().is_empty(), "一直在跑，没有动静");
+        // 再连没连上
+        f.lines[0].conn = None;
+        fail(&mut f);
+        assert_eq!((busy(&f), f.lost("x")), (0, "没连上"));
+        // 连上了什么都没说又断了
+        join(&mut f, &script);
+        until(&mut f, "在跑", &|l| l.there.board.working().0 == 1);
+        join(&mut f, "exit 1");
+        until(&mut f, "断开", &|l| l.conn.is_none());
+        assert_eq!(busy(&f), 0);
     }
 
     /// 线断了马上写「没连上」，连回来就去掉；那头自己退的（换新版）先不说
