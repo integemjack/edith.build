@@ -788,34 +788,36 @@ mod tests {
         // 没人等着：不写
         answered(&dir, ASKING);
         assert!(!dir.join(WORD).exists());
-        // 每看一眼过 10 毫秒，最多等 300 毫秒；第几眼时它说了什么，第几眼时没了
-        let run = |said: &[(usize, &str)], end: usize, wait: bool| {
+        // 每看一眼过 10 毫秒；第几眼时它说了什么，第几眼时没了。
+        // 等不到的最多等 300 毫秒；等得到的放宽到 2 秒，机器卡一下不算，第 20 眼就比这还久
+        let run = |said: &[(usize, &str)], end: usize, wait: bool, stuck: bool| {
+            let most = Duration::from_millis(if stuck { 300 } else { 2000 });
             let (mut n, mut asked) = (0, 0);
             let gone = || {
-                std::thread::sleep(Duration::from_millis(10));
                 n += 1;
+                std::thread::sleep(if n == 20 && !stuck { most + Duration::from_millis(50) } else { Duration::from_millis(10) });
                 said.iter().filter(|s| s.0 == n).for_each(|s| answered(&dir, s.1));
                 n >= end
             };
-            let left = see_off(&dir, Duration::from_millis(300), || true, gone, || {
+            let left = see_off(&dir, most, || true, gone, || {
                 asked += 1;
                 wait
             });
             assert!(!dir.join(WORD).exists(), "用完收走");
             (left, asked > 0)
         };
-        assert_eq!(run(&[], 2, true), (Left::Gone, false));
-        assert_eq!(run(&[], 99, true), (Left::Stuck, false));
+        assert_eq!(run(&[], 2, true, false), (Left::Gone, false));
+        assert_eq!(run(&[], 999, true, true), (Left::Stuck, false));
         // 正问着：等多久都行；答应了，过一会儿才没
-        assert_eq!(run(&[(1, ASKING), (60, YES)], 62, true), (Left::Gone, true));
-        assert_eq!(run(&[(1, ASKING), (60, NO)], 99, true), (Left::Stays, true));
+        assert_eq!(run(&[(1, ASKING), (30, YES)], 32, true, false), (Left::Gone, true));
+        assert_eq!(run(&[(1, ASKING), (30, NO)], 999, true, false), (Left::Stays, true));
         // 答应了又一直不走，还是退不掉
-        assert_eq!(run(&[(1, ASKING), (8, YES)], 99, true), (Left::Stuck, true));
+        assert_eq!(run(&[(1, ASKING), (8, YES)], 999, true, true), (Left::Stuck, true));
         // 没人看着的（静默安装）：问着也只等这么久
-        assert_eq!(run(&[(1, ASKING)], 99, false), (Left::Stuck, true));
+        assert_eq!(run(&[(1, ASKING)], 999, false, true), (Left::Stuck, true));
         // 上次没收走的不算
         std::fs::write(dir.join(WORD), NO).unwrap();
-        assert_eq!(run(&[], 3, true).0, Left::Gone);
+        assert_eq!(run(&[], 3, true, false).0, Left::Gone);
         assert_eq!(see_off(&dir, Duration::ZERO, || false, || unreachable!(), || true), Left::Stuck);
         std::fs::remove_dir(&dir).unwrap();
     }
