@@ -83,8 +83,9 @@ function Mouse([uint32[]]$flags, [int]$x, [int]$y) {
 [void][U]::SetForegroundWindow($handle)
 # 别人在前面时系统不让抢：换一个办法
 if ([U]::GetForegroundWindow() -ne $handle) { [U]::SwitchToThisWindow($handle, $true); Start-Sleep -Milliseconds 300 }
-# 还抢不到（GitHub 的机器前面挡着它自己的黑窗口）：把那个收起来
-if ([U]::GetForegroundWindow() -ne $handle) { [void][U]::ShowWindowAsync([U]::GetForegroundWindow(), 6); Start-Sleep -Milliseconds 400; [void][U]::SetForegroundWindow($handle); Start-Sleep -Milliseconds 200 }
+# 还抢不到（GitHub 的机器前面挡着它自己的黑窗口）：把那个收起来。前面的要是它自己另一个窗口就别动：刚开起来时找到的可能是藏着的小窗，会把它的主窗口收了
+$front = [U]::GetForegroundWindow(); $whose = [uint32]0; [void][U]::GetWindowThreadProcessId($front, [ref]$whose)
+if ($front -ne $handle -and $whose -ne $Id) { [void][U]::ShowWindowAsync($front, 6); Start-Sleep -Milliseconds 400; [void][U]::SetForegroundWindow($handle); Start-Sleep -Milliseconds 200 }
 foreach ($step in $args) {
   $do, $what = $step -split ':', 2
   switch ($do) {

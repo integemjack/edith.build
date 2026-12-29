@@ -96,6 +96,9 @@ struct Inst {
     speed: [f32; 4],
 }
 
+/// 着色器里的 U：窗口多大、放大几倍、几点了、底是不是深色（最后一个凑数，要是 8 字节的倍数）
+type World = [f32; 6];
+
 /// 一个地方的图标现在到哪了
 struct Pose {
     from: (Shape, bool),
@@ -168,7 +171,7 @@ pub struct Shapes {
 impl Shapes {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Shapes {
         let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
-        let (pipeline, uniform, bind) = crate::gfx::pipeline::<[f32; 4], Inst>(device, format, "shapes", WGSL, &attrs, crate::gfx::OVER, None);
+        let (pipeline, uniform, bind) = crate::gfx::pipeline::<World, Inst>(device, format, "shapes", WGSL, &attrs, crate::gfx::OVER, None);
         Shapes {
             pipeline,
             uniform,
@@ -331,8 +334,12 @@ impl Shapes {
     /// 只把时间往前拨
     pub fn tick(&mut self, queue: &wgpu::Queue) {
         self.now = self.t0.elapsed().as_secs_f32();
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.world(self.now)));
+    }
+
+    fn world(&self, now: f32) -> World {
         let [w, h, scale] = self.drawn;
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[w, h, scale, self.now]));
+        [w, h, scale, now, if crate::look::dark() { 1.0 } else { 0.0 }, 0.0]
     }
 
     /// 还有在动的
@@ -340,14 +347,14 @@ impl Shapes {
         !self.all.is_empty() && (self.running || self.blinking || self.changing())
     }
 
-    /// 隔多久画下一帧：正在变的要顺，平时慢慢转的不用；别的窗口在前面时更不用
+    /// 隔多久画下一帧：正在变的要顺；平时慢慢转的一秒 30 帧，正好屏幕每两帧画一次，间隔才匀；别的窗口在前面时更少
     pub fn pace(&self, front: bool) -> Duration {
         if !self.running && !self.changing() {
             // 只有点在闪；靠 CPU 画的等到该亮、该暗的时候才画
             let half = BLINK / 2.0;
             return if self.soft { Duration::from_secs_f32(half - self.now % half + 0.02) } else { Duration::from_millis(100) };
         }
-        Duration::from_millis(if self.soft { 80 } else if self.changing() { 16 } else if front { 42 } else { 100 })
+        Duration::from_millis(if self.soft { 80 } else if self.changing() { 16 } else if front { 33 } else { 100 })
     }
 
     /// 有正在变、正在停下来的
@@ -382,7 +389,8 @@ impl Shapes {
 }
 
 const WGSL: &str = r#"
-struct U { screen: vec2<f32>, scale: f32, time: f32 };
+// dark：底是深色的
+struct U { screen: vec2<f32>, scale: f32, time: f32, dark: f32 };
 @group(0) @binding(0) var<uniform> u: U;
 struct I { @location(0) rect: vec4<f32>, @location(1) clip: vec4<f32>, @location(2) shape: vec4<f32>, @location(3) look: vec4<f32>, @location(4) speed: vec4<f32> };
 struct O {
@@ -395,6 +403,13 @@ struct O {
   @location(5) @interpolate(flat) px: f32,
   @location(6) @interpolate(flat) speed: vec4<f32>,
   @location(7) @interpolate(flat) rect: vec4<f32>,
+  // 下面是环的：姿势（Body），转到哪、左右前后歪多少、动得多厉害，等你、没成
+  @location(8) @interpolate(flat) ring: vec4<f32>,
+  @location(9) @interpolate(flat) more: vec4<f32>,
+  @location(10) @interpolate(flat) size: vec4<f32>,
+  @location(11) @interpolate(flat) wave: vec4<f32>,
+  @location(12) @interpolate(flat) view: vec4<f32>,
+  @location(13) @interpolate(flat) mood: vec2<f32>,
 };
 @vertex fn vs(@builtin(vertex_index) vi: u32, i: I) -> O {
   let c = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
@@ -404,6 +419,34 @@ struct O {
   o.uv = vec2<f32>(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0) * 1.08;
   o.p = p; o.clip = i.clip; o.shape = i.shape; o.look = i.look; o.speed = i.speed; o.rect = i.rect;
   o.px = 2.16 / (i.rect.z * u.scale); // 一个像素在形体那边多大
+  if (i.shape.x > 96.0) { return o; }
+  let dt = max(u.time - i.shape.z, 0.0);
+  let x = clamp(dt / 0.6, 0.0, 1.0);
+  let ease = x * x * (3.0 - 2.0 * x);
+  // 稍微过头一点再弹回来
+  let m = ease + 0.35 * ease * (1.0 - x);
+  let ka = u32(i.shape.x); let kb = u32(i.shape.y); let runs = u32(i.shape.w);
+  let la = f32(runs & 1u); let lb = f32(runs >> 1u);
+  let live = mix(la, lb, ease);
+  var b = blend(pose(ka, la), pose(kb, lb), m);
+  // 小了看不清那么细的起伏：收一点，轮廓才干净
+  b.ring.z *= mix(1.0, 0.80, smoothstep(0.02, 0.05, o.px));
+  // 转到哪了：从开始变那一刻接着转，快慢慢慢换过去（和 shapes.rs 的 turned() 一样）
+  let slip = 0.2 * (1.0 - exp(-dt / 0.2));
+  let spin = i.look.z + i.speed.z * dt + (i.speed.x - i.speed.z) * slip;
+  var flip = i.look.w + i.speed.w * dt + (i.speed.y - i.speed.w) * slip;
+  if (i.speed.w == 0.0) { flip = mix(flip, 0.0, ease); }
+  flip -= 0.38 * sin(2.0 * flip); // 正着的时候慢，侧过来只剩一条的时候快
+  // 大的那个看得清，侧身侧得多、慢
+  let big = mix(f32(ka == 18u), f32(kb == 18u), ease);
+  let yaw = -0.24 + live * mix(0.26 * sin(u.time * 1.5), 0.36 + 0.95 * sin(u.time * 0.8), big) + flip + select(0.0, 0.55 * sin(3.14159 * ease), ka != kb);
+  let pitch = 0.40 + live * mix(0.10 * cos(u.time * 1.1), 0.45 * cos(u.time * 0.55), big);
+
+  let is = vec2<f32>(f32(ka == 8u), f32(kb == 8u)); let bad = vec2<f32>(f32(ka == 11u), f32(kb == 11u));
+  let red = max(i.look.x, mix(bad.x, bad.y, ease));
+  let wait = mix(is.x, is.y, ease);
+  o.ring = b.ring; o.more = b.more; o.size = b.size; o.wave = b.wave;
+  o.view = vec4<f32>(spin, yaw, pitch, live); o.mood = vec2<f32>(wait, red);
   return o;
 }
 
@@ -417,44 +460,44 @@ struct Body { ring: vec4<f32>, more: vec4<f32>, size: vec4<f32>, wave: vec4<f32>
 // 每种状态是同一个环的一个姿势。l：动得多厉害（停着是 0）
 fn pose(k: u32, l: f32) -> Body {
   let t = u.time;
-  var b = Body(vec4<f32>(0.38, 0.235, 0.035, 0.010), vec4<f32>(0.0), vec4<f32>(1.0, 1.0, 0.0, 0.0), vec4<f32>(0.0));
+  var b = Body(vec4<f32>(0.55, 0.160, 0.036, 0.006), vec4<f32>(0.0), vec4<f32>(1.0, 1.0, 0.0, 0.0), vec4<f32>(0.0));
   switch k {
-    case 0u: { let o = 0.028 * l * sin(t * 2.6); b.ring.x += o; b.ring.y -= 0.6 * o; } // 在想：慢慢转，一呼一吸
+    case 0u: { let o = 0.026 * l * sin(t * 2.6); b.ring.x += o; b.ring.y -= 0.6 * o; } // 在想：慢慢转，一呼一吸
     case 1u: { // 读：压成扁扁一条，一行行扫过去
-      b.ring = vec4<f32>(0.42, 0.20, 0.010, 0.0); b.size = vec4<f32>(0.98, 0.52, 0.13 * l * sin(t * 2.4), 0.0);
+      b.ring = vec4<f32>(0.55, 0.155, 0.014, 0.0); b.size = vec4<f32>(1.0, 0.56, 0.11 * l * sin(t * 2.4), 0.0);
     }
     case 2u: { // 写：斜着，一头重，像笔尖一样划
-      b.ring = vec4<f32>(0.36, 0.20, 0.012, 0.0); b.more.y = 0.03;
-      b.size = vec4<f32>(1.10, 0.62, 0.13 * l * sin(t * 7.0), 0.06 * l * sin(t * 14.0)); b.wave = vec4<f32>(0.0, 0.0, 0.10, 0.75);
+      b.ring = vec4<f32>(0.50, 0.150, 0.012, 0.0); b.more.y = 0.03;
+      b.size = vec4<f32>(1.12, 0.62, 0.11 * l * sin(t * 7.0), 0.05 * l * sin(t * 14.0)); b.wave = vec4<f32>(0.0, 0.0, 0.10, 0.75);
     }
-    case 3u: { b.ring = vec4<f32>(0.34, 0.225, 0.090, 0.0); } // 跑命令：瓣长出来像齿轮，转得快
+    case 3u: { b.ring = vec4<f32>(0.50, 0.160, 0.056, 0.0); } // 跑命令：瓣长出来像齿轮，转得快
     case 4u: { // 找：撑大、变细，像镜框一样绕小圈
-      b.ring = vec4<f32>(0.62, 0.115, 0.006, 0.0); b.size = vec4<f32>(1.0, 1.0, 0.11 * l * cos(t * 3.0), 0.11 * l * sin(t * 3.0));
+      b.ring = vec4<f32>(0.68, 0.085, 0.008, 0.0); b.size = vec4<f32>(1.0, 1.0, 0.10 * l * cos(t * 3.0), 0.10 * l * sin(t * 3.0));
     }
-    case 5u: { b.ring = vec4<f32>(0.46, 0.185, 0.018, 0.0); } // 网页：左右翻着转，像地球
-    case 6u: { b.ring.z = 0.018; b.wave.y = 0.030 + 0.030 * l; } // 写回答：波纹沿着环走
-    case 7u: { b.ring = vec4<f32>(0.30, 0.235, 0.0, 0.110); } // 派出去：鼓成三个头
+    case 5u: { b.ring = vec4<f32>(0.58, 0.140, 0.020, 0.0); } // 网页：左右翻着转，像地球
+    case 6u: { b.ring.z = 0.024; b.wave.y = 0.018 + 0.022 * l; } // 写回答：波纹沿着环走
+    case 7u: { b.ring = vec4<f32>(0.45, 0.180, 0.0, 0.072); } // 派出去：鼓成三个头
     case 8u: { // 等你：圆圆的，跳一跳，落地压扁一点
       let up = abs(sin(t * 3.2)); let land = l * (1.0 - smoothstep(0.0, 0.35, up));
-      b.ring = vec4<f32>(0.40, 0.21, 0.0, 0.0);
-      b.size = vec4<f32>(1.0 + 0.07 * land, 1.0 - 0.14 * land, 0.0, 0.13 * l * up - 0.05 * l);
+      b.ring = vec4<f32>(0.54, 0.150, 0.0, 0.0);
+      b.size = vec4<f32>(1.0 + 0.07 * land, 1.0 - 0.14 * land, 0.0, 0.12 * l * up - 0.05 * l);
     }
-    case 9u: { b.ring = vec4<f32>(0.34, 0.215, 0.025, 0.0); b.wave.y = 0.02 + 0.075 * l; } // 听、说：花瓣各跳各的
-    case 10u: { b.ring = vec4<f32>(0.05, 0.415, 0.040, 0.0); } // 做完：收拢，中间合上
+    case 9u: { b.ring = vec4<f32>(0.50, 0.160, 0.024, 0.0); b.wave.y = 0.014 + 0.050 * l; } // 听、说：花瓣各跳各的
+    case 10u: { b.ring = vec4<f32>(0.20, 0.300, 0.026, 0.0); } // 做完：收拢，中间合上
     case 11u: { // 没成：瘪了，塌下去
-      b.ring = vec4<f32>(0.42, 0.145, 0.045, 0.050); b.more = vec4<f32>(0.0, 0.03, 0.18, 0.0);
+      b.ring = vec4<f32>(0.53, 0.115, 0.014, 0.026); b.more = vec4<f32>(0.0, 0.02, 0.16, 0.0);
       b.size = vec4<f32>(1.02, 0.66, 0.0, -0.16); b.wave.w = -0.28;
     }
-    case 12u: { b.ring = vec4<f32>(0.34, 0.225, 0.075, 0.0); b.more.w = 0.45 + 0.45 * l * sin(t * 2.0); } // 画图：花瓣一开一合
-    case 14u: { b.ring = vec4<f32>(0.44, 0.17, 0.012, 0.0); b.more.z = 0.24 + 0.16 * l * sin(t * 2.4); } // 记忆：像片薄饼一样起伏
-    case 15u: { b.ring.z = 0.012; b.wave.z = 0.72 + 0.36 * l * sin(t * 2.4); } // 列目录：往后仰，一开一合
-    case 16u: { b.ring = vec4<f32>(0.44, 0.150, 0.0, 0.0); b.wave.x = 0.105; } // 时间：一个鼓包沿着环走，像表针
-    case 17u: { b.ring = vec4<f32>(0.33, 0.20, 0.0, 0.0); b.more.y = 0.100; b.size.y = 0.80; b.wave.w = 0.6 + 0.6 * l * sin(t * 2.6); } // 密钥：长长的，来回拧
+    case 12u: { b.ring = vec4<f32>(0.48, 0.165, 0.052, 0.0); b.more.w = 0.40 + 0.40 * l * sin(t * 2.0); } // 画图：花瓣一开一合
+    case 14u: { b.ring = vec4<f32>(0.56, 0.130, 0.012, 0.0); b.more.z = 0.24 + 0.16 * l * sin(t * 2.4); } // 记忆：像片薄饼一样起伏
+    case 15u: { b.ring.z = 0.020; b.wave.z = 0.72 + 0.36 * l * sin(t * 2.4); } // 列目录：往后仰，一开一合
+    case 16u: { b.ring = vec4<f32>(0.57, 0.105, 0.0, 0.0); b.wave.x = 0.080; } // 时间：一个鼓包沿着环走，像表针
+    case 17u: { b.ring = vec4<f32>(0.46, 0.155, 0.0, 0.0); b.more.y = 0.070; b.size.y = 0.80; b.wave.w = 0.6 + 0.6 * l * sin(t * 2.6); } // 密钥：长长的，来回拧
     case 18u: { // 新对话中间那个大的：原样的环，边转边左右前后侧过身来，花瓣轻轻起伏
       let o = 0.016 * l * sin(t * 1.3); b.ring.x += o; b.ring.y -= 0.6 * o;
-      b.wave.y = 0.014 * l; b.more.z = 0.13 * l * sin(t * 0.9);
+      b.wave.y = 0.012 * l; b.more.z = 0.13 * l * sin(t * 0.9);
     }
-    default: { b.ring = vec4<f32>(0.33, 0.235, 0.0, 0.0); b.more.x = 0.075; } // 别的工具：四个角
+    default: { b.ring = vec4<f32>(0.49, 0.165, 0.0, 0.0); b.more.x = 0.050; } // 别的工具：四个角
   }
   return b;
 }
@@ -468,25 +511,95 @@ fn local(p: vec3<f32>, b: Body) -> vec3<f32> {
   return vec3<f32>(turn(vec2<f32>(p.x - b.size.z, y.x), b.wave.w) / b.size.xy, y.y);
 }
 fn scene(p: vec3<f32>, b: Body, spin: f32) -> f32 {
-  let q = local(p, b); let far = length(q.xy); let on = atan2(q.y, q.x); let a = on - spin;
-  let petal = cos(7.0 * a);
+  let q = local(p, b); let far = length(q.xy); let on = atan2(q.y, q.x);
+  // 瓣从前到后拧过去一点：正面还是那圈波浪，侧过来是一道道斜棱，光顺着棱走
+  let a = on - spin + 0.45 * q.z;
+  let petal = cos(7.0 * a) - 0.09 * cos(14.0 * a);
   let r = max(b.ring.y + b.ring.z * petal + b.ring.w * cos(3.0 * a + 0.6) + b.more.x * cos(4.0 * a) + b.more.y * cos(2.0 * on)
     + b.wave.x * (pow(0.5 + 0.5 * cos(a - 1.5708), 4.0) * 1.6 - 0.4) + b.wave.y * petal * sin(u.time * 6.0 + 2.0 * a), 0.03);
   let z = q.z - b.more.z * sin(2.0 * a) * far - b.more.w * (far - 0.55);
-  return (length(vec2<f32>(far - b.ring.x - r, z)) - r) * 0.62 * min(b.size.x, b.size.y);
+  // 厚薄一圈都一样，只有外沿在起伏：是一圈波浪边，不是一串珠子
+  let k = r / (0.55 * b.ring.y + 0.33 * r);
+  return (length(vec2<f32>(far - b.ring.x - r, z * k)) - r) / max(k, 1.0) * 0.62 * min(b.size.x, b.size.y);
 }
 
 fn rgb(h: u32) -> vec3<f32> { return pow(vec3<f32>(f32((h >> 16u) & 255u), f32((h >> 8u) & 255u), f32(h & 255u)) / 255.0, vec3<f32>(2.2)); }
-// 图标的颜色：沿一圈紫、绿、粉、蓝。只有等你、没成的往黄、红偏，好一眼认出来
+// 图标的颜色：沿一圈紫、绿、粉、蓝，中间走相邻的色（直接混会发灰）。只有等你、没成的往黄、红偏，好一眼认出来
 fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
   let q = local(p, b);
-  let a = fract((atan2(q.y, q.x) - spin * 0.5) / TAU + 1.0) * 4.0;
-  var c = array<vec3<f32>, 5>(rgb(0x7A5CFFu), rgb(0x22CFB4u), rgb(0xFF3F9Eu), rgb(0x2391FFu), rgb(0x7A5CFFu));
-  let i = u32(a);
-  let own = mix(c[i], c[i + 1u], smoothstep(0.0, 1.0, fract(a)));
-  let warm = mix(rgb(0xFF8A1Eu), rgb(0xFFC83Du), clamp(0.5 + 0.5 * p.y, 0.0, 1.0));
-  let red = mix(rgb(0xD8323Au), rgb(0xFF7A70u), clamp(0.5 + 0.5 * p.y, 0.0, 1.0));
-  return mix(mix(own, warm, 0.85 * wait), red, 0.92 * bad);
+  let a = fract((atan2(q.y, q.x) - spin * 0.5) / TAU + 1.0);
+  var own = mix(rgb(0x7A50FFu), rgb(0x12D0B0u), smoothstep(0.0, 0.28, a));
+  own = mix(own, rgb(0x9A8CFFu), smoothstep(0.28, 0.40, a));
+  own = mix(own, rgb(0xFF3D95u), smoothstep(0.40, 0.53, a));
+  own = mix(own, rgb(0x2492FFu), smoothstep(0.53, 0.77, a));
+  own = mix(own, rgb(0x7A50FFu), smoothstep(0.77, 1.0, a));
+  let warm = mix(rgb(0xFF7A12u), rgb(0xFFC02Bu), clamp(0.5 + 0.6 * p.y, 0.0, 1.0));
+  let red = mix(rgb(0xC81E2Cu), rgb(0xFF5A52u), clamp(0.5 + 0.6 * p.y, 0.0, 1.0));
+  return mix(mix(own, warm, 0.94 * wait), red, 0.94 * bad);
+}
+// 屋里的灯：左上一扇大窗、右边一条细灯，照在釉面上的样子。soft：边上多糊（小了就糊一点，不闪）
+fn lit(d: vec3<f32>, soft: f32) -> f32 {
+  let k = normalize(vec3<f32>(-0.42, 0.72, 0.55));
+  let x = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), k)); let y = cross(k, x);
+  let f = max(dot(d, k), 0.001);
+  let at = abs(vec2<f32>(dot(d, x), dot(d, y)) / f) - vec2<f32>(0.62, 0.26);
+  let window = (1.0 - smoothstep(-soft, soft, at.x)) * (1.0 - smoothstep(-soft, soft, at.y)) * step(0.01, f);
+  let strip = smoothstep(0.86 - soft * 0.4, 0.93, dot(d, normalize(vec3<f32>(0.90, -0.12, 0.22))));
+  return window + 0.45 * strip;
+}
+
+// 从屏幕上这一点看进去是什么。px：这个点管多大；dot1：一个像素多大
+fn seen(uv: vec2<f32>, px: f32, dot1: f32, b: Body, view: vec4<f32>, mood: vec2<f32>) -> vec4<f32> {
+  let spin = view.x; let yaw = view.y; let pitch = view.z; let wait = mood.x; let red = mood.y; let live = view.w;
+  // 正着看过去的一束光，形体自己歪着
+  // 近的大一点、远的小一点
+  var ro = vec3<f32>(uv * 0.80, 1.5); var rd = normalize(vec3<f32>(uv * 0.20 / 1.5, -1.0));
+  ro = vec3<f32>(ro.x, turn(ro.yz, -pitch)); rd = vec3<f32>(rd.x, turn(rd.yz, -pitch));
+  let v = turn(ro.xz, yaw); ro = vec3<f32>(v.x, ro.y, v.y);
+  let w = turn(rd.xz, yaw); rd = vec3<f32>(w.x, rd.y, w.y);
+  var t = 0.45; var near = 9.0; var at = 0.0;
+  for (var i = 0; i < 56; i++) {
+    let d = scene(ro + rd * t, b, spin);
+    if (d < near) { near = d; at = t; }
+    if (d < px * 0.2 || t > 2.6) { break; }
+    t += d;
+  }
+  // 碰着了的一点不透：不然贴着面的地方漏出底色，一圈圈的
+  let cover = 1.0 - smoothstep(px * 0.2, px, near);
+  // 没碰着的不能在这里提前 return：外面套着取四个点的循环，老一点的 Windows 上没有显卡时（系统自带的软件画）编不了，一画整个设备就没了
+  var all = vec4<f32>(0.0);
+  if (cover > 0.0) {
+    // 停在离面还差一点的地方，大了看得出一圈圈细纹：再走近几步
+    if (near < px * 0.2) { for (var i = 0; i < 4; i++) { at += 1.4 * scene(ro + rd * at, b, spin); } }
+    let p = ro + rd * at;
+    let h = 0.004 + 0.45 * dot1; let k = vec2<f32>(1.0, -1.0);
+    // 小了，一瓣一个亮点就碎了：光照着起伏小一些的那个环算，亮的连成一道
+    var e = b; let calm = 1.0 - 0.70 * smoothstep(0.02, 0.05, dot1); e.ring.z *= calm; e.wave.y *= calm;
+    let g = normalize(k.xyy * scene(p + k.xyy * h, e, spin) + k.yyx * scene(p + k.yyx * h, e, spin) + k.yxy * scene(p + k.yxy * h, e, spin) + k.xxx * scene(p + k.xxx * h, e, spin));
+    // 凹进去的地方暗一点：洞里边、两瓣中间
+    let hollow = clamp(0.35 + 0.65 * (scene(p + g * 0.10, b, spin) + scene(p + g * 0.22, b, spin)) / 0.19, 0.0, 1.0);
+    // 法线转回屏幕这边再打光：形体转，灯不转
+    let g1 = turn(g.xz, -yaw); let g2 = turn(vec2<f32>(g.y, g1.y), pitch);
+    let s = vec3<f32>(g1.x, g2.x, g2.y);
+    var c = tint(p, b, spin, wait, red);
+    // 干完了的淡一点，正在干的才鲜亮
+    let gray = dot(c, vec3<f32>(0.3, 0.55, 0.15));
+    c = mix(mix(vec3<f32>(gray), c, 0.93), c, max(live, red));
+    let lamp = normalize(vec3<f32>(-0.42, 0.72, 0.55));
+    let front = clamp(s.z, 0.0, 1.0);
+    let day = clamp(0.42 + 0.58 * dot(s, lamp), 0.0, 1.0);
+    // 光从左上进去，从右下透出来：像彩色玻璃，背光那边反而更鲜
+    let through = pow(clamp(0.5 - 0.5 * dot(s, lamp), 0.0, 1.0), 2.0) * (0.35 + 0.65 * front);
+    let rim = pow(1.0 - front, 4.0);
+    let bounce = reflect(vec3<f32>(0.0, 0.0, -1.0), s);
+    let shine = lit(bounce, 0.05 + 2.2 * dot1) * (0.55 + 0.45 * rim);
+    var out = c * (0.42 + 0.84 * day * day) * hollow + c * 0.55 * through;
+    // 边上一道：浅底上收深，深底上提亮
+    out = mix(out, mix(c * 0.62, c * 1.25 + vec3<f32>(0.05), u.dark), rim * 0.6);
+    out += (vec3<f32>(0.80) + c * 0.15) * shine * mix(0.5, 1.0, hollow);
+    all = vec4<f32>(min(out, vec3<f32>(1.0)) * cover, cover);
+  }
+  return all;
 }
 
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
@@ -515,61 +628,19 @@ fn tint(p: vec3<f32>, b: Body, spin: f32, wait: f32, bad: f32) -> vec3<f32> {
     let on = (1.0 - smoothstep(-o.px * 0.5, o.px * 0.5, off)) * mix(0.08, 0.95, 1.0 - a);
     return vec4<f32>(pow(o.speed.xyz, vec3<f32>(2.2)) * on, on);
   }
-  let dt = max(u.time - o.shape.z, 0.0);
-  let x = clamp(dt / 0.6, 0.0, 1.0);
-  let ease = x * x * (3.0 - 2.0 * x);
-  // 稍微过头一点再弹回来
-  let m = ease + 0.35 * ease * (1.0 - x);
-  let ka = u32(o.shape.x); let kb = u32(o.shape.y); let runs = u32(o.shape.w);
-  let la = f32(runs & 1u); let lb = f32(runs >> 1u);
-  let live = mix(la, lb, ease);
-  let b = blend(pose(ka, la), pose(kb, lb), m);
-  // 转到哪了：从开始变那一刻接着转，快慢慢慢换过去（和 shapes.rs 的 turned() 一样）
-  let slip = 0.2 * (1.0 - exp(-dt / 0.2));
-  let spin = o.look.z + o.speed.z * dt + (o.speed.x - o.speed.z) * slip;
-  var flip = o.look.w + o.speed.w * dt + (o.speed.y - o.speed.w) * slip;
-  if (o.speed.w == 0.0) { flip = mix(flip, 0.0, ease); }
-  // 大的那个看得清，侧身侧得多、慢
-  let big = mix(f32(ka == 18u), f32(kb == 18u), ease);
-  let yaw = -0.36 + live * mix(0.26 * sin(u.time * 1.5), 0.36 + 0.95 * sin(u.time * 0.8), big) + flip + select(0.0, 0.55 * sin(3.14159 * ease), ka != kb);
-  let pitch = 0.34 + live * mix(0.10 * cos(u.time * 1.1), 0.45 * cos(u.time * 0.55), big);
-
-  // 正着看过去的一束光，形体自己歪着
-  var ro = vec3<f32>(o.uv, 1.5); var rd = vec3<f32>(0.0, 0.0, -1.0);
-  ro = vec3<f32>(ro.x, turn(ro.yz, -pitch)); rd = vec3<f32>(rd.x, turn(rd.yz, -pitch));
-  let v = turn(ro.xz, yaw); ro = vec3<f32>(v.x, ro.y, v.y);
-  let w = turn(rd.xz, yaw); rd = vec3<f32>(w.x, rd.y, w.y);
-  var t = 0.0; var near = 9.0; var at = 0.0;
-  for (var i = 0; i < 56; i++) {
-    let d = scene(ro + rd * t, b, spin);
-    if (d < near) { near = d; at = t; }
-    if (d < o.px * 0.2 || t > 3.2) { break; }
-    t += d;
+  // 小的一个像素取四个点，大的一个就够
+  let many = select(1, 4, o.px > 0.02);
+  let px = select(o.px, o.px * 0.5, many > 1);
+  var spot = select(vec2<f32>(0.0), vec2<f32>(-0.125, -0.375), many > 1);
+  let b = Body(o.ring, o.more, o.size, o.wave);
+  var sum = vec4<f32>(0.0);
+  for (var n = 0; n < many; n++) {
+    sum += seen(o.uv + spot * o.px, px, o.px, b, o.view, o.mood);
+    spot = vec2<f32>(-spot.y, spot.x); // 四个点互相转四分之一圈
   }
-  let cover = 1.0 - smoothstep(0.0, o.px, near);
-  if (cover <= 0.0) { discard; }
-  // 停在离面还差一点的地方，大了看得出一圈圈细纹：再走近两步
-  if (near < o.px * 0.2) { at += 1.3 * scene(ro + rd * at, b, spin); at += 1.3 * scene(ro + rd * at, b, spin); }
-  let p = ro + rd * at;
-  let h = 0.012; let k = vec2<f32>(1.0, -1.0);
-  let g = normalize(k.xyy * scene(p + k.xyy * h, b, spin) + k.yyx * scene(p + k.yyx * h, b, spin) + k.yxy * scene(p + k.yxy * h, b, spin) + k.xxx * scene(p + k.xxx * h, b, spin));
-  // 法线转回屏幕这边再打光：形体转，灯不转
-  let g1 = turn(g.xz, -yaw); let g2 = turn(vec2<f32>(g.y, g1.y), pitch);
-  let s = vec3<f32>(g1.x, g2.x, g2.y);
-  let is = vec2<f32>(f32(ka == 8u), f32(kb == 8u)); let bad = vec2<f32>(f32(ka == 11u), f32(kb == 11u));
-  let red = max(o.look.x, mix(bad.x, bad.y, ease));
-  var c = tint(p, b, spin, mix(is.x, is.y, ease), red);
-  // 干完了的淡一点，正在干的才鲜亮
-  let gray = dot(c, vec3<f32>(0.3, 0.55, 0.15));
-  c = mix(mix(vec3<f32>(gray), c, 0.80), c, max(live, red));
-  let lamp = normalize(vec3<f32>(-0.45, 0.75, 0.62));
-  let soft = 0.5 + 0.5 * dot(s, lamp);
-  let bounce = reflect(vec3<f32>(0.0, 0.0, -1.0), s);
-  let shine = smoothstep(0.80, 0.97, dot(bounce, lamp));
-  let edge = pow(1.0 - clamp(s.z, 0.0, 1.0), 3.0);
-  c = c * (0.34 + 0.95 * soft * soft) + c * edge * 0.55 + (c * 0.5 + vec3<f32>(0.28)) * shine;
-  let alpha = cover * o.look.y;
-  return vec4<f32>(min(c, vec3<f32>(1.0)) * alpha, alpha);
+  sum = sum / f32(many) * o.look.y;
+  if (sum.a <= 0.0) { discard; }
+  return sum;
 }
 "#;
 
@@ -610,7 +681,7 @@ mod tests {
             }
         }
         s.upload(&device, &queue, [w as f32, h as f32], 1.0);
-        queue.write_buffer(&s.uniform, 0, bytemuck::cast_slice(&[w as f32, h as f32, 1.0, now]));
+        queue.write_buffer(&s.uniform, 0, bytemuck::cast_slice(&s.world(now)));
         let rgba = crate::gfx::offscreen(&device, &queue, (w, h), wgpu::Color::TRANSPARENT, |pass| s.draw(pass));
         if std::fs::create_dir_all("out").is_ok() {
             let _ = std::fs::write("out/shapes.png", crate::gfx::png(&rgba, w, h).unwrap());
@@ -638,7 +709,7 @@ mod tests {
         assert!(s.moving() && s.pace(true) == Duration::from_millis(100));
         s.upload(&device, &queue, [32.0, 16.0], 1.0);
         let seen = |t: f32| {
-            queue.write_buffer(&s.uniform, 0, bytemuck::cast_slice(&[32.0, 16.0, 1.0, t]));
+            queue.write_buffer(&s.uniform, 0, bytemuck::cast_slice(&s.world(t)));
             let rgba = crate::gfx::offscreen(&device, &queue, (32, 16), wgpu::Color::TRANSPARENT, |pass| s.draw(pass));
             [8, 24].map(|x: usize| rgba[(8 * 32 + x) * 4 + 3])
         };

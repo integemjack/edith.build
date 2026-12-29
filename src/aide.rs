@@ -2056,10 +2056,12 @@ impl State {
         }
         // 有以前说过的话时，关着这件事写在标题旁边，不压在话上
         let off = connected && !self.aide.enabled() && !self.aide.entries.is_empty();
+        // 旁边开着两张卡片时这里窄：钮换成图标，不压着标题
+        let narrow = left - x < 130.0;
         if off {
-            left = self.buttons(left - 6.0, y, &[("打开助手", look::TINT, Hit::AideSwitch("enabled"))], NO_CLIP, quads);
+            left = self.buttons(left - 6.0, y, &[(if narrow { "打开" } else { "打开助手" }, look::TINT, Hit::AideSwitch("enabled"))], NO_CLIP, quads);
         } else if usable && self.aide.cold() {
-            let next = if self.aide.missing { ("装上", look::TINT, Hit::AideInstall) } else { ("再连一次", look::TINT, Hit::AideRetry) };
+            let next = if self.aide.missing { ("装上", look::TINT, Hit::AideInstall) } else { (if narrow { "再连" } else { "再连一次" }, look::TINT, Hit::AideRetry) };
             left = self.buttons(left - 6.0, y, &[next], NO_CLIP, quads);
         }
         let w = self.words("助手", 15.0, true, x, y + 4.0, 80.0, NO_CLIP, look::INK);
@@ -2073,7 +2075,11 @@ impl State {
             (_, (0, n)) => format!("{n} 段会话在等你"),
             (_, (n, waits)) => format!("{n} 段会话在干活，{waits} 段在等你"),
         };
-        self.words(&note, 12.0, false, x + w + 12.0, y + 6.5, left - x - w - 24.0, NO_CLIP, look::DIM);
+        // 窄得只写得下「…」就不写
+        let room = left - x - w - 24.0;
+        if room > 40.0 {
+            self.words(&note, 12.0, false, x + w + 12.0, y + 6.5, room, NO_CLIP, look::DIM);
+        }
 
         // 还用不了：说清楚为什么、下一步点什么
         let mid = area[1] + area[3] * 0.36;

@@ -351,8 +351,9 @@ pub fn pipeline<U, I>(
     let (device, wgsl, attributes) = (device.clone(), wgsl.into(), attributes.to_vec());
     let array_stride = std::mem::size_of::<I>() as u64;
     let pipeline = Later::new(move || {
+        let start = std::time::Instant::now();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(wgsl) });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let made = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(name),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -372,7 +373,9 @@ pub fn pipeline<U, I>(
             multisample: wgpu::MultisampleState::default(),
             cache: None,
             multiview_mask: None,
-        })
+        });
+        crate::proto::mark(|| format!("着色器 {name} 编了 {} 毫秒", start.elapsed().as_millis()));
+        made
     });
     (pipeline, uniform, bind)
 }

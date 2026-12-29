@@ -717,7 +717,7 @@ impl State {
             _ if self.brain.has_conn() && !self.brain.connected() => (Shape::Text, "正在连…".into()),
             _ => (Shape::Text, "没连着".into()),
         };
-        self.shapes.keep("side:aide", shape, [14.0, y + 10.0, 20.0, 20.0], NO_CLIP);
+        self.shapes.keep("side:aide", shape, [13.0, y + 9.0, 22.0, 22.0], NO_CLIP);
         self.words("助手", 13.5, false, TEXT + 4.0, y + 3.0, 100.0, NO_CLIP, if on { look::INK } else { look::SOFT });
         self.words(&says, 11.0, false, TEXT + 4.0, y + 21.0, 160.0, NO_CLIP, look::FAINT);
         if self.aide.fresh {
