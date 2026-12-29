@@ -287,7 +287,7 @@ impl State {
         if out && tools().any(|t| t.status == "在跑" && spawns(&t.name)) {
             return Some(Doing::new(team(), secs));
         }
-        if let Some((t, at)) = tools().next().and_then(|t| Some((t, self.strip.told(&t.id, self.brain.current())?))) {
+        if let Some((t, at)) = tools().next().and_then(|t| Some((t, self.strip.told(&t.key(), self.brain.current())?))) {
             let says = (of_tool(&t.name), WORKING.into());
             self.wake_by(at + TOLD);
             return Some(Doing::new(says, secs));

@@ -286,6 +286,7 @@ impl Rec {
     pub fn row(&self) -> brain::Tool {
         brain::Tool {
             id: format!("agent:{}", self.id),
+            twin: 1,
             name: format!("子智能体「{}」", self.name),
             brief: format!("{} 步{}", self.track.steps.len(), self.rests().map_or(String::new(), |words| format!(" · {words}"))),
             status: match self.mood() {
