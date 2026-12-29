@@ -66,6 +66,9 @@ mod store;
 mod sweep;
 mod kept;
 mod keys;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod kids;
 mod local;
 mod login;
 mod hooks;

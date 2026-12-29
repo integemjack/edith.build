@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use alacritty_terminal::tty::Pty;
 
-use crate::codes::Codes;
+use crate::codes::{Codes, On};
 use crate::typed::{self, Typed};
 use crate::usage;
 
@@ -58,16 +58,19 @@ impl Peek {
                 let at = usage::now();
                 // 先看记到哪了：前台还有东西的话，它的还没记上
                 let told = peek.told();
-                let front = peek.front.look();
+                let on = peek.on();
+                let front = peek.front.look(on);
                 let mut job = peek.job.lock().unwrap();
                 let line = |since| peek.line(since);
-                let behind = peek.behind.lock().unwrap().look(peek.front.behind(), at, job.front(), line);
-                let turned = job.look(at, front, command_of, peek.front.shell(), line);
+                let (mut behind, idle) = (peek.behind.lock().unwrap(), job.idle);
+                let changed = behind.look(peek.front.behind(on), at, job.front(), peek.started(idle));
+                let turned = job.look((at, told), front, command_of, peek.front.shell(), line);
                 if turned {
                     job.hear(told, |at| peek.codes.as_ref()?.after(at));
+                    behind.take(&mut job, idle);
                 }
-                drop(job);
-                if turned || behind {
+                drop((job, behind));
+                if turned || changed {
                     wake();
                 }
             }
@@ -79,8 +82,17 @@ impl Peek {
         self.codes.as_ref().map_or(0, Codes::len)
     }
 
+    fn on(&self) -> On {
+        self.codes.as_ref().and_then(Codes::on)
+    }
+
     fn line(&self, since: i64) -> Option<Typed> {
         self.codes.as_ref()?.line(since)
+    }
+
+    /// 放到后台的那条是哪行打的：上一眼以后打的。Start-Job 起得慢，那行一直在跑：停着（idle）以后打的都算
+    fn started(&self, idle: i64) -> impl Fn(i64) -> Option<Typed> {
+        move |since| self.line(if cfg!(windows) { idle } else { since })
     }
 
     /// 一打开还没跑过什么久的：没有
@@ -103,7 +115,7 @@ impl Peek {
 
     /// 让放到后台的这一组停下；完了不用再提
     pub fn stop(&self, group: u32) {
-        if self.front.behind().is_some_and(|(all, _)| all.iter().any(|b| b.group == group)) {
+        if self.front.behind(self.on()).is_some_and(|(all, _)| all.iter().any(|b| b.group == group)) {
             self.behind.lock().unwrap().told.push(group);
             self.front.stop(group);
         }
@@ -113,16 +125,18 @@ impl Peek {
     pub fn check(&self) -> bool {
         let at = usage::now();
         let told = self.told();
-        let front = self.front.look();
+        let on = self.on();
+        let front = self.front.look(on);
         let line = |since| self.line(since);
         let mut job = self.job.lock().unwrap();
         let was = job.front();
+        let started = self.started(job.idle);
         if let Some(front) = front {
             job.count(told, || Some(plain(command_of(front)?, self.front.shell())), line);
         }
         drop(job);
         let mut behind = self.behind.lock().unwrap();
-        behind.count(self.front.behind(), at, was, line);
+        behind.count(self.front.behind(on), at, was, started);
         front.is_some() || !behind.said.is_empty()
     }
 
@@ -214,9 +228,9 @@ impl Behind {
                 }
                 continue;
             }
-            // 刚多出来的：按 Ctrl+Z 停下的还叫原来的；刚打的那行是「… &」，多出来的又只有它
-            let typed = || line(since)?.behind().filter(|l| alone && l.fits(&b.name)).map(|l| l.short());
-            let stopped = was.as_ref().filter(|w| w.0 == b.group).map(|w| w.1.clone());
+            // 刚多出来的：按 Ctrl+Z 停下的还叫原来的（还没看到它在前台、只看到 shell 自己在忙就停了的也是）；刚打的那行是「… &」，多出来的又只有它。PowerShell 放到后台的不靠 &
+            let typed = || line(since).and_then(|l| l.behind().or(cfg!(windows).then_some(l))).filter(|l| alone && l.fits(&b.name)).map(|l| l.short());
+            let stopped = was.as_ref().filter(|w| w.0 == b.group || b.paused && alone && w.0 == front).map(|w| w.1.clone());
             if let Some(name) = stopped.or_else(typed) {
                 (b.name, b.whole) = (name, true);
             }
@@ -237,6 +251,15 @@ impl Behind {
         turned
     }
 
+    /// 前台那行完了，可它是把一条放到后台（Start-Job 自己就要一两秒）、或者按 Ctrl+Z 停下的：还在这儿，不说它跑完了。
+    /// idle：那行是这以后打的
+    fn take(&self, job: &mut Job, idle: i64) {
+        // 什么时候起的可能差一秒
+        if !job.busy && self.last.iter().any(|b| b.whole && b.name == job.name && b.since >= idle - 1) {
+            (job.name, job.due, job.code) = (String::new(), false, None);
+        }
+    }
+
     /// 不等第二眼
     fn count(&mut self, now: Option<(Vec<Back>, u32)>, at: i64, was: Option<(u32, String)>, line: impl Fn(i64) -> Option<Typed>) {
         for _ in 0..2 {
@@ -251,6 +274,8 @@ struct Job {
     /// 连着几眼和 busy 不一样、连着几眼是同一个进程
     turned: u8,
     front: (Option<u32>, u8),
+    /// 上一眼记到哪了
+    told: u64,
     /// 在跑的这条叫什么还没看清
     vague: bool,
     name: String,
@@ -269,10 +294,11 @@ impl Job {
         self.front.0.filter(|_| self.busy && !self.name.is_empty()).map(|front| (front, self.name.clone()))
     }
 
-    /// at 这时看到前台是 front（name：它的命令；shell：shell 自己的命令行；line：这个时刻以后打的那一行）。变了回 true。
+    /// at 这时、退出码记到 told 时看到前台是 front（name：它的命令；shell：shell 自己的命令行；line：这个时刻以后打的那一行）。变了回 true。
     /// 两眼都一样才算：一下就完的 ls 不提
-    fn look(&mut self, at: i64, front: Option<u32>, name: impl Fn(u32) -> Option<String>, shell: &str, line: impl Fn(i64) -> Option<Typed>) -> bool {
-        self.front = (front, if front == self.front.0 { self.front.1.saturating_add(1) } else { 1 });
+    fn look(&mut self, (at, told): (i64, u64), front: Option<u32>, name: impl Fn(u32) -> Option<String>, shell: &str, line: impl Fn(i64) -> Option<Typed>) -> bool {
+        let same = front == self.front.0 && told == self.told;
+        (self.front, self.told) = ((front, if same { self.front.1.saturating_add(1) } else { 1 }), told);
         self.turned = if front.is_some() == self.busy { 0 } else { self.turned + 1 };
         let turned = self.turned >= 2;
         if turned {
@@ -285,6 +311,12 @@ impl Job {
         if !self.busy && front.is_none() {
             self.idle = at;
         }
+        // 又记了一个，还有东西在跑、站住了：是接着打的下一条（粘进来的几行，中间没看到停下来）
+        let next = self.busy && !turned && self.front.1 == 2 && told > self.from;
+        if next {
+            (self.since, self.vague) = (at, true);
+        }
+        let turned = turned || next;
         // 循环里一条接一条的不跟着换名字；接着跑的下一条站住了才换
         if !self.busy || !self.vague && self.front.1 != 2 {
             return turned;
@@ -361,7 +393,7 @@ mod unix {
 
     use alacritty_terminal::tty::Pty;
 
-    use super::{Back, one_line};
+    use super::{Back, On, one_line};
 
     pub struct Front {
         master: File,
@@ -386,7 +418,7 @@ mod unix {
         }
 
         /// 在跑的是哪个进程；停在提示符上是 None
-        pub fn look(&self) -> Option<u32> {
+        pub fn look(&self, _on: On) -> Option<u32> {
             let fd = self.master.as_raw_fd();
             let front = unsafe { libc::tcgetpgrp(fd) };
             if front <= 0 {
@@ -416,14 +448,14 @@ mod unix {
         pub fn typed(&self) {
             self.before.get_or_init(|| {
                 if self.lead.load(Ordering::Relaxed) == 0 {
-                    self.look();
+                    self.look(None);
                 }
                 children(self.lead.load(Ordering::Relaxed))
             });
         }
 
         /// 不在前台、终端关了会跟着停的，和前台现在是哪一组：shell 自己的子进程，一组（管道连着的）算一条。shell 没了是 None
-        pub fn behind(&self) -> Option<(Vec<Back>, u32)> {
+        pub fn behind(&self, _on: On) -> Option<(Vec<Back>, u32)> {
             let lead = self.lead.load(Ordering::Relaxed);
             let front = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
             let Some(before) = self.before.get().filter(|_| lead > 0) else { return Some((Vec::new(), front as u32)) };
@@ -600,62 +632,58 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-    use alacritty_terminal::tty::Pty;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use std::sync::OnceLock;
 
-    use super::{Back, one_line};
+    use alacritty_terminal::tty::Pty;
+
+    use super::{Back, On, one_line};
+    use crate::kids;
 
     pub struct Front {
         child: u32,
+        shell: OnceLock<String>,
+        /// 头一回打一行时它已经有的子进程
+        before: OnceLock<Vec<u32>>,
     }
 
     impl Front {
         pub fn of(pty: &Pty, _login: bool) -> Option<Front> {
-            Some(Front { child: pty.child_watcher().pid()?.get() })
+            Some(Front { child: pty.child_watcher().pid()?.get(), shell: Default::default(), before: Default::default() })
         }
 
         pub fn shell(&self) -> &str {
-            ""
+            self.shell.get_or_init(|| command_of(self.child).unwrap_or_default())
         }
 
-        /// shell 起过、还在的
-        pub fn look(&self) -> Option<u32> {
-            process(|entry| entry.th32ParentProcessID == self.child).map(|found| found.0)
-        }
-
-        /// 上面那样看，放到后台的本来就算在跑
-        pub fn behind(&self) -> Option<(Vec<Back>, u32)> {
-            None
-        }
-
-        pub fn stop(&self, _group: u32) {}
-
-        pub fn typed(&self) {}
-    }
-
-    /// 问不到参数，只有程序名
-    pub fn command_of(pid: u32) -> Option<String> {
-        let name = process(|entry| entry.th32ProcessID == pid)?.1.to_lowercase();
-        one_line(&[name.strip_suffix(".exe").unwrap_or(&name).to_string()])
-    }
-
-    /// 头一个对得上的进程：编号、程序名
-    fn process(fits: impl Fn(&PROCESSENTRY32W) -> bool) -> Option<(u32, String)> {
-        unsafe {
-            let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(all, &mut entry).is_ok();
-            let mut found = None;
-            while more && found.is_none() {
-                let name = entry.szExeFile;
-                let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
-                found = fits(&entry).then(|| (entry.th32ProcessID, String::from_utf16_lossy(&name[..end])));
-                more = Process32NextW(all, &mut entry).is_ok();
+        /// 在跑的是哪个进程；停在提示符上是 None。shell 自己说不出来的，看它有没有子进程
+        pub fn look(&self, on: On) -> Option<u32> {
+            let kids = kids::all(self.child);
+            match on {
+                Some(on) => kids::sort(kids, on, self.child, &[]).0,
+                None => kids.iter().find(|k| !k.apart).map(|k| k.pid),
             }
-            let _ = CloseHandle(all);
-            found
         }
+
+        /// 放到后台的，和前台现在是哪个。shell 自己说不出来的分不出放没放到后台，都算在跑
+        pub fn behind(&self, on: On) -> Option<(Vec<Back>, u32)> {
+            let Some(before) = self.before.get() else { return on.map(|_| (Vec::new(), 0)) };
+            let (front, all) = kids::sort(kids::all(self.child), on?, self.child, before);
+            let one = |k: kids::Kid| Back { group: k.pid, name: k.name, whole: false, paused: false, since: k.began.duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64), due: false };
+            Some((all.into_iter().map(one).collect(), front.unwrap_or(0)))
+        }
+
+        pub fn stop(&self, group: u32) {
+            kids::stop(self.child, group);
+        }
+
+        pub fn typed(&self) {
+            self.before.get_or_init(|| kids::all(self.child).iter().map(|k| k.pid).collect());
+        }
+    }
+
+    /// 只写程序名
+    pub fn command_of(pid: u32) -> Option<String> {
+        one_line(&[kids::name(pid)?])
     }
 }
 
@@ -668,7 +696,7 @@ mod tests {
         // 0 是 shell 自己（刚分出来的也像它）
         let name = |pid: u32| Some(if pid == 0 { "sh".to_string() } else { format!("第{pid}条") });
         let mut job = Job::default();
-        let mut look = |front: Option<u32>| (job.look(100, front, name, "sh", |_| None), job.busy, job.name.clone(), job.due);
+        let mut look = |front: Option<u32>| (job.look((100, 0), front, name, "sh", |_| None), job.busy, job.name.clone(), job.due);
         let was = |told: bool, busy: bool, name: &str, due: bool| (told, busy, name.to_string(), due);
         // 一下就完的不提
         assert_eq!([Some(1), None, None].map(&mut look), [(); 3].map(|_| was(false, false, "", false)));
@@ -689,12 +717,12 @@ mod tests {
         // 一直问不到名字的也有个叫法，问到了就换
         let mut job = Job::default();
         let known = |pid: u32| (pid != 9).then(|| "看清了".to_string());
-        assert_eq!([9, 9, 9, 9, 8, 8].map(|pid| (job.look(100, Some(pid), known, "sh", |_| None), job.name.clone())), [(false, ""), (true, ""), (true, VAGUE), (false, VAGUE), (true, "看清了"), (false, "看清了")].map(|(told, name)| (told, name.to_string())));
+        assert_eq!([9, 9, 9, 9, 8, 8].map(|pid| (job.look((100, 0), Some(pid), known, "sh", |_| None), job.name.clone())), [(false, ""), (true, ""), (true, VAGUE), (false, VAGUE), (true, "看清了"), (false, "看清了")].map(|(told, name)| (told, name.to_string())));
         // 要关了现看的：停着的马上算在跑，叫什么下一眼再看清；本来在跑的不动它
         let mut job = Job { due: true, name: "以前那条".into(), ..Default::default() };
         job.count(0, || Some("sh".into()), |_| None);
         assert_eq!((job.busy, job.due, job.name.as_str()), (true, false, "sh"));
-        assert!(job.look(100, Some(3), name, "sh", |_| None) && job.name == "第3条");
+        assert!(job.look((100, 0), Some(3), name, "sh", |_| None) && job.name == "第3条");
         job.count(0, || Some("别的".into()), |_| None);
         assert_eq!(job.name, "第3条");
         let args = |all: &[&str]| one_line(&all.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
@@ -705,13 +733,47 @@ mod tests {
         assert_eq!(args(&["echo", &"长".repeat(300)]).unwrap().chars().count(), 121);
     }
 
+    /// 粘进来的几行：中间没看到停下来，在跑的又一直是 shell 自己，靠多记的那个退出码认出是下一条
+    #[test]
+    fn tells_the_next_one_apart() {
+        let mut job = Job::default();
+        let codes = [0, 3, 0];
+        let mut look = |at: i64, told: u64, front: Option<u32>, line: &str| {
+            let turned = job.look((at, told), front, |_| Some("powershell".into()), "powershell", |_| Typed::of(line, true));
+            if turned {
+                job.hear(told, |at| codes.get(at as usize).copied());
+            }
+            (turned, job.name.clone(), job.since, job.code)
+        };
+        let was = |turned: bool, name: &str, since: i64, code: Option<i32>| (turned, name.to_string(), since, code);
+        look(1, 1, None, "");
+        look(2, 1, Some(7), "Start-Sleep 3");
+        assert_eq!(look(3, 1, Some(7), "Start-Sleep 3"), was(true, "Start-Sleep 3", 3, None));
+        // 一眼的不算；同名的也是另一件，从它起的时候算，完了拿它自己的
+        assert_eq!(look(6, 2, Some(7), "Start-Sleep 3"), was(false, "Start-Sleep 3", 3, None));
+        assert_eq!(look(7, 2, Some(7), "Start-Sleep 3"), was(true, "Start-Sleep 3", 7, None));
+        assert_eq!(look(8, 2, Some(7), "Start-Sleep 3"), was(false, "Start-Sleep 3", 7, None));
+        assert_eq!([look(9, 3, None, ""), look(10, 3, None, "")], [was(false, "Start-Sleep 3", 7, None), was(true, "Start-Sleep 3", 10, Some(0))]);
+        // 完了以后一闪而过的一条：记着的还是前一条的
+        look(11, 1, Some(7), "make");
+        look(12, 1, Some(7), "make");
+        look(13, 2, Some(7), "dir");
+        look(14, 3, None, "");
+        assert_eq!(look(15, 3, None, ""), was(true, "make", 15, Some(3)));
+        // 下一条说不出打了什么（空格开头的）：不接着叫上一条的名字
+        for (at, told, line) in [(16, 1, "make"), (17, 1, "make"), (18, 2, " x")] {
+            look(at, told, Some(7), line);
+        }
+        assert_eq!(look(19, 2, Some(7), " x"), was(true, "powershell", 19, None));
+    }
+
     /// 照人打的那一行写
     #[test]
     fn writes_what_was_typed() {
         let name = |pid: u32| Some(if pid == 0 { "sh".to_string() } else { format!("sleep {pid}") });
         let typed = |line: &str, sure: bool| Typed::of(line, sure);
         let mut job = Job::default();
-        let mut look = |front: Option<u32>, line: Option<Typed>| (job.look(100, front, name, "sh", |_| line.clone()), job.name.clone());
+        let mut look = |front: Option<u32>, line: Option<Typed>| (job.look((100, 0), front, name, "sh", |_| line.clone()), job.name.clone());
         let was = |told: bool, name: &str| (told, name.to_string());
         // 一眼的不算；一串里跑到哪条、shell 自己在忙，都不改名
         let all = typed("sleep 1 && sleep 2; read x", true);
@@ -732,8 +794,8 @@ mod tests {
         }
         // 只问停下来以后打的；要关了现看的也一样
         let mut job = Job::default();
-        job.look(9, None, name, "sh", |_| None);
-        job.look(20, Some(7), name, "sh", |_| None);
+        job.look((9, 0), None, name, "sh", |_| None);
+        job.look((20, 0), Some(7), name, "sh", |_| None);
         assert!(job.front().is_none());
         job.count(0, || Some("sleep 7".into()), |since| typed("a; sleep 7", true).filter(|_| since == 9));
         assert_eq!((job.name.as_str(), job.idle), ("a; sleep 7", 9));
@@ -741,11 +803,11 @@ mod tests {
         // 还不知道叫什么的、上一条完了又只看到一眼的，不拿来叫停下来的那条
         let mut job = Job::default();
         for front in [Some(8), Some(8)] {
-            job.look(100, front, |_| None, "sh", |_| None);
+            job.look((100, 0), front, |_| None, "sh", |_| None);
         }
         assert!(job.busy && job.front().is_none());
         for front in [Some(8), Some(8), None, None, Some(9)] {
-            job.look(100, front, name, "sh", |_| None);
+            job.look((100, 0), front, name, "sh", |_| None);
         }
         assert!(job.name == "sleep 8" && job.front().is_none());
 
@@ -758,8 +820,24 @@ mod tests {
         };
         assert_eq!(look(&[1], None, typed("while :; do sleep 1; done &", true)), ["while :; do sleep 1; done"]);
         // 之后打的不是说它；停下来的那条还叫原来的
-        assert_eq!(look(&[1, 2], None, typed("make", true)), ["while :; do sleep 1; done", "sleep 2"]);
-        assert_eq!(look(&[1, 2, 3], Some((3, "A=1 make".into())), typed("vim &", true)), ["while :; do sleep 1; done", "sleep 2", "A=1 make"]);
+        let second = if cfg!(windows) { "make" } else { "sleep 2" };
+        assert_eq!(look(&[1, 2], None, typed("make", true)), ["while :; do sleep 1; done", second]);
+        assert_eq!(look(&[1, 2, 3], Some((3, "A=1 make".into())), typed("vim &", true)), ["while :; do sleep 1; done", second, "A=1 make"]);
+        // 上一眼只看到 shell 自己在忙：停着的才是它
+        for (paused, want) in [(true, "A=1 sleep 8"), (false, "sleep 8")] {
+            let mut all = Behind::default();
+            all.count(Some((vec![Back { paused, ..back(8) }], 90)), 100, Some((90, "A=1 sleep 8".into())), |_| None);
+            assert_eq!(all.said[0].name, want);
+        }
+        // 前台那行起的它：不另说那行跑完了。还在跑的、以前起的、不是照打的写的不算
+        for (busy, idle, whole, want) in [(false, 9, true, ""), (true, 9, true, "make"), (false, 10, true, "make"), (false, 9, false, "make")] {
+            let mut job = Job { busy, name: "make".into(), due: true, code: Some(0), ..Default::default() };
+            Behind { last: vec![Back { name: "make".into(), whole, ..back(8) }], ..Default::default() }.take(&mut job, idle);
+            assert_eq!((job.name.as_str(), job.due, job.code), (want, !want.is_empty(), (!want.is_empty()).then_some(0)));
+        }
+        let mut job = Job { name: "ls".into(), ..Default::default() };
+        Behind { last: vec![Back { whole: true, ..back(8) }], ..Default::default() }.take(&mut job, 0);
+        assert_eq!(job.name, "ls");
         // 一下多出两条：分不出是哪条；拿不准的也得真在里面
         assert_eq!(look(&[1, 4, 5], None, typed("a & b &", true)), ["while :; do sleep 1; done", "sleep 4", "sleep 5"]);
         assert_eq!(look(&[1, 6], None, typed("sleep 7 &", false)), ["while :; do sleep 1; done", "sleep 6"]);
@@ -775,7 +853,7 @@ mod tests {
         let mut job = Job::default();
         // 记到了哪几个；看之前的长度、前台是谁
         let mut look = |codes: &[i32], front: Option<u32>| {
-            if job.look(100, front, |pid| Some(format!("第{pid}条")), "sh", |_| None) {
+            if job.look((100, 0), front, |pid| Some(format!("第{pid}条")), "sh", |_| None) {
                 job.hear(codes.len() as u64, |at| codes.get(at as usize).copied());
             }
             (job.name.clone(), job.busy, job.code)
@@ -798,7 +876,7 @@ mod tests {
         let mut job = Job::default();
         job.count(2, || Some("刚起".into()), |_| None);
         for _ in 0..2 {
-            if job.look(100, None, |_| None, "sh", |_| None) {
+            if job.look((100, 0), None, |_| None, "sh", |_| None) {
                 job.hear(9, |at| Some(at as i32));
             }
         }
@@ -899,7 +977,7 @@ mod tests {
                         while !done() {
                             if t.elapsed().as_secs() >= 60 || said.lock().unwrap().contains(TORN) {
                                 let ps = crate::net::output(std::process::Command::new("ps").args(["-axo", "pid,ppid,pgid,tpgid,stat,command"])).unwrap();
-                                let lead = peek.front.behind().map_or(0, |b| b.1).to_string();
+                                let lead = peek.front.behind(None).map_or(0, |b| b.1).to_string();
                                 let ps = String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.split_whitespace().nth(3) == Some(&lead)).collect::<Vec<_>>().join("\n");
                                 let said = said.lock().unwrap().clone();
                                 panic!("{shell} 等不到：{what}（{:?}，{:?}）\n{said}\n{ps}", peek.now().map(|d| (d.name, d.running)), peek.going());
@@ -951,7 +1029,7 @@ mod tests {
                     // 打第一行之前就有的（配置文件里起的）不算：这时还没说打过字
                     let went = |name: &str| peek.going().iter().any(|g| g == name);
                     keys.write_all(b"sleep 401 &\r").unwrap();
-                    until("放到后台", &|| peek.front.look().is_none() && unix::alive(&peek.front, "sleep 401"));
+                    until("放到后台", &|| peek.front.look(None).is_none() && unix::alive(&peek.front, "sleep 401"));
                     peek.typed();
                     assert!(!peek.check() && peek.going().is_empty(), "{:?}", peek.going());
                     // 人放到后台的：一组算一条；nohup 的终端关了照跑，不算

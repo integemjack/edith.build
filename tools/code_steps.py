@@ -1,4 +1,5 @@
-# 终端里的命令出错了：没看着的时候左边那一行是红的、写明退出码，照打的整行写、密钥遮住；点它就到那个终端。STEPS=code_steps.py
+# 终端里的命令出错了：没看着的时候左边那一行是红的、写明退出码，照打的整行写、密钥遮住；点它就到那个终端。
+# Windows 上再看 PowerShell 自己的命令也列着、打开的窗口不列。STEPS=code_steps.py
 def right(what, ok, *more):
     print("◆", what, "：对" if ok else "：✗ 不对", *more, flush=True)
 
@@ -34,3 +35,17 @@ time.sleep(3)
 said = rows()
 right("点了就到那里，看过的不列", not said, "\n" + said)
 shot("到了那个终端")
+if WIN:
+    # 打开一个窗口：它开着，可终端里没有在跑的
+    do("key:charmap{ENTER}", "sleep:4000")
+    do(f"click:{x + 500},{y + 220}", "sleep:4000", "press:收起", "sleep:1500")
+    said = rows()
+    there = subprocess.run(["tasklist", "/fi", "imagename eq charmap.exe"], capture_output=True, text=True, errors="replace").stdout
+    right("打开的窗口不算在跑", "charmap.exe" in there and not said, "\n" + said)
+    shot("开着窗口")
+    subprocess.run(["taskkill", "/f", "/im", "charmap.exe"], capture_output=True)
+    # PowerShell 自己的命令、放到后台的
+    do("press:终端", "sleep:2000", f"click:{x + 500},{y + 220}", "sleep:500", "key:$j = Start-Job {{} Start-Sleep 300 {}}{ENTER}", "sleep:6000", "key:Start-Sleep 40{ENTER}", "sleep:4000", "press:收起", "sleep:1500")
+    said = rows()
+    right("自己的命令和后台的各一行", "Start-Sleep 40" in said and "$j = Start-Job { Start-Sleep 300 }" in said, "\n" + said)
+    shot("自己的命令")

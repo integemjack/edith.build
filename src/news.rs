@@ -69,6 +69,8 @@ impl Left {
     pub fn note(&mut self, a: Afoot, tell: bool) -> Option<Over> {
         let was = self.0.entry((a.place.host.clone().unwrap_or_default(), a.id.clone(), a.group));
         if a.running {
+            // 又跑起别的来了：上一条是人停的，这条不是。左边没画着那一行时也得认
+            crate::term::halted(&a);
             // 列表可能是旧的（换窗口时先用着的）：说过的那件不从头来
             was.and_modify(|w| *w = if w.0 == a.since { *w } else { (a.since, false) }).or_insert((a.since, false));
             return None;

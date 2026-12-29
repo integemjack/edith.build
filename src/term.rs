@@ -2153,6 +2153,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 在 PowerShell 里打几行，看列出来的是什么
+    #[cfg(windows)]
+    struct Shell(Terminals, std::cell::RefCell<crate::news::Left>);
+
+    #[cfg(windows)]
+    impl Shell {
+        fn open() -> Shell {
+            let place = Place { host: None, dir: std::env::temp_dir().to_string_lossy().into_owned() };
+            let t = Terminal::open(&place, || {}).unwrap();
+            let mut terms = Terminals::default();
+            terms.all.push(Mine { place, win: Default::default(), seen: 1, born: Instant::now(), brief: false, tries: 0, again: None, t, stay: None });
+            let shell = Shell(terms, Default::default());
+            shell.ready();
+            shell
+        }
+
+        /// 叫什么、在不在跑、是不是放到后台的
+        fn list(&self) -> Vec<(String, bool, bool)> {
+            self.0.doing().for_each(|a| _ = self.1.borrow_mut().note(a, true));
+            self.0.afoot_here(None).into_iter().map(|a| (a.name, a.running, a.group > 0)).collect()
+        }
+
+        fn is(&self, want: &[(&str, bool, bool)]) {
+            let t = Instant::now();
+            while !self.list().iter().map(|(name, running, behind)| (name.as_str(), *running, *behind)).eq(want.iter().copied()) {
+                assert!(t.elapsed().as_secs() < 60, "等不到 {want:?}：{:?}\n{}", self.list(), self.0.all[0].t.screen());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn write(&self, text: &str) {
+            self.0.all[0].t.write(format!("{text}\r"));
+        }
+
+        fn shows(&self, done: impl Fn(&str) -> bool) {
+            let t = Instant::now();
+            while !done(self.0.all[0].t.screen().trim_end()) {
+                assert!(t.elapsed().as_secs() < 60, "{}", self.0.all[0].t.screen());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        fn ready(&self) {
+            self.shows(|screen| screen.ends_with('>'));
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+
+        fn check(&self) -> bool {
+            self.0.all[0].check(&[])
+        }
+
+        fn seen(&self) {
+            self.0.all[0].t.peek.as_ref().unwrap().seen();
+        }
+
+        /// 停掉列着的头一条
+        fn halt(&self) {
+            let a = self.0.afoot_here(None).remove(0);
+            assert!(a.stops && self.0.halt(&a).is_none(), "{a:?}");
+            note_halt(&a);
+        }
+    }
+
+    /// PowerShell 自己的命令、粘进来的几行、从这儿打开的窗口、放到后台的
+    #[cfg(windows)]
+    #[test]
+    fn powershell_says_when_it_is_busy() {
+        let shell = Shell::open();
+        assert!(!shell.check());
+        // 没有子进程的也看得到，停得下来
+        let line = "while (1) { Start-Sleep -Milliseconds 200 }";
+        shell.write(line);
+        shell.is(&[(line, true, false)]);
+        assert!(shell.check());
+        shell.halt();
+        shell.is(&[]);
+        shell.ready();
+        // 一口气粘进来的两行：各是各的
+        shell.write("Start-Sleep 6; cmd /c exit 3\rStart-Sleep 7");
+        shell.is(&[("Start-Sleep 6; cmd /c exit 3", true, false)]);
+        shell.is(&[("Start-Sleep 7", true, false)]);
+        let a = shell.0.afoot_here(None).remove(0);
+        assert!(crate::usage::now() - a.since < 5, "{a:?}");
+        shell.is(&[("Start-Sleep 7", false, false)]);
+        assert_eq!(shell.0.afoot_here(None)[0].code, Some(0));
+        shell.seen();
+        // 打开一个窗口：不算在跑，关之前也不问
+        shell.write("charmap");
+        shell.ready();
+        std::thread::sleep(Duration::from_secs(4));
+        let (list, check) = (shell.list(), shell.check());
+        let there = crate::net::output(std::process::Command::new("tasklist").args(["/fi", "imagename eq charmap.exe"])).unwrap();
+        let _ = crate::net::output(std::process::Command::new("taskkill").args(["/f", "/im", "charmap.exe"]));
+        assert!(list.is_empty() && !check && String::from_utf8_lossy(&there.stdout).contains("charmap.exe"), "{list:?} {check}");
+        // 放到后台的单独列，停得下来；前台又打一条不受影响
+        let (job, ping) = ("$j = Start-Job { Start-Sleep 300 }", "ping -n 5 127.0.0.1 > $null");
+        shell.write(job);
+        shell.is(&[(job, true, true)]);
+        assert!(shell.check());
+        assert_eq!(shell.0.all[0].going(&[]), [format!("后台：{job}")]);
+        shell.write(ping);
+        shell.is(&[(ping, true, false), (job, true, true)]);
+        shell.is(&[(ping, false, false), (job, true, true)]);
+        shell.seen();
+        shell.is(&[(job, true, true)]);
+        shell.halt();
+        shell.is(&[]);
+        shell.write("$j.State");
+        shell.shows(|screen| screen.contains("Failed"));
+        assert!(!shell.check());
+    }
+
+    /// 配置文件又读了一遍（把提示符、读一行的那个函数换掉了、去掉了）：不会一直当它在跑，再跑的也看得到
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reads_its_profile_again() {
+        let one = |text: &str| {
+            let profile = std::env::temp_dir().join(format!("edith-profile-{}.ps1", crate::proto::new_id()));
+            std::fs::write(&profile, text).unwrap();
+            let shell = Shell::open();
+            shell.write(&format!("Set-ExecutionPolicy -Scope Process Bypass -Force; . '{}'", profile.display()));
+            shell.ready();
+            let running = |want: bool| {
+                let t = Instant::now();
+                while shell.list().iter().any(|one| one.1) != want && t.elapsed().as_secs() < 20 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                t.elapsed().as_secs() < 20
+            };
+            let idle = running(false);
+            std::thread::sleep(Duration::from_secs(3));
+            let still = shell.check();
+            shell.write("ping -n 6 127.0.0.1 > $null; cmd /c exit 3");
+            let after = (running(true), running(false));
+            let _ = std::fs::remove_file(&profile);
+            (idle, still, after, shell.0.doing().find_map(|a| a.failed()))
+        };
+        let all = ["function prompt { 'mine>' }", "Import-Module PSReadLine\nfunction prompt { 'both>' }", "Import-Module PSReadLine -Force\nfunction prompt { 'again>' }", "Remove-Module PSReadLine"];
+        let seen: Vec<_> = std::thread::scope(|s| all.map(|text| s.spawn(move || one(text))).map(|t| t.join().unwrap()).into());
+        assert_eq!(seen, [(true, false, (true, true), Some(3)); 4]);
+    }
+
     /// 本机的：卡片收着时左边列着在跑的，跑完了看过才不列；叫一声；退了的不算
     #[test]
     fn a_command_here_is_listed_and_rings() {
@@ -2217,6 +2359,11 @@ mod tests {
         assert!(halted(&a).is_some() && terms.afoot_here(None).len() == 1);
         assert!(until(&terms, "停了", &|l| l.is_empty()).is_empty());
         assert!(terms.doing().any(|a| !a.running) && terms.leave().is_empty() && !terms.all[1].check(&[]), "停了的还算没看过");
+        // 停过以后又跑的那条不是人停的：照样列、照样叫
+        terms.all[1].t.write(format!("{brief}\r"));
+        let over = until(&terms, "停过以后又跑完一条", &|l| l.iter().any(|a| !a.running));
+        assert!(over.len() == 1 && over[0].1 == brief, "{over:?}");
+        terms.all[1].t.peek.as_ref().unwrap().seen();
         #[cfg(unix)]
         {
             // 放到后台的循环也写整行；按 Ctrl+Z 停下的还叫原来的
@@ -2241,6 +2388,7 @@ mod tests {
             until("又跑", &|g| g == ["FOO=1 sleep 300"]);
             terms.all[1].t.write("\x1a");
             until("停着", &|g| g == ["停着：FOO=1 sleep 300"]);
+            assert!(terms.afoot_here(None).is_empty(), "停着的说成跑完了：{:?}", terms.afoot_here(None));
             // 叫回来的那行是 fg：写它是什么
             terms.all[1].t.write("fg\r");
             until("回来", &|g| g == ["sleep 300"]);
