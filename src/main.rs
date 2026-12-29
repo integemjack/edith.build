@@ -722,6 +722,8 @@ enum Hit {
     Afoot(usize),
     AfootMenu(usize),
     NewIn(usize),
+    /// 第几组在的那台没连上：再连
+    Again(usize),
     Sorts,
     ByTime(bool),
     /// 第几段的菜单、在它那个目录新建

@@ -57,13 +57,19 @@ pub struct There {
     pub shells: Rc<Vec<Value>>,
     /// 为什么没连上；连着的、还没试过的是空的
     pub trouble: String,
+    /// 人不管就好不了的（不认密钥、那台没装 EDITH）：不再自己试
+    pub stuck: bool,
+    /// 人点了再连，还没连出结果
+    pub trying: bool,
 }
 
 impl There {
     /// 没连着写什么；连着的是空的
     pub fn lost(&self) -> &str {
         match self.trouble.as_str() {
-            "" | BARE => &self.trouble,
+            "" => "",
+            _ if self.trying => "正在连…",
+            BARE => BARE,
             _ => "没连上",
         }
     }
@@ -98,8 +104,6 @@ struct Line {
     /// 什么时候（再）去问；一连几次没连上了
     due: Option<Instant>,
     tries: u32,
-    /// 人不管就好不了的（不认密钥、那台没装 EDITH）不再自己试
-    stuck: bool,
 }
 
 type Told = (Option<String>, bool, Result<Lists, String>);
@@ -263,7 +267,7 @@ impl Fleet {
             let line = self.line(host);
             if on != std::mem::replace(&mut line.on, on) {
                 // 窗口刚从那台走开的，可能在那里装好了助手程序
-                (line.conn, line.tries, line.there.trouble, line.stuck, line.bare) = (None, 0, String::new(), false, false);
+                (line.conn, line.tries, line.there.trouble, line.there.stuck, line.bare) = (None, 0, String::new(), false, false);
                 line.due = on.then(Instant::now);
                 self.rev += 1;
             }
@@ -287,10 +291,11 @@ impl Fleet {
             let post = self.post.clone();
             let line = self.line(host.as_deref());
             line.asking &= !look;
+            line.there.trying &= !look;
             match done {
                 Ok(lists) => {
                     let lists = name_all(lists, |id| tagged(id, host.as_deref()));
-                    (line.looked, line.stuck) = (Some(Instant::now()), false);
+                    (line.looked, line.there.stuck) = (Some(Instant::now()), false);
                     let same = *line.there.dirs == lists && line.there.trouble.is_empty();
                     line.there.trouble.clear();
                     line.there.dirs = Rc::new(lists);
@@ -310,8 +315,8 @@ impl Fleet {
                     line.there.trouble = if lacking { BARE.into() } else { install::explain(&host, &why).unwrap_or(why) };
                     line.looked = Some(Instant::now());
                     // 不认密钥、主机密钥对不上：再试也一样，试多了那台还会把人挡在外面。没装的（从 Friday 搬来的常这样）等人过去装
-                    line.stuck = lacking || line.there.trouble.contains(install::DENIED) || line.there.trouble.contains("known_hosts");
-                    if line.stuck {
+                    line.there.stuck = lacking || line.there.trouble.contains(install::DENIED) || line.there.trouble.contains("known_hosts");
+                    if line.there.stuck {
                         line.due = None;
                     }
                     self.rev += 1;
@@ -331,7 +336,7 @@ impl Fleet {
 
     /// 人回到窗口来了：没连上的再试；没有助手程序推来的，隔久了再问一次
     pub fn nudge(&mut self) {
-        for l in self.lines.iter_mut().filter(|l| l.on && !l.asking && !l.stuck) {
+        for l in self.lines.iter_mut().filter(|l| l.on && !l.asking && !l.there.stuck) {
             let old = l.looked.is_none_or(|t| t.elapsed() > STALE);
             if old && (l.bare || !l.there.trouble.is_empty()) {
                 l.due = Some(Instant::now());
@@ -366,6 +371,20 @@ impl Fleet {
     /// 那台没连着写什么（There::lost）
     pub fn lost(&self, host: &str) -> &str {
         self.lines.iter().find(|l| l.on && l.there.host.as_deref().unwrap_or("") == host).map_or("", |l| l.there.lost())
+    }
+
+    /// 点了「没连上」：马上再连一次。再连也一样的回 false，要人过去办
+    pub fn again(&mut self, host: Option<&str>) -> bool {
+        let line = self.line(host);
+        if line.there.stuck {
+            return false;
+        }
+        line.there.trying = true;
+        if !line.asking {
+            line.due = Some(Instant::now());
+        }
+        self.rev += 1;
+        true
     }
 
     /// 点了「断开」
@@ -496,7 +515,7 @@ mod tests {
         // 不认密钥：不再试，人回来了也不试
         say(&mut f, "y", Err("me@y: Permission denied (publickey).".into()));
         f.poll(&o);
-        assert!(f.lines[1].stuck && f.lines[1].due.is_none());
+        assert!(f.lines[1].there.stuck && f.lines[1].due.is_none());
         f.lines[0].looked = None; // 隔久了
         f.nudge();
         assert!(f.lines[1].due.is_none() && f.lines[0].due.is_some_and(|at| at <= Instant::now()));
@@ -506,6 +525,19 @@ mod tests {
         let later = f.lines[0].due;
         f.nudge();
         assert!(f.lines[0].due == later);
+        // 点了「没连上」：马上再连，连出结果以前写「正在连…」。不认密钥的再连也一样，要人过去
+        let rev = f.rev;
+        assert!(f.again(Some("x")) && !f.again(Some("y")));
+        assert!(f.lines[0].due.is_some_and(|at| at <= Instant::now()) && f.lines[1].due.is_none());
+        assert_eq!((f.lost("x"), f.lost("y"), f.rev), ("正在连…", "没连上", rev + 1));
+        say(&mut f, "x", Err("ssh: connect to host x port 22: Operation timed out".into()));
+        f.poll(&o);
+        assert_eq!(f.lost("x"), "没连上");
+        // 正在问的等它问完，不再问一遍
+        let later = f.lines[0].due;
+        f.lines[0].asking = true;
+        assert!(f.again(Some("x")) && f.lines[0].due == later && f.lost("x") == "正在连…");
+        f.lines[0].asking = false;
         // 那台没装 EDITH：等人过去装，不自己试
         say(&mut f, "x", Err("bash: line 1: /root/.edith/bin/edith: No such file or directory".into()));
         f.poll(&o);
