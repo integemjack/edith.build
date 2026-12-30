@@ -520,6 +520,13 @@ impl State {
         self.follow_service();
         self.follow_viewer();
         self.follow_fetch();
+        self.follow_player();
+        let remade = std::mem::take(&mut self.brain.remade);
+        if !remade.is_empty() {
+            self.pictures.forget(|p| remade.contains(&self.brain.full(p)));
+            // 放着的接着放完；停着的下回放新的
+            self.player = self.player.take().filter(|p| p.on() || !remade.contains(&p.path));
+        }
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);
         }
@@ -795,12 +802,12 @@ impl State {
     /// 对话里的图：框里靠左上，没读到的先占着
     pub fn draw_pictures(&mut self, list: [f32; 4], quads: &mut Vec<Quad>) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
-        for (path, r) in std::mem::take(&mut self.chat.pictures) {
+        for (path, r, named) in std::mem::take(&mut self.chat.pictures) {
             match self.pictures.look(&path, false) {
                 Look::Ready(w, h) => {
                     let scale = self.scale();
                     let (w, h) = fit(w / scale.max(1.0), h / scale.max(1.0), r[2], r[3]);
-                    self.pictures.push(&path, false, [r[0], r[1] + r[3] - h, w, h], clip, 6.0);
+                    self.pictures.push(&path, false, [r[0], if named { r[1] + r[3] - h } else { r[1] }, w, h], clip, 6.0);
                 }
                 look => {
                     quads.push(Quad::fill(r, look::FILL1, 6.0, clip));

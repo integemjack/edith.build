@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use cosmic_text::{Cursor, FontSystem};
 
-use crate::{inside, look};
+use crate::{inside, look, player};
 use crate::doc::{self, Builder, Ctx, Kind, Line, Piece, META_CODE, META_LINK, META_STRIKE};
 use crate::gfx::{rgba, tint, Quad};
 use crate::icon::Icon;
@@ -106,6 +106,8 @@ pub enum Target {
     CopyCode(usize, usize),
     /// 放大看这张图
     Picture(String),
+    /// 放这个声音、视频，在放的停下
+    Media(String),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -136,8 +138,10 @@ pub struct Chat {
     clip: [f32; 4],
     /// 上一帧看得见的话：(第几条, 框)
     pub bubbles: Vec<(usize, [f32; 4])>,
-    /// 上一帧看得见的图：路径、留给它的框
-    pub pictures: Vec<(String, [f32; 4])>,
+    /// 上一帧看得见的图：路径、留给它的框、下面写着字没有
+    pub pictures: Vec<(String, [f32; 4], bool)>,
+    /// 露着的声音、视频放在哪
+    pub media: Vec<(String, [f32; 4])>,
     /// 最后一条的下沿、正文从哪开始（最后一条露着才有）
     pub end: Option<[f32; 2]>,
     /// 最后一条下面留多高：先是它那排按钮（在干的是离下一行多远），再是卡片（inset.rs）和「正在处理」（doing.rs）
@@ -182,6 +186,7 @@ impl Chat {
             clip: [0.0; 4],
             bubbles: Vec::new(),
             pictures: Vec::new(),
+            media: Vec::new(),
             end: None,
             foot: 24.0,
             low: 0.0,
@@ -736,6 +741,7 @@ impl Chat {
         self.shown.clear();
         self.bubbles.clear();
         self.pictures.clear();
+        self.media.clear();
         let clip = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
         let [x0, tw] = column(rect);
         self.clip = clip;
@@ -794,12 +800,14 @@ impl Chat {
                         let [x, y, w, h] = row_at(p);
                         draw_row(row, true, [tx + x, body_y + y, w, h], clip, self.mouse, text, quads);
                     }
-                    let y = body_y + p.y - doc::PIC_H - 6.0;
-                    if let Kind::Picture(path) = &p.kind
-                        && y < clip[3]
-                        && y + doc::PIC_H > clip[1]
-                    {
-                        self.pictures.push((path.clone(), [tx + p.x, y, doc::PIC_W, doc::PIC_H]));
+                    let Some((r, target)) = placed_media(p) else { continue };
+                    let r = [tx + r[0], body_y + r[1], r[2], r[3]];
+                    if r[1] < clip[3] && r[1] + r[3] > clip[1] {
+                        match target {
+                            Target::Picture(path) => self.pictures.push((path, r, !p.text().is_empty())),
+                            Target::Media(path) => self.media.push((path, r)),
+                            _ => {}
+                        }
                     }
                 }
             } else {
@@ -894,8 +902,8 @@ impl Chat {
                     let (cx, cw) = p.panel(w);
                     add(cx + cw - 38.0, p.y - doc::CODE_HEAD, 38.0, doc::CODE_HEAD, Target::CopyCode(i, k));
                 }
-                if let Kind::Picture(path) = &p.kind {
-                    add(p.x, p.y - doc::PIC_H - 6.0, doc::PIC_W, doc::PIC_H, Target::Picture(path.clone()));
+                if let Some(([x, y, w, h], target)) = placed_media(p) {
+                    add(x, y, w, h, target);
                 }
                 // 展开的那行里也有链接（提到的会话）：先认链接
                 for r in p.buffer.layout_runs().filter(|_| !p.links.is_empty()) {
@@ -1149,6 +1157,15 @@ pub fn draw_row(row: &doc::Row, icon: bool, [x, y, words, h]: [f32; 4], clip: [f
     }
     if !row.key.is_empty() {
         text.push(Src::Icon(if row.open { Icon::Expand } else { Icon::Right }, 14), at + 4.0, mid(14.0), clip, look::FAINT);
+    }
+}
+
+/// 图、能放的声音视频画在段里的哪、点了是什么
+fn placed_media(p: &Piece) -> Option<([f32; 4], Target)> {
+    match &p.kind {
+        Kind::Picture { path, .. } => Some(([p.x, p.y - doc::PIC_H - 6.0, doc::PIC_W, doc::PIC_H], Target::Picture(path.clone()))),
+        Kind::Media(path) => Some(([p.x, p.y - player::HIGH - 2.0, p.line_w, player::HIGH], Target::Media(path.clone()))),
+        _ => None,
     }
 }
 
@@ -1461,6 +1478,36 @@ mod tests {
         assert_eq!(chat.at_found(), Some(0));
         chat.find("没有的");
         assert_eq!(chat.at_found(), None);
+    }
+
+    /// 挨着的几张图放得下就并排，放不下换行；一张的、声音视频的各占一行，点得到
+    #[test]
+    fn pictures_stand_side_by_side() {
+        let mut fs = FontSystem::new();
+        let mut chat = Chat::new();
+        (chat.width, chat.clip) = (800.0, [0.0, 0.0, 800.0, 2000.0]);
+        let picture = |n: usize| Line::Picture { path: format!("{n}.png"), alt: String::new() };
+        let lines = vec![picture(0), Line::File("1.png".into()), picture(2), picture(3), Line::Media("说.mp3".into()), picture(4), picture(5), Line::File("念.wav".into()), Line::Body("好了".into())];
+        chat.push_message(MsgView { id: "h1".into(), user: false, lines }, false);
+        chat.layout_sync(0, &mut fs, 800.0);
+        chat.shown = vec![(0, 0.0, 0.0)];
+        let at: Vec<_> = chat.areas().into_iter().filter(|a| !matches!(a.1, Target::Toggle(_))).collect();
+        let (step, across) = (doc::PIC_W + 8.0, 3);
+        for (n, (r, target)) in at[..4].iter().enumerate() {
+            assert_eq!((target, r[0], r[2]), (&Target::Picture(format!("{n}.png")), (n % across) as f32 * step, doc::PIC_W));
+            assert_eq!(r[1] == at[0].0[1], n < across, "{at:?}");
+        }
+        let (heard, last) = (&at[4], &at[5]);
+        assert_eq!((&heard.1, heard.0[0], heard.0[2], heard.0[3]), (&Target::Media("说.mp3".into()), 0.0, player::WIDE, player::HIGH));
+        assert!(heard.0[1] >= at[3].0[1] + doc::PIC_H && last.0[1] >= heard.0[1] + player::HIGH && last.0[0] == 0.0, "{at:?}");
+        // 隔着别的：另起一排
+        assert_eq!((at[6].0[0], at[6].0[1]), (step, last.0[1]));
+        // 附件里的声音一样能放
+        assert_eq!(at[7].1, Target::Media("念.wav".into()));
+        // 窄了：一张一行，声音的跟着窄
+        chat.layout_sync(0, &mut fs, 300.0);
+        let at: Vec<_> = chat.areas().into_iter().filter(|a| !matches!(a.1, Target::Toggle(_))).collect();
+        assert!(at.windows(2).all(|two| two[0].0[1] < two[1].0[1]) && at.iter().all(|a| a.0[0] == 0.0 && a.0[2] <= 300.0), "{at:?}");
     }
 
     #[test]

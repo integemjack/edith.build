@@ -379,7 +379,7 @@ impl State {
             true if change.is_some() => self.brain.look_diff(&full),
             // 全撤回了：不再是改动
             true => self.open_file(&path, 0, false),
-            false if brain::is_image(&path) => self.pictures.forget(&path),
+            false if brain::is_image(&path) => self.pictures.forget(|p| p == path),
             false => self.brain.read_file(&path),
         }
     }
@@ -964,7 +964,13 @@ impl State {
         let far = self.place.as_ref().is_some_and(|p| p.host.is_some());
         if !note.is_empty() {
             let y = self.middle(&note, r);
-            if let Some(label) = opens.then(|| self.open_label(&path)).flatten() {
+            if opens && crate::player::media(&path).is_some() {
+                let w = crate::player::WIDE.min(r[2] - 24.0);
+                let card = [r[0] + (r[2] - w) / 2.0, y + 32.0, w, crate::player::HIGH];
+                self.draw_player(&path, card, NO_CLIP, quads);
+                self.hits.push((card, Hit::OpenFile));
+                self.name(&self.play_label(&path), card, None);
+            } else if let Some(label) = opens.then(|| self.open_label(&path)).flatten() {
                 let w = self.button_w(&label, Hit::OpenFile, look::TINT);
                 self.button(r[0] + (r[2] - w) / 2.0, y + 32.0, &label, look::TINT, look::INK, Hit::OpenFile, quads);
             } else if far && (size > 0 || note == crate::brain::TOO_BIG) {

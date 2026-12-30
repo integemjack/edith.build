@@ -418,11 +418,11 @@ pub struct Rate {
 }
 
 impl Rate {
-    fn new(from: u32, to: u32) -> Rate {
+    pub fn new(from: u32, to: u32) -> Rate {
         Rate { step: from as f64 / to as f64, at: 0.0, last: 0.0, sum: 0.0, n: 0 }
     }
 
-    fn push(&mut self, v: f32, mut out: impl FnMut(f32)) {
+    pub fn push(&mut self, v: f32, mut out: impl FnMut(f32)) {
         if self.step > 1.0 {
             (self.sum, self.n) = (self.sum + v, self.n + 1);
             self.at += 1.0;

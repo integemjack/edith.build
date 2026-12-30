@@ -415,6 +415,7 @@ impl State {
                             Target::Link(url) => url.clone(),
                             Target::CopyCode(..) => "复制代码".into(),
                             Target::Picture(path) => format!("图 {}", path.rsplit(['/', '\\']).next().unwrap_or(path)),
+                            Target::Media(path) => self.play_label(path),
                         }),
                         Hit::Lane(who) => self.panel.tree.s.agents.get(who).map_or(String::new(), |a| a.name.clone()),
                         _ => name.map(|n| n.word.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| if written.is_empty() { plain(hit).into() } else { written.clone() }),

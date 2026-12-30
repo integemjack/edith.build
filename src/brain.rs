@@ -105,6 +105,8 @@ pub struct Tool {
     pub lines: Option<(u64, u64)>,
     pub arguments: Value,
     pub result: String,
+    /// 读到的、写出来的图片、声音、视频（那台机器上的路径）
+    pub media: Vec<String>,
     /// 前面放哪个图标（没说照名字认）
     pub icon: Option<Icon>,
 }
@@ -1077,6 +1079,8 @@ pub struct Brain {
     pub stale: bool,
     /// 智能体又做完了一步：改动可能多了（文件卡片开着才去问）
     pub stepped: bool,
+    /// 刚写出来的图片、声音、视频：原来就有的那份不能再用了
+    pub remade: Vec<String>,
     /// 数据目录里各样东西占多少；没有是还没算好、或者那台的 edith 旧了不会
     pub space: Option<Space>,
     /// 密钥库里有哪些（那台的 edith 旧了不会列是 None）；刚才那句话里贴着的收成了哪几个
@@ -1267,6 +1271,7 @@ impl Brain {
             leveling: HashSet::new(),
             stale: false,
             stepped: false,
+            remade: Vec::new(),
             space: None,
             secrets: None,
             kept: None,
@@ -4398,6 +4403,11 @@ impl Brain {
                     return;
                 }
                 live.step(kind, data, at);
+                if kind == "result"
+                    && let Some(t) = tool_mut(reply_of(live), data["id"].as_str().unwrap_or("")).filter(|t| t.name != "read_file")
+                {
+                    self.remade.extend(t.media.iter().cloned());
+                }
                 if !live.whole {
                     live.tail.push(p.clone());
                 }
@@ -4459,6 +4469,7 @@ fn apply(m: &mut Msg, kind: &str, d: &Value) {
             if let Some(t) = tool_mut(m, &s("id")) {
                 t.status = if d["ok"] == true { "完成" } else { result_status(&text).unwrap_or("失败") };
                 t.lines = lines_of(&d["lines"]);
+                t.media = media_of(&d["media"]);
                 t.result = text;
             }
         }
@@ -4502,6 +4513,10 @@ pub fn parsed(arguments: &Value) -> Value {
 
 fn lines_of(v: &Value) -> Option<(u64, u64)> {
     Some((v["added"].as_u64().unwrap_or(0), v["removed"].as_u64().unwrap_or(0))).filter(|l| *l != (0, 0))
+}
+
+fn media_of(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|path| Some(path.as_str()?.to_string())).collect()
 }
 
 fn tool_mut<'a>(m: &'a mut Msg, want: &str) -> Option<&'a mut Tool> {
@@ -4593,13 +4608,27 @@ fn asked(t: &Tool) -> String {
     }
 }
 
-/// 单独一行的图：`![说明](路径)`，是大脑那台上的文件才算（网上的不自动去取）
+/// 单独一行的图、声音、视频：`![说明](路径)`（声音、视频前面没有叹号也算），是大脑那台上的文件才算（网上的不自动去取）
 fn picture(line: &str) -> Option<Line> {
-    let (alt, rest) = line.trim().strip_prefix("![")?.split_once("](")?;
+    let line = line.trim();
+    let (alt, rest) = line.strip_prefix('!').unwrap_or(line).strip_prefix('[')?.split_once("](")?;
     let target = rest.strip_suffix(')')?;
     let target = target.split_once(" \"").map_or(target, |t| t.0).trim().trim_start_matches('<').trim_end_matches('>');
     let path = target.strip_prefix("file://").unwrap_or(target).replace("%20", " ");
-    (!path.contains("://") && !path.contains("](") && is_image(&path)).then(|| Line::Picture { path, alt: alt.to_string() })
+    if path.contains("://") || path.contains("](") {
+        return None;
+    }
+    let image = is_image(&path) && line.starts_with('!');
+    showing(path, alt).filter(|one| image || matches!(one, Line::Media(_)))
+}
+
+/// 一个文件怎么放：图画出来，声音、视频能放；别的是 None
+fn showing(path: String, alt: &str) -> Option<Line> {
+    match () {
+        _ if is_image(&path) => Some(Line::Picture { path, alt: alt.to_string() }),
+        _ if crate::player::media(&path).is_some() => Some(Line::Media(path)),
+        _ => None,
+    }
 }
 
 /// 工具参数里最说明问题的一项
@@ -4631,6 +4660,8 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
             "user" if content(item).starts_with("（系统提示）") && !content(item).starts_with("（系统提示）这里原来的图片") => {
                 torn = content(item).contains("从断点处接着写");
             }
+            // 读到的图、网页的截图：跟在工具结果后面递给模型看的
+            "user" if content(item).starts_with("［工具图片］") => {}
             "user" => {
                 let text = content(item);
                 if let Some(note) = aside(&text, &format!("h{}", base + i)) {
@@ -4717,6 +4748,7 @@ pub fn history(items: &[Value], base: usize) -> Vec<Msg> {
         for (step, at) in steps.iter().zip(whose) {
             let Some(t) = at.map(|at| &mut tools[at]) else { continue };
             t.lines = lines_of(&step["lines"]);
+            t.media = media_of(&step["media"]);
             if step["ok"] == false && ["完成", "没做完"].contains(&t.status) {
                 t.status = "失败";
             }
@@ -4958,6 +4990,8 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
     let mut lines: Vec<Line> = Vec::new();
     let runs = runs(m, agents, writing, how);
     let thought = thinking(m).filter(|_| writing);
+    // 画过了的不再画：回答里自己贴着的、前面哪一步放过的
+    let mut seen: Vec<String> = m.blocks.iter().filter_map(|b| if let Block::Text(t) = b { Some(t) } else { None }).flat_map(|t| t.lines()).filter_map(picture).map(path_of).collect();
     let gap = |lines: &mut Vec<Line>| {
         if lines.last().is_some_and(|l| !matches!(l, Line::Body(t) if t.is_empty())) {
             lines.push(Line::Body(String::new()));
@@ -4973,6 +5007,10 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                 lines.push(Line::Row(Box::new(folded(m, run, how))));
             }
             if !how.open.contains(&run_key(m, run)) {
+                if n == run[0] {
+                    let all = run.iter().filter_map(|n| step(m, *n)).flat_map(media).collect();
+                    gallery(&mut lines, all, &mut seen);
+                }
                 continue;
             }
         }
@@ -5025,8 +5063,7 @@ pub fn view(m: &Msg, agents: &[(usize, Tool)], writing: bool, how: &How) -> MsgV
                     gap(&mut lines);
                 }
                 put(&mut lines, t, run.is_some(), how);
-                let told = |path: &str| m.blocks.iter().any(|b| matches!(b, Block::Text(t) if t.lines().any(|l| picture(l).is_some_and(|p| matches!(p, Line::Picture { path: own, .. } if own == path)))));
-                lines.extend(drawn(t).filter(|p| !told(p)).map(|p| Line::Picture { path: p.to_string(), alt: String::new() }));
+                gallery(&mut lines, media(t), &mut seen);
             }
             Block::Middle(t, rule) => lines.push(Line::Middle(t.clone(), *rule)),
             Block::Press(label, key) => lines.push(Line::Press(label.clone(), key.clone())),
@@ -5072,10 +5109,41 @@ fn body(lines: &mut Vec<Line>, text: &str) {
     }));
 }
 
-/// 画出来的图（结果里「文件：…」那几行）：不用等它在回答里贴，就画在那行下面
-fn drawn(t: &Tool) -> impl Iterator<Item = &str> {
-    let lines = if t.name.ends_with("generate_image") { t.result.as_str() } else { "" };
-    lines.lines().filter_map(|l| l.strip_prefix("文件：")).map(str::trim).filter(|p| is_image(p))
+/// 这一步读到的、写出来的图片、声音、视频：不用等它在回答里贴，就放在那行下面。
+/// 旧的 edith 不报：能力结果里「文件：…」那几行、读的那个文件。网页的截图是它自己看的，不放
+fn media(t: &Tool) -> Vec<&str> {
+    if !t.media.is_empty() || t.status != "完成" || t.name.contains("browser") {
+        return t.media.iter().map(String::as_str).collect();
+    }
+    match t.name.as_str() {
+        "read_file" => t.arguments["path"].as_str().into_iter().collect(),
+        "run_shell" => Vec::new(),
+        _ => t.result.lines().filter_map(|l| l.strip_prefix("文件：")).map(str::trim).collect(),
+    }
+}
+
+/// 接在一步（收着的几步）下面放出来：放过了的不再放。一步最多报 9 个，几步收在一起的也只放这么多
+fn gallery(lines: &mut Vec<Line>, all: Vec<&str>, seen: &mut Vec<String>) {
+    // 回答里写的多半是工作目录里的相对路径
+    let same = |own: &str, path: &str| own == path || path.replace('\\', "/").ends_with(&format!("/{}", own.trim_start_matches("./").replace('\\', "/")));
+    let mut left = 9;
+    for path in all {
+        if left == 0 || seen.iter().any(|own| same(own, path)) {
+            continue;
+        }
+        if let Some(line) = showing(path.to_string(), "") {
+            lines.push(line);
+            left -= 1;
+        }
+        seen.push(path.to_string());
+    }
+}
+
+fn path_of(line: Line) -> String {
+    match line {
+        Line::Picture { path, .. } | Line::Media(path) => path,
+        _ => String::new(),
+    }
 }
 
 /// 一次工具调用、一个子智能体的那行写什么：名字、说明
@@ -5368,7 +5436,7 @@ pub mod tests {
 
     fn lines(m: &Msg, agents: &[(usize, Tool)]) -> Vec<String> {
         let text = |l: Line| match l {
-            Line::Picture { path, .. } => path,
+            Line::Picture { path, .. } | Line::Media(path) => path,
             Line::Body(t) | Line::Note(t) | Line::Cap(t) | Line::Middle(t, _) | Line::Press(t, _) | Line::File(t) => t,
             Line::Detail { text, .. } => text,
             Line::Row(r) => format!("{}{}{}", r.says(), r.lines.map(|(a, r)| format!(" · +{a} −{r}")).unwrap_or_default(), if r.count.is_empty() { String::new() } else { format!(" · {}", r.count) }),
@@ -6453,6 +6521,32 @@ pub mod tests {
         assert_eq!((b.returned.take().as_deref(), b.unsaid.pop(), b.after.len()), (Some("只聊天 戊"), Some(("别的".to_string(), ("己".to_string(), vec!["/那台/图.png".to_string()]))), 0));
     }
 
+    /// 读到的、命令写出来的图片和声音：当时就露出来，重新打开还在；写过的说一声，留着的那份好作废
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn hands_over_what_was_read_and_written() {
+        let w = World::new("media");
+        let work = w.root.join("work");
+        image::DynamicImage::new_rgb8(4, 3).save(work.join("有.png")).unwrap();
+        std::fs::write(work.join("说.wav"), "RIFF").unwrap();
+        let mut b = w.client();
+        until(&mut [&mut b], "报模型", |b| b[0].modern());
+        b.choose(Pref::Mode, "full");
+        say(&mut b, r#"一起做 [{"name":"read_file","arguments":{"path":"有.png"}},{"name":"read_file","arguments":{"path":"说.wav"}}]"#);
+        assert!(b.remade.is_empty());
+        let copy = if cfg!(windows) { "Copy-Item 有.png 新.png" } else { "cp 有.png 新.png" };
+        say(&mut b, &format!("调用工具 run_shell 参数 {}", json!({ "command": copy })));
+        let seen = |b: &Brain| {
+            let how = How { open: &HashSet::new(), full: false, asks: Vec::new() };
+            let lines = b.messages().0.into_iter().flat_map(|m| view(m, &[], false, &how).lines).collect::<Vec<_>>();
+            lines.into_iter().filter_map(|l| if let Line::Picture { path, .. } | Line::Media(path) = l { Some(crate::places::leaf(&path).to_string()) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(&b), ["有.png", "说.wav", "新.png"]);
+        assert_eq!(b.remade.iter().map(|p| crate::places::leaf(p)).collect::<Vec<_>>(), ["新.png"]);
+        same_after_reopen(&mut b);
+        assert_eq!(seen(&b), ["有.png", "说.wav", "新.png"]);
+    }
+
     /// 新开的一段，第一句还没交到就翻走了，又翻回来：断着、正交着都行，还是那段，只说一遍
     #[test]
     #[ignore = "要 edith 的程序"]
@@ -7118,6 +7212,68 @@ pub mod tests {
         assert_eq!((&stored(&b)[..10], &ids(&b)[..10]), (&all[..], &all_ids[..]));
     }
 
+    /// 读到的、写出来的图片、声音、视频接在那一步下面；收成一行的接在那行下面；放过了的、回答里自己贴着的不再放
+    #[test]
+    fn plays_what_was_read_and_written() {
+        let step = |id: &str, name: &str, media: &[&str]| {
+            let media = media.iter().map(|p| p.to_string()).collect();
+            Tool { id: id.into(), name: name.into(), status: "完成", arguments: json!({ "path": "图.png" }), media, ..Tool::default() }
+        };
+        let see = |tools: Vec<Tool>, answer: &str, open: &[&str]| {
+            let mut blocks: Vec<Block> = tools.into_iter().map(|t| Block::Tool(Box::new(t))).collect();
+            blocks.push(Block::Text(answer.into()));
+            let open = open.iter().map(|k| k.to_string()).collect();
+            let v = view(&Msg::new("m".into(), false, blocks), &[], false, &How { open: &open, full: false, asks: Vec::new() });
+            let brief = |l: &Line| match l {
+                Line::Row(r) if r.count.is_empty() => r.title.clone(),
+                Line::Row(r) => r.count.clone(),
+                Line::Picture { path, .. } => format!("图{path}"),
+                Line::Media(path) => format!("放{path}"),
+                Line::Body(t) => t.clone(),
+                other => format!("{other:?}"),
+            };
+            v.lines.iter().map(brief).filter(|l| !l.is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(see(vec![step("a", "run_shell", &["/w/图.png", "/w/说.mp3", "/w/片.MOV", "/w/别的.txt"])], "好了", &[]), ["跑命令", "图/w/图.png", "放/w/说.mp3", "放/w/片.MOV", "好了"]);
+        // 收着的两步：都接在那一行下面，一样的只放一遍；点开了的各在各的下面
+        let two = || vec![step("a", "run_shell", &["/w/图.png"]), step("b", "read_file", &["/w/图.png", "/w/说.mp3"])];
+        assert_eq!(see(two(), "好了", &[]), ["2 步", "图/w/图.png", "放/w/说.mp3", "好了"]);
+        assert_eq!(see(two(), "好了", &[&format!("a{}", crate::opened::RUN)]), ["2 步", "跑命令", "图/w/图.png", "读文件", "放/w/说.mp3", "好了"]);
+        // 回答里贴着的（相对路径、反斜杠写的也认得出是同一个）、只有链接的声音
+        assert_eq!(see(two(), "看：\n![图](./图.png)\n[听一下](说.mp3)", &[]), ["2 步", "看：", "图./图.png", "放说.mp3"]);
+        assert_eq!(see(vec![step("a", "run_shell", &["C:\\w\\图.png"])], "![图](图.png)", &[]), ["跑命令", "图图.png"]);
+        assert_eq!(see(vec![step("a", "run_shell", &["/w/大图.png"])], "![图](图.png)", &[]), ["跑命令", "图/w/大图.png", "图图.png"]);
+        // 很多张只放前面几张
+        let many: Vec<String> = (0..12).map(|n| format!("/w/{n}.png")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(see(vec![step("a", "run_shell", &many[..8]), step("b", "run_shell", &many[8..])], "", &[]).len(), 10);
+        // 旧的 edith 不报：读的那张图、能力结果里写着的文件；没读成的、网页的截图、命令打出来的字不算
+        let old = |name: &str, status: &'static str| Tool { status, result: "好了\n文件：/m/说.wav".into(), ..step("a", name, &[]) };
+        assert_eq!(see(vec![old("read_file", "完成")], "", &[]), ["读文件", "图图.png"]);
+        assert_eq!(see(vec![old("friday__speak", "完成")], "", &[])[1..], ["放/m/说.wav"]);
+        for (name, status) in [("read_file", "失败"), ("run_shell", "完成"), ("friday__browser_open", "完成")] {
+            assert_eq!(see(vec![old(name, status)], "", &[]).len(), 1, "{name}");
+        }
+        // 事件里报的、存档里记着的
+        let mut m = Msg::new("m".into(), false, Vec::new());
+        apply(&mut m, "tool", &json!({ "id": "a", "name": "run_shell", "arguments": {} }));
+        apply(&mut m, "result", &json!({ "id": "a", "ok": true, "text": "", "media": ["/w/图.png"] }));
+        let kept = history(
+            &[
+                json!({ "role": "user", "content": "看看", "x_edith_at": 1 }),
+                json!({ "role": "assistant", "tool_calls": [{ "id": "a", "function": { "name": "run_shell", "arguments": "{}" } }] }),
+                json!({ "role": "tool", "tool_call_id": "a", "content": "" }),
+                json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "file:///w/图.png" } }, { "type": "text", "text": "［工具图片］上面是工具给的图" }] }),
+                json!({ "role": "assistant", "content": "好了", "x_edith_steps": [{ "type": "tool", "call": "a", "at": 2, "ok": true, "media": ["/w/图.png"] }] }),
+            ],
+            0,
+        );
+        assert_eq!(kept.iter().map(|m| m.user).collect::<Vec<_>>(), [true, false]);
+        for m in [&mut m, &mut { kept }[1]] {
+            assert_eq!(tool_mut(m, "a").unwrap().media, ["/w/图.png"]);
+        }
+    }
+
     #[test]
     fn pictures_in_answers_and_asked_rows() {
         // 画的图直接画出来；回答里贴了同一张的不画两遍；工具行写人看的名字
@@ -7132,7 +7288,8 @@ pub mod tests {
         assert_eq!((tool_title("github__list_issues"), tool_title("run_shell"), tool_title("friday__别的")), ("github · list_issues".into(), "跑命令".into(), "别的".into()));
         assert_eq!(picture("  ![图 一](<out/a b.png>)"), Some(Line::Picture { path: "out/a b.png".into(), alt: "图 一".into() }));
         assert_eq!(picture("![x](file:///w/a%20b.jpg \"题\")"), Some(Line::Picture { path: "/w/a b.jpg".into(), alt: "x".into() }));
-        for other in ["![x](https://a.com/x.png)", "看 ![x](a.png)", "![x](a.txt)", "![x](a.png", "![a](a.png) ![b](b.png)"] {
+        assert_eq!([picture("![](a.mp4)"), picture("[听](b.wav)")], [Some(Line::Media("a.mp4".into())), Some(Line::Media("b.wav".into()))]);
+        for other in ["![x](https://a.com/x.png)", "[x](a.png)", "[听](https://a.com/b.wav)", "看 [听](b.wav)", "看 ![x](a.png)", "![x](a.txt)", "![x](a.png", "![a](a.png) ![b](b.png)"] {
             assert_eq!(picture(other), None, "{other}");
         }
         let mut t = Tool { name: "ask_user".into(), brief: "哪种".into(), status: "在跑", ..Tool::default() };

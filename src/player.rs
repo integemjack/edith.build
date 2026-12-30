@@ -1,0 +1,579 @@
+//! 对话里的声音和视频：读到的、写出来的、合成的，接在那一步下面，能直接放。
+//! 声音就在这里放：symphonia 解，喇叭 macOS、Windows 用 cpal，Linux 用 pacat（同 voice.rs）。边解边放，长的不全装进内存。
+//! 视频、这里解不了的声音交给系统的程序（opener.rs）。那台机器上的先取回来。
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::gfx::Quad;
+use crate::icon::Icon;
+use crate::places::leaf;
+use crate::text::Src;
+use crate::voice::Rate;
+use crate::{State, inside, look, opener};
+
+/// 一张多宽多高
+pub const WIDE: f32 = 300.0;
+pub const HIGH: f32 = 52.0;
+/// 先解好几秒
+const AHEAD: usize = 2;
+/// 停了这么久就把喇叭还给系统
+const IDLE: Duration = Duration::from_secs(5);
+/// 进度多久画一次
+const STEP: Duration = Duration::from_millis(200);
+/// 不用设备自己的采样率时（pacat）
+const PIPE: u32 = 48000;
+
+/// 能放的是哪一种：声音、视频；别的是 None
+pub fn media(path: &str) -> Option<&'static str> {
+    opener::kind(path).filter(|kind| ["声音", "视频"].contains(kind))
+}
+
+/// 正在放的一盘
+#[derive(Default)]
+struct Tape {
+    /// 解好、还没放的（左、右）
+    ready: VecDeque<[f32; 2]>,
+    /// 放到第几秒、一共几秒（不知道是 0）
+    at: f64,
+    long: f64,
+    seek: Option<f64>,
+    on: bool,
+    /// 解到头了
+    done: bool,
+    /// 放完了：再点从头来
+    ended: bool,
+    over: bool,
+    /// 放不了，为什么
+    why: Option<String>,
+}
+
+struct Deck {
+    tape: Mutex<Tape>,
+    moved: Condvar,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Deck {
+    fn tape(&self) -> MutexGuard<'_, Tape> {
+        self.tape.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fail(&self, why: String) {
+        let mut t = self.tape();
+        (t.why, t.on) = (Some(why), false);
+        drop(t);
+        (self.wake)();
+    }
+
+    /// 喇叭要一截：停着、还没解出来的给静音
+    fn fill(&self, out: &mut [f32], channels: usize, rate: u32) {
+        out.fill(0.0);
+        let mut t = self.tape();
+        if !t.on {
+            return;
+        }
+        let mut n = 0;
+        for frame in out.chunks_exact_mut(channels) {
+            let Some([left, right]) = t.ready.pop_front() else { break };
+            n += 1;
+            match frame {
+                [one] => *one = (left + right) / 2.0,
+                [l, r, ..] => (*l, *r) = (left, right),
+                [] => {}
+            }
+        }
+        t.at += n as f64 / rate as f64;
+        if t.done && t.ready.is_empty() {
+            (t.on, t.ended) = (false, true);
+            (self.wake)();
+        }
+        self.moved.notify_all();
+    }
+}
+
+/// 放着的声音；丢掉就停
+pub struct Player {
+    /// 那台机器上的哪个文件
+    pub path: String,
+    /// 在哪段会话里点的
+    of: Option<String>,
+    /// 取回来放在哪了：这里放不了时交给系统
+    file: PathBuf,
+    deck: Arc<Deck>,
+    due: Instant,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.deck.tape().over = true;
+        self.deck.moved.notify_all();
+    }
+}
+
+impl Player {
+    pub fn new(path: String, of: Option<String>, file: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Player {
+        let deck = Arc::new(Deck { tape: Mutex::new(Tape { on: true, ..Tape::default() }), moved: Condvar::new(), wake: Box::new(wake) });
+        let (d, f) = (deck.clone(), file.clone());
+        std::thread::Builder::new()
+            .name("player".into())
+            .spawn(move || {
+                if let Err(why) = roll(&d, &f) {
+                    d.fail(why);
+                }
+            })
+            .expect("起不了线程");
+        Player { path, of, file, deck, due: Instant::now() }
+    }
+
+    pub fn on(&self) -> bool {
+        self.deck.tape().on
+    }
+
+    /// 放到第几秒、一共几秒
+    pub fn at(&self) -> (f64, f64) {
+        let t = self.deck.tape();
+        (if t.long > 0.0 { t.at.min(t.long) } else { t.at }, t.long)
+    }
+
+    /// 停着的接着放，放着的停；放完了的从头
+    pub fn flip(&self) {
+        let mut t = self.deck.tape();
+        t.on = !t.on;
+        if t.on && t.ended {
+            t.to(0.0);
+        }
+        drop(t);
+        self.deck.moved.notify_all();
+    }
+
+    /// 跳到第几秒
+    pub fn seek(&self, at: f64) {
+        self.deck.tape().to(at);
+        self.deck.moved.notify_all();
+    }
+}
+
+impl Tape {
+    fn to(&mut self, at: f64) {
+        self.ready.clear();
+        (self.at, self.seek, self.done, self.ended) = (at, Some(at), false, false);
+    }
+}
+
+/// 一直到不要了：该出声时开着喇叭，前面不够了就接着解
+fn roll(deck: &Arc<Deck>, file: &Path) -> Result<(), String> {
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::{SeekMode, SeekTo, TrackType, probe::Hint};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::units::Time;
+
+    let bad = |e: Error| format!("放不了：{e}");
+    let ending = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let open = std::fs::File::open(file).map_err(|e| format!("打不开：{e}"))?;
+    let mut hint = Hint::new();
+    hint.with_extension(&ending);
+    let source = MediaSourceStream::new(Box::new(open), Default::default());
+    let mut format = symphonia::default::get_probe().probe(&hint, source, Default::default(), Default::default()).map_err(bad)?;
+    let track = format.default_track(TrackType::Audio).ok_or("这个文件里没有声音")?;
+    let (id, base) = (track.id, track.time_base);
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("这个文件里没有声音")?;
+    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &Default::default()).map_err(bad)?;
+    let seconds = |ts: i64| base.map_or(0.0, |b| ts as f64 * b.numer.get() as f64 / b.denom.get() as f64);
+    let long = match (track.duration, track.num_frames, params.sample_rate) {
+        (Some(d), ..) if base.is_some() => seconds(d.get() as i64),
+        (_, Some(n), Some(rate)) => n as f64 / rate as f64,
+        _ => 0.0,
+    };
+    deck.tape().long = long;
+    (deck.wake)();
+
+    let mut speaker: Option<(Box<dyn std::any::Any>, u32)> = None;
+    let (mut quiet, mut part, mut rates) = (Instant::now(), Vec::<f32>::new(), None);
+    loop {
+        let mut t = deck.tape();
+        if t.over {
+            return Ok(());
+        }
+        if t.on {
+            quiet = Instant::now();
+        }
+        let (on, idle) = (t.on, quiet.elapsed() > IDLE);
+        if on && speaker.is_none() || idle && speaker.is_some() {
+            drop(t);
+            speaker = if on { Some(open_speaker(deck)?) } else { None };
+            continue;
+        }
+        let Some(&(_, rate)) = speaker.as_ref() else {
+            drop(deck.moved.wait(t));
+            continue;
+        };
+        if let Some(at) = t.seek.take() {
+            drop(t);
+            let time = Time::try_from_secs_f64(at).unwrap_or_default();
+            let to = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(id) });
+            decoder.reset();
+            rates = None;
+            let mut t = deck.tape();
+            match to {
+                // 又跳了一次的按新的来
+                _ if t.seek.is_some() => {}
+                Ok(to) if base.is_some() => t.at = seconds(to.actual_ts.get()),
+                Ok(_) => {}
+                Err(_) => (t.done, t.on, t.ended) = (true, false, true),
+            }
+            continue;
+        }
+        if t.done || t.ready.len() > AHEAD * rate as usize {
+            drop(deck.moved.wait_timeout(t, Duration::from_millis(200)));
+            continue;
+        }
+        drop(t);
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            // 后面坏了的，放到坏的地方为止
+            _ => {
+                let mut t = deck.tape();
+                if t.seek.is_none() {
+                    if t.at == 0.0 && t.ready.is_empty() {
+                        return Err("放不了：没解出声音".into());
+                    }
+                    t.done = true;
+                }
+                continue;
+            }
+        };
+        if packet.track_id != id {
+            continue;
+        }
+        let Ok(sound) = decoder.decode(&packet) else { continue };
+        let (from, n) = (sound.spec().rate(), sound.spec().channels().count().max(1));
+        sound.copy_to_vec_interleaved(&mut part);
+        let pair = rates.get_or_insert_with(|| [Rate::new(from, rate), Rate::new(from, rate)]);
+        let mut sides = [Vec::new(), Vec::new()];
+        for frame in part.chunks_exact(n) {
+            for (side, out) in sides.iter_mut().enumerate() {
+                pair[side].push(frame[side.min(n - 1)], |v| out.push(v));
+            }
+        }
+        let mut t = deck.tape();
+        // 正解着又跳走了：这一截不要
+        if t.seek.is_none() {
+            t.ready.extend(sides[0].iter().zip(&sides[1]).map(|(l, r)| [*l, *r]));
+        }
+    }
+}
+
+/// 开喇叭，返回它的采样率；丢掉就关
+fn open_speaker(deck: &Arc<Deck>) -> Result<(Box<dyn std::any::Any>, u32), String> {
+    // 测试里不出声，也不看环境变量：那是别的测试设给通话的
+    if let Some(line) = if cfg!(test) { Some("cat > /dev/null".into()) } else { std::env::var("EDITH_SPEAKER").ok() } {
+        return pipe(deck, &["sh".into(), "-c".into(), line]);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    return device(deck);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pipe(deck, &["pacat", "--raw", "--format=s16le", "--channels=2", &format!("--rate={PIPE}"), "--latency-msec=60"].map(String::from))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn device(deck: &Arc<Deck>) -> Result<(Box<dyn std::any::Any>, u32), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let why = |e: cpal::Error| format!("用不了喇叭：{e}");
+    let speaker = cpal::default_host().default_output_device().ok_or("没有喇叭")?;
+    let want = speaker.default_output_config().map_err(why)?;
+    if want.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!("不会用这种声音设备（{:?}）", want.sample_format()));
+    }
+    let (channels, rate, d, lost) = (want.channels() as usize, want.sample_rate(), deck.clone(), deck.clone());
+    let failed = move |e: cpal::Error| {
+        if !matches!(e.kind(), cpal::ErrorKind::Xrun) {
+            lost.fail(format!("声音设备断了：{e}"));
+        }
+    };
+    let stream = speaker.build_output_stream(want.config(), move |data: &mut [f32], _: &cpal::OutputCallbackInfo| d.fill(data, channels, rate), failed, None).map_err(why)?;
+    stream.play().map_err(why)?;
+    Ok((Box::new(stream), rate))
+}
+
+/// 一条命令当喇叭：往它的标准输入写，按放的快慢写
+struct Pipe(std::process::Child, Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn pipe(deck: &Arc<Deck>, line: &[String]) -> Result<(Box<dyn std::any::Any>, u32), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = crate::net::command(&line[0]);
+    command.args(&line[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = crate::net::spawn(&mut command).map_err(|_| format!("没有 {}：装上 pulseaudio-utils 就能放声音", line[0]))?;
+    let mut to = child.stdin.take().unwrap();
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d, gone) = (deck.clone(), over.clone());
+    std::thread::spawn(move || {
+        let (mut out, mut next) = ([0f32; PIPE as usize / 50 * 2], Instant::now());
+        while !gone.load(std::sync::atomic::Ordering::Relaxed) {
+            d.fill(&mut out, 2, PIPE);
+            let bytes: Vec<u8> = out.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+            if to.write_all(&bytes).is_err() {
+                if !gone.load(std::sync::atomic::Ordering::Relaxed) {
+                    d.fail("声音设备断了".into());
+                }
+                return;
+            }
+            next += Duration::from_millis(20);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    });
+    Ok((Box::new(Pipe(child, over)), PIPE))
+}
+
+/// 1:05、1:02:09
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+impl State {
+    /// 在哪段里点的：翻去别处就不放了
+    pub fn stage(&self) -> Option<String> {
+        if self.at_aide() { Some("@".into()) } else { self.brain.current().map(str::to_string) }
+    }
+
+    /// 正在响的是它
+    pub fn sounds(&self, full: &str) -> bool {
+        self.player.as_ref().is_some_and(|p| p.path == full && p.on())
+    }
+
+    /// 点了对话里的一张、文件卡片上的「播放」「打开」：声音就在这里放，别的交给系统；那台机器上的先取回来
+    pub fn play(&mut self, path: &str) {
+        let path = self.brain.full(path);
+        self.window.request_redraw();
+        if let Some(player) = self.player.as_ref().filter(|p| p.path == path) {
+            // 点在进度条上的是跳过去
+            match self.bars.iter().find(|b| b.1 == path && inside(b.0, self.mouse.0, self.mouse.1)) {
+                Some((bar, _)) => player.seek(player.at().1 * ((self.mouse.0 - bar[0]) / bar[2]).clamp(0.0, 1.0) as f64),
+                None => player.flip(),
+            }
+        } else if self.place.as_ref().is_some_and(|p| p.host.is_none()) {
+            self.put_on_deck(path.clone(), PathBuf::from(path));
+        } else {
+            self.player = None;
+            self.fetch_there(&path, false);
+            self.playing = self.brain.fetch.as_ref().filter(|f| f.path == path).map(|_| (path, self.stage()));
+        }
+    }
+
+    /// 文件在这台上了
+    pub fn put_on_deck(&mut self, path: String, file: PathBuf) {
+        self.player = None;
+        if media(&path) == Some("声音") {
+            let proxy = self.proxy.clone();
+            self.player = Some(Player::new(path, self.stage(), file, move || _ = proxy.send_event(crate::UserEvent::Wake)));
+        } else if let Err(why) = opener::open_file(&file) {
+            self.say(why);
+        }
+    }
+
+    /// 放着的：进度跟着走；翻走了停下；这里放不了的交给系统
+    pub fn follow_player(&mut self) {
+        let stage = self.stage();
+        let Some(player) = &mut self.player else { return };
+        if player.of != stage {
+            self.player = None;
+            return;
+        }
+        let why = player.deck.tape().why.take();
+        if let Some(why) = why {
+            let file = player.file.clone();
+            self.player = None;
+            if let Err(e) = opener::open_file(&file) {
+                self.say(format!("{why}；{e}"));
+            }
+            self.window.request_redraw();
+        } else if player.on() {
+            let now = Instant::now();
+            if player.due <= now {
+                player.due = now + STEP;
+                self.window.request_redraw();
+            }
+            let due = self.player.as_ref().unwrap().due;
+            self.wake_by(due);
+        }
+    }
+
+    /// 那一张念出来是什么
+    pub fn play_label(&self, path: &str) -> String {
+        format!("{} {}", self.open_label(path).unwrap_or_default(), leaf(path))
+    }
+
+    /// 对话里露着的几张
+    pub fn draw_media(&mut self, list: [f32; 4], quads: &mut Vec<Quad>) {
+        let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
+        for (path, r) in std::mem::take(&mut self.chat.media) {
+            self.draw_player(&path, r, clip, quads);
+        }
+    }
+
+    /// 一张：左边放、停，右边名字，下面进度
+    pub fn draw_player(&mut self, path: &str, r: [f32; 4], clip: [f32; 4], quads: &mut Vec<Quad>) {
+        let full = self.brain.full(path);
+        let label = self.open_label(path).unwrap_or_default();
+        let icon = match label.as_str() {
+            "暂停" => Icon::Pause,
+            "播放" => Icon::Play,
+            _ => Icon::Stop,
+        };
+        quads.push(crate::gfx::ring(r, self.scale(), 10.0, clip));
+        let key = [r[0] + 10.0, r[1] + 10.0, 32.0, 32.0];
+        let (mx, my) = self.mouse;
+        let over = inside(r, mx, my) && mx >= clip[0] && mx < clip[2] && my >= clip[1] && my < clip[3];
+        quads.push(Quad::fill(key, if over { look::FILL3 } else { look::FILL2 }, 16.0, clip));
+        self.text.push(Src::Icon(icon, 16), key[0] + 8.0, key[1] + 8.0, clip, look::INK);
+        let (x, w) = (r[0] + 54.0, r[2] - 66.0);
+        self.words(leaf(path), 13.0, false, x, r[1] + 8.0, w, clip, look::INK);
+        let y = r[1] + 28.0;
+        let at = self.player.as_ref().filter(|p| p.path == full).map(Player::at);
+        match at {
+            Some((at, long)) if long > 0.0 => {
+                let left = self.text_right(&format!("{} / {}", clock(at), clock(long)), r[0] + r[2] - 12.0, y, clip, look::DIM);
+                let bar = [x, y + 7.0, left - 12.0 - x, 3.0];
+                quads.push(Quad::fill(bar, look::FILL3, 1.5, clip));
+                quads.push(Quad::fill([bar[0], bar[1], bar[2] * (at / long) as f32, 3.0], look::ACCENT, 1.5, clip));
+                // 不到一半高：读屏软件点的是正中间，那是放、停
+                self.bars.push(([bar[0], y + 1.0, bar[2], HIGH - 29.0], full));
+            }
+            _ => {
+                let what = match (at, icon) {
+                    (Some((at, _)), _) => clock(at),
+                    (None, Icon::Stop) => label,
+                    _ => media(path).unwrap_or_default().into(),
+                };
+                self.words(&what, 12.0, false, x, y, w, clip, look::DIM);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一段左右不一样的声音
+    fn wav(name: &str, seconds: f64, rate: u32) -> PathBuf {
+        let frames = (seconds * rate as f64) as u32;
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend((36 + frames * 4).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend([1, 0, 2, 0]);
+        out.extend(rate.to_le_bytes());
+        out.extend((rate * 4).to_le_bytes());
+        out.extend([4, 0, 16, 0]);
+        out.extend(b"data");
+        out.extend((frames * 4).to_le_bytes());
+        // 左边是第几秒，右边一直是 1/4
+        out.extend((0..frames).flat_map(|n| [((n / rate + 1) * 300) as i16, 8192]).flat_map(i16::to_le_bytes));
+        let path = std::env::temp_dir().join(format!("edith-player-{}-{name}", crate::proto::new_id()));
+        std::fs::write(&path, out).unwrap();
+        path
+    }
+
+    fn deck() -> Arc<Deck> {
+        Arc::new(Deck { tape: Mutex::new(Tape { on: true, ..Tape::default() }), moved: Condvar::new(), wake: Box::new(|| {}) })
+    }
+
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(8), "等不到：{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 喇叭要多少给多少：停着的给静音，放完了停下；单声道的合起来
+    #[test]
+    fn feeds_the_speaker() {
+        let d = deck();
+        d.tape().ready.extend([[0.5, 0.1]; 6]);
+        let (mut two, mut one, mut four) = ([9.0; 4], [9.0; 1], [9.0; 4]);
+        d.fill(&mut two, 2, 10);
+        d.fill(&mut one, 1, 10);
+        d.fill(&mut four, 4, 10);
+        assert_eq!((two, one, four), ([0.5, 0.1, 0.5, 0.1], [0.3], [0.5, 0.1, 0.0, 0.0]));
+        assert!((d.tape().at - 0.4).abs() < 1e-9);
+        d.tape().on = false;
+        d.fill(&mut two, 2, 10);
+        assert_eq!((two, d.tape().ready.len()), ([0.0; 4], 2));
+        // 还没解到头：给不够的等着，不算放完
+        d.tape().on = true;
+        let mut many = [9.0; 8];
+        d.fill(&mut many, 2, 10);
+        let on = |d: &Deck| {
+            let t = d.tape();
+            (t.on, t.ended)
+        };
+        assert_eq!((many[3], many[4], on(&d)), (0.1, 0.0, (true, false)));
+        d.tape().done = true;
+        d.fill(&mut two, 2, 10);
+        assert_eq!(on(&d), (false, true));
+    }
+
+    #[test]
+    fn tells_the_time() {
+        assert_eq!([0.0, 5.9, 65.0, 3729.0, -1.0].map(clock), ["0:00", "0:05", "1:05", "1:02:09", "0:00"]);
+        assert_eq!(["/a/说.MP3", "b.mp4", "c.pdf", "d.png", "e"].map(media), [Some("声音"), Some("视频"), None, None, None]);
+    }
+
+    /// 真的放一遍：边解边放、跳、停、放完再来；不是声音的说放不了
+    #[test]
+    #[cfg(unix)]
+    fn plays_a_file() {
+        let file = wav("长.wav", 90.0, 8000);
+        let new = |file: &Path| Player::new("/那边/长.wav".into(), None, file.into(), || {});
+        let p = new(&file);
+        until("放起来", || p.at().0 > 0.1);
+        assert!((p.at().1 - 90.0).abs() < 0.01 && p.on(), "{:?}", p.at());
+        // 不全装进内存
+        assert!(p.deck.tape().ready.len() < (AHEAD + 1) * PIPE as usize);
+        p.flip();
+        let stopped = p.at().0;
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!((p.at().0, p.on()), (stopped, false));
+        // 跳到第 60 秒中间：左边是 61，右边不变
+        p.seek(60.5);
+        until("跳过去", || p.deck.tape().ready.len() > 100);
+        let [left, right] = p.deck.tape().ready[50];
+        assert!((left * 32768.0 / 300.0 - 61.0).abs() < 0.6 && (right - 0.25).abs() < 0.01, "{left} {right}");
+        assert!((p.at().0 - 60.5).abs() < 0.3, "{:?}", p.at());
+        // 放到头停下，再点从头
+        p.seek(89.8);
+        p.flip();
+        until("放完", || !p.on());
+        assert!((p.at().0 - 90.0).abs() < 0.1, "{:?}", p.at());
+        p.flip();
+        until("从头", || p.on() && p.at().0 > 0.05 && p.at().0 < 5.0);
+        let deck = p.deck.clone();
+        drop(p);
+        assert!(deck.tape().over, "丢掉就不放了");
+        std::fs::write(&file, "不是声音").unwrap();
+        let p = new(&file);
+        until("放不了", || p.deck.tape().why.is_some());
+        assert!(!p.on());
+        drop(p);
+        // 认得出是声音、里面一点也没有
+        std::fs::rename(wav("空.wav", 0.0, 8000), &file).unwrap();
+        let p = new(&file);
+        until("没有声音的说一声", || p.deck.tape().why.is_some());
+        let _ = std::fs::remove_file(&file);
+    }
+}

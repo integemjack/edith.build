@@ -12,7 +12,7 @@ pub fn kind(path: &str) -> Option<&'static str> {
     let ext = Path::new(path).extension()?.to_str()?.to_lowercase();
     Some(match ext.as_str() {
         "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => "视频",
-        "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" => "声音",
+        "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aif" | "aiff" | "caf" => "声音",
         "pdf" => "PDF",
         "docx" | "xlsx" | "pptx" => "文档",
         _ => return None,
@@ -154,7 +154,7 @@ fn put(at: &Path, dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// 链接指到别处的，看真正的那个是什么
-fn open_file(path: &Path) -> Result<(), String> {
+pub fn open_file(path: &Path) -> Result<(), String> {
     let real = std::fs::canonicalize(path).map_err(|e| format!("打不开：{e}"))?;
     if !real.is_file() || kind(&real.to_string_lossy()).is_none() {
         return Err("这个文件不能直接打开".into());
@@ -212,13 +212,7 @@ impl State {
         }
         let shown = self.viewer().map(|v| v.path().to_string());
         let Some(path) = shown.map(|p| self.brain.full(&p)).filter(|p| kind(p).is_some()) else { return true };
-        if self.place.as_ref().is_some_and(|p| p.host.is_none()) {
-            if let Err(why) = open_file(Path::new(&path)) {
-                self.say(why);
-            }
-        } else {
-            self.fetch_there(&path, false);
-        }
+        self.play(&path);
         true
     }
 
@@ -285,7 +279,11 @@ impl State {
                 });
             }
             Ok(got) => {
-                if let Err(why) = open_file(&got.at) {
+                // 取的时候翻去别处了的，交给系统打开
+                let here = self.playing.take().is_some_and(|p| p == (got.path.clone(), self.stage()));
+                if here {
+                    self.put_on_deck(got.path, got.at);
+                } else if let Err(why) = open_file(&got.at) {
                     self.say(why);
                 }
             }
@@ -314,8 +312,9 @@ impl State {
     /// 按钮上写什么
     pub fn open_label(&self, path: &str) -> Option<String> {
         let what = kind(path)?;
-        let plain = if matches!(what, "视频" | "声音") { "播放" } else { "打开" };
-        Some(self.fetched_part(&self.brain.full(path)).unwrap_or_else(|| plain.into()))
+        let full = self.brain.full(path);
+        let plain = if self.sounds(&full) { "暂停" } else if matches!(what, "视频" | "声音") { "播放" } else { "打开" };
+        Some(self.fetched_part(&full).unwrap_or_else(|| plain.into()))
     }
 }
 

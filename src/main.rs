@@ -98,6 +98,7 @@ mod peek;
 mod pictures;
 mod plugins;
 mod places;
+mod player;
 mod proto;
 mod quiz;
 mod rail;
@@ -892,6 +893,10 @@ struct State {
     carrying: Option<bring::Carrying>,
     /// 从那台取回来、正在放进「下载」的
     storing: Vec<opener::Storing>,
+    /// 放着的声音；取回来就放的（哪个、在哪段里点的）；能拖着跳的进度条在哪
+    player: Option<player::Player>,
+    playing: Option<(String, Option<String>)>,
+    bars: Vec<([f32; 4], String)>,
     /// 导入分几头：大脑搬完了还要助手搬的（bring.rs）
     rest: Option<bring::Rest>,
     /// 别的工具里有、这里没有的（bring.rs）
@@ -2865,6 +2870,7 @@ impl State {
         let mut under: Vec<Quad> = Vec::new();
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
+        self.bars.clear();
         if let Some(why) = self.brain.refused.take().or_else(|| self.aide.note.take()) {
             self.say(why); // 刚点的那下没做成
         }
@@ -3038,6 +3044,7 @@ impl State {
                 self.chat_zone(from);
                 self.draw_doing(list, &mut under);
                 self.draw_pictures(list, &mut under);
+                self.draw_media(list, &mut under);
             }
             self.draw_page(area, &mut under);
         } else {
@@ -3052,6 +3059,7 @@ impl State {
             self.chat_zone(from);
             self.draw_doing(list, &mut under);
             self.draw_pictures(list, &mut under);
+            self.draw_media(list, &mut under);
         }
         self.draw_rails(rails, &mut under);
         // 快翻到头了、Agent 树要从头画：把前面的取来。助手页开着时 chat 里是助手的话，翻到哪和这段对话没关系
@@ -3812,6 +3820,7 @@ impl State {
                 }
             }
             Target::Picture(path) => self.viewing = Some(path),
+            Target::Media(path) => self.play(&path),
             Target::CopyCode(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);
                 self.copy(code);
@@ -3989,6 +3998,9 @@ impl App {
             aide: Default::default(),
             carrying: None,
             storing: Vec::new(),
+            player: None,
+            playing: None,
+            bars: Vec::new(),
             rest: None,
             news: None,
             over: None,

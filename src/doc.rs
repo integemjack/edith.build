@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::icon::Icon;
 use crate::look;
 use crate::math::{self, Formula, Placed};
+use crate::player;
 use crate::code::{self, Hl, Tok};
 use cosmic_text::{Align, Attrs, AttrsList, Buffer, BufferLine, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, LineEnding, Metrics, Shaping, Style as FontStyle, Weight, Wrap};
 
@@ -62,6 +63,8 @@ pub enum Line {
     File(String),
     /// 回答里单独一行的图（大脑那台上的路径、说明）
     Picture { path: String, alt: String },
+    /// 能放的声音、视频（大脑那台上的路径）
+    Media(String),
 }
 
 /// 一次操作的那行：图标、加粗的名字、说明（放不下的省略），后面跟着改了几行、怎么样了、几步、›。和正文左边对齐，字多宽就多宽，不画底
@@ -225,8 +228,10 @@ pub enum Kind {
     Rule,
     /// 独立成段的公式
     Math { indent: f32 },
-    /// 图（路径），下面接着名字那行
-    Picture(String),
+    /// 图（路径），下面接着名字那行；挨着的几张放得下就并排（tile）
+    Picture { path: String, tile: bool },
+    /// 能放的声音、视频
+    Media(String),
     /// 一次操作的那行
     Row(Box<Row>),
     /// 那行点开了，下面框里的内容；first：框从这里开始
@@ -242,6 +247,7 @@ pub enum Kind {
 /// 图在对话里占多大（不等读到就定好，读到了不会把下面的顶开）
 pub const PIC_W: f32 = 240.0;
 pub const PIC_H: f32 = 150.0;
+const PIC_GAP: f32 = 8.0;
 
 /// 一块。x / y / w / h 是排好以后在段里的位置（w 是文字能用的宽度，不是实际宽度）
 #[derive(Clone)]
@@ -279,7 +285,8 @@ impl Piece {
         let q = self.quote as f32 * 16.0;
         let (x, pw) = match &self.kind {
             Kind::Flow { indent } | Kind::Math { indent } => (q + indent, w - q - indent),
-            Kind::Picture(_) => (q, w - q),
+            Kind::Picture { tile: true, .. } => (q, PIC_W.min(w - q)),
+            Kind::Picture { .. } | Kind::Media(_) => (q, w - q),
             Kind::Marker { indent, width } => (q + indent, *width),
             Kind::Code { indent, .. } => (q + indent + CODE_PAD, w - q - indent - CODE_PAD * 2.0),
             Kind::Cell { col, table, .. } => {
@@ -300,7 +307,8 @@ impl Piece {
         match &self.kind {
             Kind::Code { first, last, .. } => (if *first { CODE_HEAD } else { 0.0 }, if *last { CODE_FOOT } else { 0.0 }),
             Kind::Cell { .. } => (CELL_GAP, CELL_GAP),
-            Kind::Picture(_) => (PIC_H + 10.0, 2.0),
+            Kind::Picture { .. } => (PIC_H + 10.0, 2.0),
+            Kind::Media(_) => (player::HIGH + 6.0, 0.0),
             Kind::Row(_) => (ROW_V, ROW_V),
             Kind::Detail { first } => (if *first { 8.0 } else { 2.0 }, 8.0),
             Kind::Cap => (0.0, CAP_GAP),
@@ -367,9 +375,16 @@ pub fn forget(p: &mut Piece) {
 
 /// 把一段的几块排好：返回（高，最右）
 pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
-    let (mut y, mut row_h, mut right) = (0f32, 0f32, 0f32);
+    // side：上一张图的右边（后面还能并排的）
+    let (mut y, mut row_h, mut right, mut side) = (0f32, 0f32, 0f32, 0f32);
     for p in pieces.iter_mut() {
-        let (x, pw) = p.frame(w);
+        let (mut x, pw) = p.frame(w);
+        let tile = matches!(p.kind, Kind::Picture { tile: true, .. });
+        let beside = tile && side > 0.0 && side + PIC_GAP + PIC_W <= w;
+        if beside {
+            x = side + PIC_GAP;
+        }
+        side = if tile { x + PIC_W } else { 0.0 };
         p.buffer.set_size(Some(pw), None);
         crate::chat::mark_dirty(&mut p.buffer);
         p.buffer.shape_until_scroll(fs, false);
@@ -386,11 +401,13 @@ pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
                 p.maths.push(Placed { x, y: r.line_y - formula.above() * em, em, formula });
             }
         }
-        if matches!(p.kind, Kind::Picture(_)) {
-            mw = mw.max(PIC_W);
+        match p.kind {
+            Kind::Picture { .. } => mw = mw.max(PIC_W),
+            Kind::Media(_) => mw = player::WIDE.min(pw),
+            _ => {}
         }
         let (top, bottom) = p.pads();
-        if p.new_row {
+        if p.new_row && !beside {
             y += row_h + p.gap;
             row_h = 0.0;
         }
@@ -1046,18 +1063,22 @@ impl<'a> Builder<'a> {
             Line::File(path) => {
                 let base = sans(SMALL, SMALL_LINE, look::ACCENT);
                 let name = crate::places::leaf(path);
-                let kind = if crate::brain::is_image(path) { Kind::Picture(path.clone()) } else { Kind::Flow { indent: 0.0 } };
+                if player::media(path).is_some() {
+                    return self.media(path);
+                }
+                let kind = if crate::brain::is_image(path) { Kind::Picture { path: path.clone(), tile: self.tiled(i) } } else { Kind::Flow { indent: 0.0 } };
                 let d = self.start(kind, 0.0, 0);
                 d.action = Some(format!("{FILE}{path}"));
                 d.lines.push((format!("附件 · {name}"), AttrsList::new(&base), None));
                 Ctx::None
             }
             Line::Picture { path, alt } => {
-                let d = self.start(Kind::Picture(path.clone()), 4.0, 0);
+                let d = self.start(Kind::Picture { path: path.clone(), tile: self.tiled(i) }, 4.0, 0);
                 d.action = Some(format!("{FILE}{path}"));
                 d.lines.push((alt.clone(), AttrsList::new(&sans(SMALL, SMALL_LINE, look::DIM)), None));
                 Ctx::None
             }
+            Line::Media(path) => self.media(path),
             Line::Detail { text, tone } => {
                 let base = match tone {
                     Tone::Plain => sans(SMALL, SMALL_LINE, look::DIM),
@@ -1074,6 +1095,23 @@ impl<'a> Builder<'a> {
             }
             Line::Body(t) => self.markdown(i, t.trim_end_matches('\r'), ctx),
         }
+    }
+
+    /// 挨着的也是图
+    fn tiled(&self, i: usize) -> bool {
+        let picture = |line: Option<&Line>| match line {
+            Some(Line::Picture { .. }) => true,
+            Some(Line::File(path)) => crate::brain::is_image(path),
+            _ => false,
+        };
+        picture(self.lines.get(i + 1)) || picture(i.checked_sub(1).and_then(|i| self.lines.get(i)))
+    }
+
+    /// 声音、视频：名字、进度在 player.rs 里画，这里只占地方
+    fn media(&mut self, path: &str) -> Ctx {
+        let d = self.start(Kind::Media(path.to_string()), 0.0, 0);
+        d.lines.push((String::new(), AttrsList::new(&sans(4.0, 6.0, look::DIM)), None));
+        Ctx::None
     }
 
     fn markdown(&mut self, i: usize, raw: &'a str, ctx: Ctx) -> Ctx {

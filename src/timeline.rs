@@ -297,6 +297,7 @@ impl Rec {
                 _ => "在跑",
             },
             lines: None,
+            media: Vec::new(),
             arguments: serde_json::json!({ "task": self.task }),
             result: self.reply.clone(),
             icon: Some(crate::icon::Icon::Robot),
