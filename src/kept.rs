@@ -11,7 +11,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes};
 
 use crate::State;
-use crate::brain::Attachment;
+use crate::brain::{Attachment, Blank};
 use crate::roster::Look;
 
 /// 最多记几段会话的（旧的先丢）
@@ -109,6 +109,8 @@ struct Data {
     done: Vec<String>,
     /// 点开着的几行（opened.rs）：哪段会话的、哪几行；刚点过的在后
     open: Vec<(String, Vec<String>)>,
+    /// 各段草稿带着的附件（没传完的也在，回去接着传）
+    files: Vec<(String, Vec<Attachment>)>,
     /// 这台电脑：留在别的机器上的终端编号都是它开头，下回认得出是自己的
     me: String,
 }
@@ -132,21 +134,23 @@ fn turn(shut: &mut BTreeSet<String>, key: &str) {
     }
 }
 
-/// 按了发送、还发不了的一句：在哪段、什么样子
+/// 按了发送、还发不了的一句：在哪段（还没说过话的那段认编号）、什么样子
 pub struct Eager {
-    of: String,
-    text: String,
+    pub of: String,
+    blank: Option<Blank>,
+    pub text: String,
     files: usize,
     later: bool,
 }
+
+/// 写了一半的：字、附件
+type Draft<'a> = (&'a str, &'a [Attachment]);
 
 #[derive(Default)]
 pub struct Kept {
     file: PathBuf,
     data: Data,
     saved: Data,
-    /// 草稿带着的附件，只留到关窗口（传上去的过一阵会清掉）
-    files: HashMap<String, Vec<Attachment>>,
     /// 这次开着看过别的工具的那几台（几个窗口看一次就够）
     pub looked: BTreeSet<String>,
 }
@@ -178,11 +182,13 @@ impl Kept {
         self.data.drafts.drain(..extra);
     }
 
-    /// 还给这段的话接在草稿前面
-    pub fn add(&mut self, key: &str, text: &str) {
+    /// 还给这段的话接在草稿前面，附件（已经在那台上的）也是
+    pub fn add(&mut self, key: &str, text: &str, files: Vec<String>) {
         let had = self.draft(key);
         let all = if had.is_empty() { text.to_string() } else { format!("{text}\n\n{had}") };
         self.put(key, &all);
+        let files: Vec<Attachment> = files.into_iter().map(Attachment::there).chain(self.files(key).iter().cloned()).collect();
+        self.hold(key, &files);
         self.save();
     }
 
@@ -196,6 +202,24 @@ impl Kept {
 
     fn draft(&self, key: &str) -> &str {
         self.data.drafts.iter().find(|d| d.0 == key).map_or("", |d| &d.1)
+    }
+
+    fn files(&self, key: &str) -> &[Attachment] {
+        self.data.files.iter().find(|f| f.0 == key).map_or(&[], |f| &f.1)
+    }
+
+    fn hold(&mut self, key: &str, files: &[Attachment]) {
+        self.data.files.retain(|f| f.0 != key);
+        if !files.is_empty() {
+            self.data.files.push((key.into(), files.to_vec()));
+        }
+        let extra = self.data.files.len().saturating_sub(MOST);
+        self.data.files.drain(..extra);
+    }
+
+    /// 附件又传了一些、传完了
+    fn sent(&mut self, now: &Attachment) {
+        self.data.files.iter_mut().flat_map(|f| &mut f.1).filter(|f| f.id == now.id).for_each(|f| *f = now.clone());
     }
 
     pub fn tray(&self) -> bool {
@@ -502,24 +526,37 @@ impl Kept {
 
 /// 这个窗口最近一次存的、拿来的草稿：没变就不写。不然两个窗口开着同一段，空着的那个会把另一个写着的抹掉
 #[derive(Default)]
-pub struct Mine(HashMap<String, String>);
+pub struct Mine(HashMap<String, Seen>);
+
+/// 草稿看着什么样：字、哪几个附件、传完了没有
+#[derive(PartialEq, Default)]
+struct Seen(String, Vec<(String, bool)>);
+
+fn seen((text, files): Draft) -> Seen {
+    let text = if text.trim().is_empty() { "" } else { text };
+    Seen(text.into(), files.iter().map(|f| (f.id.clone(), f.path.is_some())).collect())
+}
 
 impl Mine {
-    fn wrote(&self, kept: &Kept, key: &str, text: &str) -> bool {
-        let plain = |t: &str| if t.trim().is_empty() { String::new() } else { t.to_string() };
-        plain(self.0.get(key).map_or_else(|| kept.draft(key), String::as_str)) != plain(text)
-    }
-
-    fn put(&mut self, kept: &mut Kept, key: &str, text: &str) {
-        if self.wrote(kept, key, text) {
-            kept.put(key, text);
-            self.0.insert(key.into(), text.into());
+    fn wrote(&self, kept: &Kept, key: &str, now: Draft) -> bool {
+        match self.0.get(key) {
+            Some(was) => *was != seen(now),
+            None => seen((kept.draft(key), kept.files(key))) != seen(now),
         }
     }
 
-    fn take(&mut self, kept: &mut Kept, key: &str) -> (String, Vec<Attachment>) {
-        self.0.insert(key.into(), kept.draft(key).into());
-        (kept.draft(key).into(), kept.files.remove(key).unwrap_or_default())
+    fn put(&mut self, kept: &mut Kept, key: &str, now: Draft) {
+        if self.wrote(kept, key, now) {
+            kept.put(key, now.0);
+            kept.hold(key, now.1);
+            self.0.insert(key.into(), seen(now));
+        }
+    }
+
+    fn take(&mut self, kept: &Kept, key: &str) -> (String, Vec<Attachment>) {
+        let now = (kept.draft(key), kept.files(key));
+        self.0.insert(key.into(), seen(now));
+        (now.0.into(), now.1.to_vec())
     }
 }
 
@@ -564,32 +601,64 @@ impl State {
             if self.composer.text != text {
                 self.composer.set(text);
             }
-            self.eager = Some(Eager { of: self.draft_key(), text: text.into(), files: self.brain.files.len(), later });
+            let of = self.draft_key();
+            self.eager.retain(|e| e.of != of);
+            self.eager.push(Eager { of, blank: self.brain.blank_here(), text: text.into(), files: self.brain.files.len(), later });
             self.say(why.into());
         }
         true
     }
 
-    /// 收着的能发了就发；又改了、换到别处了、有附件没传成的不替人发
+    /// 打开着的这段按过发送了，等着
+    pub fn hasty(&self) -> bool {
+        !self.eager.is_empty() && self.eager.iter().any(|e| e.of == self.draft_key())
+    }
+
+    /// 收着的能发了就发，走开了的也发；又改了、有附件没传成的不替人发
     pub fn follow_eager(&mut self) {
-        let Some(e) = &self.eager else { return };
-        if e.of != self.draft_key() || e.text != self.composer.text || e.files != self.brain.files.len() {
-            self.eager = None;
-            return self.say("和按发送的时候不一样了，要发再按一次".into());
+        for e in std::mem::take(&mut self.eager) {
+            if e.of != self.draft_key() {
+                let (text, files) = { let kept = self.kept.borrow(); (kept.draft(&e.of).to_string(), kept.files(&e.of).to_vec()) };
+                // 在别的窗口里改了、发了
+                if text != e.text || files.len() != e.files {
+                    continue;
+                }
+                if !self.brain.connected() || crate::loops::is_loop(&text) || files.iter().any(|f| f.path.is_none()) {
+                    self.eager.push(e);
+                    continue;
+                }
+                self.brain.send_there(&e.of, e.blank, text, &files, e.later);
+                self.done_with(&e.of);
+                continue;
+            }
+            // 新对话那页换过一段：选的可能不一样了
+            let moved = e.blank.as_ref().is_some_and(|b| self.brain.current() != Some(b.id.as_str()));
+            if moved || e.text != self.composer.text || e.files != self.brain.files.len() {
+                self.say("和按发送的时候不一样了，要发再按一次".into());
+            } else if self.composer.preedit.is_some() || self.not_yet(&e.text).is_some() {
+                self.eager.push(e);
+            } else {
+                self.send_as(e.text, e.later);
+            }
         }
-        if self.composer.preedit.is_none() && self.not_yet(&e.text).is_none() && let Some(e) = self.eager.take() {
-            self.send_as(e.text, e.later);
+    }
+
+    /// 别的会话的草稿里，附件又传完了几个：记下
+    pub fn follow_tow(&mut self) {
+        if self.brain.tow.iter().any(|f| f.path.is_some()) {
+            let mut kept = self.kept.borrow_mut();
+            self.brain.tow.extract_if(.., |f| f.path.is_some()).for_each(|f| kept.sent(&f));
+            kept.save();
         }
     }
 
     /// 发出去了：存着的那份也去掉（新对话一发就有了自己的编号，不去掉就留给了下一段新对话）
     pub fn done_with(&mut self, key: &str) {
-        self.mine.0.insert(key.into(), String::new());
+        self.mine.0.insert(key.into(), Seen::default());
         let mut kept = self.kept.borrow_mut();
-        if !kept.draft(key).is_empty() {
-            kept.put(key, "");
-            kept.save();
-        }
+        kept.put(key, "");
+        kept.hold(key, &[]);
+        kept.save();
     }
 
     /// 跟这台的助手写了一半的记在哪
@@ -605,10 +674,7 @@ impl State {
         let key = self.aide_key();
         let (text, mut files) = self.aide.leave();
         files.append(&mut self.brain.aside);
-        files.retain(|f| f.path.is_some());
-        let mut kept = self.kept.borrow_mut();
-        self.mine.put(&mut kept, &key, &text);
-        kept.files.insert(key, files);
+        self.mine.put(&mut self.kept.borrow_mut(), &key, (&text, &files));
     }
 
     /// 头一回打开它那页：上次写了一半的放回去
@@ -616,34 +682,43 @@ impl State {
         if std::mem::replace(&mut self.aide.drafted, true) {
             return;
         }
-        (self.aide.draft, self.brain.aside) = self.mine.take(&mut self.kept.borrow_mut(), &self.aide_key());
+        (self.aide.draft, self.brain.aside) = self.mine.take(&self.kept.borrow(), &self.aide_key());
+        self.brain.put_on();
     }
 
-    /// 要换到别的会话：没发出去的话和附件留在这段
+    /// 要换到别的会话：没发出去的话和附件留在这段，没传完的在后面接着传
     pub fn park(&mut self) {
         self.cancel_edit();
-        let (key, text) = (self.draft_key(), self.composer.take());
-        self.mine.put(&mut self.kept.borrow_mut(), &key, &text);
-        let mut files = std::mem::take(&mut self.brain.files);
-        files.retain(|f| f.path.is_some()); // 没传完的接不上
-        self.kept.borrow_mut().files.insert(key, files);
+        let (key, text, files) = (self.draft_key(), self.composer.take(), self.brain.stow());
+        self.mine.put(&mut self.kept.borrow_mut(), &key, (&text, &files));
+        self.note_sent();
+    }
+
+    /// 没传完的几个传到哪了：下次从那里接着传
+    fn note_sent(&self) {
+        let mut kept = self.kept.borrow_mut();
+        self.brain.files.iter().chain(&self.brain.aside).chain(&self.brain.tow).for_each(|f| kept.sent(f));
     }
 
     /// 换过来了：上次写了一半的放回去
     pub fn unpark(&mut self) {
         let key = self.draft_key();
-        let (text, files) = self.mine.take(&mut self.kept.borrow_mut(), &key);
+        let (text, files) = self.mine.take(&self.kept.borrow(), &key);
         if !text.is_empty() {
             self.composer.set(&text);
         }
-        self.brain.files = files;
+        self.brain.unstow(files);
+    }
+
+    /// 打开着的这段写着的。正在改以前的一句：是改之前的那些
+    fn writing_now(&self) -> Draft<'_> {
+        self.editing.as_ref().map_or((&self.composer.text, &self.brain.files), |e| (&e.1, &e.2))
     }
 
     /// 写着的和记着的不一样：过两秒存一次，程序崩了、断电了也只丢最后一点
     pub fn keep_soon(&mut self) {
-        let text = self.editing.as_ref().map_or(self.composer.text.as_str(), |e| &e.1);
-        let wrote = |key: &str, text: &str| self.mine.wrote(&self.kept.borrow(), key, text);
-        if !wrote(&self.draft_key(), text) && !(self.aide.drafted && wrote(&self.aide_key(), &self.aide.draft)) {
+        let wrote = |key: &str, now: Draft| self.mine.wrote(&self.kept.borrow(), key, now);
+        if !wrote(&self.draft_key(), self.writing_now()) && !(self.aide.drafted && wrote(&self.aide_key(), (&self.aide.draft, &self.brain.aside))) {
             self.keep_at = None;
             return;
         }
@@ -663,14 +738,15 @@ impl State {
 
     /// 离开窗口、要退了：存一次（whole：窗口的样子也记）
     pub fn keep(&mut self, whole: bool) {
-        // 正在改以前的一句：草稿是改之前的那些字
-        let text = self.editing.as_ref().map_or(&self.composer.text, |e| &e.1).clone();
         let (key, aide) = (self.draft_key(), self.aide_key());
-        let mut kept = self.kept.borrow_mut();
-        self.mine.put(&mut kept, &key, &text);
+        let mut mine = std::mem::take(&mut self.mine);
+        mine.put(&mut self.kept.borrow_mut(), &key, self.writing_now());
         if self.aide.drafted {
-            self.mine.put(&mut kept, &aide, &self.aide.draft);
+            mine.put(&mut self.kept.borrow_mut(), &aide, (&self.aide.draft, &self.brain.aside));
         }
+        self.mine = mine;
+        self.note_sent();
+        let mut kept = self.kept.borrow_mut();
         if whole {
             kept.see(&self.window);
         }
@@ -737,15 +813,19 @@ mod tests {
     fn two_windows_on_one_conversation_keep_the_draft() {
         let mut k = Kept::default();
         let (mut full, mut empty) = (Mine::default(), Mine::default());
-        assert!(full.take(&mut k, "a").0.is_empty() && empty.take(&mut k, "a").0.is_empty());
-        full.put(&mut k, "a", "写着的");
-        assert!(!empty.wrote(&k, "a", "") && !full.wrote(&k, "a", "写着的"));
-        empty.put(&mut k, "a", "");
-        assert_eq!(k.draft("a"), "写着的");
+        assert!(full.take(&k, "a").0.is_empty() && empty.take(&k, "a").0.is_empty());
+        let files = [Attachment::there("/那台/甲.png".into())];
+        full.put(&mut k, "a", ("写着的", &files));
+        assert!(!empty.wrote(&k, "a", ("", &[])) && !full.wrote(&k, "a", ("写着的", &files)) && full.wrote(&k, "a", ("写着的", &[])));
+        assert!(full.wrote(&k, "a", ("写着的", &[Attachment { path: None, ..files[0].clone() }])), "传完了、没传完不一样");
+        empty.put(&mut k, "a", ("", &[]));
+        assert_eq!((k.draft("a"), k.files("a")), ("写着的", &files[..]));
         // 自己清空的算数；后打开的拿得到
-        assert_eq!(empty.take(&mut k, "a").0, "写着的");
-        empty.put(&mut k, "a", " ");
-        assert_eq!(k.draft("a"), "");
+        assert_eq!(empty.take(&k, "a"), ("写着的".into(), files.to_vec()));
+        empty.put(&mut k, "a", (" ", &files));
+        assert_eq!((k.draft("a"), k.files("a").len()), ("", 1));
+        empty.put(&mut k, "a", ("", &[]));
+        assert_eq!(k.files("a").len(), 0);
     }
 
     #[test]
@@ -758,13 +838,24 @@ mod tests {
         k.put("b", "  ");
         k.data.window = Some([10.0, 20.0, 900.0, 600.0]);
         k.data.zoom = Some(1.2);
+        // 附件跟着草稿：没传完的也留着，传完了改过来；还回来的接在前面
+        let half = Attachment { name: "录像.mp4".into(), path: None, ..Attachment::there(String::new()) };
+        k.hold("a", std::slice::from_ref(&half));
         k.save();
         let mut k = Kept::load(&dir);
         assert_eq!((k.draft("a"), k.draft("b"), k.zoom(), k.last()), ("写了一半，又加了点", "", 1.2, Some((900.0, 600.0))));
+        assert_eq!(k.files("a"), [half.clone()]);
+        k.sent(&Attachment { path: Some("/那台/录像.mp4".into()), ..half });
+        k.sent(&Attachment::there("/不相干".into()));
+        k.add("a", "没发成的", vec!["/那台/图.png".into()]);
+        assert_eq!(k.draft("a"), "没发成的\n\n写了一半，又加了点");
+        assert_eq!(k.files("a").iter().map(|f| f.path.as_deref()).collect::<Vec<_>>(), [Some("/那台/图.png"), Some("/那台/录像.mp4")]);
         for i in 0..MOST {
             k.put(&i.to_string(), "x");
+            k.hold(&i.to_string(), &[Attachment::there("x".into())]);
         }
         assert_eq!((k.draft("a"), k.data.drafts.len()), ("", MOST), "旧的先丢");
+        assert_eq!((k.files("a").len(), k.data.files.len()), (0, MOST));
         // 跨着两块的：头一块上露一点，第二块（放大一倍半）上多
         let (one, two) = ([0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 2560.0, 1440.0]);
         assert_eq!((grip([1796.0, 72.0, 1440.0, 900.0], 1.0, one), grip([1796.0, 72.0, 1440.0, 900.0], 1.5, two)), (124.0, 2036.0));

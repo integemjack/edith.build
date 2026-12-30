@@ -108,9 +108,10 @@ impl State {
         self.put_back_said();
         let mut kept = self.kept.borrow_mut();
         kids.iter().for_each(|id| kept.unstart(id));
-        rest.iter().for_each(|(id, text)| kept.add(id, text));
+        rest.into_iter().for_each(|(id, (text, files))| kept.add(&id, &text, files));
         if let Some(p) = self.place.as_ref().filter(|_| !said.is_empty()) {
-            kept.add(&format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir), &said.join("\n\n"));
+            let (texts, files): (Vec<_>, Vec<_>) = said.into_iter().unzip();
+            kept.add(&format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir), &texts.join("\n\n"), files.concat());
         }
     }
 

@@ -18,9 +18,10 @@ const NAME: usize = 60;
 /// 技能、子智能体、命令删了去哪
 const ASIDE: &str = "文件先挪到一边，在「设置 › 通用 › 存储」里清掉之前还找得回来。";
 
-/// 退出就没了的，哪个窗口的都算：会话上改了、还没存上的（断着）；从那台取文件、没取完的
-type Loose = (BTreeSet<String>, BTreeSet<String>);
-static LOOSE: Mutex<Loose> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
+/// 走开就没了的：会话上改了、还没存上的（断着）；按了发送、还没发出去的；从那台取文件、没取完的
+pub type Loose = [BTreeSet<String>; 3];
+/// 哪个窗口的都算
+static LOOSE: Mutex<Loose> = Mutex::new([const { BTreeSet::new() }; 3]);
 
 /// 现在有哪些；变了没有
 pub fn loose(now: Loose) -> bool {
@@ -73,11 +74,12 @@ fn question(who: impl Into<String>, title: String, said: impl Into<String>, does
     Question { who: who.into(), title, said: said.into(), buttons: vec![("取消", look::FILL3, Hit::Unsure), (does, look::RED_BG, Hit::Sure(false))] }
 }
 
-/// 关了就没了的：在跑的各条、没存上的各段、没取完的文件。问着的时候跑完了、存上了就没有了
-fn stops(does: &str, running: &[String], unsaved: &[String], fetching: &[String]) -> String {
+/// 关了就没了的：在跑的各条、别的几样。问着的时候跑完了、存上了就没有了
+fn stops(does: &str, running: &[String], [unsaved, unsent, fetching]: Loose) -> String {
     const MOST: usize = 4;
     let mut said = Vec::new();
-    for (why, gone, all) in [("终端里还没完", "停了", running), ("刚改的还没存上", "没了", unsaved), ("文件还没取完", "停了", fetching)] {
+    let all = [("终端里还没完", "停了", running.to_vec()), ("刚改的还没存上", "没了", Vec::from_iter(unsaved)), ("还没发出去", "不发了", Vec::from_iter(unsent)), ("文件还没取完", "停了", Vec::from_iter(fetching))];
+    for (why, gone, all) in all {
         if all.is_empty() {
             continue;
         }
@@ -209,14 +211,14 @@ impl State {
             }
             Hit::EndShell => {
                 let (id, going) = self.ending()?;
-                question(id, "关掉这个终端？".into(), stops("关掉", &going, &[], &[]), "关掉")
+                question(id, "关掉这个终端？".into(), stops("关掉", &going, Loose::default()), "关掉")
             }
             Hit::Quit(again) => {
                 let (title, does) = if again { ("重启换上新版？", "重启") } else { ("退出 EDITH？", "退出") };
-                let (unsaved, fetching) = LOOSE.lock().unwrap().clone();
-                question("", title.into(), stops(does, &peek::running(), &Vec::from_iter(unsaved), &Vec::from_iter(fetching)), does)
+                let loose = LOOSE.lock().unwrap().clone();
+                question("", title.into(), stops(does, &peek::running(), loose), does)
             }
-            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], &b.loses(), &self.left_out(true)), "关掉"),
+            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], self.at_stake(true)), "关掉"),
             Hit::Away => {
                 let way = self.side.asked.as_ref()?;
                 let (title, does) = match way {
@@ -224,7 +226,7 @@ impl State {
                     Exit::Off => (format!("断开「{}」？", short(self.host())), "断开"),
                     Exit::Drop(host) => (format!("去掉「{}」？", short(host)), "去掉"),
                 };
-                question("", title, stops(does, &[], &b.loses(), &self.left_out(self.far(way))), does)
+                question("", title, stops(does, &[], self.at_stake(self.far(way))), does)
             }
             Hit::Fit => {
                 let (title, said, does) = self.fit_question()?;
@@ -272,9 +274,15 @@ impl State {
         self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 
-    /// 不在这台了，没取完的
-    fn left_out(&self, far: bool) -> Vec<String> {
-        self.brain.fetch.iter().filter(|_| far).map(|f| f.said()).collect()
+    /// 走开就没了的。还在这台机器上（far 是 false）的：取着的、跟助手说的都接着
+    pub fn at_stake(&self, far: bool) -> Loose {
+        let waits = self.eager.iter().map(|e| if e.text.trim().is_empty() { "看看附件".into() } else { e.text.clone() });
+        let told = far.then(|| self.aide.unsent().ok()).flatten();
+        [
+            self.brain.loses().into_iter().collect(),
+            self.brain.unsent().into_iter().chain(waits).chain(told).collect(),
+            self.brain.fetch.iter().filter(|_| far).map(|f| f.said()).collect(),
+        ]
     }
 
     /// 这么走就不在这台机器上了
@@ -282,9 +290,9 @@ impl State {
         !matches!(way, Exit::To(to, _) if self.place.as_ref().is_some_and(|p| p.host == to.host))
     }
 
-    /// 走开要丢东西（没存上的、没取完的）：先问，回 true。同一台机器上的接着取
+    /// 走开要丢东西：先问，回 true
     pub fn parts(&mut self, way: Exit) -> bool {
-        if matches!(&way, Exit::To(to, _) if self.stays(Some(to))) || self.brain.loses().is_empty() && self.left_out(self.far(&way)).is_empty() {
+        if matches!(&way, Exit::To(to, _) if self.stays(Some(to))) || self.at_stake(self.far(&way)) == Loose::default() {
             return false;
         }
         (self.side.asked, self.menu) = (Some(way), None);
@@ -369,6 +377,13 @@ impl State {
     fn let_go_of(&mut self, far: bool) {
         self.brain.give_up();
         self.brain.fetch.take_if(|_| far);
+        // 没发出去的留着当草稿
+        self.eager.clear();
+        self.put_back_held();
+        if far {
+            self.park_aide();
+            self.aide.leave();
+        }
     }
 
     fn remove_session(&mut self, id: &str, kids: bool) {
@@ -431,13 +446,15 @@ mod tests {
         assert_eq!(labels(0, false), "删除「甲」？删掉不能恢复。取消/删除");
         assert_eq!(labels(2, true), "删除「甲」？它下面有 2 段子会话，可以一起删，也可以留着。\n还在干活的会先停下。\n删掉不能恢复。取消/只删它/一起删");
         let names = |n: usize| (1..=n).map(|i| format!("第 {i} 条 · 甲")).collect::<Vec<_>>();
-        assert_eq!(stops("退出", &names(1), &[], &[]), "终端里还没完，退出就停了：\n第 1 条 · 甲");
-        assert_eq!(stops("关掉", &names(6), &[], &[]), "终端里还没完，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
-        let lost = ["权限、模型 · 甲".to_string()];
-        assert_eq!(stops("关掉", &[], &lost, &[]), "刚改的还没存上，关掉就没了：\n权限、模型 · 甲");
-        assert_eq!(stops("换过去", &[], &lost, &["演示.mp4 · 取了 8%".into()]), "刚改的还没存上，换过去就没了：\n权限、模型 · 甲\n文件还没取完，换过去就停了：\n演示.mp4 · 取了 8%");
-        assert_eq!(stops("退出", &names(1), &lost, &[]), "终端里还没完，退出就停了：\n第 1 条 · 甲\n刚改的还没存上，退出就没了：\n权限、模型 · 甲");
-        assert_eq!(stops("退出", &[], &[], &[]), "刚才没完的已经好了。");
+        let loose = |all: [&[&str]; 3]| all.map(|all| all.iter().map(|s| s.to_string()).collect());
+        let none = || loose([&[], &[], &[]]);
+        assert_eq!(stops("退出", &names(1), none()), "终端里还没完，退出就停了：\n第 1 条 · 甲");
+        assert_eq!(stops("关掉", &names(6), none()), "终端里还没完，关掉就停了：\n第 1 条 · 甲\n第 2 条 · 甲\n第 3 条 · 甲\n第 4 条 · 甲\n还有 2 条");
+        let lost: &[&str] = &["权限、模型 · 甲"];
+        assert_eq!(stops("关掉", &[], loose([lost, &[], &[]])), "刚改的还没存上，关掉就没了：\n权限、模型 · 甲");
+        assert_eq!(stops("换过去", &[], loose([lost, &["看看这个录像"], &["演示.mp4 · 取了 8%"]])), "刚改的还没存上，换过去就没了：\n权限、模型 · 甲\n还没发出去，换过去就不发了：\n看看这个录像\n文件还没取完，换过去就停了：\n演示.mp4 · 取了 8%");
+        assert_eq!(stops("退出", &names(1), loose([lost, &[], &[]])), "终端里还没完，退出就停了：\n第 1 条 · 甲\n刚改的还没存上，退出就没了：\n权限、模型 · 甲");
+        assert_eq!(stops("退出", &[], none()), "刚才没完的已经好了。");
         // 一起删的那个才带下面的
         assert!(session("1", "甲", 2, false).buttons.iter().all(|b| (b.0 == "一起删") == (b.2 == Hit::Sure(true))));
         assert_eq!((short(&"长".repeat(80)), short("看看邮件\n再说"), short(" 短 ")), ("长".repeat(NAME) + "…", "看看邮件…".into(), "短".into()));

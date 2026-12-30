@@ -339,7 +339,7 @@ impl State {
 
     /// 没交出去的话还给那段：看着它就放回输入框，已经写了别的接在前面
     pub fn hand_back(&mut self, id: &str, text: &str) {
-        if self.draft_key() == id { self.brain.returned = Some(text.into()) } else { self.kept.borrow_mut().add(id, text) }
+        if self.draft_key() == id { self.brain.returned = Some(text.into()) } else { self.kept.borrow_mut().add(id, text, Vec::new()) }
     }
 
     /// 还回去过的又交了：拿走，后面写的留着

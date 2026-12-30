@@ -224,7 +224,11 @@ impl App {
         for st in &mut self.windows {
             st.closing |= st.orphaned();
         }
-        let loose = (self.windows.iter().flat_map(|s| s.brain.loses()).collect(), self.windows.iter().flat_map(State::fetching).collect());
+        let mut loose = crate::ask::Loose::default();
+        for st in &self.windows {
+            loose.iter_mut().zip(st.at_stake(true)).for_each(|(all, own)| all.extend(own));
+            loose[2].extend(st.putting());
+        }
         if crate::ask::loose(loose) {
             // 正问着的跟着变
             self.windows.iter().filter(|s| s.asking.is_some()).for_each(|s| s.window.request_redraw());
@@ -242,8 +246,8 @@ impl App {
             let Some(st) = self.windows.iter_mut().find(|s| !s.orphaned()) else { return el.exit() };
             (st.closing, st.quits) = (false, st.quits.or(Some((false, false))));
         }
-        // 别的还开着，关的这个里有没存上的、没取完的：先问
-        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && (!s.brain.loses().is_empty() || s.brain.fetch.is_some())) {
+        // 别的还开着，关的这个里有会丢的：先问
+        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && s.at_stake(true) != crate::ask::Loose::default()) {
             st.closing = false;
             st.ask_first(Hit::Leave);
         }
@@ -297,6 +301,12 @@ impl App {
                     }
                     if !self.front(i, &id) {
                         self.open_window(el, Some(i), place, Some(raw(&id).into()), None, at);
+                        // 附件归那边传、那边发
+                        let gone = self.windows[i].eager.extract_if(.., |e| e.of == id).collect();
+                        if let Some((st, had)) = self.windows.split_last_mut() {
+                            st.eager = gone;
+                            had[i].brain.tow.retain(|f| !st.brain.files.iter().any(|now| now.id == f.id));
+                        }
                     }
                 }
                 Some(Want::Front(id)) => drop(self.front(i, &id)),

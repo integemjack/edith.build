@@ -73,12 +73,7 @@ impl Fetch {
     /// dir：放在哪（一天前取的顺手清掉）
     pub fn new(path: &str, dir: &Path, keep: bool) -> std::io::Result<Fetch> {
         std::fs::create_dir_all(dir)?;
-        for old in std::fs::read_dir(dir)?.flatten() {
-            let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-            if age.is_some_and(|age| age.as_secs() > 86_400) {
-                let _ = std::fs::remove_file(old.path());
-            }
-        }
+        sweep(dir, 1);
         let name: String = leaf(path).chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
         let to = dir.join(format!("{stamp}-{name}"));
@@ -103,6 +98,16 @@ impl Fetch {
             (true, _) => Ok(Some(self.to.clone())),
             (false, true) => Err("没取全，再试一次".into()),
             _ => Ok(None),
+        }
+    }
+}
+
+/// 我们自己放东西的 dir 里，放了 days 天以上的清掉
+pub fn sweep(dir: &Path, days: u64) {
+    for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(about) = old.metadata() else { continue };
+        if about.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > days * 86_400) {
+            let _ = if about.is_dir() { std::fs::remove_dir_all(old.path()) } else { std::fs::remove_file(old.path()) };
         }
     }
 }
@@ -282,9 +287,9 @@ impl State {
         }
     }
 
-    /// 退出就停了的：没取完的、还没放进「下载」的
-    pub fn fetching(&self) -> impl Iterator<Item = String> {
-        self.brain.fetch.iter().map(Fetch::said).chain(self.storing.iter().map(|s| format!("{} · 正在存", leaf(&s.0))))
+    /// 退出就停了的：取完了、还没放进「下载」的
+    pub fn putting(&self) -> impl Iterator<Item = String> {
+        self.storing.iter().map(|s| format!("{} · 正在存", leaf(&s.0)))
     }
 
     /// 存到这台：按钮上写什么

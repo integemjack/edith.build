@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
@@ -461,22 +461,37 @@ impl Fork {
     }
 }
 
-/// 附件从哪来：这台上的文件、内存里的（粘贴的图）
-enum Source {
-    File(PathBuf),
-    Bytes(Vec<u8>),
-}
-
-/// 要随下一句发的附件
+/// 要随下一句发的附件；和草稿一起记着，没传完的下次接着传
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Attachment {
-    id: String,
+    pub id: String,
     pub name: String,
     /// 在大脑那台上的路径；没有就是还没传完
     pub path: Option<String>,
-    source: Option<Source>,
-    size: u64,
-    sent: u64,
+    /// 传的是这台上的哪个文件：多大、什么时候改的、传了多少
+    #[serde(serialize_with = "plain")]
+    pub from: PathBuf,
+    pub size: u64,
+    pub stamp: u64,
+    pub sent: u64,
+    /// 粘贴来的，那个文件是我们自己存的：用不着了就删
+    pub pasted: bool,
 }
+
+/// 名字不是 UTF-8 的也记得下
+fn plain<S: serde::Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(&path.to_string_lossy())
+}
+
+/// 走开了的新对话：它的第一句等附件传完了再发，还是开在那里
+pub struct Blank {
+    pub id: String,
+    parent: Option<String>,
+}
+
+/// 还回来的一句：话、附件
+pub type Back = (String, Vec<String>);
 
 /// 传文件一块多大：和对话走同一条线，一块在路上时别的都排在它后面。照上一块花的时间定，一块来回大约半秒多；快的线路很快就到 1 MB（那头最多收这么大）
 struct Pace(usize);
@@ -492,23 +507,38 @@ impl Pace {
 }
 
 impl Attachment {
+    /// 已经在大脑那台上的
+    pub fn there(path: String) -> Attachment {
+        Attachment { id: proto::new_id(), name: leaf(&path).into(), path: Some(path), ..Attachment::default() }
+    }
+
     /// 传了几成
     pub fn progress(&self) -> f32 {
         if self.path.is_some() { 1.0 } else { self.sent as f32 / self.size.max(1) as f32 }
     }
 
+    /// 要（接着）传了：断着、关着的时候文件变了的从头传
+    fn resume(&mut self) {
+        let Ok(now) = std::fs::metadata(&self.from) else { return };
+        let stamp = now.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis() as u64);
+        if (now.len(), stamp) != (self.size, self.stamp) {
+            (self.size, self.stamp, self.sent) = (now.len(), stamp, 0);
+        }
+    }
+
     /// 下一块（最多 most 字节）
-    fn chunk(&mut self, most: usize) -> std::io::Result<Vec<u8>> {
-        match self.source.as_ref() {
-            Some(Source::Bytes(all)) => Ok(all[(self.sent as usize).min(all.len())..].iter().take(most).copied().collect()),
-            Some(Source::File(path)) => {
-                let mut file = std::fs::File::open(path)?;
-                file.seek(SeekFrom::Start(self.sent))?;
-                let mut out = Vec::new();
-                file.take(most as u64).read_to_end(&mut out)?;
-                Ok(out)
-            }
-            None => Ok(Vec::new()),
+    fn chunk(&self, most: usize) -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(&self.from)?;
+        file.seek(SeekFrom::Start(self.sent))?;
+        let mut out = Vec::new();
+        file.take(most as u64).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// 传完了、不要了
+    pub fn tidy(&self) {
+        if self.pasted && std::fs::remove_file(&self.from).is_ok() {
+            let _ = self.from.parent().map(std::fs::remove_dir);
         }
     }
 }
@@ -742,6 +772,17 @@ struct Say {
     /// 正在干就排在这一轮后面（平时是补充进这一轮）
     later: bool,
     at: Instant,
+}
+
+impl Say {
+    fn new(text: String, files: &[Attachment]) -> Say {
+        let text = if text.trim().is_empty() { "看看附件".to_string() } else { text };
+        Say { text, files: files.iter().filter_map(|f| f.path.clone()).collect(), later: false, at: Instant::now() }
+    }
+
+    fn back(self) -> Back {
+        (self.text, self.files)
+    }
 }
 
 pub struct Approval {
@@ -1117,7 +1158,7 @@ pub struct Brain {
     /// 建好了、等着定时的：(会话, 「/loop …」)
     pub timed: Option<(String, String)>,
     /// 停下时别的会话没轮到的话：（会话，话），放进那段的草稿
-    pub unsaid: Vec<(String, String)>,
+    pub unsaid: Vec<(String, Back)>,
     /// 能选的模型；空的 = 那边的 edith 还不会报（也就不能选、不能改了重发、不能传文件）
     pub models: Vec<Model>,
     pub default_model: String,
@@ -1161,6 +1202,8 @@ pub struct Brain {
     /// 随下一句发的；跟助手说的那句带的
     pub files: Vec<Attachment>,
     pub aside: Vec<Attachment>,
+    /// 别的会话的草稿里还没传完的：人走开了也接着传
+    pub tow: Vec<Attachment>,
     pub changed: Changed,
     /// 一次取存档的几条（压测时一次取完）
     pub page: usize,
@@ -1286,6 +1329,7 @@ impl Brain {
             sought: None,
             files: Vec::new(),
             aside: Vec::new(),
+            tow: Vec::new(),
             changed: Changed::No,
             page: PAGE,
             reply_ms: 0.0,
@@ -1882,25 +1926,54 @@ impl Brain {
             return Ok(());
         }
         if here {
-            self.files.push(Attachment { id: proto::new_id(), name, path: Some(full), source: None, size: 0, sent: 0 });
+            self.files.push(Attachment::there(full));
             return Ok(());
         }
         if meta.is_dir() {
             return Err("别的机器上不能附整个文件夹".into());
         }
-        self.upload(name, Source::File(path), meta.len())
+        self.upload(name, path, false)
     }
 
-    /// 内存里的（粘贴的图）：总是传过去
-    pub fn attach_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let size = bytes.len() as u64;
-        self.upload(name.to_string(), Source::Bytes(bytes), size)
+    /// 内存里的（粘贴的图）：先存在 dir 里（退出了也接得上），总是传过去
+    pub fn attach_bytes(&mut self, name: &str, bytes: Vec<u8>, dir: &Path) -> Result<(), String> {
+        crate::opener::sweep(dir, 30);
+        let at = dir.join(proto::new_id());
+        let path = at.join(name);
+        std::fs::create_dir_all(&at).and_then(|_| std::fs::write(&path, bytes)).map_err(|e| format!("存不下：{e}"))?;
+        self.upload(name.to_string(), path, true)
     }
 
-    fn upload(&mut self, name: String, source: Source, size: u64) -> Result<(), String> {
-        let id = proto::new_id();
-        self.files.push(Attachment { id: id.clone(), name, path: None, source: Some(source), size, sent: 0 });
+    fn upload(&mut self, name: String, from: PathBuf, pasted: bool) -> Result<(), String> {
+        let mut f = Attachment { id: proto::new_id(), name, from, pasted, ..Attachment::default() };
+        f.resume();
+        let id = f.id.clone();
+        self.files.push(f);
         self.put(&id)
+    }
+
+    /// 走开了：这段挂着的附件交出去，没传完的在后面接着传
+    pub fn stow(&mut self) -> Vec<Attachment> {
+        self.tow.extend(self.files.iter().filter(|f| f.path.is_none()).cloned());
+        std::mem::take(&mut self.files)
+    }
+
+    /// 回来了：挂上。后面传着的那份传得更多
+    pub fn unstow(&mut self, files: Vec<Attachment>) {
+        let mine = |f: Attachment| self.tow.iter().position(|t| t.id == f.id).map(|i| self.tow.remove(i)).unwrap_or(f);
+        self.files = files.into_iter().map(mine).collect();
+        self.put_on();
+    }
+
+    /// 没传完的都接着传
+    pub fn put_on(&mut self) {
+        let asked: HashSet<String> = self.pending.values().filter_map(|req| if let Req::Put { file, .. } = req { Some(file.clone()) } else { None }).collect();
+        let all = self.files.iter_mut().chain(&mut self.aside).chain(&mut self.tow);
+        let left: Vec<String> = all.filter(|f| f.path.is_none() && !asked.contains(&f.id)).map(|f| {
+            f.resume();
+            f.id.clone()
+        }).collect();
+        self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
     }
 
     /// 传下一块；回话到了再传再下一块。还没连上的先放着，连上了 begin 会接着传
@@ -1908,10 +1981,10 @@ impl Brain {
         if !self.ready {
             return Ok(());
         }
-        // 传着的时候可能翻去助手那页了，也可能翻回来了
-        let list = if self.files.iter().any(|f| f.id == id) { &mut self.files } else { &mut self.aside };
-        let Some(i) = list.iter().position(|f| f.id == id) else { return Ok(()) };
-        let f = &mut list[i];
+        // 传着的时候可能翻去助手那页、别的会话了，也可能翻回来了
+        let at = |list: &Vec<Attachment>| list.iter().position(|f| f.id == id);
+        let Some((list, i)) = [&mut self.files, &mut self.aside, &mut self.tow].into_iter().find_map(|list| at(list).map(|i| (list, i))) else { return Ok(()) };
+        let f = &list[i];
         let chunk = match f.chunk(self.pace.0) {
             Ok(chunk) => chunk,
             Err(e) => {
@@ -2141,16 +2214,16 @@ impl Brain {
     }
 
     /// 要走了（换地方、退出），没交成的都不等了：哪几段没开成；打开过又走开了的新对话那几句；别的会话的几句
-    pub fn drop_held(&mut self) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
+    pub fn drop_held(&mut self) -> (Vec<String>, Vec<Back>, Vec<(String, Back)>) {
         self.reclaim(false);
         self.recall();
         let (kids, own): (Vec<First>, Vec<First>) = self.held.drain(..).partition(|f| f.kid);
-        let mut said: Vec<String> = Vec::new();
+        let mut said: Vec<Back> = Vec::new();
         for f in own {
-            said.push(f.say.text);
-            said.extend(self.after.extract_if(.., |l| l.id == f.id).map(|l| l.say.text));
+            said.push(f.say.back());
+            said.extend(self.after.extract_if(.., |l| l.id == f.id).map(|l| l.say.back()));
         }
-        let rest = self.after.drain(..).map(|l| (l.id, l.say.text)).chain(std::mem::take(&mut self.unsaid)).collect();
+        let rest = self.after.drain(..).map(|l| (l.id, l.say.back())).chain(std::mem::take(&mut self.unsaid)).collect();
         (kids.into_iter().map(|f| f.id).collect(), said, rest)
     }
 
@@ -2169,8 +2242,36 @@ impl Brain {
             self.status = "附件还没传完".into();
             return None;
         }
-        let text = if text.trim().is_empty() { "看看附件".to_string() } else { text };
-        Some(Say { text, files: self.files.iter().filter_map(|f| f.path.clone()).collect(), later: false, at: Instant::now() })
+        Some(Say::new(text, &self.files))
+    }
+
+    /// 打开着的是还没说过话的：走开以后还要往里发，凭这个
+    pub fn blank_here(&self) -> Option<Blank> {
+        let conv = self.conv.as_ref().filter(|c| c.blank)?;
+        Some(Blank { id: conv.id.clone(), parent: conv.under.clone() })
+    }
+
+    /// 走开以前按了发送的，附件传完了：发到那段（id，或者那段新对话）
+    /// 选过什么那边记着，会先问
+    pub fn send_there(&mut self, id: &str, blank: Option<Blank>, text: String, files: &[Attachment], later: bool) {
+        let say = Say { later, ..Say::new(text, files) };
+        match blank {
+            Some(b) if !self.starting(&b.id) => self.send_off(First { id: b.id, parent: b.parent, say, prefs: None, kid: false, again: false }),
+            Some(b) => self.put_line(b.id, say, None),
+            None => self.put_line(id.into(), say, None),
+        }
+    }
+
+    /// 按了发送、还没交到的：断着排着的，交出去好一会儿没应的；答了还没收下的
+    pub fn unsent(&self) -> Vec<String> {
+        let late = self.pending.values().filter_map(|req| match req {
+            Req::First(f) | Req::Settle(f) => Some(&f.say),
+            Req::Branch(l) | Req::Ready(l) | Req::Sense(l) => Some(&l.say),
+            _ => None,
+        });
+        let late = late.filter(|say| say.at.elapsed() >= LATE);
+        let says = late.chain(self.held.iter().map(|f| &f.say)).chain(self.after.iter().map(|l| &l.say)).map(|say| say.text.clone());
+        says.chain(self.given.iter().filter(|g| !self.ready || g.at.elapsed() >= LATE).map(|g| g.shown.clone())).collect()
     }
 
     /// 打开着的会话还没轮到的几句
@@ -3014,9 +3115,7 @@ impl Brain {
         if self.space.is_some() {
             self.look_space();
         }
-        // 没传完的附件接着传
-        let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
-        self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
+        self.put_on();
         // 取到一半断的、断着时点了要取的、要看的
         self.fetch_on();
         self.look_on();
@@ -3236,6 +3335,13 @@ impl Brain {
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
             Err(_) if matches!(req, Req::Own { new: false }) => return self.own = None,
+            // 传了一半的那份，那边已经清掉了
+            Err((_, msg)) if matches!(req, Req::Put { .. }) && msg.contains("从头传") => {
+                let Req::Put { file, .. } = req else { return };
+                self.files.iter_mut().chain(&mut self.aside).chain(&mut self.tow).filter(|f| f.id == file).for_each(|f| f.sent = 0);
+                self.refused = self.put(&file).err().or(self.refused.take());
+                return;
+            }
             Err(_) if matches!(req, Req::Stops { new: false }) => return self.stops.clear(),
             // 选过的没带过去也先打开
             Err(_) if matches!(req, Req::Parted { .. }) => {
@@ -3319,8 +3425,9 @@ impl Brain {
                         self.bounce(std::iter::once(l).chain(rest).collect());
                     }
                     Req::Put { file, .. } => {
-                        self.files.retain(|f| f.id != file);
-                        self.aside.retain(|f| f.id != file);
+                        for list in [&mut self.files, &mut self.aside, &mut self.tow] {
+                            list.retain(|f| f.id != file);
+                        }
                     }
                     // 左边记着的、连上以前点开的：那边可能早删了，别一直等着
                     Req::Get { id, .. } if self.current() == Some(&id) && self.unread() => {
@@ -3572,17 +3679,13 @@ impl Brain {
             }
             Req::Forks { id } => self.forked(&id, &r),
             Req::Branch(l) => {
-                self.forked(&l.id, &r);
-                self.reload(&l.id);
+                self.turned(&l.id, &r);
                 self.sense(Word { at: None, ..l });
             }
-            Req::Select { id } => {
-                self.forked(&id, &r);
-                self.reload(&id);
-            }
+            Req::Select { id } => self.turned(&id, &r),
             Req::Put { file, len, t } => {
                 self.pace.took(len as usize, t.elapsed());
-                let Some(f) = self.files.iter_mut().chain(&mut self.aside).find(|f| f.id == file) else { return };
+                let Some(f) = self.files.iter_mut().chain(&mut self.aside).chain(&mut self.tow).find(|f| f.id == file) else { return };
                 f.sent += len;
                 if f.sent < f.size && len > 0 {
                     if let Err(e) = self.put(&file) {
@@ -3590,7 +3693,7 @@ impl Brain {
                     }
                 } else {
                     f.path = Some(r["path"].as_str().unwrap_or("").to_string());
-                    f.source = None;
+                    f.tidy();
                 }
             }
             Req::SaveModel => {
@@ -3892,8 +3995,7 @@ impl Brain {
             Req::Sense(Word { id, say, at, .. }) => {
                 self.tucked(&r);
                 if at.is_some() {
-                    self.forked(&id, &r["branches"]);
-                    self.reload(&id);
+                    self.turned(&id, &r["branches"]);
                 }
                 self.go_on(&id);
                 let adding = r["disposition"] == "interjected";
@@ -3919,12 +4021,22 @@ impl Brain {
                     let words: Vec<&str> = words.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                     match self.current() == Some(id) {
                         true => self.take_back(&words),
-                        false => self.unsaid.push((id.clone(), words.join("\n\n"))),
+                        false => {
+                            let (texts, files): (Vec<&str>, Vec<Vec<String>>) = words.iter().map(|w| split_files(w)).unzip();
+                            self.unsaid.push((id.clone(), (texts.join("\n\n"), files.concat())));
+                        }
                     }
                 }
             }
             Req::Other => {}
         }
+    }
+
+    /// 换到了另一支。大脑不按先后答：以前问的说的是原来那支，后到的不要了
+    fn turned(&mut self, id: &str, r: &Value) {
+        self.pending.retain(|_, req| !matches!(req, Req::Forks { id: old } | Req::Get { id: old, .. } if old == id));
+        self.forked(id, r);
+        self.reload(id);
     }
 
     fn forked(&mut self, id: &str, r: &Value) {
@@ -3940,7 +4052,12 @@ impl Brain {
     /// 没发成的：话还给输入框，附件挂回去
     fn give_back(&mut self, say: Say) {
         self.returned = Some(say.text);
-        self.hold_files(say.files);
+        self.hang(say.files);
+    }
+
+    /// 还回来的附件，接在已经挂着的前面
+    fn hang(&mut self, files: Vec<String>) {
+        self.files.splice(0..0, files.into_iter().map(Attachment::there));
     }
 
     /// 话交过去了：里面贴着的密钥收进库里叫什么
@@ -3963,22 +4080,20 @@ impl Brain {
     /// 没交成的几句还回去：打开着的这段的放回输入框，别的会话的进它的草稿
     fn bounce(&mut self, lines: Vec<Word>) {
         let (here, away): (Vec<Word>, Vec<Word>) = lines.into_iter().partition(|l| self.current() == Some(&l.id));
-        self.unsaid.extend(away.into_iter().map(|l| (l.id, l.say.text)));
+        self.unsaid.extend(away.into_iter().map(|l| (l.id, l.say.back())));
         self.give_all(here.into_iter().map(|l| l.say).collect());
     }
 
-    /// 没轮到的几句拿回来了：接在一起还给输入框，附件接在已经挂着的后面
+    /// 没轮到的几句拿回来了：接在一起还给输入框
     fn take_back(&mut self, words: &[&str]) {
         let (texts, files): (Vec<&str>, Vec<Vec<String>>) = words.iter().map(|w| split_files(w)).unzip();
         self.returned = Some(texts.join("\n\n"));
-        let had = std::mem::take(&mut self.files);
-        self.hold_files(files.concat());
-        self.files.extend(had);
+        self.hang(files.concat());
     }
 
     /// 已经在那边的文件挂上（改一条重发时原来带的）
     pub fn hold_files(&mut self, files: Vec<String>) {
-        self.files = files.into_iter().map(|path| Attachment { id: proto::new_id(), name: leaf(&path).into(), path: Some(path), source: None, size: 0, sent: 0 }).collect();
+        self.files = files.into_iter().map(Attachment::there).collect();
     }
 
     /// 中途才看到的一轮：先立起来，前面的部分做完后补上。原来没有回 true
@@ -6079,7 +6194,26 @@ pub mod tests {
         w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
         cut_off(&w, &mut b);
         assert!(!b.holding() && b.returned.is_none() && b.stuck() == Err(None));
-        assert_eq!((b.drop_held(), b.returned.take()), ((vec![], vec!["只聊天 戊".to_string()], vec![]), None));
+        assert_eq!(b.unsent(), ["只聊天 戊"]);
+        assert_eq!((b.drop_held(), b.returned.take()), ((vec![], vec![("只聊天 戊".to_string(), vec![])], vec![]), None));
+        assert!(b.unsent().is_empty());
+    }
+
+    #[test]
+    fn a_late_answer_does_not_undo_a_branch() {
+        let forks = json!([{ "at": 2, "index": 2, "choices": ["a", "b", null] }]);
+        let say = Say { text: "改".into(), files: Vec::new(), later: false, at: Instant::now() };
+        let word = Word { id: "s".into(), again: false, once: "x".into(), at: Some(2), say };
+        for (req, r) in [(Req::Select { id: "s".into() }, forks.clone()), (Req::Sense(word), json!({ "branches": forks }))] {
+            let mut b = Brain::new();
+            b.conv = Some(Conv::new("s".into(), false));
+            b.pending.insert(901, Req::Forks { id: "s".into() });
+            b.pending.insert(902, Req::Get { id: "s".into(), t: Instant::now() });
+            b.pending.insert(903, Req::Forks { id: "别的".into() });
+            b.on_reply(req, Ok(r));
+            assert_eq!([901, 902, 903].map(|n| b.pending.contains_key(&n)), [false, false, true]);
+            assert_eq!(b.conv.as_ref().unwrap().forks[0].count(), 3);
+        }
     }
 
     /// 说着的会话里再说的几句、改了重发：断开了连上自己接着交，按先后、只说一遍；拿得回来
@@ -6163,10 +6297,10 @@ pub mod tests {
         assert!(b.send("只聊天 戊".into(), false));
         hold("-KILL");
         cut_off(&w, &mut b);
-        b.after.push(Word { id: "别的".into(), again: true, once: "x".into(), at: None, say: Say { text: "己".into(), files: Vec::new(), later: false, at: Instant::now() } });
+        b.after.push(Word { id: "别的".into(), again: true, once: "x".into(), at: None, say: Say { text: "己".into(), files: vec!["/那台/图.png".into()], later: false, at: Instant::now() } });
         b.once = false;
         b.begin();
-        assert_eq!((b.returned.take().as_deref(), b.unsaid.pop(), b.after.len()), (Some("只聊天 戊"), Some(("别的".to_string(), "己".to_string())), 0));
+        assert_eq!((b.returned.take().as_deref(), b.unsaid.pop(), b.after.len()), (Some("只聊天 戊"), Some(("别的".to_string(), ("己".to_string(), vec!["/那台/图.png".to_string()]))), 0));
     }
 
     /// 卡片上点「开始」：在后台开一段子会话，人还在原来那段；用挑的模型，做完了提醒；没开成的说一声，不留空的
@@ -6930,12 +7064,13 @@ pub mod tests {
         a.files.clear();
         a.send(r#"调用工具 run_shell 参数 {"command":"sleep 20"}"#.into(), false);
         until(&mut [&mut a], "又在干", |c| c[0].generating());
+        a.hold_files(vec!["/tmp/丙.txt".into()]);
         a.send("换走了".into(), true);
         until(&mut [&mut a], "排上", |c| words(c[0]).len() == 1);
         a.stop();
         a.new_conversation();
         until(&mut [&mut a], "进草稿", |c| !c[0].unsaid.is_empty());
-        assert_eq!((a.unsaid.pop(), &a.returned), (Some((id, "换走了".to_string())), &None));
+        assert_eq!((a.unsaid.pop(), &a.returned), (Some((id, ("换走了".to_string(), vec!["/tmp/丙.txt".to_string()]))), &None));
     }
 
     #[test]
@@ -7975,13 +8110,16 @@ pub mod tests {
         b.attach_file(local.clone(), true).unwrap(); // 同一个只算一次
         b.attach_file(far, false).unwrap();
         let shot = crate::gfx::png(&[255; 16], 2, 2).unwrap();
-        b.attach_bytes("粘贴的图片.png", shot.clone()).unwrap();
+        let pasted = w.root.join("贴的");
+        b.attach_bytes("粘贴的图片.png", shot.clone(), &pasted).unwrap();
+        assert_eq!(std::fs::read_dir(&pasted).unwrap().count(), 1);
         assert!(!b.send("看看".into(), false), "没传完不该发");
         until(&mut [&mut b], "传完", |b| b[0].files.iter().all(|f| f.path.is_some()));
         assert_eq!(b.files.len(), 3);
         let paths: Vec<String> = b.files.iter().filter_map(|f| f.path.clone()).collect();
         assert_eq!(std::fs::read(&paths[1]).unwrap(), big);
         assert_eq!(std::fs::read(&paths[2]).unwrap(), shot);
+        assert_eq!(std::fs::read_dir(&pasted).unwrap().count(), 0, "传完了就不留");
         say(&mut b, "只聊天");
         assert!(b.files.is_empty());
         let first = b.current().unwrap().to_string();
@@ -8004,6 +8142,96 @@ pub mod tests {
             assert_eq!((msgs[0].text(), &msgs[0].files), ("只聊天", &paths));
             same_after_reopen(&mut b);
         }
+    }
+
+    /// 没传完的附件：换了会话在后面接着传，断了、关了再开从断的地方接着，文件变了从头；走开以前按了发送的，传完了发到原来那段
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn attachments_go_on_without_you() {
+        let w = World::new("tow");
+        let mut b = w.client();
+        until(&mut [&mut b], "模型", |b| !b[0].models.is_empty() && idle(b[0]));
+        say(&mut b, "只聊天");
+        let first = b.current().unwrap().to_string();
+        let far = w.root.join("大的.bin");
+        let write = |seed: u32| {
+            let all: Vec<u8> = (0..12_000_000u32).map(|n| ((n >> 8) ^ n ^ seed) as u8).collect();
+            std::fs::write(&far, &all).unwrap();
+            std::fs::File::options().write(true).open(&far).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seed as u64)).unwrap();
+            all
+        };
+        let all = write(0);
+        let begun = |b: &mut Brain| {
+            b.attach_file(far.clone(), false).unwrap();
+            until(&mut [b], "传了一些", |b| b[0].files[0].sent > 0);
+            b.stow()
+        };
+        let there = |f: &Attachment| std::fs::read(f.path.as_ref().unwrap()).unwrap();
+        // 走开了接着传；没走多久就回来的，不从头、不传两份
+        let had = begun(&mut b);
+        assert!(b.files.is_empty() && had[0].path.is_none());
+        until(&mut [&mut b], "后面又传了些", |b| b[0].tow[0].sent > had[0].sent);
+        b.unstow(had.clone());
+        assert!(b.tow.is_empty() && b.files[0].sent > had[0].sent);
+        assert_eq!(b.pending.values().filter(|r| matches!(r, Req::Put { .. })).count(), 1);
+        b.stow();
+        cut_off(&w, &mut b);
+        b.attach(w.conn());
+        until(&mut [&mut b], "传完", |b| b[0].tow[0].path.is_some());
+        let sent = std::mem::take(&mut b.tow);
+        assert!(there(&sent[0]) == all && sent[0].id == had[0].id);
+        // 关了再开
+        let kept = |b: &mut Brain| serde_json::from_str::<Vec<Attachment>>(&serde_json::to_string(&begun(b)).unwrap()).unwrap();
+        let had = kept(&mut b);
+        let mut b = w.client();
+        b.unstow(had.clone());
+        assert_eq!(b.files, had, "没连上，先放着");
+        until(&mut [&mut b], "连上了", |b| b[0].connected());
+        assert!(b.files[0].sent >= had[0].sent);
+        until(&mut [&mut b], "传完", |b| b[0].files[0].path.is_some());
+        assert!(there(&b.files[0]) == all);
+        b.files.clear();
+        // 关着的时候，那边把传了一半的清掉了
+        let had = kept(&mut b);
+        until(&mut [&mut b], "传完", |b| b[0].tow[0].path.is_some());
+        let sent = b.tow.pop().unwrap();
+        std::fs::remove_file(sent.path.as_ref().unwrap()).unwrap();
+        b.unstow(had);
+        until(&mut [&mut b], "传完", |b| b[0].files[0].path.is_some());
+        assert!(there(&b.files[0]) == all && b.refused.is_none());
+        b.files.clear();
+        // 关着的时候文件改了
+        let had = kept(&mut b);
+        let all = write(1);
+        b.tow.clear();
+        b.pending.clear();
+        b.unstow(had.clone());
+        assert_eq!((b.files[0].sent, b.files[0].size), (0, had[0].size));
+        until(&mut [&mut b], "传完", |b| b[0].files[0].path.is_some());
+        assert!(there(&b.files[0]) == all);
+        // 新对话里按了发送就走开：传完了开出来，照那时选的权限；说过话的那段也收得到
+        b.files.clear();
+        b.new_under(&first);
+        until(&mut [&mut b], "新的", |b| idle(b[0]) && b[0].conv.as_ref().unwrap().known);
+        b.choose(Pref::Mode, "plan");
+        b.attach_file(far.clone(), false).unwrap();
+        let (blank, _) = (b.blank_here(), b.stow());
+        let id = blank.as_ref().unwrap().id.clone();
+        b.new_conversation();
+        until(&mut [&mut b], "传完", |b| b[0].tow[0].path.is_some());
+        let sent = std::mem::take(&mut b.tow);
+        b.send_there("用不着", blank, "只聊天 走开了".into(), &sent, false);
+        b.send_there(&first, None, "".into(), &sent, false);
+        assert!(b.blank() && b.current() != Some(&id));
+        for (id, n, text) in [(&id, 2, "只聊天 走开了"), (&first, 4, "看看附件")] {
+            until(&mut [&mut b], "做完", |b| b[0].summaries.iter().any(|s| s.id == *id) && !b[0].live.contains_key(id) && !b[0].starting(id));
+            b.open(id);
+            until(&mut [&mut b], "说了", |b| idle(b[0]) && shows(b[0]).len() == n);
+            let (msgs, _) = b.messages();
+            assert_eq!((msgs[n - 2].text(), &msgs[n - 2].files), (text, &vec![sent[0].path.clone().unwrap()]));
+            assert_eq!(b.conv.as_ref().unwrap().prefs.mode == "plan", n == 2);
+        }
+        assert_eq!(b.summaries.iter().find(|s| s.id == id).unwrap().parent.as_ref(), Some(&first));
     }
 
     #[test]

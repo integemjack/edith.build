@@ -1034,7 +1034,7 @@ struct State {
     /// 什么时候存一次草稿、按了发送还发不了的那句（kept.rs）
     keep_at: Option<Instant>,
     mine: kept::Mine,
-    eager: Option<kept::Eager>,
+    eager: Vec<kept::Eager>,
     /// 立体图标（shapes.rs）；在干什么那一条（doing.rs）
     shapes: shapes::Shapes,
     strip: doing::Strip,
@@ -1418,6 +1418,7 @@ impl State {
             return self.connect(o, proxy);
         }
         self.put_back_held();
+        self.eager.clear();
         self.park();
         self.wanted = None;
         // 同一台机器上助手还是那个：跟它说了一半的留着
@@ -1436,6 +1437,7 @@ impl State {
         let mut old = std::mem::replace(&mut self.brain, Brain::new());
         if same {
             self.brain.take_fetch(old.fetch.take());
+            self.brain.tow = std::mem::take(&mut old.tow);
         }
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
@@ -1554,6 +1556,12 @@ impl State {
         }
     }
 
+    /// 粘贴来的、转好的
+    fn take_bytes(&mut self, name: &str, bytes: Result<Vec<u8>, String>) {
+        let dir = self.places.dir().join("pasted");
+        self.take_file(|brain| bytes.and_then(|bytes| brain.attach_bytes(name, bytes, &dir)));
+    }
+
     /// 现在的输入框收不收附件：会话的、助手的收
     fn takes_files(&self) -> bool {
         self.asking.is_none() && self.page.as_ref().is_none_or(|p| matches!(p.kind, pages::Kind::Aide))
@@ -1580,7 +1588,7 @@ impl State {
                 && let Ok(image) = board.get_image()
             {
                 let bytes = gfx::png(&image.bytes, image.width as u32, image.height as u32);
-                return self.take_file(|brain| bytes.and_then(|bytes| brain.attach_bytes("粘贴的图片.png", bytes)));
+                return self.take_bytes("粘贴的图片.png", bytes);
             }
         }
         let Some(t) = copied() else { return };
@@ -1589,7 +1597,7 @@ impl State {
         if !plain && !field_only && t.chars().nth(LONG).is_some() && self.brain.modern() && self.brain.connected() {
             let combo = if cfg!(target_os = "macos") { "⇧⌘V" } else { "Ctrl+Shift+V" };
             self.say(format!("太长了，当附件带上（{combo} 贴成文字）"));
-            return self.take_file(|brain| brain.attach_bytes("粘贴的文字.txt", t.into_bytes()));
+            return self.take_bytes("粘贴的文字.txt", Ok(t.into_bytes()));
         }
         self.field().insert(if single { t.lines().next().unwrap_or("") } else { &t });
     }
@@ -1674,6 +1682,7 @@ impl State {
         self.follow_aide(o);
         self.follow_dictation(o);
         self.follow_fitting(o);
+        self.follow_tow();
         self.follow_eager();
         self.follow_reading(o);
         self.follow_brain();
@@ -1692,8 +1701,8 @@ impl State {
             self.say(why);
         }
         self.put_back_said();
-        for (id, text) in std::mem::take(&mut self.brain.unsaid) {
-            self.kept.borrow_mut().add(&id, &text);
+        for (id, (text, files)) in std::mem::take(&mut self.brain.unsaid) {
+            self.kept.borrow_mut().add(&id, &text, files);
         }
         // 点的是哪段早知道了，不用等列表
         if (self.brain.listed || self.brain.connected() && self.to_open().is_some()) && !self.picked && (o.attach.is_empty() || o.ssh.is_none() || self.brain.modern()) {
@@ -3085,7 +3094,7 @@ impl State {
             self.composer.draw(Src::Composer, cr[0] + TEXT_X, cr[1] + 12.0, cr[3] - 24.0, cclip, &mut self.text, &mut under, hint, typing);
             self.hits.push((cr, Hit::Composer));
             let c = &self.composer;
-            let can = self.eager.is_none() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
+            let can = !self.hasty() && c.preedit.is_none() && (!c.text.trim().is_empty() || !self.brain.files.is_empty());
             let stop = (self.linked() && self.brain.moving()).then(|| (Hit::Stop, self.brain.stopping()));
             self.draw_sends(cr, (Hit::Send, can), stop, &mut under);
             self.draw_box_keys(cr, stop.is_some(), false, &mut under);
@@ -4040,7 +4049,7 @@ impl App {
             wake_at: None,
             keep_at: None,
             mine: kept::Mine::default(),
-            eager: None,
+            eager: Vec::new(),
             shapes,
             strip: Default::default(),
             asks: Vec::new(),
@@ -4160,7 +4169,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 // 中间人回来、已经连过一次的，以前约的不算
                 Some(UserEvent::Reconnect) if !st.brain.has_conn() && st.redial.is_some_and(|at| at <= Instant::now()) => st.connect(&o, &post),
                 Some(UserEvent::Files(files)) => st.attach(files),
-                Some(UserEvent::Photo(name, Some(bytes))) => st.take_file(|brain| brain.attach_bytes(&name, bytes)),
+                Some(UserEvent::Photo(name, Some(bytes))) => st.take_bytes(&name, Ok(bytes)),
                 Some(UserEvent::Photo(name, None)) => st.say(format!("{name} 打不开")),
                 Some(UserEvent::Voice(file)) => st.new_timbre(file),
                 Some(UserEvent::Update(step)) => {
@@ -4613,7 +4622,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::DropFile(i)) => {
                                 let list = if st.page.is_some() { &mut st.brain.aside } else { &mut st.brain.files };
                                 if i < list.len() {
-                                    list.remove(i);
+                                    list.remove(i).tidy();
                                 }
                             }
                             Some(Hit::Terminal) => {

@@ -1659,11 +1659,9 @@ impl State {
         self.aide.installing = Some(rx);
     }
 
-    /// 跟它说了一半的：写着的字、传完了的附件
+    /// 跟它说了一半的：写着的字、附件
     pub fn unsaid(&mut self) -> (String, Vec<Attachment>) {
-        let mut files = std::mem::take(&mut self.brain.aside);
-        files.retain(|f| f.path.is_some());
-        (std::mem::take(&mut self.aide.draft), files)
+        (std::mem::take(&mut self.aide.draft), std::mem::take(&mut self.brain.aside))
     }
 
     /// 换了地方：那台的助手不看了；还是那台的（same），正装着的、等着交的接着
