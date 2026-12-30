@@ -5648,6 +5648,12 @@ pub mod tests {
             if let Some(pid) = std::fs::read(self.root.join("home/friday/serve.json")).ok().and_then(|b| Some(serde_json::from_slice::<Value>(&b).ok()?["pid"].to_string())) {
                 let _ = Command::new("kill").args(["-9", &pid]).stderr(Stdio::null()).status();
             }
+            // 掐断的那头可能正起着一个，还没登记（日志还空着）：等它登记了再收，不然它自己待上半小时
+            let starting = || std::fs::read_dir(self.root.join("home/logs")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("brain-") && e.metadata().is_ok_and(|m| m.len() == 0));
+            let t = Instant::now();
+            while starting() && t.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             for pid in self.pids() {
                 let _ = Command::new("kill").arg(pid).stderr(Stdio::null()).status();
             }
