@@ -69,10 +69,8 @@ impl Default for Last {
 
 /// 左栏多宽、标题行多高（同 Friday 的）
 const LEFT: f32 = 200.0;
-const HEAD: f32 = 52.0;
+pub const HEAD: f32 = 52.0;
 
-/// 里面一页右上角的
-pub const BACK: (&str, u32, Hit) = ("返回", look::FILL2, Hit::BackToList);
 /// 一行右边的按钮
 pub type Buttons<'a> = &'a [(&'a str, u32, Hit)];
 
@@ -223,36 +221,23 @@ impl State {
         })
     }
 
-    /// 存好了、不填了：回到列表
+    /// 存好了、不填了、关掉了：收起最上面这张，露出底下那张，接着看它原来的地方
     pub fn back_to_list(&mut self) {
         self.drop_plugin();
-        match self.page.as_ref().map(|p| &p.kind) {
-            // 从它的详情点「改」来的，回详情
-            Some(Kind::Tools { form: Some(old) }) if self.brain.servers.iter().any(|s| s.name == *old) => {
-                let old = old.clone();
-                self.open_server(&old);
-            }
-            Some(Kind::Secret(name)) if self.tab == Tab::Tools => {
-                let name = name.clone();
-                if !self.back_to_server(&name) {
-                    self.list_tools();
-                }
-            }
-            Some(Kind::Tools { .. } | Kind::Server(_) | Kind::Script(_) | Kind::Def { .. } | Kind::Plugin { .. } | Kind::Hooks) => self.list_tools(),
-            Some(Kind::Memory { query, .. }) => {
-                let query = query.clone();
-                self.list_memos(query);
-            }
-            Some(Kind::Own | Kind::Stops | Kind::Improve(_) | Kind::Prompts(_)) => self.list_agents(),
-            Some(Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Print) => self.list_aide(),
-            Some(Kind::Fetch(_) | Kind::Tune(_) | Kind::Abilities { .. } | Kind::Secret(_) | Kind::Sweep(_) | Kind::Service(_)) => self.list_models(),
-            Some(Kind::Fine { .. }) => self.leave_fine(),
-            Some(Kind::Timbre(_)) => self.leave_timbre(),
-            Some(Kind::Bring { .. }) if self.brain.unset => self.list_models(),
-            Some(Kind::Bring { .. } | Kind::Store) => self.sheet(Page::new(Kind::General)),
+        self.brain.page_error.clear();
+        let Some(page) = self.page.as_mut() else { return };
+        let Some(under) = page.under.take() else { return };
+        match self.page.replace(*under).map(|p| p.kind) {
+            Some(Kind::File(_)) => self.close_find(),
+            Some(Kind::Timbre(_)) => self.aide.adding = None, // 在加的不要了
             _ => {}
         }
-        self.brain.page_error.clear();
+        match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Memory { .. }) => self.brain.forget_memos(),
+            Some(Kind::AideSettings) => (self.aide.code, self.aide.powered) = (None, false),
+            _ => {}
+        }
+        self.look_page();
     }
 
     /// 填一个密钥；old 是换掉哪个的，空的是新加
@@ -395,13 +380,68 @@ impl State {
 
     // ---------------- 画 ----------------
 
-    /// 弹窗：后面的压暗，左栏几组，右边标题行、当前那页
-    pub fn draw_sheet(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
-        if self.page.as_ref().is_some_and(Page::is_small) {
-            return self.draw_small(w, h, quads);
+    /// 开着的几张，从最下面的画起：设置、从里面点开的，一张盖一张。各张的底板分开交回去，字也各在各的那层
+    pub fn draw_sheets(&mut self, w: f32, h: f32) -> Vec<Vec<Quad>> {
+        let mouse = self.mouse;
+        let all = self.page.take().map_or(Vec::new(), Page::apart);
+        let (count, mut out, mut under) = (all.len(), Vec::new(), None);
+        for (i, page) in all.into_iter().enumerate() {
+            self.page = Some(page);
+            self.text.sheet = i + 1;
+            // 滚动条只有最上面那张的能拖
+            self.rails.retain(|r| r.of != crate::rail::Of::Page);
+            let covered = i + 1 < count;
+            // 被盖着的：鼠标不在上面、不在打字，出的错是上面那张的
+            let why = covered.then(|| std::mem::take(&mut self.brain.page_error));
+            (self.behind, self.deep) = (covered, crate::pages::BACK + (count - 1 - i) * 100);
+            self.mouse = if covered { (-1.0, -1.0) } else { mouse };
+            let mut quads = Vec::new();
+            match &self.page {
+                Some(p) if p.is_small() => self.draw_small(w, h, &mut quads),
+                Some(p) if p.is_top() => self.draw_sheet(w, h, &mut quads),
+                _ => self.draw_inner(i.max(1), w, h, &mut quads),
+            }
+            if let Some(why) = why {
+                self.brain.page_error = why;
+            }
+            out.push(quads);
+            let mut page = self.page.take().unwrap();
+            page.under = under.take().map(Box::new);
+            under = Some(page);
         }
+        self.page = under;
+        out
+    }
+
+    /// 设置有多大、在哪
+    fn sheet_rect(w: f32, h: f32) -> [f32; 4] {
         let (sw, sh) = ((w - 80.0).min(1040.0), (h - 80.0).min(740.0));
-        let (x, y) = (((w - sw) / 2.0).round(), ((h - sh) / 2.0).round());
+        [((w - sw) / 2.0).round(), ((h - sh) / 2.0).round(), sw, sh]
+    }
+
+    /// 从里面点开的第几张：挂在设置的标题行下面，一张比一张低一行、窄一点；装得下就只有里面的那么高
+    fn draw_inner(&mut self, nth: usize, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        let file = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::File(_)));
+        let [x, y, wide, most] = inner_rect(Self::sheet_rect(w, h), nth, file);
+        self.wall(w, h);
+        let (texts, hits, rails, mut inside) = (self.text.items.len(), self.hits.len(), self.rail_count(), Vec::new());
+        self.corner(x + wide - 14.0, y + 12.0, "关闭", Hit::BackToList, look::SOFT, &mut inside);
+        self.draw_page([x, y + HEAD + 1.0, wide, most - HEAD - 2.0], &mut inside);
+        self.draw_rails(rails, &mut inside);
+        let low = |top: f32, high: f32, clip: [f32; 4]| if top < clip[3] { (top + high).min(clip[3]) } else { 0.0 };
+        let ends = inside.iter().map(|q| low(q.rect[1], q.rect[3], q.clip));
+        let ends = ends.chain(self.text.items[texts..].iter().map(|t| low(t.y, 18.0, t.clip)));
+        let end = ends.chain(self.hits[hits..].iter().map(|h| h.0[1] + h.0[3])).fold(0.0, f32::max);
+        let r = [x, y, wide, (end + 20.0 - y).clamp(160.0f32.min(most), most).round()];
+        self.shadow(w, h, r, quads);
+        quads.push(Quad::fill(r, look::BG, 16.0, NO_CLIP));
+        quads.push(Quad::new(x, y + HEAD, wide, 1.0, rgba(look::FILL2, 1.0), 0.0, NO_CLIP));
+        quads.append(&mut inside);
+    }
+
+    /// 设置自己：后面的压暗，左栏几组，右边标题行、当前那页
+    fn draw_sheet(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {
+        let [x, y, sw, sh] = Self::sheet_rect(w, h);
         let split = x + LEFT;
         self.cover(w, h, [x, y, sw, sh], quads);
         quads.push(Quad::new(x, y, sw, sh, rgba(look::SIDE, 1.0), 16.0, [x, y, split, y + sh]));
@@ -445,7 +485,7 @@ impl State {
     }
 
     /// 断着：写在 left、right 之间，靠右，点了再连
-    fn draw_adrift(&mut self, left: f32, right: f32, y: f32, quads: &mut Vec<Quad>) {
+    pub fn draw_adrift(&mut self, left: f32, right: f32, y: f32, quads: &mut Vec<Quad>) {
         let Some((says, hit)) = self.adrift() else { return };
         let (k, lw, lh) = self.text.label(says, 12.5, false, Some((right - left - 24.0).max(20.0)));
         let r = [right - lw - 24.0, y, lw + 24.0, 28.0];
@@ -709,14 +749,13 @@ impl State {
     }
 
     /// 一页的开头：标题、一行说明、右边的按钮、出错的那行；返回左边、宽、下面能滚的那块。
-    /// 一组的头一页没有标题（写在弹窗自己那行）；里面一页有，右上角多一个返回
+    /// 一组的头一页没有标题（设置自己那行写着）；另弹的一张有，和按钮一起写在它的标题行
     pub fn draw_top(&mut self, area: [f32; 4], title: &str, note: &str, all: Buttons, quads: &mut Vec<Quad>) -> (f32, f32, [f32; 4]) {
-        let (x, w, y) = self.draw_head(area, 640.0, title, note, quads);
+        let (x, w, y) = self.draw_head(area, 640.0, "", note, quads);
         if title.is_empty() {
             self.buttons(x + w, area[1] + 8.0, all, NO_CLIP, quads);
         } else {
-            let left = self.buttons(x + w, area[1] + 14.0, &[BACK], NO_CLIP, quads);
-            self.buttons(left, area[1] + 14.0, all, NO_CLIP, quads);
+            self.draw_name(area, title, all, quads);
         }
         let top = self.draw_page_error(x, y, w);
         (x, w, [area[0], top, area[0] + area[2], area[1] + area[3]])
@@ -1020,9 +1059,42 @@ impl State {
     }
 }
 
+/// 一列东西下面那排按钮从哪开始：列得少就跟着上来，多了最低到这里（按钮要留多高）
+pub fn foot(area: [f32; 4], y: f32, total: f32, keys: f32) -> f32 {
+    (y + total.max(24.0) + 6.0).min(area[1] + area[3] - keys)
+}
+
+/// 弹在设置上面的第几张（从 1 数）放在哪、最高多高：底下每张的标题行都整行露着；看文件的宽一些
+fn inner_rect([x, y, w, h]: [f32; 4], nth: usize, file: bool) -> [f32; 4] {
+    let step = nth as f32 - 1.0;
+    let wide = (w - 64.0).min(if file { 960.0 } else { 760.0 }) - step * 32.0;
+    let down = HEAD + step * HEAD;
+    // 窗口矮就多往下占一点
+    let over = if h < 560.0 { 32.0 } else { -16.0 };
+    [(x + (w - wide) / 2.0).round(), y + down, wide, h - down + over]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inner_pages_hang_in_the_sheet() {
+        for (w, h) in [(1100.0, 800.0), (1600.0, 1100.0), (820.0, 560.0)] {
+            let sheet = State::sheet_rect(w, h);
+            let all: Vec<_> = (1..4).map(|n| inner_rect(sheet, n, false)).collect();
+            for r in &all {
+                // 设置的标题行露着；不超出窗口，两边都看得到底下那张
+                assert!(r[1] >= sheet[1] + HEAD && r[1] + r[3] < h && r[2] > 400.0, "{w}x{h} {r:?}");
+                assert!(r[0] > sheet[0] + 8.0 && r[0] + r[2] < sheet[0] + sheet[2] - 8.0, "{w}x{h} {r:?}");
+            }
+            assert!(all.windows(2).all(|p| p[1][1] >= p[0][1] + HEAD && p[1][0] > p[0][0] && p[1][2] < p[0][2]));
+            assert!(inner_rect(sheet, 1, true)[2] >= all[0][2]);
+        }
+        // 列得少按钮跟上来，多了停在底下
+        let area = [0.0, 100.0, 600.0, 500.0];
+        assert_eq!((foot(area, 200.0, 80.0, 60.0), foot(area, 200.0, 5000.0, 60.0), foot(area, 200.0, 0.0, 60.0)), (286.0, 540.0, 230.0));
+    }
 
     #[test]
     fn every_page_is_in_one_group() {

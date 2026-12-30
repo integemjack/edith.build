@@ -990,9 +990,9 @@ struct State {
     page: Option<Page>,
     /// 设置盖着的那页（没有就是对话）；正在画被盖着的
     back: Option<Page>,
-    /// 从哪一组点进了里面一页、那时滚到哪：回来还在那儿
-    top_at: (settings::Tab, f32),
     behind: bool,
+    /// 正在画被盖着的：它那几个输入框从几数起
+    deep: usize,
     /// 正问着的（ask.rs 的弹窗）：要做哪件事、说的是哪一个
     asking: Option<(Hit, String)>,
     /// 上回报给输入法的光标位置；在 X11 上；上回在哪个框里打字
@@ -1060,7 +1060,7 @@ struct State {
     /// 立体图标在动：什么时候再画一遍、这一遍不用重摆；上一帧各层从哪开始、3D 总览在哪
     spin_at: Option<Instant>,
     spinning: bool,
-    laid: Option<([usize; 4], Option<[f32; 4]>)>,
+    laid: Option<(Vec<usize>, Option<[f32; 4]>)>,
     cursor: CursorIcon,
     menu: Option<menus::Menu>,
     /// 最近的目录里不在了的（弹那个菜单时去看）
@@ -2545,7 +2545,7 @@ impl State {
             return;
         }
         let mut taken = None;
-        let pages = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
+        let pages = self.page.iter_mut().chain(&mut self.back).flat_map(Page::fields);
         let rest = [&mut self.composer, &mut self.sink, &mut self.side.search, &mut self.side.key, &mut self.find.field, &mut self.tell];
         for f in pages.chain(rest).chain(self.side.rename.as_mut().map(|r| &mut r.1)).chain(&mut self.web.fields) {
             if let Some(p) = f.preedit.take() {
@@ -2572,7 +2572,7 @@ impl State {
         let w = w - TEXT_X - keys_w(w, self.brain.moving(), self.dictation.is_some() || self.fitting_note().is_some());
         self.composer.layout(&mut self.text.fs, w);
         self.sink.take();
-        let page = self.page.iter_mut().chain(&mut self.back).flat_map(|p| &mut p.fields);
+        let page = self.page.iter_mut().chain(&mut self.back).flat_map(Page::fields);
         for f in page.chain([&mut self.side.search, &mut self.side.key, &mut self.find.field, &mut self.tell]).chain(&mut self.web.fields).chain(self.side.rename.as_mut().map(|r| &mut r.1)) {
             f.layout(&mut self.text.fs, f.wide.unwrap_or(4000.0)); // 单行的不折
         }
@@ -2892,7 +2892,7 @@ impl State {
         let (sheet, asked, mouse) = (self.in_sheet(), self.still_asked(), self.mouse);
         if sheet {
             std::mem::swap(&mut self.page, &mut self.back);
-            self.behind = true;
+            (self.behind, self.deep) = (true, pages::BACK);
         }
         // 侧边栏上弹的菜单、右键菜单在最上面，也盖着底下的
         let roams = !sheet && self.menu.as_ref().is_some_and(menus::Menu::roams);
@@ -3289,8 +3289,8 @@ impl State {
         }
         self.draw_viewing(w, h, &mut over);
         // ---- 设置 ----
-        let (mut above, mut top) = (Vec::new(), Vec::new());
-        self.text.sheet = true;
+        let (mut above, mut top) = (vec![Vec::new()], Vec::new());
+        self.text.sheet = 1;
         if sheet {
             std::mem::swap(&mut self.page, &mut self.back);
             self.behind = false;
@@ -3301,7 +3301,7 @@ impl State {
             if self.menu.is_some() {
                 self.mouse = (-1.0, -1.0);
             }
-            self.draw_sheet(w, h, &mut above);
+            above = self.draw_sheets(w, h);
         }
         self.text.top = true;
         if roams || sheet && self.menu.is_some() {
@@ -3339,7 +3339,7 @@ impl State {
         let words = self.text.items.len();
         self.draw_tip(w, h, &mut top);
         self.tell_reader(words);
-        (self.text.top, self.text.sheet) = (false, false);
+        (self.text.top, self.text.sheet) = (false, 0);
         for path in self.pictures.wanted() {
             if player::media(&path).is_some() { self.poster(path) } else { self.brain.read_file(&path) }
         }
@@ -3370,19 +3370,21 @@ impl State {
         }
 
         // 一层一层的底板：各从哪开始
-        let at = [under.len(), over.len(), above.len(), top.len()].map({
-            let mut n = 0;
-            move |len| {
-                n += len;
-                n
-            }
-        });
-        under.extend(over.into_iter().chain(above).chain(top));
-        self.on_gpu(|s| s.put_up(o, &under, at, scene_u, t_frame, waited)).unwrap_or(true)
+        let mut all = vec![over];
+        for sheet in above {
+            all.extend([sheet, Vec::new()]); // 每张上面留一层，只有最上面那张的用得上
+        }
+        *all.last_mut().unwrap() = top;
+        let mut at = vec![under.len()];
+        for layer in all {
+            under.extend(layer);
+            at.push(under.len());
+        }
+        self.on_gpu(|s| s.put_up(o, &under, &at, scene_u, t_frame, waited)).unwrap_or(true)
     }
 
     /// 摆好的交给显卡，画到窗口上。还接着跑吗
-    fn put_up(&mut self, o: &Opts, under: &[Quad], at: [usize; 4], scene_u: Option<(scene3d::Uniform, Vec<scene3d::Inst>, [f32; 4])>, t_frame: Instant, waited: f64) -> bool {
+    fn put_up(&mut self, o: &Opts, under: &[Quad], at: &[usize], scene_u: Option<(scene3d::Uniform, Vec<scene3d::Inst>, [f32; 4])>, t_frame: Instant, waited: f64) -> bool {
         let scale = self.scale();
         let (w, h) = self.logical();
         self.quads.upload(&self.gpu.device, &self.gpu.queue, [w, h], scale, under);
@@ -3432,7 +3434,7 @@ impl State {
         };
         let acquire = t_acq.elapsed().as_secs_f64() * 1000.0;
         let view = scene_u.map(|(_, _, view)| view);
-        self.laid = Some((at, view));
+        self.laid = Some((at.to_vec(), view));
         // 刚开起来，有的着色器还没编好（gfx::Later）：先不画它，过一会儿补上
         if !self.shapes.ready() || view.is_some() && !self.panel.scene.ready() {
             self.wake_by(Instant::now() + Duration::from_millis(30));
@@ -3505,7 +3507,7 @@ impl State {
     }
 
     /// 把摆好的画上去。at：各层底板从哪开始；scene：3D 总览在哪
-    fn paint(&self, texture: &wgpu::Texture, at: [usize; 4], scene: Option<[f32; 4]>) {
+    fn paint(&self, texture: &wgpu::Texture, at: &[usize], scene: Option<[f32; 4]>) {
         let scale = self.scale();
         let view_tex = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
@@ -3553,7 +3555,7 @@ impl State {
             self.quads.draw(&mut pass, at[0]..at[1]);
             self.pictures.draw(&mut pass, true);
             self.text.render(&mut pass, 1);
-            for layer in [2, 3] {
+            for layer in 2..at.len() {
                 self.quads.draw(&mut pass, at[layer - 1]..at[layer]);
                 self.text.render(&mut pass, layer);
             }
@@ -4068,8 +4070,8 @@ impl App {
             places,
             page: None,
             back: None,
-            top_at: (settings::Tab::General, 0.0),
             behind: false,
+            deep: 0,
             asking: None,
             ime_area: Cell::new(None),
             x11: on_x11(el),

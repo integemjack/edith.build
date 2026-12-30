@@ -32,6 +32,9 @@ pub struct Crew {
     seek: Option<(String, bool)>,
     /// 变过几次（brain.timeline 那样的）
     version: u64,
+    /// 它们写的、改的文件，这回听到的：先前读过的旧图不能再用；听到了几点做完的
+    pub remade: Vec<String>,
+    upto: i64,
     /// 补给它的那句交到了没有
     pub told: Option<Result<String, (String, String)>>,
 }
@@ -49,6 +52,13 @@ impl Crew {
             timeline::hear(&mut self.all, params["type"].as_str().unwrap_or(""), &params["data"], params["at"].as_i64().unwrap_or(now));
         }
         self.version += 1;
+        if method == "assistant.agents" || params["data"]["type"] == "result" {
+            let done = |s: &timeline::Entry| s.at + s.ms.unwrap_or(0);
+            let steps = || self.all.iter().flat_map(|r| &r.track.steps).filter(|s| s.ms.is_some());
+            let new: Vec<String> = steps().filter(|s| s.name != "read_file" && done(s) > self.upto).flat_map(|s| s.media.iter().cloned()).collect();
+            self.upto = steps().map(done).fold(self.upto, i64::max);
+            self.remade.extend(new);
+        }
         before.is_some_and(|before| before != look(&self.all))
     }
 }

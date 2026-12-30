@@ -58,11 +58,11 @@ pub struct TextSys {
     swash: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
-    /// 从下往上：界面、盖在上面的（菜单）；弹窗、盖在弹窗上面的（提示）。连底板一起盖住下面的字
-    renderers: [TextRenderer; 4],
-    /// 之后登记的画在上面那层；画在弹窗里
+    /// 从下往上：界面、盖在上面的（菜单）；弹窗、盖在弹窗上面的（提示）；弹窗上再弹的一张，又是两层。连底板一起盖住下面的字
+    renderers: Vec<TextRenderer>,
+    /// 之后登记的画在上面那层；画在第几张弹窗里（0 是界面）
     pub top: bool,
-    pub sheet: bool,
+    pub sheet: usize,
     /// 只有图标没有字时用
     blank: Buffer,
     pub labels: HashMap<u64, Label>,
@@ -108,17 +108,17 @@ impl TextSys {
         let mut fs = crate::fonts::load();
         let (viewport, atlas, renderers) = Self::gear(device, queue, format);
         let blank = Buffer::new(&mut fs, Metrics::new(16.0, 16.0));
-        let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: false, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None, fine };
+        let mut text = TextSys { fs, swash: SwashCache::new(), viewport, atlas, renderers, top: false, sheet: 0, blank, labels: HashMap::new(), frame: 0, items: Vec::new(), warmed: None, fine };
         text.warmed = Some(warm(&text.fs));
         text.widen(device, queue, fine);
         text
     }
 
-    fn gear(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> (Viewport, TextAtlas, [TextRenderer; 4]) {
+    fn gear(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> (Viewport, TextAtlas, Vec<TextRenderer>) {
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
         let mut atlas = TextAtlas::new(device, queue, &cache, format);
-        let renderers = [0; 4].map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
+        let renderers = (0..4).map(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None)).collect();
         (viewport, atlas, renderers)
     }
 
@@ -164,7 +164,7 @@ impl TextSys {
             (self.fs, self.warmed) = (fs, None);
         }
         self.items.clear();
-        (self.top, self.sheet) = (false, false);
+        (self.top, self.sheet) = (false, 0);
         // 很久没用的标签丢掉；一下子攒多了（拖窗口）不等
         let long = if self.labels.len() > 3000 { 120 } else { 600 };
         if long == 120 || self.frame.is_multiple_of(long) {
@@ -281,7 +281,7 @@ impl TextSys {
 
     pub fn push(&mut self, src: Src, x: f32, y: f32, clip: [f32; 4], color: u32) {
         let color = crate::look::hex(color);
-        self.items.push(Item { src, x, y, clip, color, layer: self.sheet as usize * 2 + self.top as usize });
+        self.items.push(Item { src, x, y, clip, color, layer: self.sheet * 2 + self.top as usize });
     }
 
     /// 已经摆了多少条
@@ -361,6 +361,9 @@ impl TextSys {
             })
             .collect::<Vec<_>>()
         };
+        while self.items.iter().any(|it| it.layer >= self.renderers.len()) {
+            self.renderers.push(TextRenderer::new(&mut self.atlas, device, wgpu::MultisampleState::default(), None));
+        }
         for (layer, renderer) in self.renderers.iter_mut().enumerate() {
             let draw = |r: RasterizeCustomGlyphRequest| {
                 if let Some(icon) = icon::ALL.iter().find(|i| i.id() == r.id) {
@@ -375,7 +378,8 @@ impl TextSys {
     }
 
     pub fn render(&self, pass: &mut wgpu::RenderPass<'_>, layer: usize) {
-        self.renderers[layer].render(&self.atlas, &self.viewport, pass).expect("text render");
+        let Some(renderer) = self.renderers.get(layer) else { return };
+        renderer.render(&self.atlas, &self.viewport, pass).expect("text render");
     }
 
     pub fn trim(&mut self) {

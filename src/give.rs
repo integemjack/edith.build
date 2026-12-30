@@ -202,7 +202,7 @@ impl State {
                 let Some(s) = self.brain.summaries.get(i) else { return true };
                 let over = self.over.as_ref().filter(|over| over.give.id == s.id);
                 let give = over.map_or_else(|| Give { id: s.id.clone(), title: s.title.clone(), ..Give::default() }, |over| over.give.again());
-                self.close_page();
+                self.shut_page();
                 self.page = Some(Page::new(Kind::Place { give: Some(Box::new(give)) }));
             }
             Do::Take => self.hand_over(o, true),

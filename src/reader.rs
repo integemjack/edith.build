@@ -78,16 +78,16 @@ pub struct Name {
     pub on: Option<bool>,
     /// 几个里挑一个的：选着没有
     pub picked: Option<bool>,
-    /// 弹窗里的、浮在上面的（菜单）：下面那层的别认错
-    pub sheet: bool,
+    /// 第几张弹窗里的、浮在上面的（菜单）：下面那层的别认错
+    pub sheet: usize,
     pub top: bool,
 }
 
 impl Name {
-    /// 说的是不是 r 这个：大小差不多、在一块儿。sheet：弹窗开着；menu：r 是菜单里的一项
-    fn fits(&self, r: [f32; 4], sheet: bool, menu: bool) -> bool {
+    /// 说的是不是 r 这个：大小差不多、在一块儿。sheet：开着几张弹窗；menu：r 是菜单里的一项
+    fn fits(&self, r: [f32; 4], sheet: usize, menu: bool) -> bool {
         let n = self.r;
-        (self.sheet || !sheet) && (self.top || !menu) && inside(r, n[0] + n[2] / 2.0, n[1] + n[3] / 2.0) && n[2] * n[3] > r[2] * r[3] * 0.4
+        self.sheet >= sheet && (self.top || !menu) && inside(r, n[0] + n[2] / 2.0, n[1] + n[3] / 2.0) && n[2] * n[3] > r[2] * r[3] * 0.4
     }
 }
 
@@ -245,7 +245,9 @@ impl State {
         let mut words: Vec<Vec<(i32, i32, String)>> = vec![Vec::new(); stops.len()];
         let mut bits: Vec<Bit> = Vec::new();
         let mut texts: Vec<(String, [f32; 4], usize)> = Vec::new();
-        let floor = if self.asking.is_some() { 3 } else if self.in_sheet() { 2 } else { 0 };
+        // 弹窗叠着时只念最上面那张
+        let sheet = if self.in_sheet() { self.text.sheet } else { self.asking.is_some() as usize };
+        let floor = sheet * 2 + self.asking.is_some() as usize;
         let in_menu: Vec<bool> = stops.iter().map(|s| matches!(s.1, Hit::Pick(_) | Hit::Shop(..) | Hit::ShopLogin(_) | Hit::Unsay(_)) || self.in_popup(s.0)).collect();
         for it in self.text.items.iter().take(count).filter(|it| it.layer >= floor) {
             // 居中的几个字从栏的左边记起：往里挪到它真在的地方
@@ -321,7 +323,7 @@ impl State {
             texts.push((text, r, group));
         }
         // 灰条占着的地方没有字：念「正在读」
-        for name in self.names.iter().filter(|n| n.word == crate::bones::READING) {
+        for name in self.names.iter().filter(|n| n.word == crate::bones::READING && n.sheet >= sheet) {
             let mut node = Node::new(Role::Label);
             node.set_value(name.word.as_str());
             let group = self.group_of(name.r[0] + 1.0, name.r[1] + name.r[3] / 2.0);
@@ -360,7 +362,7 @@ impl State {
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };
-            let mut known = self.names.iter().rev().filter(|n| !self.in_popup(r) && n.fits(r, floor > 0, in_menu[i]));
+            let mut known = self.names.iter().rev().filter(|n| !self.in_popup(r) && n.fits(r, sheet, in_menu[i]));
             let chosen = match hit {
                 Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
                 Hit::Fallback(switch) => Some(switch == (self.brain.fallback == "switch")),
@@ -640,9 +642,11 @@ mod tests {
         let name = |sheet, top| Name { r: [0.0, 0.0, 200.0, 28.0], word: "跑命令".into(), on: None, picked: None, sheet, top };
         let item = [10.0, 2.0, 180.0, 30.0];
         let fits = |sheet, top, open, menu| name(sheet, top).fits(item, open, menu);
-        assert_eq!([fits(false, false, false, false), fits(false, false, false, true), fits(false, true, false, true)], [true, false, true]);
-        assert_eq!([fits(false, false, true, false), fits(true, false, true, false), fits(true, true, true, true)], [false, true, true]);
-        assert!(!name(false, false).fits([300.0, 0.0, 180.0, 30.0], false, false) && !name(false, false).fits([0.0, 0.0, 400.0, 200.0], false, false));
+        assert_eq!([fits(0, false, 0, false), fits(0, false, 0, true), fits(0, true, 0, true)], [true, false, true]);
+        assert_eq!([fits(0, false, 1, false), fits(1, false, 1, false), fits(1, true, 1, true)], [false, true, true]);
+        // 又弹了一张：底下那张的不算
+        assert_eq!([fits(1, false, 2, false), fits(2, false, 2, false)], [false, true]);
+        assert!(!name(0, false).fits([300.0, 0.0, 180.0, 30.0], 0, false) && !name(0, false).fits([0.0, 0.0, 400.0, 200.0], 0, false));
     }
 
     #[test]

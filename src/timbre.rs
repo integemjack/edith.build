@@ -13,7 +13,6 @@ use crate::composer::Composer;
 use crate::gfx::{NO_CLIP, Quad};
 use crate::icon::Icon;
 use crate::pages::{Kind, Page};
-use crate::settings::Tab;
 use crate::text::Src;
 use crate::voice::{self, Talk, Told};
 use crate::{Hit, State, UserEvent, look, proto};
@@ -430,12 +429,6 @@ impl State {
         } else {
             self.draw_save(x, y + 4.0, w, quads);
         }
-    }
-
-    /// 从那页走开：在加的不要了
-    pub fn leave_timbre(&mut self) {
-        self.aide.adding = None;
-        self.open_tab(Tab::Aide);
     }
 }
 

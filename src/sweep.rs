@@ -127,7 +127,6 @@ impl State {
     pub fn draw_sweep(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let note = "收进密钥库，对话里换成名字；智能体用到时照样换得回去。「拿不准」的可能只是测试用的假密码，看看再勾";
         let (x, w, y) = self.draw_head(area, 640.0, "旧对话里的密钥", note, quads);
-        let bottom = area[1] + area[3] - 84.0;
         // 借出来画，画完放回去
         let Some(Kind::Sweep(found)) = self.page.as_mut().map(|p| &mut p.kind) else { return };
         let Some(s) = found.take() else {
@@ -140,6 +139,7 @@ impl State {
         if s.found.is_empty() {
             self.words("没有：所有目录的对话、子智能体的记录里都没看到明文写着的密钥", 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
+        let bottom = crate::settings::foot(area, y, s.found.len() as f32 * ONE, 84.0);
         let clip = [area[0], y, area[0] + area[2], bottom];
         let top = y - self.scrolled(y, bottom, s.found.len() as f32 * ONE);
         for (i, one) in s.found.iter().enumerate() {

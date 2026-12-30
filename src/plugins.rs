@@ -251,8 +251,6 @@ impl State {
             _ => [s("author"), if c["format"] == "claude" { "Claude Code 插件".into() } else { String::new() }, text(&v, "sourceLabel").into()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
         };
         let (x, w, y) = self.draw_head(area, 640.0, title.trim(), &note, quads);
-        let bottom = area[1] + area[3] - 84.0;
-        let clip = [area[0], y, area[0] + area[2], bottom];
         let mut all: Vec<(String, bool, u32)> = wrap(&s("description"), 13.0, w).into_iter().map(|l| (l, false, look::INK)).collect();
         let list = parts(c);
         for (name, lines, runs) in &list {
@@ -260,7 +258,10 @@ impl State {
             all.extend(lines.iter().flat_map(|l| wrap(l, 13.0, w)).map(|l| (l, false, if *runs { look::AMBER } else { look::INK })));
         }
         let tall = |head: bool| if head { 34.0 } else { 20.0 };
-        let mut ly = y - self.scrolled(y, bottom, all.iter().map(|l| tall(l.1)).sum());
+        let total = all.iter().map(|l| tall(l.1)).sum();
+        let bottom = crate::settings::foot(area, y, total, 84.0);
+        let clip = [area[0], y, area[0] + area[2], bottom];
+        let mut ly = y - self.scrolled(y, bottom, total);
         for (line, head, color) in &all {
             ly += tall(*head);
             if ly > y && ly - 20.0 < bottom {

@@ -328,6 +328,9 @@ impl State {
     pub fn sign_in_console(&mut self, m: &Model) {
         if let Some(name) = self.aide.usage.get(m).and_then(|v| v["adminKey"]["secret"].as_str()).map(str::to_string) {
             self.menu = None;
+            if !self.in_sheet() {
+                self.open_tab(crate::settings::Tab::Models);
+            }
             return self.edit_secret(name);
         }
         let Some((k, v)) = key(m).and_then(|k| Some((k.clone(), &self.aide.usage.seen.get(&k)?["console"]))) else { return };

@@ -94,12 +94,6 @@ impl State {
         }
     }
 
-    /// 在密钥那张表填好了、不填了：是给哪个服务填的就回哪个
-    pub fn back_to_server(&mut self, secret: &str) -> bool {
-        let of = self.brain.servers.iter().find(|s| wants(&s.config).contains(&secret)).map(|s| s.name.clone());
-        of.map(|name| self.open_server(&name)).is_some()
-    }
-
     /// 加一个、改一个
     fn edit_server(&mut self, old: Option<(String, String)>) {
         self.brain.page_error.clear();

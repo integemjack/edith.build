@@ -500,12 +500,12 @@ impl State {
     }
 
     fn spin_once(&mut self) {
-        let Some((at, view)) = self.laid else { return };
+        let Some((at, view)) = self.laid.clone() else { return };
         let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = self.gpu.frame() else {
             return self.window.request_redraw();
         };
         self.shapes.tick(&self.gpu.queue);
-        self.paint(&frame.texture, at, view);
+        self.paint(&frame.texture, &at, view);
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         if self.shapes.due() {

@@ -16,7 +16,7 @@ use crate::find::{Find, FIND};
 use crate::gfx::{rgba, Quad, NO_CLIP};
 use crate::pictures::Look;
 use crate::places::Place;
-use crate::settings::TELL;
+use crate::settings::{Tab, HEAD, TELL};
 use crate::side::Side;
 use crate::icon::Icon;
 use crate::text::Src;
@@ -31,8 +31,8 @@ pub const URL: usize = 105;
 pub const REPLY: usize = 106;
 /// 填智能体要的密钥（quiz.rs）
 pub const KEY: usize = 104;
-/// 被设置盖着的那页上的输入框，从这里数
-const BACK: usize = 200;
+/// 被设置盖着的那页上的输入框，从这里数；设置里被又弹的一张盖着的接着数，隔一张多一百
+pub const BACK: usize = 200;
 
 pub enum Kind {
     /// 设置：通用
@@ -50,13 +50,13 @@ pub enum Kind {
     Own,
     /// 哪些事停下来交给用户
     Stops,
-    /// 用密码登录一次（login.rs）：哪台、从哪页来的、正在登录
-    Login { host: String, from: Option<Box<Page>>, busy: bool },
+    /// 用密码登录一次（login.rs）：哪台、正在登录
+    Login { host: String, busy: bool },
     /// 接着的几家服务（services.rs）；点开的一家、在接的一家
     Models,
     Service(Box<crate::services::Form>),
-    /// 改哪个模型的选项：能不能看图、思考怎么开；从哪页来的
-    Fine { id: String, vision: &'static str, thinking: &'static str, tier: &'static str, from: Option<Box<Page>> },
+    /// 改哪个模型的选项：能不能看图、思考怎么开
+    Fine { id: String, vision: &'static str, thinking: &'static str, tier: &'static str },
     /// 找一个本地模型来下（local.rs）
     Fetch(crate::hunt::Hunt),
     /// 改哪项本地能力的选项、里面一共多高（local.rs）
@@ -111,11 +111,65 @@ pub struct Page {
     pub resume: Option<(f32, f32)>,
     /// 上回画了多高（只有助手那几页记）
     pub high: f32,
+    /// 设置里：被它盖着的那张（从那里点进来的）；是哪一页里的
+    pub under: Option<Box<Page>>,
+    pub tab: Tab,
 }
 
 impl Page {
     pub fn new(kind: Kind) -> Page {
-        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, resume: None, high: 0.0 }
+        Page { kind, fields: Vec::new(), focus: 0, scroll: 0.0, resume: None, high: 0.0, under: None, tab: Tab::General }
+    }
+
+    /// 从最上面这张往下，一张一张
+    fn stack(&self) -> impl Iterator<Item = &Page> {
+        std::iter::successors(Some(self), |p| p.under.as_deref())
+    }
+
+    /// 拆开，最下面的在前
+    pub fn apart(self) -> Vec<Page> {
+        let (mut all, mut next) = (Vec::new(), Some(self));
+        while let Some(mut p) = next {
+            next = p.under.take().map(|p| *p);
+            all.push(p);
+        }
+        all.reverse();
+        all
+    }
+
+    /// 自己的、盖着的几张的输入框
+    pub fn fields(&mut self) -> Vec<&mut Composer> {
+        let mut all: Vec<&mut Composer> = self.fields.iter_mut().collect();
+        all.extend(self.under.iter_mut().flat_map(|p| p.fields()));
+        all
+    }
+
+    /// 是同一样的页：一组的头一页，或者里面同一种
+    fn alike(&self, other: &Page) -> bool {
+        match (self.is_top(), other.is_top()) {
+            (false, false) => std::mem::discriminant(&self.kind) == std::mem::discriminant(&other.kind),
+            (a, b) => a && b,
+        }
+    }
+
+    /// 盖在 old 上面。同一样的已经开着，就把它连同盖着它的换成这一张；从上面回来的还滚到原来那里
+    fn upon(mut self, old: Option<Page>) -> Page {
+        if !old.iter().flat_map(Page::stack).any(|o| self.alike(o)) {
+            self.under = old.map(Box::new);
+            return self;
+        }
+        let (mut next, mut back) = (old, false);
+        while let Some(o) = next {
+            if self.alike(&o) {
+                if back && self.tab == o.tab {
+                    self.resume = Some((o.resume.map_or(o.scroll, |r| r.0), 0.0));
+                }
+                self.under = o.under;
+                break;
+            }
+            (next, back) = (o.under.map(|p| *p), true);
+        }
+        self
     }
 
     /// 设置里的（弹窗），不是占着对话那块的
@@ -129,7 +183,7 @@ impl Page {
     }
 
     /// 左边一组的头一页，不是从里面点开的
-    fn is_top(&self) -> bool {
+    pub fn is_top(&self) -> bool {
         matches!(self.kind, Kind::General | Kind::Models | Kind::Agents | Kind::Improve(_) | Kind::Tools { form: None } | Kind::Memory { editing: None, .. } | Kind::AideSettings)
     }
 
@@ -180,7 +234,13 @@ pub fn field_of<'a>(page: &'a Option<Page>, back: &'a Option<Page>, side: &'a Si
         KEY => Some(&side.key),
         RENAME => side.rename.as_ref().map(|r| &r.1),
         URL | REPLY => web.fields.get(i - URL),
-        i if i >= BACK => back.as_ref()?.fields.get(i - BACK),
+        i if i >= BACK => {
+            let page = match (i - BACK) / 100 {
+                0 => back.as_ref(),
+                n => page.as_ref()?.stack().nth(n),
+            };
+            page?.fields.get((i - BACK) % 100)
+        }
         _ => page.as_ref()?.fields.get(i),
     }
 }
@@ -250,31 +310,35 @@ impl State {
         self.page.as_ref().is_some_and(Page::in_sheet)
     }
 
-    /// 在设置里打开一页；原来开着的那页（助手）留在后面
+    /// 在设置里打开一页；原来开着的那页（助手）留在后面。
+    /// 一组的头一页是设置本身；从里面点开的另弹一张盖在上面，关了就回到底下那张
     pub fn sheet(&mut self, mut p: Page) {
         if !self.in_sheet() {
             self.side.leave();
             (self.telling, self.find.typing, self.menu) = (false, false, None);
             self.back = self.page.take();
+            // 从别处直接点进里面一页的：底下垫上设置
+            if !p.is_top() && !p.is_small() {
+                self.open_tab(self.tab);
+            }
         }
-        match self.page.as_ref().map(|old| (old.is_top(), p.is_top(), old.resume.map_or(old.scroll, |r| r.0))) {
-            Some((true, false, at)) => self.top_at = (self.tab, at),
-            Some((false, true, _)) if self.top_at.0 == self.tab => p.resume = Some((self.top_at.1, 0.0)),
-            _ => {}
-        }
-        self.page = Some(p);
+        p.tab = self.tab;
+        self.page = Some(p.upon(self.page.take()));
     }
 
-    /// 关掉开着的那页。还没选目录时，选目录那页关不掉
+    /// 关掉最上面的一张；只有一张就整个关掉
     pub fn close_page(&mut self) {
-        self.drop_plugin();
-        if matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Login { .. })) {
-            return self.leave_login();
+        if self.page.as_ref().is_some_and(|p| p.under.is_some()) {
+            return self.back_to_list();
         }
-        if let Some(Page { kind: Kind::File(v), .. }) = self.page.as_mut() {
-            self.page = v.from.take().map(|p| *p);
-            self.close_find();
-            return;
+        self.shut_page();
+    }
+
+    /// 几张都关掉。还没选目录时，选目录那页关不掉
+    pub fn shut_page(&mut self) {
+        self.drop_plugin();
+        if self.in_sheet() {
+            self.brain.page_error.clear();
         }
         if self.in_sheet() || self.place.is_some() {
             self.page = self.back.take();
@@ -283,7 +347,7 @@ impl State {
 
     /// 输入框的字登记成哪一个
     pub fn source(&self, i: usize) -> usize {
-        if self.behind && i < SEARCH { BACK + i } else { i }
+        if self.behind && i < SEARCH { self.deep + i } else { i }
     }
 
     pub fn search(&mut self) {
@@ -355,8 +419,6 @@ impl State {
             self.give_keys(false);
         } else if let Some(p) = self.page.as_mut() {
             match &mut p.kind {
-                Kind::Service(_) if self.brain.unset => self.close_page(),
-                Kind::Login { .. } => self.leave_login(),
                 Kind::Folders(f) if f.making => {
                     (f.making, p.focus) = (false, 0);
                 }
@@ -366,7 +428,6 @@ impl State {
                     *shown = Default::default();
                     p.fields.clear();
                 }
-                Kind::Tools { form: Some(_) } | Kind::Server(_) | Kind::Script(_) | Kind::Secret(_) | Kind::Memory { editing: Some(_), .. } | Kind::Channel(_) | Kind::Room(_) | Kind::AideMore | Kind::Def { .. } | Kind::Own | Kind::Stops | Kind::Plugin { .. } | Kind::Hooks | Kind::Bring { .. } | Kind::Sweep(_) | Kind::Fetch(_) | Kind::Tune(_) | Kind::Abilities { .. } | Kind::Prompts(_) | Kind::Store | Kind::Timbre(_) | Kind::Print | Kind::Service(_) | Kind::Fine { .. } => self.back_to_list(),
                 _ => self.close_page(),
             }
         } else {
@@ -498,17 +559,15 @@ impl State {
                 self.aide.usage.refilled(name);
             }
             let models = self.page.as_ref().is_some_and(|p| matches!(p.kind, Kind::Models | Kind::Service(_)));
-            if !models {
-                // 加好、改好一个服务：到它的详情，看连不连得上
-                match std::mem::take(&mut self.brain.added).as_slice() {
-                    [one] => self.open_server(one),
-                    _ => self.back_to_list(),
-                }
-            } else if self.brain.unset {
-                self.close_page();
+            if models && self.brain.unset {
+                self.shut_page();
                 self.say("配好了，可以开始了".into());
             } else {
-                self.list_models();
+                self.back_to_list();
+                // 加好、改好一个服务：到它的详情，看连不连得上
+                if let ([one], false) = (std::mem::take(&mut self.brain.added).as_slice(), models) {
+                    self.open_server(one);
+                }
             }
         }
         self.follow_told();
@@ -521,7 +580,8 @@ impl State {
         self.follow_viewer();
         self.follow_fetch();
         self.follow_player();
-        let remade = std::mem::take(&mut self.brain.remade);
+        let mut remade = std::mem::take(&mut self.brain.remade);
+        remade.append(&mut self.aide.crew.remade);
         if !remade.is_empty() {
             self.pictures.forget(|p| remade.contains(&self.brain.full(p)));
             // 放着的接着放完；停着的下回放新的
@@ -630,11 +690,13 @@ impl State {
         if self.in_sheet() {
             let (x, mut y, w) = (area[0] + 24.0, area[1] + 16.0, area[2] - 48.0);
             if !title.is_empty() {
-                self.words(title, 15.0, true, x, y, w, NO_CLIP, look::INK);
-                y += 28.0;
+                self.draw_name(area, title, &[], quads);
             }
-            self.words(note, 12.0, false, x, y, w, NO_CLIP, look::DIM);
-            return (x, w, y + 30.0);
+            for line in wrap(note, 12.0, w).iter().take(3) {
+                self.words(line, 12.0, false, x, y, w, NO_CLIP, look::DIM);
+                y += 18.0;
+            }
+            return (x, w, y + 12.0);
         }
         let w = (area[2] - 64.0).min(wide);
         let (x, y) = (area[0] + (area[2] - w) / 2.0, area[1] + 40.0);
@@ -644,6 +706,14 @@ impl State {
         }
         self.words(note, 12.5, false, x, y + 34.0, w, NO_CLIP, look::DIM);
         (x, w, y + 72.0)
+    }
+
+    /// 弹在设置上面的那张的标题行：叫什么，右边几个按钮（关闭已经画好了）。断着的写在中间
+    pub fn draw_name(&mut self, area: [f32; 4], title: &str, all: &[(&str, u32, Hit)], quads: &mut Vec<Quad>) {
+        let (x, y) = (area[0] + 24.0, area[1] - 1.0 - HEAD);
+        let left = self.buttons(area[0] + area[2] - 52.0, y + 12.0, all, NO_CLIP, quads);
+        let wide = self.words(title, 15.0, true, x, y + (HEAD - 20.0) / 2.0, left - x - 12.0, NO_CLIP, look::INK);
+        self.draw_adrift(x + wide + 12.0, left - 6.0, y + 12.0, quads);
     }
 
     /// 能滚的一块：total 是里面一共多高，返回滚了多少
@@ -718,19 +788,12 @@ impl State {
         let Some(m) = self.brain.models.get(i).cloned() else { return };
         self.brain.page_error.clear();
         let [vision, thinking, tier] = fine(&m.tune);
-        let from = self.page.take().map(Box::new);
-        let mut p = Page::new(Kind::Fine { id: m.id, vision, thinking, tier, from });
+        let mut p = Page::new(Kind::Fine { id: m.id, vision, thinking, tier });
         p.fields = (0..3).map(|_| Composer::new(&mut self.text.fs, 14.0)).collect();
         p.fields[0].set(&m.title);
         p.fields[1].set(&length(m.tune["contextTokens"].as_u64().unwrap_or(0)));
         p.fields[2].set(m.tune["extraBody"].as_str().unwrap_or(""));
-        self.page = Some(p);
-    }
-
-    pub fn leave_fine(&mut self) {
-        if let Some(Page { kind: Kind::Fine { from, .. }, .. }) = self.page.take() {
-            self.page = from.map(|p| *p);
-        }
+        self.sheet(p);
     }
 
     fn save_fine(&mut self) {
@@ -903,6 +966,61 @@ mod tests {
         p.settle(900.0);
         assert_eq!((p.scroll, p.resume), (70.0, None));
         assert!(!Page::new(Kind::Store).is_top());
+    }
+
+    fn names(p: &Page) -> Vec<&'static str> {
+        p.stack()
+            .map(|p| match &p.kind {
+                Kind::Models => "模型",
+                Kind::Service(_) => "服务",
+                Kind::Tools { form: None } => "工具",
+                Kind::Tools { form: Some(_) } => "改服务",
+                Kind::Server(_) => "服务的详情",
+                Kind::Secret(_) => "密钥",
+                Kind::Store => "存储",
+                _ => "别的",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pages_pile_up() {
+        let mut fs = crate::fonts::load();
+        let mut field = || Composer::new(&mut fs, 13.0);
+        let tools = || Page { tab: Tab::Tools, scroll: 300.0, ..Page::new(Kind::Tools { form: None }) };
+        let inner = |kind| Page { tab: Tab::Tools, ..Page::new(kind) };
+        // 一张盖一张，底下的还是原来那张：滚到哪、填了什么都在
+        let mut p = inner(Kind::Tools { form: Some(String::new()) }).upon(Some(tools()));
+        p.fields.push(field());
+        p.fields[0].set("写了一半");
+        let p = inner(Kind::Secret(String::new())).upon(Some(p));
+        assert_eq!(names(&p), ["密钥", "改服务", "工具"]);
+        let under = p.under.as_deref().unwrap();
+        assert_eq!((under.fields[0].text.as_str(), under.under.as_ref().unwrap().scroll), ("写了一半", 300.0));
+
+        // 同一样的已经开着：换掉它和盖着它的，底下的留着
+        let p = inner(Kind::Tools { form: Some("甲".into()) }).upon(Some(p));
+        assert_eq!(names(&p), ["改服务", "工具"]);
+        let p = inner(Kind::Server("甲".into())).upon(Some(p.under.map(|p| *p).unwrap()));
+        assert_eq!(names(&p), ["服务的详情", "工具"]);
+        // 回到头一页：还滚到那里；本来就在头一页的、换了一组的从头看
+        let back = tools_at_top().upon(Some(p));
+        assert_eq!((names(&back), back.resume), (vec!["工具"], Some((300.0, 0.0))));
+        assert_eq!(tools_at_top().upon(Some(tools())).resume, None);
+        let p = inner(Kind::Store).upon(Some(tools()));
+        let other = Page { tab: Tab::Models, ..Page::new(Kind::Models) }.upon(Some(p));
+        assert_eq!((names(&other), other.resume), (vec!["模型"], None));
+
+        // 拆开是从底下数起；自己的、底下的输入框都算
+        let mut p = inner(Kind::Store).upon(Some(tools()));
+        p.fields.push(field());
+        p.under.as_mut().unwrap().fields.extend([field(), field()]);
+        assert_eq!(p.fields().len(), 3);
+        assert!(p.apart().first().unwrap().is_top());
+    }
+
+    fn tools_at_top() -> Page {
+        Page { tab: Tab::Tools, ..Page::new(Kind::Tools { form: None }) }
     }
 
     #[test]

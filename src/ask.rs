@@ -436,10 +436,20 @@ impl State {
 
     /// 弹窗后面压暗、都点不着；窗口边上一圈淡影、一道边
     pub fn cover(&mut self, w: f32, h: f32, [x, y, pw, ph]: [f32; 4], quads: &mut Vec<Quad>) {
+        self.wall(w, h);
+        self.shadow(w, h, [x, y, pw, ph], quads);
+    }
+
+    /// 底下的都点不到了
+    pub fn wall(&mut self, w: f32, h: f32) {
         self.hits.clear();
         self.zones.clear();
         self.lanes_at = None;
         self.hits.push(([0.0, 0.0, w, h], Hit::Sheet));
+    }
+
+    /// 底下的压暗，弹窗四周一圈影子
+    pub fn shadow(&self, w: f32, h: f32, [x, y, pw, ph]: [f32; 4], quads: &mut Vec<Quad>) {
         quads.push(Quad::new(0.0, 0.0, w, h, rgba(0, self.shade()), 0.0, NO_CLIP));
         for grow in [14.0, 8.0, 3.0] {
             quads.push(Quad::new(x - grow, y - grow + 4.0, pw + grow * 2.0, ph + grow * 2.0, rgba(0, 0.05), 16.0 + grow, NO_CLIP));

@@ -289,7 +289,7 @@ impl State {
         y += 46.0;
         let label = if self.aide.busy { "正在跑…" } else { "保存并跑一遍" };
         let r = self.button(bx, y, label, look::TINT, look::INK, Hit::SavePage, quads);
-        self.button(bx + r[2] + 8.0, y, "返回", look::FILL2, look::SOFT, Hit::BackToList, quads);
+        self.button(bx + r[2] + 8.0, y, "取消", look::FILL2, look::SOFT, Hit::BackToList, quads);
         if !before.is_empty() {
             let all: Vec<_> = before.iter().enumerate().map(|(i, label)| (label.as_str(), look::FILL1, Hit::ScriptBefore(i))).collect();
             let from = self.buttons(x + w, y, &all, NO_CLIP, quads);

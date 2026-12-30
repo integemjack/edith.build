@@ -112,16 +112,10 @@ impl State {
         let looking = self.folders().map(|f| f.host.clone());
         let Some(host) = looking.or_else(|| self.place.as_ref()?.host.clone()) else { return };
         self.brain.page_error.clear();
-        let from = self.in_sheet();
-        let under = if from { self.page.take().map(Box::new) } else { None };
-        let mut p = Page::new(Kind::Login { host, from: under, busy: false });
+        let mut p = Page::new(Kind::Login { host, busy: false });
         p.fields = vec![Composer::new(&mut self.text.fs, 14.0)];
         p.fields[0].secret = true;
-        if from {
-            self.page = Some(p);
-        } else {
-            self.sheet(p);
-        }
+        self.sheet(p);
     }
 
     pub fn login(&mut self) {
@@ -144,7 +138,7 @@ impl State {
         match done {
             Ok(()) => {
                 if here {
-                    self.leave_login();
+                    self.close_page();
                     if let Some(at) = self.page.as_ref().filter(|p| matches!(p.kind, Kind::Folders(_))).map(|p| p.fields[0].text.clone()) {
                         self.open_folders(host, &at);
                     }
@@ -163,12 +157,6 @@ impl State {
                 false
             }
         }
-    }
-
-    pub fn leave_login(&mut self) {
-        let Some(Page { kind: Kind::Login { from, .. }, .. }) = self.page.take() else { return };
-        self.brain.page_error.clear();
-        self.page = from.map_or_else(|| self.back.take(), |p| Some(*p));
     }
 
     pub fn draw_login(&mut self, w: f32, h: f32, quads: &mut Vec<Quad>) {

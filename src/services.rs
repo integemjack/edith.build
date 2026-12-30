@@ -565,7 +565,6 @@ impl State {
                 y += 44.0;
             }
         }
-        let bottom = area[1] + area[3] - 62.0;
         let shown = form.shown(if form.fixed { "" } else { typed });
         if !form.fixed {
             // 都勾上、都不勾，勾了几个
@@ -588,8 +587,10 @@ impl State {
             y += 28.0;
         }
         let add = !form.fixed && !typed.is_empty() && !form.rows.iter().any(|name| name.eq_ignore_ascii_case(typed));
+        let total = (shown.len() + usize::from(add)) as f32 * LINE;
+        let bottom = crate::settings::foot(area, y, total, 62.0);
         let clip = [area[0], y, area[0] + area[2], bottom.max(y)];
-        let mut ry = y - self.scrolled(y, bottom, (shown.len() + usize::from(add)) as f32 * LINE);
+        let mut ry = y - self.scrolled(y, bottom, total);
         for i in shown {
             if ry + LINE > y && ry < bottom {
                 self.draw_pick(form, i, [x, ry, w, LINE], clip, quads);
@@ -612,9 +613,9 @@ impl State {
             return;
         }
         let r = self.button(x, by, "保存", look::TINT, look::INK, Hit::Serve(Do::Save), quads);
-        // 一个都没有时一打开就是这张表：本地模型在列表那页
-        let back = if self.brain.models.is_empty() { "用本地模型" } else { "取消" };
-        let r = self.button(r[0] + r[2] + 8.0, by, back, look::FILL2, look::SOFT, Hit::BackToList, quads);
+        // 一个都没有时一打开就是这张表：本地模型在「能力」那页
+        let (back, hit) = if self.brain.models.is_empty() { ("用本地模型", Hit::Settings(crate::settings::Tab::Powers)) } else { ("取消", Hit::BackToList) };
+        let r = self.button(r[0] + r[2] + 8.0, by, back, look::FILL2, look::SOFT, hit, quads);
         // 出的错写在按钮右边，最多两行
         let ex = r[0] + r[2] + 14.0;
         let lines = wrap(&self.brain.page_error.clone(), 12.0, x + w - ex);

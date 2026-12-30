@@ -75,8 +75,6 @@ pub struct Viewer {
     pub stamp: Option<Stamp>,
     /// 看的是改动，不是内容（files.rs）
     pub diff: Option<crate::files::Diff>,
-    /// 从哪页来的，关掉就回去
-    pub from: Option<Box<Page>>,
 }
 
 /// 没有目录的名字：结尾是这些才当文件（不然 self.x、v1.a 也成了文件）
@@ -271,9 +269,7 @@ impl State {
         self.close_find();
         self.brain.sought = None;
         self.brain.read_file(path);
-        let mut v = Viewer::new(path, line);
-        v.from = self.page.take().map(Box::new);
-        self.page = Some(Page::new(Kind::File(Box::new(v))));
+        self.sheet(Page::new(Kind::File(Box::new(Viewer::new(path, line)))));
     }
 
     /// 键盘说的是哪个文件：设置里看着的，或者点过卡片里的那个
@@ -517,7 +513,7 @@ impl State {
         let (missing, opens) = (v.missing, v.opens);
         let name = leaf(&path).to_string();
         let about = if n > 0 { format!("{path} · {n} 行") } else { path.clone() };
-        let (x, w, top) = self.draw_head(area, 1100.0, &name, &about, quads);
+        let (x, w, top) = self.draw_head(area, 1100.0, "", &about, quads);
         let open = if opens { self.open_label(&path) } else { None };
         let mut all = Vec::new();
         if let Some(label) = &open {
@@ -530,8 +526,7 @@ impl State {
         if !missing {
             all.push((if !here { "复制路径" } else if cfg!(target_os = "macos") { "在访达里看" } else { "看它在哪" }, look::FILL2, Hit::RevealFile));
         }
-        all.push(("返回", look::FILL2, Hit::ClosePicker));
-        self.buttons(x + w, area[1] + 12.0, &all, NO_CLIP, quads);
+        self.draw_name(area, &name, &all, quads);
         if !note.is_empty() {
             self.words(&note, 13.0, false, x, top + 6.0, w, NO_CLIP, look::DIM);
             return;

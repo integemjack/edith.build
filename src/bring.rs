@@ -550,9 +550,10 @@ impl State {
             }
             self.say(said);
             if looking && failed.is_empty() && self.brain.unset {
-                self.close_page();
+                self.shut_page();
             } else if looking && failed.is_empty() {
-                self.back_to_list();
+                // 从「接一家服务」来的也不用填了
+                self.open_tab(self.tab);
             } else if looking {
                 // 没成的还在单子里
                 self.look_bring(o, carry);
@@ -563,6 +564,9 @@ impl State {
 
     fn look_bring(&mut self, o: &Opts, carry: bool) {
         self.carrying = None;
+        if !self.in_sheet() {
+            self.open_tab(crate::settings::Tab::General);
+        }
         self.sheet(Page::new(Kind::Bring { carry, found: None }));
         if carry {
             self.carry(o, None);
@@ -632,7 +636,6 @@ impl State {
             ("从别的工具导入".into(), "拷一份过来，原来的不动；这里已经有的不列。Friday、Claude Code 的技能和命令本来就能用，不用导入")
         };
         let (x, w, y) = self.draw_head(area, 640.0, &title, note, quads);
-        let bottom = area[1] + area[3] - 84.0;
         // 借出来画，画完放回去
         let Some(p) = self.page.as_mut() else { return };
         let Kind::Bring { found, .. } = &mut p.kind else { return };
@@ -655,8 +658,9 @@ impl State {
         if b.groups.is_empty() && more.is_empty() {
             self.words(if carry { "没有要带的：这台有的那台都有了，密钥也一样" } else { "没有新的：Friday、Claude Code、Codex、Xcode、Hermes 里有的这里都有了，或者那台没装它们" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
         }
-        let clip = [area[0], y, area[0] + area[2], bottom];
         let total: f32 = b.groups.iter().map(|g| GROUP + 6.0 + if b.open.contains(&g.title) { g.items.len() as f32 * ONE } else { 0.0 }).sum();
+        let bottom = crate::settings::foot(area, y, total, 84.0);
+        let clip = [area[0], y, area[0] + area[2], bottom];
         let mut ly = y - self.scrolled(y, bottom, total);
         for (i, g) in b.groups.iter().enumerate() {
             let (on, open) = (b.on(g), b.open.contains(&g.title));
@@ -703,7 +707,7 @@ impl State {
             (true, false) => format!("带过去 {n} 项"),
         };
         self.draw_foot([x, bottom, w], (n > 0).then_some((&label, Hit::BringTake)), quads);
-        if self.brain.page_error.is_empty() {
+        if self.brain.page_error.is_empty() && !more.is_empty() {
             self.draw_lack(&more, [x, bottom + 52.0, w], NO_CLIP, quads);
         }
     }

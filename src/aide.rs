@@ -196,13 +196,17 @@ impl Entry {
         self.data["silent"] != true && !(self.kind == "assistant" && self.text.is_empty() && self.streaming)
     }
 
+    /// 带的文件。你说的带的是一串路径，它发来的还写着名字
+    fn files(&self) -> Vec<&str> {
+        self.data["attachments"].as_array().into_iter().flatten().filter_map(|f| f.as_str().or(f["path"].as_str())).collect()
+    }
+
     /// 画成对话里的一条，tools 是它用的工具；不给人看的是 None
     fn msg(&self, tools: &[&Entry]) -> Option<Msg> {
         if !self.shown() {
             return None;
         }
-        // 你说的带的是一串路径，它发来的还写着名字
-        let files: Vec<&str> = self.data["attachments"].as_array().into_iter().flatten().filter_map(|f| f.as_str().or(f["path"].as_str())).collect();
+        let files = self.files();
         let mut blocks = match self.kind.as_str() {
             "user" => {
                 let timed = self.source.starts_with("loop:");
@@ -1466,6 +1470,10 @@ impl Aide {
                 match self.entries.iter_mut().rev().find(|e| e.id == entry.id) {
                     Some(old) => *old = entry,
                     None => {
+                        // 又发来一遍的是新的，先前读过的不能再用
+                        if entry.kind != "user" {
+                            self.crew.remade.extend(entry.files().into_iter().map(str::to_string));
+                        }
                         self.fresh |= self.enabled() && !self.shown && entry.kind != "user" && entry.data["silent"] != true;
                         self.entries.push(entry);
                     }
@@ -2569,6 +2577,27 @@ for line in sys.stdin:
         assert_eq!(look(&a), ["k1 running 1", "旧的 done 0", "k2 waiting 0"]);
         a.event("assistant.agent", json!({ "type": "agent", "at": t0 + 9000, "data": agent("k1", "done", "是缓存") }));
         assert_eq!((look(&a)[0].as_str(), a.crew.all[0].reply.as_str()), ("k1 done 1", "是缓存"));
+
+        // 重写了的图：它们做完的每一步、没看着的时候做的、它自己又发来一遍的；只是读的、说过的、你发的不算
+        let mut drew = |a: &mut Aide, name: &str, call: &str, at: i64, path: &str| {
+            let at = |v: Value| { let mut v = v; v["at"] = json!(t0 + at); v };
+            a.event("assistant.agent", at(step("k1", "tool", json!({ "id": call, "name": name }))));
+            a.event("assistant.agent", at(step("k1", "result", json!({ "id": call, "ok": true, "media": [path] }))));
+            std::mem::take(&mut a.crew.remade)
+        };
+        assert_eq!(drew(&mut a, "run_shell", "d1", 10_000, "/w/图.png"), ["/w/图.png"]);
+        assert!(drew(&mut a, "read_file", "d2", 11_000, "/w/旧.png").is_empty());
+        assert_eq!(drew(&mut a, "run_shell", "d3", 12_000, "/w/图.png"), ["/w/图.png"]);
+        let made = |call: &str, at: i64, path: &str| json!({ "type": "tool", "call": call, "name": "run_shell", "at": t0 + at, "ms": 500, "media": [path] });
+        let mut whole = agent("k1", "done", "");
+        whole["transcript"] = json!([made("d3", 11_500, "/w/图.png"), made("d4", 12_000, "/w/又.png")]);
+        a.event("assistant.agents", json!({ "agents": [whole] }));
+        assert_eq!(std::mem::take(&mut a.crew.remade), ["/w/又.png"]);
+        a.event("assistant.entry", entry("p1", "20", "assistant", "给你", json!({ "attachments": [{ "path": "/w/图.png", "name": "图.png" }] })));
+        a.event("assistant.entry", entry("p1", "20", "assistant", "给你了", json!({ "attachments": [{ "path": "/w/图.png", "name": "图.png" }] })));
+        a.event("assistant.entry", entry("p2", "21", "user", "看这张", json!({ "attachments": ["/w/我的.png"] })));
+        assert_eq!(std::mem::take(&mut a.crew.remade), ["/w/图.png"]);
+        a.event("assistant.agents", json!({ "agents": [agent("旧的", "done", "好"), agent("k1", "done", "是缓存"), agent("k2", "waiting", "")] }));
 
         let nod = |state: Value| entry("n", "05", "receipt", "等确认｜本机｜助手自己要做的\n删掉缓存", json!({ "approvalEventID": "E", "approvalAgent": "k2", "approval": state }));
         a.event("assistant.entry", nod(Value::Null));
