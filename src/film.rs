@@ -548,6 +548,11 @@ pub mod tests {
     /// 一分钟、每秒 15 张：红、绿、蓝一秒一换，有很小的声音；说有些什么的那段在最后
     pub const LONG: &[u8] = include_bytes!("film-long.mp4");
 
+    /// 一样的一分钟，整张的画面只有第 0、10、35、50 秒四张
+    pub const RARE: &[u8] = include_bytes!("film-rare.mp4");
+    /// 同一个，装在 mkv 里
+    pub const RARE_MKV: &[u8] = include_bytes!("film-rare.mkv");
+
     /// 每块画面、声音后面垫上 pad 字节没用的：放出来一样，码率高得多
     pub fn spread(from: &[u8], pad: usize) -> Vec<u8> {
         let find = |what: &[u8]| from.windows(4).enumerate().filter(|w| w.1 == what).map(|w| w.0).collect::<Vec<_>>();

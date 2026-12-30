@@ -84,6 +84,7 @@ mod parley;
 mod loops;
 mod inset;
 mod install;
+mod leap;
 mod look;
 mod math;
 mod net;

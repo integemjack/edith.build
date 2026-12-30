@@ -101,6 +101,12 @@ impl Flow {
         self.held().counted < 5
     }
 
+    /// 有人等着
+    #[cfg(test)]
+    pub fn wanted(&self) -> bool {
+        self.held().want.is_some()
+    }
+
     pub fn got(&self) -> u64 {
         self.held().have.iter().map(|r| r.end - r.start).sum()
     }

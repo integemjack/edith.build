@@ -15,6 +15,7 @@ use crate::film::{self, Frame, Reel};
 use crate::flow::{Flow, Line, Reader};
 use crate::gfx::Quad;
 use crate::icon::Icon;
+use crate::leap::{self, Leap};
 use crate::pictures::Look;
 use crate::places::leaf;
 use crate::text::Src;
@@ -35,7 +36,7 @@ const AHEAD: usize = 2;
 /// 前面这么多秒、再加这么多字节取到了才让它解。量过：Mac 一次一块约 1 MB、再加不到 4 秒；Windows 要 7 到 10 秒
 const MARGIN: f64 = if cfg!(windows) { 12.0 } else { 5.0 };
 const MORE: u64 = 3 << 19;
-/// 跳过去要从前面的关键画面解起，最远在这么多秒以前
+/// 跳过去要从前面的关键画面解起。不知道在哪的（leap.rs 读不出来），当它最远在这么多秒以前
 const BACK: f64 = 12.0;
 /// 换系统的程序放
 const ELSEWHERE: &str = "用系统的程序打开";
@@ -220,6 +221,7 @@ fn probe(file: &Path, source: Box<dyn symphonia::core::io::MediaSource>) -> Resu
 /// 画面前面探路的：照文件里的先后往后读，读到第几秒，那以前的就都取到了
 struct Scout {
     format: Box<dyn symphonia::core::formats::FormatReader>,
+    leap: Option<Leap>,
     line: Line,
     at: f64,
     /// 系统往前读得比想的多，读到了空的：再放宽几倍
@@ -235,8 +237,10 @@ impl Scout {
         let line = line(deck, deck.flow()?, true, &opened);
         match source(file, Some(line.clone())).and_then(|s| probe(file, s)) {
             Ok(format) => {
+                // 目录刚才已经取来了，不多等
+                let leap = (format.format_info().short_name == "isomp4").then(|| Reader::new(line.clone(), std::fs::File::open(file).ok()?).and_then(|mut r| leap::read(&mut r))).flatten();
                 opened.store(true, Relaxed);
-                Some(Scout { format, line, at: 0.0, wide: 1.0, ended: false })
+                Some(Scout { format, leap, line, at: 0.0, wide: 1.0, ended: false })
             }
             Err(_) => {
                 deck.whole();
@@ -247,6 +251,7 @@ impl Scout {
 
     /// 够它从第 to 秒往后解了才回；跳走了、不要了也回
     fn reach(&mut self, to: f64) {
+        let to = self.leap.as_ref().map_or(to, |l| l.till(to));
         while !self.line.flow.whole() {
             if self.at >= to + MARGIN * self.wide {
                 return self.line.more((MORE as f64 * self.wide) as u64);
@@ -271,7 +276,9 @@ impl Scout {
 
     fn seek(&mut self, at: f64) {
         use symphonia::core::formats::{SeekMode, SeekTo};
-        let at = (at - BACK).max(0.0);
+        // mkv 的目录它自己会看：给它哪一秒，它从那以前最近的关键画面读起
+        let back = if self.format.format_info().short_name == "matroska" { leap::SLACK } else { BACK };
+        let at = self.leap.as_ref().map_or((at - back).max(0.0), |l| l.from(at));
         let time = symphonia::core::units::Time::try_from_secs_f64(at).unwrap_or_default();
         self.at = if self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None }).is_ok() { at } else { 0.0 };
     }
@@ -1196,9 +1203,13 @@ mod tests {
         (path, flow)
     }
 
+    /// 看画面跟不跟得上声音的，一个一个来：小机器上一起解会晚
+    static SCREEN_TURN: Mutex<()> = Mutex::new(());
+
     /// 边取边放：没取完就放起来；没取到的地方不会放出坏的；跳到还没取的地方先取那里；接不上了停下，来了接着走
     #[test]
     fn plays_what_is_still_coming() {
+        let _turn = SCREEN_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let all = crate::film::tests::spread(crate::film::tests::LONG, 60 << 10);
         let whole = crate::film::tests::clip("整.mp4", &all);
         let can = Reel::open(&whole, MOST).is_ok();
@@ -1316,6 +1327,106 @@ mod tests {
             }
             drop(p);
             let _ = std::fs::remove_file(&file);
+        }
+    }
+
+    /// 往后跳：从那以前最近的关键画面取起，隔得近的不多取，隔得远的不少取
+    #[test]
+    fn leaps_to_the_whole_picture() {
+        let _turn = SCREEN_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::film::tests::{LONG, RARE, clip, color, spread};
+        let whole = clip("整.mp4", LONG);
+        let can = Reel::open(&whole, MOST).is_ok();
+        let _ = std::fs::remove_file(&whole);
+        if cfg!(target_os = "linux") && !can {
+            return eprintln!("没试：没有 ffmpeg");
+        }
+        // 跳到哪；从哪取起（34 秒的那张要从第 10 秒解起，前 20 秒已经有了）
+        for (from, to, key) in [(LONG, 48.6, 47.0), (RARE, 34.4, 0.0), (RARE, 58.4, 50.0), (RARE, 49.4, 35.0)] {
+            let all = spread(from, 30 << 10);
+            let size = all.len() as u64;
+            let most = Arc::new(std::sync::atomic::AtomicU64::new(size / 3));
+            let (file, flow) = drip(&all, "跳.mp4", size as f64 / 6.0, most.clone());
+            let p = Player::new("/那边/跳.mp4".into(), None, file.clone(), Some(flow.clone()), || {});
+            let shown = std::cell::RefCell::new(Vec::<(f64, char)>::new());
+            let look = || {
+                p.deck.settle();
+                shown.borrow_mut().extend(p.deck.tape().frame.take().map(|f| (f.at, color(&f))));
+            };
+            until("放起来", || {
+                look();
+                p.at().0 > 0.2 && flow.got() >= size / 3
+            });
+            p.seek(to);
+            shown.take();
+            let began = Instant::now();
+            most.store(u64::MAX, Relaxed);
+            until("跳过去", || {
+                look();
+                p.at().0 > to + 0.5
+            });
+            let shown = shown.take();
+            assert!(shown.len() > 2 && shown.iter().all(|f| f.0 > to - 0.3 && f.1 == ['红', '绿', '蓝'][(f.0 + 0.01) as usize % 3]), "{to} {shown:?}");
+            // 垫的那些没用的隔着没取，不算；中间空了一秒以上的才是跳过去的
+            let parts: Vec<_> = flow.parts().into_iter().map(|(a, b)| (a as f64 * 60.0, b as f64 * 60.0)).collect();
+            let start = parts.windows(2).find(|w| w[1].0 - w[0].1 > 1.0 && w[1].0 <= to).map_or(0.0, |w| w[1].0);
+            eprintln!("{to}：从 {start:.1} 取起，{:.1} 秒后接着放", began.elapsed().as_secs_f64());
+            assert!(start <= key && start > key - 3.0, "{to} {start}");
+            drop(p);
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+
+    /// 探路的跳过去：头一口就取在关键画面那里；看不出关键画面在哪的照旧多往回取
+    #[test]
+    fn scouts_from_the_whole_picture() {
+        use crate::film::tests::{RARE, RARE_MKV, spread};
+        use std::io::{Seek, SeekFrom, Write};
+        // 垫大了才会隔着跳，不垫的它一路读过去。另一个把「哪几张是整张的」清空
+        let film = spread(RARE, 20 << 10);
+        let mut blind = film.clone();
+        let at = blind.windows(4).position(|w| w == b"stss").unwrap();
+        blind[at + 4..at + 12].fill(0);
+        // 头上剪掉了 5 秒的：文件里的钟比放出来的快
+        let mut cut = film.clone();
+        let (elst, mdhd) = (cut.windows(4).position(|w| w == b"elst").unwrap(), cut.windows(4).position(|w| w == b"mdhd").unwrap());
+        let scale = u32::from_be_bytes(cut[mdhd + 16..mdhd + 20].try_into().unwrap());
+        cut[elst + 16..elst + 20].copy_from_slice(&(scale * 5).to_be_bytes());
+        // 从整个文件的几成取起
+        for (name, all, to, want) in [("片.mp4", &film[..], 58.4, 50.0 / 60.0), ("片.mkv", RARE_MKV, 58.4, 0.806), ("片.mkv", RARE_MKV, 49.4, 0.571), ("片.mp4", &blind, 58.4, 46.4 / 60.0), ("片.mp4", &cut, 38.0, 35.0 / 60.0)] {
+            let (path, flow) = (std::env::temp_dir().join(format!("edith-scout-{}-{name}", crate::proto::new_id())), Arc::new(Flow::default()));
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (f, a, all) = (flow.clone(), asked.clone(), all.to_vec());
+            // 有人等着才取，记下从哪取的
+            let feed = std::thread::spawn(move || {
+                while !f.gone() {
+                    if f.got() > 0 && !f.wanted() {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    let (at, len) = f.next(2 << 10);
+                    let end = (at + len).min(all.len() as u64);
+                    a.lock().unwrap().push(at as f64 / all.len() as f64);
+                    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&all[at as usize..end as usize])).unwrap();
+                    f.add(at, end - at, all.len() as u64);
+                }
+            });
+            let deck = Arc::new(Deck { tape: Mutex::new(Tape::default()), moved: Condvar::new(), wake: Box::new(|| {}), flow: Some(flow.clone()) });
+            let mut scout = Scout::open(&deck, &path).unwrap();
+            asked.lock().unwrap().clear();
+            scout.seek(to);
+            scout.format.next_packet().unwrap();
+            let first = asked.lock().unwrap()[0];
+            assert!((first - want).abs() < 0.01, "{name} {to}：{first}，该是 {want}");
+            // 走到系统会往前读到的地方为止
+            let till = if to == 38.0 { to + 5.0 } else { to } + MARGIN;
+            scout.reach(to);
+            assert!(scout.at >= till.min(59.0), "{name} {to}：{}", scout.at);
+            flow.cut();
+            feed.join().unwrap();
+            drop(scout);
+            let _ = std::fs::remove_file(&path);
         }
     }
 
