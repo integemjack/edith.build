@@ -525,7 +525,9 @@ impl State {
         if !remade.is_empty() {
             self.pictures.forget(|p| remade.contains(&self.brain.full(p)));
             // 放着的接着放完；停着的下回放新的
-            self.player = self.player.take().filter(|p| p.on() || !remade.contains(&p.path));
+            if self.player.as_ref().is_some_and(|p| !p.on() && remade.contains(&p.path)) {
+                self.leave_player(true);
+            }
         }
         if let Some(url) = self.brain.to_open.take() {
             crate::open_url(&url);

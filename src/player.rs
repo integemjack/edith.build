@@ -1,14 +1,18 @@
 //! 对话里的声音和视频：读到的、写出来的、合成的，接在那一步下面，能直接放。
 //! 声音 symphonia 解，喇叭 macOS、Windows 用 cpal，Linux 用 pacat（同 voice.rs）。边解边放，长的不全装进内存。
 //! 视频的画面系统解（film.rs），跟着声音走；没有声音的、这台没有喇叭的自己走表。
-//! 这里解不了的交给系统的程序（opener.rs）。那台机器上的先取回来。
+//! 这里解不了的交给系统的程序（opener.rs）。
+//! 那台机器上的边取边放（flow.rs）：声音读到没取到的地方等着；画面是系统解的，不会等，
+//! 先由探路的（Scout）在前面走几秒，走得到的才让它解。取得比放得慢时先攒够，不放一下停一下。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::film::{self, Frame, Reel};
+use crate::flow::{Flow, Line, Reader};
 use crate::gfx::Quad;
 use crate::icon::Icon;
 use crate::pictures::Look;
@@ -27,6 +31,12 @@ const MOST: (u32, u32) = (1280, 720);
 const SMALL: (u32, u32) = (800, 450);
 /// 先解好几秒
 const AHEAD: usize = 2;
+/// 边取边放：系统解画面时自己会往前多读，读到还没取到的（空的）就停在那、或者放出花的。
+/// 前面这么多秒、再加这么多字节取到了才让它解。量过：Mac 一次一块约 1 MB、再加不到 4 秒；Windows 要 7 到 10 秒
+const MARGIN: f64 = if cfg!(windows) { 12.0 } else { 5.0 };
+const MORE: u64 = 3 << 19;
+/// 跳过去要从前面的关键画面解起，最远在这么多秒以前
+const BACK: f64 = 12.0;
 /// 换系统的程序放
 const ELSEWHERE: &str = "用系统的程序打开";
 /// 停了这么久就把喇叭还给系统
@@ -92,6 +102,9 @@ struct Tape {
     /// 画面跳到第几秒、新解出来还没画的一张
     turn: Option<f64>,
     frame: Option<Frame>,
+    /// 后面的还没取到：等攒够了再走；放起来过没有
+    short: bool,
+    begun: bool,
     /// 放不了，为什么
     why: Option<String>,
 }
@@ -100,6 +113,8 @@ struct Deck {
     tape: Mutex<Tape>,
     moved: Condvar,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// 还在从那台取的
+    flow: Option<Arc<Flow>>,
 }
 
 impl Deck {
@@ -118,7 +133,7 @@ impl Deck {
     fn fill(&self, out: &mut [f32], channels: usize, rate: u32) {
         out.fill(0.0);
         let mut t = self.tape();
-        if !t.on || t.waits {
+        if !t.on || t.waits || t.short {
             return;
         }
         let mut n = 0;
@@ -136,11 +151,129 @@ impl Deck {
             n = out.len() / channels;
         }
         t.at += n as f64 / rate as f64;
+        t.short = !t.done && t.ready.is_empty() && self.flow().is_some();
         if ran_out && t.at >= t.reach {
             (t.on, t.ended) = (false, true);
             (self.wake)();
         }
         self.moved.notify_all();
+    }
+
+    /// 还没取完的
+    fn flow(&self) -> Option<&Arc<Flow>> {
+        self.flow.as_ref().filter(|f| !f.whole())
+    }
+
+    /// 等着的：手头有了、后面的也赶得上了就走
+    fn settle(&self) {
+        let mut t = self.tape();
+        if t.short && self.flow().is_none_or(|f| !t.waits && (t.done || !t.ready.is_empty()) && f.wait_for(t.at, t.long) == Some(0.0)) {
+            (t.short, t.begun) = (false, true);
+        }
+    }
+
+    /// 等到整个取完；不要了、不取了是 false
+    fn whole(&self) -> bool {
+        self.flow.as_ref().is_none_or(|f| f.wait_whole(&|| self.tape().over))
+    }
+
+    /// 整个取到了才说放不了：交给系统的得是完整的。不要了、不取了就算了
+    fn give_up(&self, why: String) {
+        if self.whole() {
+            self.fail(why);
+        }
+    }
+}
+
+/// 怎么等：放的又跳走了（picture 是画面那头）、不要了，就不等了；还没开起来的只看要不要
+fn line(deck: &Arc<Deck>, flow: &Arc<Flow>, picture: bool, opened: &Arc<AtomicBool>) -> Line {
+    let (d, opened) = (deck.clone(), opened.clone());
+    let stop = move || {
+        let t = d.tape();
+        t.over || opened.load(Relaxed) && if picture { t.turn.is_some() } else { t.seek.is_some() }
+    };
+    let d = deck.clone();
+    let slow = move || {
+        // 画面接不上了：声音也停下，一起等
+        if picture {
+            let mut t = d.tape();
+            (t.waits, t.short) = (true, true);
+        }
+    };
+    Line::new(flow.clone(), stop, slow)
+}
+
+/// 给 symphonia 读的
+fn source(file: &Path, line: Option<Line>) -> Result<Box<dyn symphonia::core::io::MediaSource>, String> {
+    let open = std::fs::File::open(file).map_err(|e| format!("打不开：{e}"))?;
+    let Some(line) = line else { return Ok(Box::new(open)) };
+    Reader::new(line, open).map(|r| Box::new(r) as _).ok_or("没取到".into())
+}
+
+fn probe(file: &Path, source: Box<dyn symphonia::core::io::MediaSource>) -> Result<Box<dyn symphonia::core::formats::FormatReader>, String> {
+    let mut hint = symphonia::core::formats::probe::Hint::new();
+    hint.with_extension(&file.extension().unwrap_or_default().to_string_lossy().to_lowercase());
+    let source = symphonia::core::io::MediaSourceStream::new(source, Default::default());
+    symphonia::default::get_probe().probe(&hint, source, Default::default(), Default::default()).map_err(|e| format!("放不了：{e}"))
+}
+
+/// 画面前面探路的：照文件里的先后往后读，读到第几秒，那以前的就都取到了
+struct Scout {
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    line: Line,
+    at: f64,
+    /// 系统往前读得比想的多，读到了空的：再放宽几倍
+    wide: f64,
+    /// 走到最后了：跳回来要重新打开（同 Sound 的 spent）
+    ended: bool,
+}
+
+impl Scout {
+    /// 不用等的（取完了的、这台上的）是 None；看不懂的（avi）等整个取完，也是 None
+    fn open(deck: &Arc<Deck>, file: &Path) -> Option<Scout> {
+        let opened = Arc::new(AtomicBool::new(false));
+        let line = line(deck, deck.flow()?, true, &opened);
+        match source(file, Some(line.clone())).and_then(|s| probe(file, s)) {
+            Ok(format) => {
+                opened.store(true, Relaxed);
+                Some(Scout { format, line, at: 0.0, wide: 1.0, ended: false })
+            }
+            Err(_) => {
+                deck.whole();
+                None
+            }
+        }
+    }
+
+    /// 够它从第 to 秒往后解了才回；跳走了、不要了也回
+    fn reach(&mut self, to: f64) {
+        while !self.line.flow.whole() {
+            if self.at >= to + MARGIN * self.wide {
+                return self.line.more((MORE as f64 * self.wide) as u64);
+            }
+            match self.format.next_packet() {
+                Ok(Some(packet)) => {
+                    let base = self.format.tracks().iter().find(|t| t.id == packet.track_id).and_then(|t| t.time_base);
+                    self.at = self.at.max(base.map_or(0.0, |b| packet.pts.get() as f64 * b.numer.get() as f64 / b.denom.get() as f64));
+                }
+                Ok(None) => {
+                    self.ended = true;
+                    return;
+                }
+                // 看不懂了，剩下的不猜
+                Err(_) => {
+                    self.line.flow.wait_whole(&*self.line.stop);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn seek(&mut self, at: f64) {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+        let at = (at - BACK).max(0.0);
+        let time = symphonia::core::units::Time::try_from_secs_f64(at).unwrap_or_default();
+        self.at = if self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None }).is_ok() { at } else { 0.0 };
     }
 }
 
@@ -152,6 +285,7 @@ pub struct Player {
     of: Option<String>,
     /// 取回来放在哪了：这里放不了时交给系统
     file: PathBuf,
+    film: bool,
     deck: Arc<Deck>,
     due: Instant,
 }
@@ -164,24 +298,30 @@ impl Drop for Player {
 }
 
 impl Player {
-    pub fn new(path: String, of: Option<String>, file: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Player {
+    /// flow：还在取着的，取到哪了
+    pub fn new(path: String, of: Option<String>, file: PathBuf, flow: Option<Arc<Flow>>, wake: impl Fn() + Send + Sync + 'static) -> Player {
         let film = film(&path);
-        let tape = Tape { on: true, waits: film, reach: if film { f64::INFINITY } else { 0.0 }, ..Tape::default() };
-        let deck = Arc::new(Deck { tape: Mutex::new(tape), moved: Condvar::new(), wake: Box::new(wake) });
+        let tape = Tape { on: true, short: flow.is_some(), begun: flow.is_none(), waits: film, reach: if film { f64::INFINITY } else { 0.0 }, ..Tape::default() };
+        let deck = Arc::new(Deck { tape: Mutex::new(tape), moved: Condvar::new(), wake: Box::new(wake), flow });
         let (d, f) = (deck.clone(), file.clone());
         std::thread::Builder::new()
             .name("player".into())
             .spawn(move || {
                 if let Err(why) = roll(&d, &f, film) {
-                    d.fail(why);
+                    d.give_up(why);
                 }
             })
             .expect("起不了线程");
-        Player { path, of, file, deck, due: Instant::now() }
+        Player { path, of, file, film, deck, due: Instant::now() }
     }
 
     pub fn on(&self) -> bool {
         self.deck.tape().on
+    }
+
+    /// 放起来过（没等到能放的不算）
+    pub fn begun(&self) -> bool {
+        self.deck.tape().begun
     }
 
     /// 放到第几秒、一共几秒
@@ -190,12 +330,18 @@ impl Player {
         (if t.long > 0.0 { t.at.min(t.long) } else { t.at }, t.long)
     }
 
+    /// 在等着取：里面是还要等几秒，不知道是 None
+    fn slow(&self) -> Option<Option<f64>> {
+        let t = self.deck.tape();
+        (t.short && t.on).then(|| self.deck.flow().filter(|f| !f.unsure()).and_then(|f| f.wait_for(t.at, t.long)))
+    }
+
     /// 停着的接着放，放着的停；放完了的从头
     pub fn flip(&self) {
         let mut t = self.deck.tape();
         t.on = !t.on;
         if t.on && t.ended {
-            t.to(0.0);
+            self.to(&mut t, 0.0);
         }
         drop(t);
         self.deck.moved.notify_all();
@@ -203,8 +349,16 @@ impl Player {
 
     /// 跳到第几秒
     pub fn seek(&self, at: f64) {
-        self.deck.tape().to(at);
+        self.to(&mut self.deck.tape(), at);
         self.deck.moved.notify_all();
+    }
+
+    fn to(&self, t: &mut Tape, at: f64) {
+        t.to(at);
+        // 那里多半还没取到：画面、声音都有了再走
+        if self.deck.flow().is_some() {
+            (t.short, t.waits) = (true, self.film);
+        }
     }
 
     /// 画面没留住：放到哪张就再给一张
@@ -230,25 +384,22 @@ struct Sound {
     id: u32,
     base: Option<symphonia::core::units::TimeBase>,
     long: f64,
+    /// 读到头了：mp4 的（symphonia 0.6）读到头就再也读不了，跳回来要重新打开
+    spent: bool,
 }
 
 impl Sound {
     /// 里面一条声音也没有是 None
-    fn open(file: &Path) -> Result<Option<Sound>, String> {
-        use symphonia::core::errors::Error;
-        use symphonia::core::formats::{TrackType, probe::Hint};
-        use symphonia::core::io::MediaSourceStream;
-        let bad = |e: Error| format!("放不了：{e}");
-        let open = std::fs::File::open(file).map_err(|e| format!("打不开：{e}"))?;
-        let mut hint = Hint::new();
-        hint.with_extension(&file.extension().unwrap_or_default().to_string_lossy().to_lowercase());
-        let source = MediaSourceStream::new(Box::new(open), Default::default());
-        let format = symphonia::default::get_probe().probe(&hint, source, Default::default(), Default::default()).map_err(bad)?;
+    fn open(deck: &Arc<Deck>, file: &Path) -> Result<Option<Sound>, String> {
+        use symphonia::core::formats::TrackType;
+        let opened = Arc::new(AtomicBool::new(false));
+        let format = probe(file, source(file, deck.flow().map(|f| line(deck, f, false, &opened)))?)?;
+        opened.store(true, Relaxed);
         let Some(track) = format.default_track(TrackType::Audio) else { return Ok(None) };
         let (id, base) = (track.id, track.time_base);
         let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("这种声音解不了")?;
-        let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &Default::default()).map_err(bad)?;
-        let mut sound = Sound { id, base, long: 0.0, decoder, format };
+        let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &Default::default()).map_err(|e| format!("放不了：{e}"))?;
+        let mut sound = Sound { id, base, long: 0.0, decoder, format, spent: false };
         let track = sound.format.default_track(TrackType::Audio).unwrap();
         let rate = track.codec_params.as_ref().and_then(|p| p.audio()).and_then(|p| p.sample_rate);
         sound.long = match (track.duration, track.num_frames, rate) {
@@ -275,12 +426,12 @@ impl Sound {
 
 /// 一直到不要了：该出声时开着喇叭，前面不够了就接着解
 fn roll(deck: &Arc<Deck>, file: &Path, film: bool) -> Result<(), String> {
-    let mut sound = Sound::open(file)?;
+    let mut sound = Sound::open(deck, file)?;
     if film {
         let (d, f, silent) = (deck.clone(), file.to_path_buf(), sound.is_none());
         let show = move || {
             if let Err(why) = show(&d, &f, silent) {
-                d.fail(why);
+                d.give_up(why);
             }
         };
         std::thread::Builder::new().name("film".into()).spawn(show).expect("起不了线程");
@@ -326,6 +477,9 @@ fn roll(deck: &Arc<Deck>, file: &Path, film: bool) -> Result<(), String> {
         };
         if let Some(at) = t.seek.take() {
             drop(t);
+            if sound.spent && let Ok(Some(new)) = Sound::open(deck, file) {
+                *sound = new;
+            }
             let to = sound.seek(at);
             rates = None;
             let mut t = deck.tape();
@@ -348,6 +502,7 @@ fn roll(deck: &Arc<Deck>, file: &Path, film: bool) -> Result<(), String> {
             Ok(Some(packet)) => packet,
             // 后面坏了的，放到坏的地方为止
             _ => {
+                sound.spent = true;
                 let mut t = deck.tape();
                 if t.seek.is_none() {
                     if t.at == 0.0 && t.ready.is_empty() && !film {
@@ -381,7 +536,18 @@ fn roll(deck: &Arc<Deck>, file: &Path, film: bool) -> Result<(), String> {
 
 /// 画面跟着走：到点了换下一张，赶不上的跳过；跳到哪先露出那一张，停着也露
 fn show(deck: &Arc<Deck>, file: &Path, silent: bool) -> Result<(), String> {
-    let mut reel = Reel::open(file, MOST)?;
+    let mut scout = Scout::open(deck, file);
+    if let Some(scout) = &mut scout {
+        scout.reach(0.0);
+        if deck.tape().over {
+            return Ok(());
+        }
+    }
+    let mut reel = match Reel::open(file, MOST) {
+        // 还没取完的不一定开得了
+        Err(_) if scout.is_some() && deck.whole() => Reel::open(file, MOST)?,
+        opened => opened?,
+    };
     if silent && reel.sound {
         return Err("里面的声音这里放不了".into());
     }
@@ -389,7 +555,11 @@ fn show(deck: &Arc<Deck>, file: &Path, silent: bool) -> Result<(), String> {
         let mut t = deck.tape();
         (t.reach, t.long) = (reel.long, t.long.max(reel.long));
     }
-    let (mut next, mut now, mut last) = (reel.next(), true, Instant::now());
+    let (mut now, mut last, mut seen) = (true, Instant::now(), 0.0);
+    let mut next = pull(&mut reel, &mut scout, deck, seen);
+    if deck.tape().over {
+        return Ok(());
+    }
     if next.is_none() {
         return Err("放不了：没解出画面".into());
     }
@@ -400,8 +570,18 @@ fn show(deck: &Arc<Deck>, file: &Path, silent: bool) -> Result<(), String> {
         }
         if let Some(at) = t.turn.take() {
             drop(t);
-            reel.seek(at)?;
-            (next, now) = (reel.next(), true);
+            if scout.as_ref().is_some_and(|s| s.ended) {
+                scout = Scout::open(deck, file);
+            }
+            if let Some(scout) = &mut scout {
+                scout.seek(at);
+                scout.reach(at);
+            }
+            // 等着的时候又跳走了：直接去新的那里
+            if deck.tape().turn.is_none() {
+                reel.seek(at)?;
+                (next, now, seen) = (pull(&mut reel, &mut scout, deck, at), true, at);
+            }
             continue;
         }
         let due = next.as_ref().map(|f| f.at - t.at);
@@ -409,8 +589,14 @@ fn show(deck: &Arc<Deck>, file: &Path, silent: bool) -> Result<(), String> {
             Some(wait) if now || wait <= 0.0 => {
                 let frame = next.take();
                 drop(t);
-                next = reel.next();
+                seen = frame.as_ref().map_or(seen, |f| f.at);
+                next = pull(&mut reel, &mut scout, deck, seen);
                 let mut t = deck.tape();
+                if t.turn.is_some() {
+                    continue;
+                }
+                // 停下来等过：接着走的时候马上换上
+                now |= t.waits;
                 if let Some(last) = frame.as_ref().filter(|_| next.is_none() && t.reach.is_infinite()) {
                     // 没写多长的，放到最后一张算完
                     t.reach = last.at;
@@ -427,6 +613,31 @@ fn show(deck: &Arc<Deck>, file: &Path, silent: bool) -> Result<(), String> {
             Some(wait) if t.on => drop(deck.moved.wait_timeout(t, Duration::from_secs_f64(wait.clamp(0.002, 0.05)))),
             _ => drop(deck.moved.wait_timeout(t, Duration::from_millis(500))),
         }
+    }
+}
+
+/// 第 seen 秒往后的下一张。前面的还没取到先等；读到了空的，再等一段、从 seen 重新解
+fn pull(reel: &mut Reel, scout: &mut Option<Scout>, deck: &Arc<Deck>, seen: f64) -> Option<Frame> {
+    let Some(scout) = scout else { return reel.next() };
+    loop {
+        scout.reach(seen);
+        let t = deck.tape();
+        if t.over || t.turn.is_some() {
+            return None;
+        }
+        drop(t);
+        let whole = scout.line.flow.whole();
+        let next = reel.next();
+        // 跳着看的，中间没取也能放到头
+        if next.is_some() || whole || scout.ended && seen + 0.5 > reel.long {
+            return next;
+        }
+        scout.wide *= 2.0;
+        if scout.wide > 8.0 {
+            scout.line.flow.wait_whole(&*scout.line.stop);
+        }
+        scout.reach(seen);
+        reel.seek(seen + 0.001).ok()?;
     }
 }
 
@@ -555,21 +766,56 @@ impl State {
         if let Some(player) = self.player.as_ref().filter(|p| p.path == path) {
             // 点在进度条上的是跳过去
             match self.bars.iter().find(|b| b.1 == path && inside(b.0, self.mouse.0, self.mouse.1)) {
+                _ if !player.begun() => {
+                    // 还没放起来：再点一下是不要了（双击的第二下不算）
+                    if self.brain.fetch.as_ref().is_none_or(|f| !f.just()) {
+                        self.leave_player(true);
+                    }
+                }
                 Some((bar, _)) => player.seek(player.at().1 * ((self.mouse.0 - bar[0]) / bar[2]).clamp(0.0, 1.0) as f64),
                 None => player.flip(),
             }
         } else if self.place.as_ref().is_some_and(|p| p.host.is_none()) {
-            self.put_on_deck(path.clone(), PathBuf::from(path));
+            self.put_on_deck(path.clone(), PathBuf::from(path), None);
         } else {
-            self.player = None;
-            self.fetch_there(&path, false);
-            self.playing = self.brain.fetch.as_ref().filter(|f| f.path == path).map(|_| (path, self.stage()));
+            self.leave_player(true);
+            // 正取着它的（要存的、翻走时还没放起来的）：接上就放
+            if self.brain.fetch.as_ref().is_none_or(|f| f.path != path || f.out) {
+                self.fetch_there(&path, false);
+            }
+            self.join(&path);
+        }
+    }
+
+    /// 正在取的就是它：取到哪放到哪
+    fn join(&mut self, path: &str) {
+        let Some(fetch) = self.brain.fetch.as_ref().filter(|f| f.path == path && !f.out && media(path).is_some()) else { return };
+        let (at, flow) = (fetch.at().to_path_buf(), fetch.flow.clone());
+        self.put_on_deck(path.into(), at, Some(flow));
+    }
+
+    /// 播放的那盘是它
+    pub fn at_it(&self, path: &str) -> bool {
+        self.player.as_ref().is_some_and(|p| p.path == path)
+    }
+
+    /// 不放了。取来放的跟着不取了：还没放起来、也没停过的照旧取完（交给系统打开），all 是那种也不要了；要存的都接着取
+    pub fn leave_player(&mut self, all: bool) {
+        let Some(player) = self.player.take() else { return };
+        if all || player.begun() || !player.on() {
+            self.brain.fetch.take_if(|f| f.path == player.path && !f.keep && !f.out);
         }
     }
 
     /// 系统的程序放：这里放着的停下；正在取的，取完了交给它
     fn by_system(&mut self, path: String) {
         let here = self.place.as_ref().is_some_and(|p| p.host.is_none()).then(|| PathBuf::from(&path));
+        // 还没取完的：取完了再交给它
+        if self.brain.fetch.as_ref().is_some_and(|f| f.path == path && !f.out) {
+            self.player.take_if(|p| p.path == path);
+            self.brain.fetch.iter_mut().for_each(|f| f.out = true);
+            return;
+        }
         let player = self.player.as_ref().filter(|p| p.path == path);
         if let Some(player) = player.filter(|p| p.on()) {
             player.flip();
@@ -578,8 +824,9 @@ impl State {
             if let Err(why) = opener::open_file(&file) {
                 self.say(why);
             }
-        } else if self.playing.take().is_none_or(|p| p.0 != path) {
+        } else {
             self.fetch_there(&path, false);
+            self.brain.fetch.iter_mut().filter(|f| f.path == path).for_each(|f| f.out = true);
         }
     }
 
@@ -603,12 +850,12 @@ impl State {
         }
     }
 
-    /// 文件在这台上了
-    pub fn put_on_deck(&mut self, path: String, file: PathBuf) {
+    /// 文件在这台上了；flow：还在取
+    pub fn put_on_deck(&mut self, path: String, file: PathBuf, flow: Option<Arc<Flow>>) {
         self.player = None;
         if media(&path).is_some() {
             let proxy = self.proxy.clone();
-            self.player = Some(Player::new(path, self.stage(), file, move || _ = proxy.send_event(crate::UserEvent::Wake)));
+            self.player = Some(Player::new(path, self.stage(), file, flow, move || _ = proxy.send_event(crate::UserEvent::Wake)));
         } else if let Err(why) = opener::open_file(&file) {
             self.say(why);
         }
@@ -634,9 +881,16 @@ impl State {
         let gone = self.player.as_ref().is_some_and(|p| self.left_behind(&p.path));
         let Some(player) = &mut self.player else { return };
         if player.of != stage || gone {
-            self.player = None;
-            return;
+            return self.leave_player(false);
         }
+        // 不取了的不放了；断着的时候那边的变了：从头来
+        if player.deck.flow().is_some_and(|f| f.gone()) {
+            let path = player.path.clone();
+            self.player = None;
+            self.window.request_redraw();
+            return self.join(&path);
+        }
+        player.deck.settle();
         let (why, frame) = {
             let mut t = player.deck.tape();
             (t.why.take(), t.frame.take())
@@ -702,6 +956,7 @@ impl State {
             }
         }
         let r = [r[0], r[1] + r[3] - HIGH, r[2], HIGH];
+        let parts = self.player.as_ref().filter(|p| p.path == full).and_then(|p| p.deck.flow()).map_or(Vec::new(), |f| f.parts());
         if film {
             // 右边一个：换系统的程序放
             let out = [r[0] + r[2] - 34.0, r[1] + 3.0, 24.0, 24.0];
@@ -718,22 +973,32 @@ impl State {
         quads.push(Quad::fill(key, if on { look::FILL3 } else { look::FILL2 }, 16.0, clip));
         self.text.push(Src::Icon(icon, 16), key[0] + 8.0, key[1] + 8.0, clip, look::INK);
         let (x, w) = (r[0] + 54.0, r[2] - 66.0);
-        self.words(leaf(path), 13.0, false, x, r[1] + 8.0, if film { w - 26.0 } else { w }, clip, look::INK);
+        let player = self.player.as_ref().filter(|p| p.path == full);
+        let (at, begun) = (player.map(Player::at), player.is_some_and(Player::begun));
+        let slow = player.and_then(Player::slow);
+        let waits = if slow.is_none() || !begun { "" } else if self.linked() { " · 等着取" } else { " · 断着，连上接着取" };
+        self.words(&format!("{}{waits}", leaf(path)), 13.0, false, x, r[1] + 8.0, if film { w - 26.0 } else { w }, clip, look::INK);
         let y = r[1] + 28.0;
-        let at = self.player.as_ref().filter(|p| p.path == full).map(Player::at);
-        match at {
+        match at.filter(|_| begun) {
             Some((at, long)) if long > 0.0 => {
                 let left = self.text_right(&format!("{} / {}", clock(at), clock(long)), r[0] + r[2] - 12.0, y, clip, look::DIM);
                 let bar = [x, y + 7.0, left - 12.0 - x, 3.0];
                 quads.push(Quad::fill(bar, look::FILL3, 1.5, clip));
+                // 边取边放的：取到了哪几段
+                for (from, to) in parts {
+                    quads.push(Quad::fill([bar[0] + bar[2] * from, bar[1], bar[2] * (to - from), 3.0], look::FAINT, 1.5, clip));
+                }
                 quads.push(Quad::fill([bar[0], bar[1], bar[2] * (at / long) as f32, 3.0], look::ACCENT, 1.5, clip));
                 // 不到一半高：读屏软件点的是正中间，那是放、停
                 self.bars.push(([bar[0], y + 1.0, bar[2], HIGH - 29.0], full));
             }
             _ => {
                 let what = match (at, icon) {
+                    (_, Icon::Stop) => match slow.flatten().filter(|s| *s >= 2.0) {
+                        Some(s) => format!("{label}，约 {s:.0} 秒后放"),
+                        None => label,
+                    },
                     (Some((at, _)), _) => clock(at),
-                    (None, Icon::Stop) => label,
                     _ => media(path).unwrap_or_default().into(),
                 };
                 self.words(&what, 12.0, false, x, y, w, clip, look::DIM);
@@ -769,7 +1034,7 @@ mod tests {
     }
 
     fn deck() -> Arc<Deck> {
-        Arc::new(Deck { tape: Mutex::new(Tape { on: true, ..Tape::default() }), moved: Condvar::new(), wake: Box::new(|| {}) })
+        Arc::new(Deck { tape: Mutex::new(Tape { on: true, ..Tape::default() }), moved: Condvar::new(), wake: Box::new(|| {}), flow: None })
     }
 
     fn until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -836,7 +1101,7 @@ mod tests {
             if cfg!(target_os = "linux") && Reel::open(&file, MOST).is_err() {
                 return eprintln!("没试：没有 ffmpeg");
             }
-            let p = Player::new("/那边/放.mp4".into(), None, file.clone(), || {});
+            let p = Player::new("/那边/放.mp4".into(), None, file.clone(), None, || {});
             let shown = std::cell::RefCell::new(Vec::<(f64, f64, char)>::new());
             let look = || {
                 let mut t = p.deck.tape();
@@ -878,9 +1143,23 @@ mod tests {
                 look();
                 p.at().0 < 2.5 && shown.borrow().last().is_some_and(|f| f.2 == '红')
             });
+            until("声音也从头", || name == "没声" || p.deck.tape().ready.len() > 1000 && p.at().0 < 2.5);
             drop(p);
             let _ = std::fs::remove_file(&file);
         }
+        // 只有声音的（m4a）：全解完了往回跳、放完了再来，都还有声
+        let file = crate::film::tests::clip("放.m4a", crate::film::tests::CLIP);
+        let p = Player::new("/那边/放.m4a".into(), None, file.clone(), None, || {});
+        until("全解完", || p.deck.tape().done && p.at().0 > 0.1);
+        p.seek(1.0);
+        until("往回跳", || p.deck.tape().ready.len() > 1000);
+        p.seek(2.8);
+        until("放完", || !p.on());
+        p.flip();
+        until("再来", || p.at().0 > 0.1 && p.at().0 < 2.5 && p.deck.tape().ready.len() > 1000);
+        assert!(p.on() && p.deck.tape().why.is_none());
+        drop(p);
+        let _ = std::fs::remove_file(&file);
         // 里面有声音、这里又解不了的：不闷着放
         let file = crate::film::tests::clip("放.mp4", crate::film::tests::CLIP);
         let d = deck();
@@ -889,9 +1168,170 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         // 画面解不了的说放不了
         let file = crate::film::tests::clip("坏.mp4", b"\0\0\0\x18ftypmp42");
-        let p = Player::new("/那边/坏.mp4".into(), None, file.clone(), || {});
+        let p = Player::new("/那边/坏.mp4".into(), None, file.clone(), None, || {});
         until("放不了", || p.deck.tape().why.is_some());
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// 照取文件的那头一截一截写进来：一秒多少字节，取到 most 就停住。没取到的地方是空的
+    fn drip(all: &[u8], name: &str, rate: f64, most: Arc<std::sync::atomic::AtomicU64>) -> (PathBuf, Arc<Flow>) {
+        use std::io::{Seek, SeekFrom, Write};
+        let (path, flow) = (std::env::temp_dir().join(format!("edith-drip-{}-{name}", crate::proto::new_id())), Arc::new(Flow::default()));
+        let (mut file, all, f) = (std::fs::File::create_new(&path).unwrap(), all.to_vec(), flow.clone());
+        std::thread::spawn(move || {
+            while !f.whole() && !f.gone() {
+                if f.got() >= most.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let (at, len) = f.next(16 << 10);
+                let (at, end) = (at as usize, (at + len).min(all.len() as u64) as usize);
+                let t = Duration::from_secs_f64((end - at) as f64 / rate);
+                std::thread::sleep(t);
+                file.seek(SeekFrom::Start(at as u64)).and_then(|_| file.write_all(&all[at..end])).unwrap();
+                f.took(end - at, t);
+                f.add(at as u64, (end - at) as u64, all.len() as u64);
+            }
+        });
+        (path, flow)
+    }
+
+    /// 边取边放：没取完就放起来；没取到的地方不会放出坏的；跳到还没取的地方先取那里；接不上了停下，来了接着走
+    #[test]
+    fn plays_what_is_still_coming() {
+        let all = crate::film::tests::spread(crate::film::tests::LONG, 60 << 10);
+        let whole = crate::film::tests::clip("整.mp4", &all);
+        let can = Reel::open(&whole, MOST).is_ok();
+        let _ = std::fs::remove_file(&whole);
+        if cfg!(target_os = "linux") && !can {
+            return eprintln!("没试：没有 ffmpeg");
+        }
+        let size = all.len() as u64;
+        let most = Arc::new(std::sync::atomic::AtomicU64::new(size));
+        let (file, flow) = drip(&all, "片.mp4", size as f64 / 8.0, most.clone());
+        let p = Player::new("/那边/片.mp4".into(), None, file.clone(), Some(flow.clone()), || {});
+        let shown = std::cell::RefCell::new(Vec::<(f64, f64, char)>::new());
+        let look = || {
+            p.deck.settle();
+            let mut t = p.deck.tape();
+            let at = t.at;
+            if let Some(f) = t.frame.take() {
+                shown.borrow_mut().push((f.at, at, crate::film::tests::color(&f)));
+            }
+        };
+        let play = |what: &str, to: f64| {
+            let from = shown.borrow().len();
+            until(what, || {
+                look();
+                p.at().0 > to
+            });
+            let shown = shown.borrow();
+            let new = &shown[from..];
+            let bad: Vec<_> = new.iter().filter(|f| f.2 != ['红', '绿', '蓝'][(f.0 + 0.01) as usize % 3] || (f.0 - f.1).abs() > 0.3).collect();
+            // 一秒 15 张，刚跳过来的头一张之后一张不少（机器卡住会跳几张）
+            assert!(bad.len() <= 2 && new.len() > 2, "{what} {} 张 {bad:?}", new.len());
+        };
+        assert!(!p.begun());
+        play("放起来", 0.6);
+        assert!(p.begun() && !flow.whole(), "没取完就放起来了：{} / {size}", flow.got());
+        // 线断在半路：放到没有的地方停下，不算放完
+        most.store(0, Relaxed);
+        until("等着", || {
+            look();
+            p.slow().is_some()
+        });
+        let at = p.at().0;
+        std::thread::sleep(Duration::from_millis(300));
+        look();
+        assert!(p.on() && !flow.whole() && (p.at().0 - at).abs() < 0.05 && at < 58.0, "{at} {:?}", p.at());
+        // 还断着，跳回有的地方：不等老地方了
+        p.seek(0.2);
+        play("跳回去", 0.8);
+        // 接上了接着走
+        let more = |secs: u64| most.store(flow.got() + size * secs / 60, Relaxed);
+        p.seek(at);
+        more(8);
+        play("接着走", at + 1.0);
+        // 往后跳：那里还没取，先取那里；中间的一直不来也放得到头
+        p.seek(48.0);
+        assert!({
+            let t = p.deck.tape();
+            t.short && t.waits
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        more(26);
+        play("跳过去", 48.6);
+        p.seek(58.5);
+        shown.take();
+        until("放完", || {
+            look();
+            !p.on()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        look();
+        // 中间没取也算到头，不在最后一张上打转
+        assert!(shown.borrow().windows(2).all(|w| w[0].0 < w[1].0), "{:?}", shown.borrow());
+        assert!((p.at().0 - 60.0).abs() < 0.2 && !flow.whole(), "{:?} {} / {size}", p.at(), flow.got());
+        // 再来一遍：到头不算读到了空的，还是有这几秒就走
+        p.flip();
+        play("从头", 0.6);
+        assert!(!flow.whole());
+        drop(p);
+        let _ = std::fs::remove_file(&file);
+        // 系统往前读得比想的多、读到了空的：不当成放完了，来了从那里接着解
+        let most = Arc::new(std::sync::atomic::AtomicU64::new(size / 6));
+        let (file, flow) = drip(&all, "多读.mp4", size as f64, most.clone());
+        let tape = Tape { on: true, long: 60.0, ..Tape::default() };
+        let deck = Arc::new(Deck { tape: Mutex::new(tape), moved: Condvar::new(), wake: Box::new(|| {}), flow: Some(flow.clone()) });
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            most.store(size, Relaxed);
+        });
+        let mut scout = Scout::open(&deck, &file);
+        scout.as_mut().unwrap().at = f64::INFINITY;
+        let (mut reel, mut seen) = (Reel::open(&file, MOST).unwrap(), 0.0);
+        while let Some(f) = pull(&mut reel, &mut scout, &deck, seen) {
+            seen = f.at;
+        }
+        assert!(seen > 59.0, "{seen}");
+        late.join().unwrap();
+        drop(reel);
+        let _ = std::fs::remove_file(&file);
+        // 放不了的：整个取完了才说，交给系统的得是完整的；不取了的不说
+        for stops in [false, true] {
+            let most = Arc::new(std::sync::atomic::AtomicU64::new(30 << 10));
+            let (file, flow) = drip(&[b"\0\0\0\x18ftypmp42".to_vec(), vec![7; 100 << 10]].concat(), "坏.mp4", 1e7, most.clone());
+            let p = Player::new("/那边/坏.mp4".into(), None, file.clone(), Some(flow.clone()), || {});
+            until("取了一些", || flow.got() >= 30 << 10);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(p.deck.tape().why.is_none() && !p.begun() && p.slow().is_some());
+            if stops {
+                flow.cut();
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(p.deck.tape().why.is_none());
+            } else {
+                most.store(u64::MAX, Relaxed);
+                until("放不了", || p.deck.tape().why.is_some());
+                assert!(flow.whole());
+            }
+            drop(p);
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+
+    /// 来得比放得慢：手头有也先攒着，攒到接得上了才走
+    #[test]
+    fn saves_up_on_a_slow_line() {
+        let flow = Arc::new(Flow::default());
+        flow.add(0, 100, 1000);
+        flow.took(5, Duration::from_secs(1));
+        let tape = Tape { on: true, short: true, long: 100.0, ready: [[0.0; 2]; 9].into(), ..Tape::default() };
+        let d = Deck { tape: Mutex::new(tape), moved: Condvar::new(), wake: Box::new(|| {}), flow: Some(flow.clone()) };
+        d.settle();
+        assert!(d.tape().short && !d.tape().begun);
+        flow.add(100, 500, 1000);
+        d.settle();
+        assert!(!d.tape().short && d.tape().begun);
     }
 
     /// 真的放一遍：边解边放、跳、停、放完再来；不是声音的说放不了
@@ -899,7 +1339,7 @@ mod tests {
     #[cfg(unix)]
     fn plays_a_file() {
         let file = wav("长.wav", 90.0, 8000);
-        let new = |file: &Path| Player::new("/那边/长.wav".into(), None, file.into(), || {});
+        let new = |file: &Path| Player::new("/那边/长.wav".into(), None, file.into(), None, || {});
         let p = new(&file);
         until("放起来", || p.at().0 > 0.1);
         assert!((p.at().1 - 90.0).abs() < 0.01 && p.on(), "{:?}", p.at());
@@ -925,6 +1365,33 @@ mod tests {
         let deck = p.deck.clone();
         drop(p);
         assert!(deck.tape().over, "丢掉就不放了");
+        // 还在取的：来了一截就放，跳到没取到的先取那里；来得比放得慢的先攒着
+        let (all, most) = (std::fs::read(&file).unwrap(), Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)));
+        let (half, flow) = drip(&all, "长.wav", all.len() as f64 / 4.0, most.clone());
+        let p = Player::new("/那边/长.wav".into(), None, half.clone(), Some(flow.clone()), || {});
+        let go = |what: &str, to: f64| {
+            until(what, || {
+                p.deck.settle();
+                p.at().0 > to
+            })
+        };
+        go("放起来", 0.2);
+        p.seek(70.5);
+        go("跳过去", 70.7);
+        let [left, _] = p.deck.tape().ready[0];
+        assert!((left * 32768.0 / 300.0 - 71.0).abs() < 1.1 && !flow.whole(), "{left} {}", flow.got());
+        most.store(0, Relaxed);
+        until("等着", || p.slow().is_some());
+        assert!(p.on() && p.at().0 < 89.0 && !flow.whole(), "{:?}", p.at());
+        // 来得太慢：先攒着，说得出还要等多久
+        (0..40).for_each(|_| flow.took(1000, Duration::from_secs(1)));
+        let at = p.at().0;
+        p.deck.settle();
+        assert!(p.slow().flatten().is_some_and(|s| s > 10.0), "{:?}", p.slow());
+        most.store(u64::MAX, Relaxed);
+        go("接着走", at + 0.2);
+        drop(p);
+        let _ = std::fs::remove_file(&half);
         std::fs::write(&file, "不是声音").unwrap();
         let p = new(&file);
         until("放不了", || p.deck.tape().why.is_some());

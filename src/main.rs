@@ -99,6 +99,7 @@ mod pictures;
 mod plugins;
 mod places;
 mod film;
+mod flow;
 mod player;
 mod proto;
 mod quiz;
@@ -898,7 +899,6 @@ struct State {
     storing: Vec<opener::Storing>,
     /// 放着的声音；取回来就放的（哪个、在哪段里点的）；能拖着跳的进度条在哪
     player: Option<player::Player>,
-    playing: Option<(String, Option<String>)>,
     /// 在哪张卡片里点的放：智能体的记哪个，文件的记哪份；对话里点的没有
     heard: Option<(Card, String)>,
     bars: Vec<([f32; 4], String)>,
@@ -1437,6 +1437,7 @@ impl State {
         self.put_back_said();
         self.park();
         self.wanted = None;
+        self.leave_player(false);
         // 同一台机器上助手还是那个：跟它说了一半的留着
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
         let same = from.is_some() && from == to;
@@ -4011,7 +4012,6 @@ impl App {
             carrying: None,
             storing: Vec::new(),
             player: None,
-            playing: None,
             heard: None,
             bars: Vec::new(),
             stages: Vec::new(),

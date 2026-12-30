@@ -295,7 +295,8 @@ impl State {
         let mut all: Loose = [
             self.brain.loses().into_iter().collect(),
             self.brain.unsent().into_iter().chain(waits(true)).chain(self.aide.unsent().ok()).collect(),
-            self.brain.fetch.iter().map(|f| f.said()).collect(),
+            // 只是取来放着的，没什么可丢
+            self.brain.fetch.iter().filter(|f| f.keep || !self.at_it(&f.path)).map(|f| f.said()).collect(),
         ];
         if let Some(host) = self.place.as_ref().and_then(|p| p.host.as_deref()) {
             add(&mut all, self.fleet.borrow().at_stake(Some(host)));

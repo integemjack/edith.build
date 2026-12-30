@@ -291,6 +291,8 @@ impl State {
     /// 搬去单独的窗口：看着的文件、展开着的目录、正取着的跟着走
     pub fn hand_files(&mut self) -> Files {
         self.close_find();
+        // 放起来了的在这里停下，不带过去
+        self.leave_player(false);
         let (f, fetch) = (&mut self.files, self.brain.fetch.take());
         Files { fetch, open: f.open.clone(), hidden: f.hidden, folded: f.folded, scroll: f.scroll, file: f.file.take(), ..Files::default() }
     }
@@ -541,6 +543,7 @@ impl State {
             let words = self.files.file.as_ref().is_some_and(|v| v.count() > 0 && v.diff.is_none());
             all.extend([
                 (here && !gone, "用默认程序打开", Hit::Context(Pop::Outside)),
+                (!here && !gone, "存到这台", Hit::Context(Pop::Keep)),
                 (true, "复制文件路径", Hit::Context(Pop::Link)),
                 (words, "复制全文", Hit::CopyFile),
                 (known, "复制改动", Hit::CopyDiff(at.unwrap_or(0))),

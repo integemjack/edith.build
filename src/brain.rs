@@ -3064,8 +3064,9 @@ impl Brain {
     }
 
     pub fn fetch_on(&mut self) {
-        let Some((path, offset)) = self.fetch.as_ref().map(|f| (f.path.clone(), f.got)) else { return };
-        self.request("files.get", json!({ "path": path, "offset": offset, "limit": self.pace.0 }), Req::Fetch { path, offset, t: Instant::now() });
+        let most = self.pace.0 as u64;
+        let Some((path, (offset, limit))) = self.fetch.as_mut().map(|f| (f.path.clone(), f.next(most))) else { return };
+        self.request("files.get", json!({ "path": path, "offset": offset, "limit": limit }), Req::Fetch { path, offset, t: Instant::now() });
     }
 
     fn read_on(&mut self, path: &str) {
@@ -4099,6 +4100,7 @@ impl Brain {
             Req::Fetch { t, .. } => {
                 let bytes = proto::bytes(&r["data"]);
                 self.pace.took(bytes.len(), t.elapsed());
+                self.fetch.iter().for_each(|f| f.flow.took(bytes.len(), t.elapsed()));
                 self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0), r["modified"].as_u64().unwrap_or(0))));
             }
             Req::File { path, t } => {
@@ -6285,6 +6287,25 @@ pub mod tests {
         until(&mut [&mut b], "又连上", |b| b[0].connected());
         b.take_fetch(there.fetch.take());
         assert!(whole(&mut b) == second);
+        // 放的那头等着后面的：先取那里，再回头补上，拼起来还是一样
+        half(&mut b);
+        let path = file.to_string_lossy();
+        let asked = b.pending.values().find_map(|r| if let Req::Fetch { offset, .. } = r { Some(*offset) } else { None }).unwrap();
+        assert!(b.fetching(&path, asked) && !b.fetching(&path, asked + 1), "不是等着的那一截不收");
+        let (flow, at) = (b.fetch.as_ref().unwrap().flow.clone(), 9_000_000);
+        let f = flow.clone();
+        let waits = std::thread::spawn(move || {
+            use std::io::{Read, Seek};
+            // 半截的就是这个：没取到的地方读着是等
+            let path = std::fs::read_dir(f.parts().first().map(|_| dir).unwrap()).unwrap().flatten().map(|e| e.path()).max_by_key(|p| p.file_name().unwrap().to_owned()).unwrap();
+            let mut r = crate::flow::Reader::new(crate::flow::Line::new(f, || false, || {}), std::fs::File::open(path).unwrap()).unwrap();
+            let mut got = [0; 64];
+            r.seek(std::io::SeekFrom::Start(at)).unwrap();
+            r.read_exact(&mut got).unwrap();
+            got
+        });
+        until(&mut [&mut b], "跳到后面", |b| b[0].fetch.as_ref().is_none_or(|f| f.flow.parts().len() > 1));
+        assert!(whole(&mut b) == second && flow.whole() && waits.join().unwrap() == second[at as usize..][..64]);
     }
 
     /// 那台机器上的视频只要头尾两截：大的跳过中间，小的整个；断了连上重新要，没有的、太大的说没有

@@ -337,7 +337,8 @@ mod os {
     type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
     type Attributes = unsafe extern "system" fn(*mut *mut core::ffi::c_void, u32) -> HRESULT;
     type Kind = unsafe extern "system" fn(*mut *mut core::ffi::c_void) -> HRESULT;
-    type Open = unsafe extern "system" fn(PCWSTR, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
+    type Stream = unsafe extern "system" fn(MF_FILE_ACCESSMODE, MF_FILE_OPENMODE, MF_FILE_FLAGS, PCWSTR, *mut *mut core::ffi::c_void) -> HRESULT;
+    type Open = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
 
     fn why(e: windows::core::Error) -> String {
         format!("放不了：{}", e.message())
@@ -352,7 +353,8 @@ mod os {
                 let startup: Startup = std::mem::transmute(entry(plat, s!("MFStartup"))?);
                 let attributes: Attributes = std::mem::transmute(entry(plat, s!("MFCreateAttributes"))?);
                 let kind: Kind = std::mem::transmute(entry(plat, s!("MFCreateMediaType"))?);
-                let open: Open = std::mem::transmute(entry(read, s!("MFCreateSourceReaderFromURL"))?);
+                let stream: Stream = std::mem::transmute(entry(plat, s!("MFCreateFile"))?);
+                let open: Open = std::mem::transmute(entry(read, s!("MFCreateSourceReaderFromByteStream"))?);
                 // 开了就开着：退出时系统收
                 startup(MF_VERSION, MFSTARTUP_FULL).ok().map_err(why)?;
                 let mut raw = std::ptr::null_mut();
@@ -364,7 +366,11 @@ mod os {
                 how.SetUINT32(&MF_LOW_LATENCY, one as u32).map_err(why)?;
                 let url = HSTRING::from(path.as_os_str());
                 let mut raw = std::ptr::null_mut();
-                open(PCWSTR(url.as_ptr()), how.as_raw(), &mut raw).ok().map_err(why)?;
+                // 边取边放的还在往里写：允许别人写着
+                stream(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_ALLOW_WRITE_SHARING, PCWSTR(url.as_ptr()), &mut raw).ok().map_err(why)?;
+                let bytes = IMFByteStream::from_raw(raw);
+                let mut raw = std::ptr::null_mut();
+                open(bytes.as_raw(), how.as_raw(), &mut raw).ok().map_err(why)?;
                 let reader = IMFSourceReader::from_raw(raw);
                 reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).map_err(why)?;
                 reader.SetStreamSelection(PICTURE, true).map_err(|_| "这个文件里没有画面".to_string())?;
@@ -538,6 +544,31 @@ pub mod tests {
     pub const CLIP: &[u8] = include_bytes!("film-test.mp4");
     /// 一样的，没有声音
     pub const MUTE: &[u8] = include_bytes!("film-mute.mp4");
+
+    /// 一分钟、每秒 15 张：红、绿、蓝一秒一换，有很小的声音；说有些什么的那段在最后
+    pub const LONG: &[u8] = include_bytes!("film-long.mp4");
+
+    /// 每块画面、声音后面垫上 pad 字节没用的：放出来一样，码率高得多
+    pub fn spread(from: &[u8], pad: usize) -> Vec<u8> {
+        let find = |what: &[u8]| from.windows(4).enumerate().filter(|w| w.1 == what).map(|w| w.0).collect::<Vec<_>>();
+        let num = |at: usize| u32::from_be_bytes(from[at..at + 4].try_into().unwrap()) as usize;
+        let (data, about) = (find(b"mdat")[0] - 4, find(b"moov")[0] - 4);
+        // stco：版本、几块、各在哪
+        let spots: Vec<usize> = find(b"stco").into_iter().flat_map(|at| (0..num(at + 8)).map(move |i| at + 12 + i * 4)).collect();
+        let mut starts: Vec<usize> = spots.iter().map(|s| num(*s)).collect();
+        starts.sort();
+        let (mut out, mut tail) = (from[..starts[0]].to_vec(), from[about..].to_vec());
+        for (i, start) in starts.iter().enumerate() {
+            let now = (out.len() as u32).to_be_bytes();
+            spots.iter().filter(|s| num(**s) == *start).for_each(|s| tail[s - about..s - about + 4].copy_from_slice(&now));
+            out.extend(&from[*start..starts.get(i + 1).copied().unwrap_or(about)]);
+            out.resize(out.len() + pad, 0);
+        }
+        let long = ((out.len() - data) as u32).to_be_bytes();
+        out[data..data + 4].copy_from_slice(&long);
+        out.extend(tail);
+        out
+    }
 
     pub fn clip(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("edith-film-{}-{name}", crate::proto::new_id()));
