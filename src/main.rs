@@ -2012,6 +2012,16 @@ impl State {
         self.brain.connected() || install::blinks(self.cut.map(|t| t.elapsed()), self.retries)
     }
 
+    /// 断了，自己在重连
+    fn redialing(&self) -> bool {
+        self.retries > 0 && !self.brain.connected() && (self.redial.is_some() || self.brain.has_conn())
+    }
+
+    /// 断着写什么，点了再连
+    pub fn cut_says(&self) -> &'static str {
+        if self.redialing() { "断开了，正在重连" } else { "没连着，点这里再连" }
+    }
+
     /// 还没拿到的那里写什么：断着的是在等连上。闪了一下的、头一回正在连的照写 now
     pub fn awaiting(&self, now: &'static str) -> &'static str {
         if self.linked() || self.retries == 0 && self.brain.has_conn() { now } else { "断着，连上了就读" }
@@ -2712,7 +2722,7 @@ impl State {
     }
 
     /// 连着哪里、连得怎么样；连好了没有
-    fn state_line(&self) -> (String, bool) {
+    pub fn state_line(&self) -> (String, bool) {
         let line = match &self.place {
             None => "还没打开目录".into(),
             _ if self.setup.is_some() => self.setup.clone().unwrap(),
@@ -2747,7 +2757,7 @@ impl State {
         self.explain("新对话", r, clip);
         self.hits.push((r, Hit::New));
         // 断了：写在最下面那行上面，点了再连。自己在重连的一直摆着（一连一断的不跳），头一下就连回来的不提
-        let trying = self.retries > 0 && !self.brain.connected() && (self.redial.is_some() || self.brain.has_conn());
+        let trying = self.redialing();
         let cut = self.place.is_some() && self.setup.is_none() && if trying { self.retries > 1 } else { !self.brain.has_conn() };
         let floor = h - 36.0 - if cut { 42.0 } else { 0.0 };
         let high = self.update_high();
@@ -2760,7 +2770,7 @@ impl State {
         // 底部：新版本、断了、在哪台机器
         self.draw_update(floor - 8.0 - high, quads);
         if cut {
-            let (k, lw, lh) = self.text.label(if trying { "断开了，正在重连" } else { "没连着，点这里再连" }, 12.5, false, Some(wide - 44.0));
+            let (k, lw, lh) = self.text.label(self.cut_says(), 12.5, false, Some(wide - 44.0));
             let r = [8.0, h - 78.0, wide - 17.0, 34.0];
             if self.over(r) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, clip));

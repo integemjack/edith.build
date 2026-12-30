@@ -89,9 +89,14 @@ impl State {
         self.brain.manage && self.brain.connected()
     }
 
-    /// 画的时候看这个：只是闪了一下的还照着画
-    fn in_reach(&self) -> bool {
-        self.brain.manage && self.linked()
+    /// 断着时写在标题那行右边的、点了做什么：各页照样画着上回读来的，得说一声。
+    /// 只是后台程序那条断了，看的是它管的几页才写
+    fn adrift(&self) -> Option<(&'static str, Hit)> {
+        if !self.linked() {
+            return self.brain.manage.then(|| (self.cut_says(), Hit::Connect));
+        }
+        let its = matches!(self.tab, Tab::Powers | Tab::Loops | Tab::Improve | Tab::Hooks | Tab::Plugins | Tab::Aide);
+        self.aide.strayed().filter(|_| its).map(|says| (says, Hit::AideRetry))
     }
 
     pub fn open_tab(&mut self, tab: Tab) {
@@ -143,6 +148,8 @@ impl State {
                 b.look_tools();
                 b.look_defs();
             }
+            Some(Kind::Models) => b.look_secrets(),
+            Some(Kind::General) if b.manage && b.space.is_none() => b.look_space(),
             Some(Kind::Sweep(None)) => b.look_sweep(),
             Some(Kind::Bring { carry: false, found: None }) => b.look_bring(),
             _ => {}
@@ -418,15 +425,16 @@ impl State {
 
         let (title, _, pages) = GROUPS[now];
         let tx = split + 24.0;
-        let at = tx + self.words(title, 16.0, true, tx, y + (HEAD - 22.0) / 2.0, 200.0, NO_CLIP, look::INK) + 20.0;
+        let mut at = tx + self.words(title, 16.0, true, tx, y + (HEAD - 22.0) / 2.0, 200.0, NO_CLIP, look::INK) + 20.0;
         if pages.len() > 1 {
             let pages: Vec<(Hit, &str)> = pages.iter().map(|p| (Hit::Settings(p.0), p.1)).collect();
-            self.segments(at, y + 12.0, &pages, Hit::Settings(self.tab), quads);
+            at = self.segments(at, y + 12.0, &pages, Hit::Settings(self.tab), quads) + 12.0;
         }
+        self.draw_adrift(at, x + sw - 52.0, y + 12.0, quads);
         self.corner(x + sw - 14.0, y + 12.0, "关闭", Hit::ClosePicker, look::SOFT, quads);
 
         let area = [split + 1.0, y + HEAD + 1.0, sw - LEFT - 1.0, sh - HEAD - 2.0];
-        if self.tab != Tab::General && !self.in_reach() {
+        if self.tab != Tab::General && !self.brain.manage {
             let why = if self.place.is_none() { "先打开一个目录，连上那里的 EDITH 才看得到" } else if self.brain.connected() { "那台机器上的 EDITH 旧了，还不会这个：等它更新" } else { "还没连上那里的 EDITH，连上了才看得到" };
             self.words(why, 13.0, false, area[0] + 24.0, area[1] + 20.0, area[2] - 48.0, NO_CLIP, look::DIM);
             return;
@@ -434,6 +442,21 @@ impl State {
         let rails = self.rail_count();
         self.draw_page(area, quads);
         self.draw_rails(rails, quads);
+    }
+
+    /// 断着：写在 left、right 之间，靠右，点了再连
+    fn draw_adrift(&mut self, left: f32, right: f32, y: f32, quads: &mut Vec<Quad>) {
+        let Some((says, hit)) = self.adrift() else { return };
+        let (k, lw, lh) = self.text.label(says, 12.5, false, Some((right - left - 24.0).max(20.0)));
+        let r = [right - lw - 24.0, y, lw + 24.0, 28.0];
+        if self.over(r) {
+            quads.push(Quad::fill(r, look::FILL1, 6.0, NO_CLIP));
+        }
+        quads.push(crate::gfx::ring(r, self.scale(), 6.0, NO_CLIP));
+        self.text.push(Src::Label(k), r[0] + 12.0, y + (28.0 - lh) / 2.0, NO_CLIP, look::INK);
+        let why = if hit == Hit::Connect { self.state_line().0 } else { self.aide.status.clone() };
+        self.hint(&why, r, NO_CLIP);
+        self.hits.push((r, hit));
     }
 
     /// 小弹窗：各画各的，滚动条、键盘走的那块一起算
@@ -447,8 +470,8 @@ impl State {
         self.draw_rails(rails, quads);
     }
 
-    /// 几个里挑一个的分段按钮
-    pub fn segments(&mut self, x: f32, y: f32, pages: &[(Hit, &str)], now: Hit, quads: &mut Vec<Quad>) {
+    /// 几个里挑一个的分段按钮；返回右边到哪
+    pub fn segments(&mut self, x: f32, y: f32, pages: &[(Hit, &str)], now: Hit, quads: &mut Vec<Quad>) -> f32 {
         let wide: Vec<f32> = pages.iter().map(|p| self.text.label(p.1, 13.0, false, None).1 + 24.0).collect();
         quads.push(Quad::fill([x, y, wide.iter().sum::<f32>() + 4.0, 28.0], look::FILL1, 14.0, NO_CLIP));
         let mut at = x + 2.0;
@@ -463,6 +486,7 @@ impl State {
             self.hits.push((r, hit));
             at += w;
         }
+        at + 2.0
     }
 
     /// 几行一块的底：圆角，行和行之间一道线
@@ -587,7 +611,7 @@ impl State {
             y += row;
         }
         let mut left = x + w - 14.0;
-        if self.linked() {
+        if self.linked() || self.brain.manage {
             left = self.buttons(left, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads);
         }
         self.words("从 Friday、Claude Code、Codex 这些导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
@@ -608,13 +632,13 @@ impl State {
     }
 
     fn space_height(&self) -> f32 {
-        let shown = self.brain.space.as_ref().filter(|_| self.in_reach());
+        let shown = self.brain.space.as_ref().filter(|_| self.brain.manage);
         shown.map_or(0.0, |s| 40.0 + (1 + s.items.iter().filter(|item| item.1 > 0).count()) as f32 * 52.0) + if self.brain.page_error.is_empty() { 0.0 } else { 24.0 }
     }
 
     /// 大脑那台的数据目录里各样东西占多少，没用的能清
     fn draw_space(&mut self, x: f32, mut y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let Some(space) = self.brain.space.clone().filter(|_| self.in_reach()) else { return };
+        let Some(space) = self.brain.space.clone().filter(|_| self.brain.manage) else { return };
         let row = 52.0;
         let rows: Vec<_> = space.items.iter().enumerate().filter(|(_, item)| item.1 > 0).collect();
         let host = self.place.as_ref().and_then(|p| p.host.clone());
@@ -706,6 +730,11 @@ impl State {
         }
         let (x, w, clip) = self.draw_top(area, "", "存在大脑那台机器上，和 Friday 用的是同一份；下一句话起生效", &[], quads);
         let (top, bottom) = (clip[1], clip[3]);
+        // 一样自带的都没有：还没读来，不能说「还没有」
+        if self.brain.tools.is_empty() && self.brain.page_error.is_empty() {
+            self.words(self.awaiting("正在读…"), 12.5, false, x, top, w, clip, look::FAINT);
+            return;
+        }
         let (skills, defs) = (self.brain.skills.clone(), self.brain.defs.clone());
         let agents = defs.iter().filter(|d| d.agent).count();
         let none = |n: usize| if n == 0 { 34.0 } else { n as f32 * ROW };
@@ -849,6 +878,10 @@ impl State {
             ry += PART;
             self.card([x, ry, w, ROW], ROW, clip, quads);
             self.draw_row(x, ry, w, "遇到这些", ("", look::DIM), (&say, look::FAINT), false, true, &[("改", look::FILL3, Hit::Stops)], clip, quads);
+        }
+        // 断着时头一回打开：下面几节还没读过
+        if self.brain.own.is_none() {
+            self.words(self.awaiting(""), 12.5, false, x, ry + 14.0, w, clip, look::FAINT);
         }
     }
 

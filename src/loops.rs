@@ -144,6 +144,7 @@ impl State {
         match () {
             _ if self.aide.installing.is_some() || self.aide.status.starts_with("没装成") => self.aide.status.clone(),
             _ if self.aide.absent() => "这些归后台程序管，那台还没装（四十多 MB）".into(),
+            _ if !self.awaiting("").is_empty() => self.awaiting("").into(),
             _ if self.aide.status.is_empty() || self.aide.status.starts_with("正在") => "正在问…".into(),
             _ => self.aide.status.clone(),
         }

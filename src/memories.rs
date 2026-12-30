@@ -119,7 +119,9 @@ impl State {
             }
         }
         self.brain.look_memos(&typed, away);
-        let memos = self.brain.memos.clone();
+        // 断着：别的一句的照列着，写一声；归档的、在用的不混（按钮不一样）
+        let behind = !self.linked() && !self.brain.memos_are(&typed, away);
+        let memos = if behind && self.brain.memos_away() != away { Vec::new() } else { self.brain.memos.clone() };
         let (put, top) = (self.brain.memo_away.unwrap_or(0), y + 46.0);
         let mut right = x + w;
         if put > 0 || away {
@@ -127,6 +129,7 @@ impl State {
             right = self.buttons(right, top, &[(&turn, look::FILL2, Hit::AwayMemos)], NO_CLIP, quads);
         }
         let said = match memos.is_empty() && self.brain.asking_memos() {
+            _ if behind => self.awaiting("正在读…").into(),
             true if self.brain.page_error.is_empty() => "正在读…".into(),
             true => String::new(),
             false => caption(&typed, away, memos.len(), self.brain.memo_total),

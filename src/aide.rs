@@ -630,6 +630,17 @@ impl Aide {
         self.connected() || !self.missing && self.cut.is_some_and(|t| t.elapsed() < crate::install::BLINK)
     }
 
+    /// 连过，好一会儿没连着了，不是没装、在装、在搬：断着写什么。设置里它管的几页照样画着上回的
+    pub fn strayed(&self) -> Option<&'static str> {
+        let out = self.known() && !self.linked() && self.installing.is_none() && !self.moving;
+        out.then(|| if self.conn.is_some() { "后台程序断开了，正在重连" } else { "后台程序断开了，点这里再连" })
+    }
+
+    /// 它自己的设置画得出来：连着，或者连过、问到过
+    pub fn known(&self) -> bool {
+        self.linked() || !self.missing && self.state["config"].is_object()
+    }
+
     /// 没连成，也没打算再试
     pub fn refused(&self) -> bool {
         self.conn.is_none() && !self.status.is_empty() && self.again.is_none()
@@ -1104,8 +1115,7 @@ impl Aide {
         self.crew.watching = None;
         self.missing = false;
         // 重连的：该问的、该报的再来一遍
-        (self.improved, self.startup) = (false, None);
-        (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.voiceless, self.seen) = (false, false, false, false, false, false, None);
+        (self.improved, self.looped, self.powered, self.plugged, self.stocked, self.busy, self.voiceless, self.seen) = (false, false, false, false, false, false, false, None);
         (self.stored, self.sized, self.marked, self.watching) = (false, false, false, None);
         self.able.again();
         self.opened = None;
@@ -2258,7 +2268,7 @@ impl State {
     /// 设置里它的那页
     pub fn draw_aide_settings(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, y) = self.draw_head(area, 640.0, "", "住在那台机器上，和 Friday 里的是同一个", quads);
-        if !self.aide.linked() {
+        if !self.aide.known() {
             self.words(&self.aide.status.clone(), 13.0, false, x, y, w, NO_CLIP, look::DIM);
             if self.aide.absent() {
                 self.button(x, y + 30.0, "装上", look::TINT, look::INK, Hit::AideInstall, quads);
@@ -2293,7 +2303,7 @@ impl State {
         ry += 36.0;
         let speech = self.aide.speech().clone();
         let (line, install) = match speech["status"].as_str().unwrap_or("") {
-            "" if self.aide.powers["refreshing"] == true || self.aide.powers.is_null() => ("正在看这台能不能用…".to_string(), false),
+            "" if self.aide.powers["refreshing"] == true || self.aide.powers.is_null() => (self.awaiting("正在看这台能不能用…").to_string(), false),
             "" if self.aide.lacks().is_some() => (self.aide.lacks().unwrap_or("").to_string(), false),
             "" => (format!("这台用不了：{}", Some(self.aide.powers["indexError"].as_str().unwrap_or("")).filter(|e| !e.is_empty()).unwrap_or("还没有给这种机器的本地语音")), false),
             "notInstalled" => {
@@ -2961,6 +2971,25 @@ for line in sys.stdin:
         assert_eq!((a.awaits("空的").as_str(), press(&mut a)), ("空的", (false, Some(COMING.into()))));
         a.tell_agent("k1", "快点");
         assert_eq!(a.crew.told, Some(Err(("快点".into(), LATER.into()))));
+        // 设置里它管的几页：问到过的断着照画，标题那行写一声；刚接上还没问到的、只闪一下的不写
+        assert!(!a.known() || a.linked());
+        a.cut = None;
+        assert_eq!((a.known(), a.strayed()), (false, None));
+        a.state = json!({ "config": { "enabled": true } });
+        assert_eq!((a.known(), a.strayed()), (true, Some("后台程序断开了，点这里再连")));
+        a.conn = Conn::spawn("sleep", &["9".into()], &[], "测试".into(), || {}).ok();
+        assert_eq!(a.strayed(), Some("后台程序断开了，正在重连"));
+        let quiets: [fn(&mut Aide); 5] = [|a| a.cut = Some(Instant::now()), |a| a.moving = true, |a| a.installing = Some(channel().1), |a| a.status.clear(), |a| (a.conn, a.missing) = (None, true)];
+        for quiet in quiets {
+            quiet(&mut a);
+            assert_eq!(a.strayed(), None);
+            (a.cut, a.moving, a.installing, a.status) = (None, false, None, "后台程序断开了".into());
+        }
+        assert!(!a.known(), "那台的卸了：照没装的说");
+        // 再连的那一下也不清掉
+        a.startup = Some(true);
+        a.attach(Err(std::io::Error::other("起不来")));
+        assert_eq!((a.known(), a.startup), (true, Some(true)));
         // 连不成的、那台没有的：说为什么，不去连
         for (met, missing) in [(false, false), (true, true)] {
             (a.met, a.missing, a.cut, a.again, a.status) = (met, missing, None, None, "那台的 edith 太旧".into());

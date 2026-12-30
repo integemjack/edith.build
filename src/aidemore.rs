@@ -64,7 +64,7 @@ impl State {
     pub fn draw_more(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
         let (x, w, clip) = self.draw_top(area, "更多", "不改也能用", &[], quads);
         let (top, bottom) = (clip[1], clip[3]);
-        if !self.aide.linked() {
+        if !self.aide.known() {
             self.words(&self.aide.status.clone(), 13.0, false, x, top, w, NO_CLIP, look::DIM);
             return;
         }

@@ -638,7 +638,7 @@ impl State {
         let Kind::Bring { found, .. } = &mut p.kind else { return };
         let Some(b) = found.take() else {
             if self.brain.page_error.is_empty() {
-                self.words(if carry { "正在比两边缺什么…" } else { "正在找…" }, 13.0, false, x, y, w, NO_CLIP, look::FAINT);
+                self.words(self.awaiting(if carry { "正在比两边缺什么…" } else { "正在找…" }), 13.0, false, x, y, w, NO_CLIP, look::FAINT);
             }
             self.draw_page_error(x, y, w);
             return;

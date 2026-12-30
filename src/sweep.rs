@@ -132,7 +132,7 @@ impl State {
         let Some(Kind::Sweep(found)) = self.page.as_mut().map(|p| &mut p.kind) else { return };
         let Some(s) = found.take() else {
             if self.brain.page_error.is_empty() {
-                self.words("正在翻所有对话…很多的话要等十几秒", 13.0, false, x, y, w, NO_CLIP, look::FAINT);
+                self.words(self.awaiting("正在翻所有对话…很多的话要等十几秒"), 13.0, false, x, y, w, NO_CLIP, look::FAINT);
             }
             self.draw_page_error(x, y, w);
             return;

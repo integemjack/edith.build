@@ -1137,6 +1137,8 @@ pub struct Brain {
     /// 归档了几条（旧的大脑没有）
     pub memo_away: Option<u64>,
     memoing: (Option<(String, bool)>, bool),
+    /// 列着的是搜哪句的、是不是归档的；一回都没读来过是 None
+    memo_of: Option<(String, bool)>,
     /// 补的那句交到了谁那里；没交到的把话还回来
     pub told: Option<Result<String, (String, String)>>,
     /// 打开着的会话派出去的子智能体
@@ -1292,6 +1294,7 @@ impl Brain {
             memo_total: 0,
             memo_away: None,
             memoing: (None, true),
+            memo_of: None,
             told: None,
             agents: Vec::new(),
             timeline: 0,
@@ -2751,6 +2754,16 @@ impl Brain {
         self.request("memory.list", json!({ "query": query, "archived": away }), Req::Memos { what });
     }
 
+    /// 列着的就是这一句的；断着时又打了别的字、翻到另一边，列的还是上回的
+    pub fn memos_are(&self, query: &str, away: bool) -> bool {
+        self.memo_of.as_ref().is_some_and(|of| of.0 == query && of.1 == away)
+    }
+
+    /// 列着的是归档的
+    pub fn memos_away(&self) -> bool {
+        self.memo_of.as_ref().is_some_and(|of| of.1)
+    }
+
     pub fn asking_memos(&self) -> bool {
         !self.memoing.1
     }
@@ -3779,6 +3792,7 @@ impl Brain {
                 let text = |v: &Value| v.as_str().unwrap_or("").to_string();
                 self.memoing.1 = true;
                 if self.memoing.0.as_ref().is_none_or(|now| *now == what) {
+                    self.memo_of = Some(what);
                     self.memo_total = r["total"].as_u64().unwrap_or(0) as usize;
                     self.memo_away = r["archived"].as_u64();
                     self.memos = r["items"].as_array().into_iter().flatten().map(|m| {
@@ -6071,6 +6085,46 @@ pub mod tests {
         until(&mut [&mut b], "又连上", |b| b[0].connected());
         b.take_fetch(there.fetch.take());
         assert!(whole(&mut b) == second);
+    }
+
+    /// 设置各页断着时照样画上回读来的：断了、又没连成过一次都不丢；记忆那页分得出列着的是不是正在搜的那句
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn what_settings_showed_stays_while_cut() {
+        let w = World::new("shown");
+        let mut b = w.client();
+        for text in ["提交不加署名", "回复用中文"] {
+            until(&mut [&mut b], "连上", |b| b[0].connected() && b[0].pending.is_empty());
+            b.save_memo("", text);
+            until(&mut [&mut b], "记下", |b| b[0].saved);
+            b.saved = false;
+        }
+        let look = |b: &mut Brain| (b.look_tools(), b.look_defs(), b.look_usual(), b.look_own(), b.look_stops(), b.look_space());
+        look(&mut b);
+        b.look_memos("", false);
+        assert!(!b.memos_are("", false), "还没读来");
+        let had = |b: &Brain| (b.manage, b.tools.len(), b.stops.len(), b.memos.len(), b.auto, b.own.clone(), b.secrets.is_some(), b.space.is_some());
+        let all = (true, true, true, 2, true, Some(String::new()), true, true);
+        let whole = |b: &Brain| (b.manage, !b.tools.is_empty(), !b.stops.is_empty(), b.memos.len(), b.auto.is_some(), b.own.clone(), b.secrets.is_some(), b.space.is_some());
+        until(&mut [&mut b], "都读来了", |b| whole(b[0]) == all);
+        let was = had(&b);
+        assert!(b.memos_are("", false) && !b.memos_are("", true) && !b.memos_away());
+        for _ in 0..2 {
+            cut_off(&w, &mut b);
+            look(&mut b);
+            b.look_memos("署名", false);
+            assert_eq!((had(&b), b.refused.take()), (was.clone(), None));
+            assert!(b.memos_are("", false) && !b.memos_are("署名", false));
+        }
+        b.attach(w.conn());
+        assert_eq!(had(&b), was, "正在连");
+        until(&mut [&mut b], "连上", |b| b[0].connected());
+        b.look_memos("署名", false);
+        until(&mut [&mut b], "接着搜", |b| b[0].memos_are("署名", false));
+        assert_eq!(b.memos.len(), 1);
+        b.look_memos("", true);
+        until(&mut [&mut b], "归档的", |b| b[0].memos_away());
+        assert!(b.memos_are("", true) && b.memos.is_empty());
     }
 
     /// 设置里点的：断着点的说一声，不装作改了；没等到回音就断的也说，连上了看得到成没成
