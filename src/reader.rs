@@ -362,7 +362,7 @@ impl State {
                 Hit::Settings(_) if floor > 0 => TABS,
                 _ => self.group_of(r[0] + 1.0, r[1] + r[3] / 2.0),
             };
-            let mut known = self.names.iter().rev().filter(|n| !self.in_popup(r) && n.fits(r, sheet, in_menu[i]));
+            let known = self.names.iter().rev().filter(|n| !self.in_popup(r) && n.fits(r, sheet, in_menu[i]));
             let chosen = match hit {
                 Hit::Usual(i) => Some(self.brain.usual == crate::MODES[i].0),
                 Hit::Fallback(switch) => Some(switch == (self.brain.fallback == "switch")),
@@ -370,7 +370,8 @@ impl State {
                 Hit::Full(full) => Some(full == self.kept.borrow().full()),
                 _ => known.clone().find_map(|n| n.picked),
             };
-            let name = known.find(|n| n.picked.is_none());
+            // 一个里面还有一个（音色里的「试听」）：大小最接近的那个才是它
+            let name = known.filter(|n| n.picked.is_none()).min_by_key(|n| (n.r[2] * n.r[3] - r[2] * r[3]).abs() as i32);
             let mut node = match hit {
                 Hit::Composer | Hit::Field(_) => {
                     let f = match hit {

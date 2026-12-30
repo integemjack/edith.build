@@ -161,7 +161,7 @@ impl State {
 
     /// 鼠标在 r 上：记下要写的话
     pub fn explain(&mut self, label: &str, r: [f32; 4], clip: [f32; 4]) {
-        self.name(label, r, None);
+        self.name(label, crate::bones::clip_rect(r, clip), None);
         self.hint(label, r, clip);
     }
 
@@ -173,16 +173,16 @@ impl State {
         }
     }
 
-    /// 给读屏软件记下来：这里是什么、开着没有
+    /// 给读屏软件记下来：这里是什么、开着没有。滚着的里面的先裁好，滚到外面的不记，不然盖住边上别的按钮的名字
     pub fn name(&mut self, word: &str, r: [f32; 4], on: Option<bool>) {
-        if self.heard() {
+        if self.heard() && r[2] > 0.0 && r[3] > 0.0 {
             self.names.push(Name { r, word: word.to_string(), on, picked: None, sheet: self.text.sheet, top: self.text.top });
         }
     }
 
     /// 几个里挑一个的：这个选着没有
     pub fn picked(&mut self, r: [f32; 4], on: bool) {
-        if self.heard() {
+        if self.heard() && r[2] > 0.0 && r[3] > 0.0 {
             self.names.push(Name { r, word: String::new(), on: None, picked: Some(on), sheet: self.text.sheet, top: self.text.top });
         }
     }

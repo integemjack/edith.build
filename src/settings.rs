@@ -547,7 +547,7 @@ impl State {
         let knob = if on { r[0] + 18.0 } else { r[0] + 2.0 };
         quads.push(Quad::new(knob, y + 2.0, 16.0, 16.0, rgba(0xFFFFFF, 1.0), 8.0, clip));
         let area = [r[0] - 6.0, y - 8.0, 48.0, 36.0];
-        self.name("", area, Some(on));
+        self.name("", crate::bones::clip_rect(area, clip), Some(on));
         self.hit_in(area, clip, hit);
     }
 
@@ -633,7 +633,7 @@ impl State {
             self.words(scheme.1, 14.0, false, x + 64.0, ry + 7.0, w - 110.0, clip, look::INK);
             self.words(scheme.2, 11.5, false, x + 64.0, ry + 28.0, w - 110.0, clip, look::FAINT);
             let now = scheme.0 == self.scheme || (i == 0 && self.scheme.is_empty());
-            self.picked(r, now);
+            self.picked(crate::bones::clip_rect(r, clip), now);
             if now {
                 self.words("✓", 15.0, true, x + w - 32.0, ry + 15.0, 20.0, clip, look::ACCENT);
             }

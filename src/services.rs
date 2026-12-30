@@ -510,7 +510,7 @@ impl State {
         self.words(said, 11.5, false, x, y + 46.0, room, clip, if *warn { look::AMBER } else { look::SOFT });
         // 念的时候不带标记上的字
         let all = [Some(s.name.as_str()), default.as_deref(), lacks.then_some("没有密钥"), Some(&list), Some(said)];
-        self.name(&all.into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("，"), r, None);
+        self.name(&all.into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("，"), crate::bones::clip_rect(r, clip), None);
     }
 
     pub fn draw_service(&mut self, area: [f32; 4], quads: &mut Vec<Quad>) {
@@ -639,7 +639,7 @@ impl State {
         let left = if form.fixed { 14.0 } else { 42.0 };
         if !form.fixed {
             self.tick(x + 10.0, y + 8.0, true, on, clip, quads);
-            self.name("", r, Some(on));
+            self.name("", crate::bones::clip_rect(r, clip), Some(on));
             self.hit_in(r, clip, Hit::Serve(Do::Tick(i)));
         }
         let Some((i, m)) = known else {

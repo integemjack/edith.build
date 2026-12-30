@@ -522,7 +522,7 @@ impl State {
                     };
                     let lw = self.words(&which, 12.0, true, x + 20.0, r[1] + 5.0, 80.0, clip, look::SOFT);
                     self.words(&said, 12.0, false, x + 28.0 + lw, r[1] + 5.0, right - x - lw - 40.0, clip, look::DIM);
-                    self.name(&format!("{which} {said} {much}"), r, Some(open));
+                    self.name(&format!("{which} {said} {much}"), crate::bones::clip_rect(r, clip), Some(open));
                     self.hit_in(r, clip, Hit::Agents(Do::Turn(at)));
                 }
                 Line::Node { i, depth, more, last, kids, open } => {
@@ -839,10 +839,10 @@ impl State {
             }
             self.hit_in(r, clip, Hit::Agents(Do::Media(k, *n)));
             if brain::is_image(path) {
-                self.name(&format!("图 {}", crate::places::leaf(path)), r, None);
+                self.name(&format!("图 {}", crate::places::leaf(path)), crate::bones::clip_rect(r, clip), None);
                 self.draw_thumb(path, r, false, clip, quads);
             } else {
-                self.name(&self.play_label(path), r, None);
+                self.name(&self.play_label(path), crate::bones::clip_rect(r, clip), None);
                 self.draw_player(path, r, clip, quads);
             }
         }
@@ -904,7 +904,7 @@ impl State {
                     quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
                 }
                 self.hit_in(r, clip, Hit::Agents(Do::Step(k)));
-                self.name("", r, Some(open));
+                self.name("", crate::bones::clip_rect(r, clip), Some(open));
             }
             let mut right = x + w - 8.0;
             if busy {

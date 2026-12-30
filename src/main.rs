@@ -597,6 +597,7 @@ enum Hit {
     Carry,
     Give(give::Do),
     BringGroup(usize),
+    BringAll,
     BringOpen(usize),
     BringOne(usize, usize),
     BringTake,

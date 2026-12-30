@@ -775,7 +775,7 @@ impl State {
         let lost = self.brain.lost(place.as_ref().and_then(|p| p.host.as_deref())).map(|t| (t.lost().to_string(), t.trouble.clone(), t.stuck, t.trying));
         let lw = self.words(&title, 12.0, false, 16.0, y + 10.0, wide - if lost.is_none() { 104.0 } else { 152.0 }, list, look::DIM);
         self.text.push(Src::Icon(if shut { Icon::Right } else { Icon::Expand }, 12), 20.0 + lw, y + 13.0, list, look::DIM);
-        self.name(&title, r, Some(!shut));
+        self.name(&title, crate::bones::clip_rect(r, list), Some(!shut));
         self.hit_in(r, list, Hit::Group(n));
         // 断了的写一声，下面几段是上次看到的。点了马上再连
         if let Some((lost, why, stuck, trying)) = lost {
@@ -856,7 +856,7 @@ impl State {
         }
         let failed = a.failed().is_some();
         let says = format!("{says}：{}\n{}", a.name, a.place.detail());
-        self.name(&says, r, None);
+        self.name(&says, crate::bones::clip_rect(r, list), None);
         self.hint(&says, [14.0, y + 5.0, 18.0, 18.0], list);
         let n = self.side.afoot.len();
         self.hit_in(r, list, Hit::Afoot(n));

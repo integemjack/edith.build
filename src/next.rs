@@ -138,7 +138,7 @@ impl State {
             let over = self.over(r) && (clip[1]..clip[3]).contains(&self.mouse.1);
             let mut right = x + w - 14.0;
             let word = kid.run.map_or("跑完了", |r| r.1);
-            self.name(&format!("{}，{word}", kid.title), r, None);
+            self.name(&format!("{}，{word}", kid.title), crate::bones::clip_rect(r, clip), None);
             self.hit_in(r, clip, Hit::KidOpen(i));
             match kid.run {
                 Some((shape, _, began)) => {

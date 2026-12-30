@@ -425,7 +425,7 @@ impl State {
         self.text.push(Src::Label(text), x + ROW_TEXT + name + gap, y + (HIGH - lh) / 2.0, clip, look::DIM);
         if !row.key.is_empty() {
             let r = row_area(row, at);
-            self.name(&row.says(), r, None);
+            self.name(&row.says(), crate::bones::clip_rect(r, clip), None);
             self.hit_in(r, clip, Hit::Going(n));
         }
         if !step.more.is_empty() {

@@ -31,6 +31,10 @@ const ONE: f32 = 42.0;
 pub struct Bring {
     groups: Vec<Group>,
     off: HashSet<String>,
+    /// 勾上就换掉这里的
+    risky: HashSet<String>,
+    /// 上一份单子里有哪些、哪些没勾：重新列的照着勾
+    was: (HashSet<String>, HashSet<String>),
     open: HashSet<String>,
     /// 从这台电脑带到那台
     carry: bool,
@@ -120,6 +124,7 @@ fn groups(found: &Value) -> Vec<Group> {
                 "journal" => "助手聊过的",
                 "channel" => "聊天工具 · 搬过来先关着",
                 "voiceprint" => "声纹",
+                "voice" => "音色",
                 "machine" => "远程机器",
                 "setting" => "设置",
                 _ => "技能",
@@ -130,6 +135,13 @@ fn groups(found: &Value) -> Vec<Group> {
             all.len() - 1
         });
         all[at].1.items.push(one);
+    }
+    // 几个目录最后一段一样：多写上面一段，分得出来
+    let titles: Vec<String> = all.iter().map(|(_, g)| g.title.clone()).collect();
+    for (key, g) in all.iter_mut().filter(|(key, g)| !key.2.is_empty() && titles.iter().filter(|t| **t == g.title).count() > 1) {
+        let parts: Vec<&str> = key.2.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+        let what = g.title.rsplit_once(" · 只在 ").map_or("", |(what, _)| what);
+        g.title = format!("{what} · 只在 {}", parts[parts.len().saturating_sub(2)..].join("/"));
     }
     all.into_iter().map(|((_, kind, _), g)| Group { count: format!("{} {}", g.items.len(), match kind.as_str() { "memory" => "条", "session" => "段", "machine" => "台", "setting" => "样", "assistant" | "journal" => "份", _ => "个" }), ..g }).collect()
 }
@@ -162,7 +174,7 @@ fn sum(mut a: Value, b: &Value) -> Value {
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
     let all = [("session", "段对话"), ("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("secret", "个密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体"),
-        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器"), ("setting", "样设置")];
+        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器"), ("voice", "个音色"), ("setting", "样设置")];
     // 只有一份的不数
     let whole = [("assistant", "助手的设置"), ("journal", "助手聊过的"), ("voiceprint", "声纹")];
     let did = if carry { "带过去了" } else { "导入了" };
@@ -191,7 +203,10 @@ impl Bring {
                 at += 1;
             }
         }
-        self.off.extend(changed(found));
+        let risky = changed(found);
+        self.off.extend(risky.iter().cloned());
+        self.risky.extend(risky);
+        self.as_before();
     }
 
     fn split(&self) -> Picked {
@@ -221,6 +236,28 @@ impl Bring {
         for id in ids {
             if on { self.off.remove(&id) } else { self.off.insert(id) };
         }
+    }
+
+    /// 上一份单子里有的照那时勾的
+    fn as_before(&mut self) {
+        let known: Vec<String> = self.groups.iter().flat_map(|g| &g.items).map(|i| i.0.clone()).filter(|id| self.was.0.contains(id)).collect();
+        let (off, on) = known.into_iter().partition(|id| self.was.1.contains(id));
+        self.turn(off, false);
+        self.turn(on, true);
+    }
+
+    /// 接着用上一份单子的勾
+    fn after(&mut self, old: Bring) {
+        self.was = (old.groups.iter().flat_map(|g| &g.items).map(|i| i.0.clone()).collect(), old.off);
+        self.open = old.open;
+        self.as_before();
+    }
+
+    /// 有勾着的就都去掉；一样没勾就都勾上，会盖掉这里的那几样照旧要自己勾
+    fn turn_all(&mut self) {
+        let on = self.ids().is_empty();
+        let all = self.groups.iter().flat_map(|g| &g.items).map(|i| i.0.clone());
+        self.off = if on { self.risky.clone() } else { all.collect() };
     }
 }
 
@@ -512,7 +549,12 @@ impl State {
         let looking = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Bring { .. }));
         if let (Some(mut v), true) = (news.0, looking) {
             let friday = v["friday"].take();
-            let mut b = Bring { groups: groups(&v), off: changed(&v), carry, ..Bring::default() };
+            let mut b = Bring { groups: groups(&v), off: changed(&v), risky: changed(&v), carry, ..Bring::default() };
+            if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind)
+                && let Some(old) = found.take()
+            {
+                b.after(old);
+            }
             if friday.is_null() {
                 b.aide = Aide::Done(String::new());
             } else if self.place.as_ref().is_some_and(|p| p.host.is_none()) {
@@ -536,6 +578,8 @@ impl State {
             self.brain.reask();
             self.brain.look_talks();
             // 在线服务是助手那边管的：问一声它就重读
+            // 声纹也可能是刚搬来的：再问一声登记过没有
+            self.aide.printed = false;
             if self.aide.connected() {
                 self.aide.ask("capabilities.state", json!({}), Ask::Do("看在线服务"));
                 // 插件也是：列一遍就把它的 MCP 服务、子智能体、钩子接上
@@ -549,14 +593,19 @@ impl State {
                 return;
             }
             self.say(said);
-            if looking && failed.is_empty() && self.brain.unset {
+            if looking && failed.is_empty() && self.brain.unset && v["model"].as_u64() > Some(0) {
+                // 头一回，模型有了：能说话了
                 self.shut_page();
             } else if looking && failed.is_empty() {
                 // 从「接一家服务」来的也不用填了
                 self.open_tab(self.tab);
             } else if looking {
-                // 没成的还在单子里
-                self.look_bring(o, carry);
+                // 没成的还在单子里：重新列，勾着哪些不变
+                if carry {
+                    self.carry(o, None);
+                } else {
+                    self.brain.look_bring();
+                }
                 self.brain.page_error = failed;
             }
         }
@@ -586,6 +635,7 @@ impl State {
         }
         let Some(Kind::Bring { found: Some(b), .. }) = self.page.as_mut().map(|p| &mut p.kind) else { return false };
         match hit {
+            Hit::BringAll => b.turn_all(),
             Hit::BringGroup(i) => {
                 if let Some(g) = b.groups.get(i) {
                     let on = b.on(g) == 0;
@@ -668,6 +718,7 @@ impl State {
                 let r = [x, ly, w, GROUP];
                 quads.push(Quad::fill(r, if self.over(r) { look::FILL2 } else { look::FILL1 }, 10.0, clip));
                 self.hit_in(r, clip, Hit::BringGroup(i));
+                self.name("", crate::bones::clip_rect(r, clip), Some(on == g.items.len()));
                 self.tick(x + 14.0, ly + 17.0, on == g.items.len(), on > 0, clip, quads);
                 let left = self.buttons(x + w - 10.0, ly + 12.0, &[(if open { "收起" } else { "展开" }, look::FILL3, Hit::BringOpen(i))], clip, quads);
                 let count = if on == 0 || on == g.items.len() { g.count.clone() } else { format!("{on} / {}", g.count) };
@@ -687,6 +738,7 @@ impl State {
                         }
                         self.hit_in(r, clip, Hit::BringOne(i, k));
                         let on = !b.off.contains(id);
+                        self.name("", crate::bones::clip_rect(r, clip), Some(on));
                         self.tick(x + 44.0, ly + 12.0, true, on, clip, quads);
                         self.words(name, 13.0, false, x + 74.0, ly + if note.is_empty() { 12.0 } else { 3.0 }, w - 90.0, clip, if on { look::INK } else { look::DIM });
                         self.words(note, 11.5, false, x + 74.0, ly + 22.0, w - 90.0, clip, look::FAINT);
@@ -696,7 +748,7 @@ impl State {
             }
             ly += 6.0;
         }
-        let n = b.ids().len();
+        let (n, many) = (b.ids().len(), b.groups.len() > 1);
         if let Some(Kind::Bring { found, .. }) = self.page.as_mut().map(|p| &mut p.kind) {
             *found = Some(b);
         }
@@ -707,6 +759,9 @@ impl State {
             (true, false) => format!("带过去 {n} 项"),
         };
         self.draw_foot([x, bottom, w], (n > 0).then_some((&label, Hit::BringTake)), quads);
+        if many && !self.brain.waiting && self.rest.is_none() {
+            self.buttons(x + w, bottom + 18.0, &[(if n > 0 { "都不勾" } else { "都勾上" }, look::FILL2, Hit::BringAll)], NO_CLIP, quads);
+        }
         if self.brain.page_error.is_empty() && !more.is_empty() {
             self.draw_lack(&more, [x, bottom + 52.0, w], NO_CLIP, quads);
         }
@@ -745,6 +800,8 @@ mod tests {
         let titles: Vec<_> = b.groups.iter().map(|g| (g.title.as_str(), g.count.as_str())).collect();
         assert_eq!(titles, [("Claude Code 的记忆", "2 条"), ("Claude Code 的记忆 · 只在 站点", "1 条"), ("Codex 的 MCP 服务", "1 个")]);
         assert_eq!((b.groups[0].items[0].1.as_str(), b.groups[0].items[0].2.as_str(), b.groups[2].items[0].1.as_str()), ("一 二", "b.md", "docs"));
+        let same = json!({ "items": [one("1", "Friday", "memory", "", "C:\\w\\甲\\站点"), one("2", "Friday", "memory", "", "/w/乙/站点/"), one("3", "Friday", "memory", "", "/w/别的")] });
+        assert_eq!(groups(&same).iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Friday 的记忆 · 只在 甲/站点", "Friday 的记忆 · 只在 乙/站点", "Friday 的记忆 · 只在 别的"]);
         b.turn(vec!["3".into(), "4".into()], false);
         assert_eq!((b.ids(), b.on(&b.groups[0])), (vec!["1", "2"], 1));
         b.turn(vec!["3".into()], true);
@@ -789,6 +846,22 @@ mod tests {
         assert_eq!((b.groups[4].items[0].2.as_str(), b.groups[4].items[1].2.as_str()), ("", " · 这里也改过，勾上就换掉"));
         b.turn(vec!["6".into()], true);
         assert_eq!(b.split().own, [Taste::ByTime]);
+        // 都去掉；再都勾上：会盖掉这里的（4 和 6）不跟着勾
+        b.turn_all();
+        assert!(b.ids().is_empty());
+        b.turn(vec!["1".into()], true);
+        b.turn_all();
+        assert!(b.ids().is_empty());
+        b.turn_all();
+        assert_eq!(b.ids(), ["1", "u@h", "3", "5", "2"]);
+        // 有没搬成的，重新列一份：勾着哪些照旧（要盖掉的也是），新冒出来的才照平常的
+        b.turn_all();
+        b.turn(vec!["2".into(), "4".into()], true);
+        let mut next = Bring { groups: groups(&first), ..Bring::default() };
+        next.after(b);
+        next.add(&rest);
+        next.add(&json!({ "items": [one("7", "Friday", "loop", false), one("8", "Friday", "key", true)] }));
+        assert_eq!(next.ids(), ["7", "4", "2"]);
         let both = sum(json!({ "session": 2, "failed": ["甲"] }), &json!({ "loop": 1, "session": 1, "failed": ["乙"] }));
         assert_eq!(both, json!({ "session": 3, "loop": 1, "failed": ["甲", "乙"] }));
         assert_eq!(sum(json!({ "machine": 1 }), &json!({ "failed": ["丙"] })), json!({ "machine": 1, "failed": ["丙"] }));

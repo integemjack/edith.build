@@ -148,9 +148,19 @@ fn flow(widths: &[f32], w: f32) -> Vec<(f32, f32)> {
     widths.iter().map(place).collect()
 }
 
-/// 能选的：默认之外的
+/// 本地语音自带的，叫法、先后同 Friday
+const BUILT_IN: [(&str, &str); 5] = [("", "默认女声"), ("young-male", "青年男声"), ("calm-male", "沉稳男声"), ("gentle-female", "温柔女声"), ("lively-female", "活泼女声")];
+
+/// 能选的：默认之外的。自带的在前，自己加的照原来的先后
 fn voices(speech: &Value) -> Vec<String> {
-    speech["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|v| *v != "default").map(str::to_string).collect()
+    let mut all: Vec<String> = speech["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|v| *v != "default").map(str::to_string).collect();
+    all.sort_by_key(|v| BUILT_IN.iter().position(|b| b.0 == v).unwrap_or(BUILT_IN.len()));
+    all
+}
+
+/// 给人看的叫法；自己加的就是它的名字
+fn title(voice: &str) -> &str {
+    BUILT_IN.iter().find(|b| b.0 == voice).map_or(voice, |b| b.1)
 }
 
 impl Aide {
@@ -325,16 +335,18 @@ impl State {
             }
             quads.push(Quad::fill(r, if chosen == Some(i) { look::TINT } else { look::FILL2 }, 6.0, clip));
             self.hit_in(r, clip, pick(i));
-            self.picked(r, chosen == Some(i));
+            self.picked(crate::bones::clip_rect(r, clip), chosen == Some(i));
+            self.name(name, crate::bones::clip_rect(r, clip), None);
             let ear = [r[0], r[1], TRY + 8.0, 28.0];
             if self.over(ear) {
                 quads.push(Quad::fill(ear, look::FILL3, 6.0, clip));
             }
             self.hit_in(ear, clip, hear(i));
-            self.name("试听", ear, None);
-            let sign = match self.aide.trying.as_ref().filter(|t| t.name == *key) {
+            let trying = self.aide.trying.as_ref().filter(|t| t.name == *key).map(|t| t.sound.is_some());
+            self.name(if trying.is_some() { "停下" } else { "试听" }, crate::bones::clip_rect(ear, clip), None);
+            let sign = match trying {
                 None => Some(Icon::Play),
-                Some(t) if t.sound.is_none() => None,
+                Some(false) => None,
                 _ => Some(Icon::Stop),
             };
             match sign {
@@ -396,7 +408,7 @@ impl State {
         let left = self.buttons(x + w, y, &buttons, clip, quads);
         self.words("用哪个声音念，点小三角先听听。能加自己的：一段录音就行", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
         y += 38.0;
-        let list: Vec<(&str, &str)> = std::iter::once(("", "默认")).chain(all.iter().map(|v| (v.as_str(), v.as_str()))).collect();
+        let list: Vec<(&str, &str)> = std::iter::once("").chain(all.iter().map(String::as_str)).map(|v| (v, title(v))).collect();
         self.draw_chips(&list, Some(at.map_or(0, |i| i + 1)), [x, y, w], Hit::PickVoice, Hit::TryVoice, clip, quads) + 6.0
     }
 
@@ -461,6 +473,8 @@ mod tests {
         for bad in ["", ".x", "a/b", "a:b"] {
             assert!(named(bad).is_err(), "{bad}");
         }
-        assert_eq!(voices(&json!({ "voices": ["default", "a", "小王"] })), ["a", "小王"]);
+        let all = voices(&json!({ "voices": ["calm-male", "default", "小王", "young-male", "a"] }));
+        assert_eq!(all, ["young-male", "calm-male", "小王", "a"]);
+        assert_eq!((title(""), title(&all[0]), title("小王")), ("默认女声", "青年男声", "小王"));
     }
 }

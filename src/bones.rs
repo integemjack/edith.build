@@ -127,7 +127,8 @@ impl State {
     }
 }
 
-fn clip_rect(r: [f32; 4], clip: [f32; 4]) -> [f32; 4] {
+/// 露在外面的那一块；全在外面的宽、高不是正的
+pub fn clip_rect(r: [f32; 4], clip: [f32; 4]) -> [f32; 4] {
     let (x, y) = (r[0].max(clip[0]), r[1].max(clip[1]));
     [x, y, (r[0] + r[2]).min(clip[2]) - x, (r[1] + r[3]).min(clip[3]) - y]
 }

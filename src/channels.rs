@@ -67,6 +67,8 @@ impl Aide {
     }
 }
 
+const BLANK: &str = "先填服务器：你的 SChat 在哪，https:// 开头的那个地址";
+
 impl State {
     /// 点开的那个聊天工具（别处删了就没有）
     fn room(&self) -> Option<&Value> {
@@ -118,7 +120,9 @@ impl State {
             Hit::ChannelScan if !self.aide.connected() => self.aide.put_off(),
             Hit::ChannelScan => {
                 let server = self.page.as_ref().map_or(String::new(), |p| p.fields[0].text.trim().to_string());
-                if !server.is_empty() {
+                if server.is_empty() {
+                    self.aide.scan = json!({ "stage": "blank", "text": BLANK });
+                } else {
                     self.aide.scan = json!({ "stage": "connecting", "text": format!("在连 {server}…") });
                     self.aide.ask("assistant.channels.scan", json!({ "server": server }), Ask::Scan);
                 }
@@ -157,8 +161,8 @@ impl State {
     }
 
     fn stop_scan(&mut self) {
-        // 没成的、接好了的那头已经停了
-        if self.aide.connected() && !["failed", "done", ""].contains(&text(&self.aide.scan, "stage")) {
+        // 没开始的、没成的、接好了的，那头没有在扫的
+        if self.aide.connected() && !["blank", "failed", "done", ""].contains(&text(&self.aide.scan, "stage")) {
             self.aide.tell("不扫了", "assistant.channels.scan.cancel", json!({}));
         }
         self.aide.scan = Value::Null;
@@ -189,18 +193,22 @@ impl State {
             // 只填了服务器就回车：扫码
             if matches!(kind, Kind::Channel("schat")) {
                 self.press_channel(Hit::ChannelScan);
+            } else {
+                self.brain.page_error = "先填 token".into();
             }
             return;
         }
         match kind {
             Kind::Room(id) => {
                 if self.aide.order("换 token", "assistant.channels.update", json!({ "id": id, "token": token })) {
+                    self.brain.page_error.clear();
                     self.page.as_mut().unwrap().fields[0].set("");
                 }
             }
             Kind::Channel(kind) => {
                 let server = if *kind == "schat" { fields[0].text.trim() } else { "" };
                 if *kind == "schat" && server.is_empty() {
+                    self.press_channel(Hit::ChannelScan);
                     return;
                 }
                 let options = if server.is_empty() { json!({}) } else { json!({ "server": server }) };
@@ -223,7 +231,7 @@ impl State {
                 (bx, y) = (x, y + 34.0);
             }
             let r = self.button_in(bx, y, label, if *on { look::TINT } else { look::FILL2 }, look::INK, *hit, clip, quads);
-            self.picked(r, *on);
+            self.picked(crate::bones::clip_rect(r, clip), *on);
             bx += r[2] + 6.0;
         }
         y + 40.0
@@ -385,6 +393,10 @@ impl State {
         }
         self.buttons(x + w, y + 4.0, &[("换上", look::TINT, Hit::SavePage)], clip, quads);
         y += 50.0;
+        if !self.brain.page_error.is_empty() {
+            self.words(&self.brain.page_error.clone(), 13.0, false, x, y - 8.0, w, clip, look::RED);
+            y += 20.0;
+        }
         if !text(&c, "pin").is_empty() {
             let left = self.buttons(x + w, y, &[("清掉", look::FILL2, Hit::ChannelUnpin)], clip, quads);
             self.words("记着那台服务器的证书。它换了证书、连不上了，才需要清掉", 12.5, false, x, y + 6.0, left - x - 12.0, clip, look::DIM);
@@ -429,12 +441,12 @@ impl State {
             self.draw_field(0, [x + 60.0, y, w - 60.0, 36.0], "https://…", NO_CLIP, quads);
             y += 46.0;
             // 正在连、正在建的写在按钮那儿，没成的能再来
-            let (failed, busy) = (stage == "failed", !stage.is_empty() && stage != "failed");
+            let (failed, busy) = (stage == "failed", !["", "blank", "failed"].contains(&stage));
             let mut right = x + 60.0;
             if !busy {
                 right += self.button(right, y, if failed { "再扫一次" } else { "扫码接入" }, look::TINT, look::INK, Hit::ChannelScan, quads)[2] + 12.0;
             }
-            let (said, color) = if stage.is_empty() { ("用手机上的 SChat App 扫", look::FAINT) } else { (said, if failed { look::RED } else { look::DIM }) };
+            let (said, color) = if stage.is_empty() { ("用手机上的 SChat App 扫", look::FAINT) } else { (said, if !busy { look::RED } else { look::DIM }) };
             for line in wrap(said, 13.0, x + w - right) {
                 self.words(&line, 13.0, false, right, y + 5.0, x + w - right, NO_CLIP, color);
                 y += 20.0;

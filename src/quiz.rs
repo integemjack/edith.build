@@ -212,7 +212,7 @@ impl State {
         under.push(Quad::fill([r[0] + e, r[1] + e, r[2] - e * 2.0, r[3] - e * 2.0], if over { look::FILL1 } else { look::BG }, 10.0 - e, clip));
         self.hit_in(r, clip, hit);
         if multiple {
-            self.name("", r, Some(one.on));
+            self.name("", crate::bones::clip_rect(r, clip), Some(one.on));
         }
         // 圆圈：单选点着推荐的（跳过就按它），多选勾上是对号
         let (mx, my, full) = (r[0] + 11.0, r[1] + 10.0, if multiple { one.on } else { one.best });
