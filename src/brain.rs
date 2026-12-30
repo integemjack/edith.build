@@ -494,10 +494,16 @@ pub struct Blank {
 pub type Back = (String, Vec<String>);
 
 /// 传文件一块多大：和对话走同一条线，一块在路上时别的都排在它后面。照上一块花的时间定，一块来回大约半秒多；快的线路很快就到 1 MB（那头最多收这么大）
-struct Pace(usize);
+pub struct Pace(usize);
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace(64 << 10)
+    }
+}
 
 impl Pace {
-    fn took(&mut self, bytes: usize, t: Duration) {
+    pub fn took(&mut self, bytes: usize, t: Duration) {
         let fit = (bytes as f64 * 0.7 / t.as_secs_f64().max(0.001)) as usize;
         // 末尾那块小，看不出还能多快
         if bytes >= self.0 || fit < self.0 {
@@ -505,6 +511,9 @@ impl Pace {
         }
     }
 }
+
+/// 传了一半的那份，那边已经清掉了：它回的话里有这句
+pub const AFRESH: &str = "从头传";
 
 impl Attachment {
     /// 已经在大脑那台上的
@@ -518,7 +527,7 @@ impl Attachment {
     }
 
     /// 要（接着）传了：断着、关着的时候文件变了的从头传
-    fn resume(&mut self) {
+    pub fn resume(&mut self) {
         let Ok(now) = std::fs::metadata(&self.from) else { return };
         let stamp = now.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis() as u64);
         if (now.len(), stamp) != (self.size, self.stamp) {
@@ -533,6 +542,21 @@ impl Attachment {
         let mut out = Vec::new();
         file.take(most as u64).read_to_end(&mut out)?;
         Ok(out)
+    }
+
+    /// 下一块怎么说（files.put）、多大
+    pub fn next(&self, pace: &Pace) -> std::io::Result<(Value, u64)> {
+        let chunk = self.chunk(pace.0)?;
+        Ok((json!({ "id": self.id, "name": self.name, "offset": self.sent, "data": BASE64_STANDARD.encode(&chunk) }), chunk.len() as u64))
+    }
+
+    /// 那边收下了这么多；传完了就知道放在哪
+    pub fn took(&mut self, len: u64, r: &Value) {
+        self.sent += len;
+        if self.sent >= self.size || len == 0 {
+            self.path = Some(r["path"].as_str().unwrap_or("").to_string());
+            self.tidy();
+        }
     }
 
     /// 传完了、不要了
@@ -1220,7 +1244,7 @@ impl Brain {
             silent: false,
             pending: HashMap::new(),
             acts: HashSet::new(),
-            pace: Pace(64 << 10),
+            pace: Pace::default(),
             server: String::new(),
             ready: false,
             workspace: String::new(),
@@ -1352,7 +1376,7 @@ impl Brain {
         self.listing = false;
         self.relist = false;
         self.relisting = true;
-        self.pace = Pace(64 << 10); // 换了线路
+        self.pace = Pace::default(); // 换了线路
         self.unhook();
         // 上一条线路上问的不会有回信了
         if !self.looked.1 {
@@ -1987,17 +2011,14 @@ impl Brain {
         // 传着的时候可能翻去助手那页、别的会话了，也可能翻回来了
         let at = |list: &Vec<Attachment>| list.iter().position(|f| f.id == id);
         let Some((list, i)) = [&mut self.files, &mut self.aside, &mut self.tow].into_iter().find_map(|list| at(list).map(|i| (list, i))) else { return Ok(()) };
-        let f = &list[i];
-        let chunk = match f.chunk(self.pace.0) {
-            Ok(chunk) => chunk,
-            Err(e) => {
-                let name = list.remove(i).name;
-                return Err(format!("读不了 {name}：{e}"));
-            }
-        };
-        let params = json!({ "id": f.id, "name": f.name, "offset": f.sent, "data": BASE64_STANDARD.encode(&chunk) });
-        self.request("files.put", params, Req::Put { file: id.to_string(), len: chunk.len() as u64, t: Instant::now() });
+        let (params, len) = list[i].next(&self.pace).map_err(|e| format!("读不了 {}：{e}", list.remove(i).name))?;
+        self.request("files.put", params, Req::Put { file: id.to_string(), len, t: Instant::now() });
         Ok(())
+    }
+
+    /// 要去别的机器、要关窗口了，还没传完的
+    pub fn undone(&self) -> Vec<Attachment> {
+        self.files.iter().chain(&self.aside).chain(&self.tow).filter(|f| f.path.is_none()).cloned().collect()
     }
 
     // ---------------- 改了重发、切分支 ----------------
@@ -3348,8 +3369,7 @@ impl Brain {
             }
             Err((-32601, _)) if matches!(req, Req::Usual { new: false }) => return self.usual.clear(),
             Err(_) if matches!(req, Req::Own { new: false }) => return self.own = None,
-            // 传了一半的那份，那边已经清掉了
-            Err((_, msg)) if matches!(req, Req::Put { .. }) && msg.contains("从头传") => {
+            Err((_, msg)) if matches!(req, Req::Put { .. }) && msg.contains(AFRESH) => {
                 let Req::Put { file, .. } = req else { return };
                 self.files.iter_mut().chain(&mut self.aside).chain(&mut self.tow).filter(|f| f.id == file).for_each(|f| f.sent = 0);
                 self.refused = self.put(&file).err().or(self.refused.take());
@@ -3699,14 +3719,11 @@ impl Brain {
             Req::Put { file, len, t } => {
                 self.pace.took(len as usize, t.elapsed());
                 let Some(f) = self.files.iter_mut().chain(&mut self.aside).chain(&mut self.tow).find(|f| f.id == file) else { return };
-                f.sent += len;
-                if f.sent < f.size && len > 0 {
-                    if let Err(e) = self.put(&file) {
-                        self.status = e;
-                    }
-                } else {
-                    f.path = Some(r["path"].as_str().unwrap_or("").to_string());
-                    f.tidy();
+                f.took(len, &r);
+                if f.path.is_none()
+                    && let Err(e) = self.put(&file)
+                {
+                    self.status = e;
                 }
             }
             Req::SaveModel => {
@@ -5611,7 +5628,7 @@ pub mod tests {
             format!("http://127.0.0.1:{}/v1", self.port)
         }
 
-        fn conn(&self) -> std::io::Result<Conn> {
+        pub fn conn(&self) -> std::io::Result<Conn> {
             let envs = self.envs();
             Conn::spawn(&format!("{EDITH}/target/release/edith"), &["--stdio".into(), "attach".into(), self.root.join("work").to_string_lossy().into_owned()], &envs, "测试".into(), || {})
         }
@@ -5626,7 +5643,7 @@ pub mod tests {
             self.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
         }
 
-        fn client(&self) -> Brain {
+        pub fn client(&self) -> Brain {
             let mut b = Brain::new();
             b.attach(self.conn());
             until(&mut [&mut b], "连上", |b| b[0].listed);
@@ -5661,7 +5678,7 @@ pub mod tests {
         }
     }
 
-    fn until(all: &mut [&mut Brain], what: &str, done: impl Fn(&[&mut Brain]) -> bool) {
+    pub fn until(all: &mut [&mut Brain], what: &str, done: impl Fn(&[&mut Brain]) -> bool) {
         let t = Instant::now();
         while !done(all) {
             assert!(t.elapsed() < Duration::from_secs(12), "等不到：{what}（{} {}）等着 {:?} 查过 {:?}\n{}", all[0].status, all[0].page_error, all[0].waiting(), all[0].checked, shows(all[0]).join("\n"));

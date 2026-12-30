@@ -49,6 +49,7 @@ mod files;
 mod find;
 mod fitting;
 mod fleet;
+mod haul;
 mod folders;
 mod fonts;
 mod frame;
@@ -1425,6 +1426,7 @@ impl State {
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
         let same = from.is_some() && from == to;
         let kept = same.then(|| self.unsaid());
+        let left = if same { Vec::new() } else { self.brain.undone() };
         if !same {
             self.park_aide();
         }
@@ -1433,7 +1435,11 @@ impl State {
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
         let shells = self.aide.terminals.iter().filter(|t| t["conversationID"] == "").cloned().collect();
         self.drop_aide(same);
-        self.line = self.brain.leave().filter(|_| same);
+        self.line = self.brain.leave();
+        if !same {
+            let line = self.line.take();
+            self.haul(left, line);
+        }
         let mut old = std::mem::replace(&mut self.brain, Brain::new());
         if same {
             self.brain.take_fetch(old.fetch.take());

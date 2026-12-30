@@ -12,6 +12,7 @@ use winit::window::{Window, WindowAttributes};
 
 use crate::State;
 use crate::brain::{Attachment, Blank};
+use crate::proto::Conn;
 use crate::roster::Look;
 
 /// 最多记几段会话的（旧的先丢）
@@ -217,9 +218,16 @@ impl Kept {
         self.data.files.drain(..extra);
     }
 
-    /// 附件又传了一些、传完了
-    fn sent(&mut self, now: &Attachment) {
-        self.data.files.iter_mut().flat_map(|f| &mut f.1).filter(|f| f.id == now.id).for_each(|f| *f = now.clone());
+    /// 附件又传了一些、传完了（传完了的存下）。哪段草稿都没有它了的回 false
+    pub fn sent(&mut self, now: &Attachment) -> bool {
+        let mut had = false;
+        for f in self.data.files.iter_mut().flat_map(|f| &mut f.1).filter(|f| f.id == now.id) {
+            (*f, had) = (now.clone(), true);
+        }
+        if had && now.path.is_some() {
+            self.save();
+        }
+        had
     }
 
     pub fn tray(&self) -> bool {
@@ -645,10 +653,8 @@ impl State {
 
     /// 别的会话的草稿里，附件又传完了几个：记下
     pub fn follow_tow(&mut self) {
-        if self.brain.tow.iter().any(|f| f.path.is_some()) {
-            let mut kept = self.kept.borrow_mut();
-            self.brain.tow.extract_if(.., |f| f.path.is_some()).for_each(|f| kept.sent(&f));
-            kept.save();
+        for f in self.brain.tow.extract_if(.., |f| f.path.is_some()) {
+            self.kept.borrow_mut().sent(&f);
         }
     }
 
@@ -697,7 +703,9 @@ impl State {
     /// 没传完的几个传到哪了：下次从那里接着传
     fn note_sent(&self) {
         let mut kept = self.kept.borrow_mut();
-        self.brain.files.iter().chain(&self.brain.aside).chain(&self.brain.tow).for_each(|f| kept.sent(f));
+        for f in self.brain.files.iter().chain(&self.brain.aside).chain(&self.brain.tow) {
+            kept.sent(f);
+        }
     }
 
     /// 换过来了：上次写了一半的放回去
@@ -708,6 +716,13 @@ impl State {
             self.composer.set(&text);
         }
         self.brain.unstow(files);
+    }
+
+    /// 不在这里了：没传完的附件在后面接着传
+    pub fn haul(&mut self, files: Vec<Attachment>, line: Option<Conn>) {
+        if let Some(place) = self.place.clone() {
+            self.fleet.borrow_mut().haul(place, files, line);
+        }
     }
 
     /// 打开着的这段写着的。正在改以前的一句：是改之前的那些
@@ -845,8 +860,10 @@ mod tests {
         let mut k = Kept::load(&dir);
         assert_eq!((k.draft("a"), k.draft("b"), k.zoom(), k.last()), ("写了一半，又加了点", "", 1.2, Some((900.0, 600.0))));
         assert_eq!(k.files("a"), [half.clone()]);
-        k.sent(&Attachment { path: Some("/那台/录像.mp4".into()), ..half });
-        k.sent(&Attachment::there("/不相干".into()));
+        // 传着的不用每块都存；草稿里没有的说一声
+        assert!(k.sent(&Attachment { sent: 5, ..half.clone() }) && !k.sent(&Attachment::there("/不相干".into())));
+        assert_eq!((k.files("a")[0].sent, Kept::load(&dir).files("a")[0].sent), (5, 0));
+        assert!(k.sent(&Attachment { path: Some("/那台/录像.mp4".into()), ..half }) && Kept::load(&dir).files("a") == k.files("a"));
         k.add("a", "没发成的", vec!["/那台/图.png".into()]);
         assert_eq!(k.draft("a"), "没发成的\n\n写了一半，又加了点");
         assert_eq!(k.files("a").iter().map(|f| f.path.as_deref()).collect::<Vec<_>>(), [Some("/那台/图.png"), Some("/那台/录像.mp4")]);

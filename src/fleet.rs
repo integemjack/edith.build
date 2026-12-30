@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::board::{Board, News};
-use crate::brain::{Summary, introduce, summary};
+use crate::brain::{Attachment, Summary, introduce, summary};
 use crate::far::HELLO;
+use crate::haul::Haul;
+use crate::kept::Kept;
 use crate::places::{Place, Places};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::windows::Post;
@@ -43,6 +45,13 @@ const OFFLINE: Duration = Duration::from_secs(60);
 /// 第几次没连上：隔多久再试
 pub fn later(tries: u32) -> Duration {
     Duration::from_secs((5 << tries.min(7)).min(600))
+}
+
+/// 断了、没连上：什么时候再试。不是没网、没回应的，试过 most 次就算了
+pub fn next_try(why: &str, tries: u32, most: u32) -> Option<Instant> {
+    let passing = install::passing(why);
+    let longest = if passing && !install::turned_away(why) { OFFLINE } else { Duration::MAX };
+    (passing || tries < most).then(|| Instant::now() + later(tries).min(longest))
 }
 
 /// 一台上有什么：各个窗口照着画
@@ -118,6 +127,8 @@ pub struct Fleet {
     /// 变过几次：窗口看它换没换
     pub rev: u64,
     told: Option<(Sender<Told>, Receiver<Told>)>,
+    /// 人走开了，那台没传完的附件
+    hauls: Vec<Haul>,
     /// 有消息时叫醒界面用。留着一份：macOS 上复制它就会把事件循环叫醒，每圈都复制的话一直转
     post: Option<Post>,
 }
@@ -241,8 +252,7 @@ impl Line {
     }
 
     fn fail(&mut self, why: &str) {
-        let most = if install::passing(why) && !install::turned_away(why) { OFFLINE } else { Duration::MAX };
-        self.due = Some(Instant::now() + later(self.tries).min(most));
+        self.due = next_try(why, self.tries, u32::MAX);
         self.tries += 1;
     }
 }
@@ -347,7 +357,37 @@ impl Fleet {
 
     /// 最早什么时候该醒
     pub fn due(&self) -> Option<Instant> {
-        self.lines.iter().filter(|l| l.on && !l.asking).filter_map(|l| l.due).min()
+        self.lines.iter().filter(|l| l.on && !l.asking).filter_map(|l| l.due).chain(self.hauls.iter().filter_map(|h| h.due)).min()
+    }
+
+    /// 人要走了：那里没传完的附件在后面接着传；line 是还能接着用的那条线
+    pub fn haul(&mut self, place: Place, files: Vec<Attachment>, line: Option<Conn>) {
+        if files.is_empty() {
+            return;
+        }
+        match self.hauls.iter_mut().find(|h| h.place.host == place.host) {
+            Some(h) => h.more(files, line),
+            None => self.hauls.push(Haul::new(place, files, line)),
+        }
+    }
+
+    /// 每批事件之后：传着的往下传。own 是各个窗口自己在传的（又打开那段草稿了）；点了「断开」的、去掉了的那台不传了
+    pub fn haul_on(&mut self, o: &Opts, kept: &mut Kept, own: impl Iterator<Item = Attachment>) {
+        if self.hauls.is_empty() {
+            return;
+        }
+        own.for_each(|f| self.hauls.iter_mut().for_each(|h| h.drop_file(&f.id)));
+        let away = &self.away;
+        self.hauls.retain(|h| !h.idle() && !h.place.host.as_ref().is_some_and(|host| away.contains(host) || !machines::known(host)));
+        let Some(post) = &self.post else { return };
+        let connect = |place: &Place| {
+            let ((program, args, envs), post) = (crate::command_of(o, place), post.clone());
+            let conn = Conn::spawn(&program, &args, &envs, "附件".into(), move || _ = post.send_event(UserEvent::Fleet))?;
+            Ok(if place.host.is_some() { conn.watched() } else { conn })
+        };
+        for h in &mut self.hauls {
+            h.follow(connect, |f| kept.sent(f));
+        }
     }
 
     /// 人回到窗口来了：没连上的再试；没有助手程序推来的，隔久了再问一次
@@ -565,6 +605,29 @@ mod tests {
         assert!(f.away.contains("x"));
         let (lists, _) = f.take(Some("x"));
         assert!(lists == list("a", None) && f.away.is_empty());
+    }
+
+    /// 走开了的附件一台一份；哪个窗口又拿回去自己传的、那台不要了的，后面不传
+    #[test]
+    fn hauls_what_nobody_holds() {
+        let at = |host: Option<&str>| Place { host: host.map(str::to_string), dir: "/w".into() };
+        let half = || Attachment { path: None, ..Attachment::there("录像.mp4".into()) };
+        let (mut f, mut kept, o) = (Fleet::default(), Kept::default(), Opts::default());
+        let files = [half(), half(), half()];
+        f.haul(at(None), Vec::new(), None);
+        assert!(f.hauls.is_empty() && f.due().is_none());
+        f.haul(at(None), vec![files[0].clone()], None);
+        f.haul(at(None), vec![files[1].clone()], None);
+        f.haul(at(Some("去掉了的那台")), vec![files[2].clone()], None);
+        assert!(f.hauls.len() == 2 && f.due().is_some_and(|at| at <= Instant::now()), "没有线的这就去连");
+        f.haul_on(&o, &mut kept, [files[0].clone()].into_iter());
+        assert!(f.hauls.len() == 1 && f.hauls[0].place == at(None));
+        f.haul_on(&o, &mut kept, [files[1].clone()].into_iter());
+        assert!(f.hauls.is_empty());
+        // 没网、没回应的一直试，最多隔一分钟；别的试几次就算了
+        let wait = |why: &str, tries| next_try(why, tries, 3).map(|at| (at - Instant::now()).as_secs_f64().round());
+        assert_eq!((wait("connect to host x port 22: Operation timed out", 0), wait("connect to host x port 22: Operation timed out", 9)), (Some(5.0), Some(60.0)));
+        assert_eq!((wait("Connection refused", 9), wait("", 2), wait("", 3)), (Some(600.0), Some(20.0), None));
     }
 
     #[test]

@@ -273,9 +273,12 @@ impl App {
         self.windows.retain_mut(|st| {
             if st.closing {
                 st.put_back_held();
+                let left = st.brain.undone();
                 st.park_aide();
                 st.keep(!sized && st.alone.is_none());
                 st.leave_lists();
+                let line = st.brain.leave();
+                st.haul(left, line);
             }
             !st.closing
         });
@@ -388,6 +391,10 @@ impl App {
 
     /// 别的机器上的会话：各个窗口不在的那几台后台连着，有变化的给它们
     fn follow_fleet(&mut self) {
+        if let Some(st) = self.windows.first() {
+            let own = self.windows.iter().flat_map(|s| s.brain.undone());
+            self.fleet.borrow_mut().haul_on(&self.o, &mut st.kept.borrow_mut(), own);
+        }
         let full = || self.windows.iter().filter(|s| s.alone.is_none() && !s.closing && s.place.is_some());
         let mut fleet = self.fleet.borrow_mut();
         // 头一次等窗口自己的连好了再说，不和它抢；跑分的不连
