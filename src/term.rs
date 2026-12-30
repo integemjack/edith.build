@@ -863,6 +863,11 @@ pub struct Job {
 }
 
 impl Terminals {
+    /// 不过去了：要看的那个不看了
+    pub fn turn_back(&mut self) {
+        (self.coming, self.eager) = (false, None);
+    }
+
     pub fn output(&mut self, id: &str, data: &str) {
         let Ok(bytes) = BASE64_STANDARD.decode(data) else { return };
         if let Some((_, t)) = self.far.iter_mut().find(|f| f.0 == id) {
@@ -1255,7 +1260,7 @@ impl State {
 
     /// 换过来了，这里的终端是不是单独开着也知道了：打开它
     pub fn came_for(&mut self) {
-        if self.side.going.is_none() && std::mem::take(&mut self.terms.coming) {
+        if self.side.going.is_none() && self.side.asked.is_none() && self.side.agreed.is_none() && std::mem::take(&mut self.terms.coming) {
             self.see_terminals();
             self.window.request_redraw();
         }

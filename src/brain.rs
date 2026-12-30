@@ -3017,7 +3017,7 @@ impl Brain {
         // 没传完的附件接着传
         let left: Vec<String> = self.files.iter().chain(&self.aside).filter(|f| f.path.is_none()).map(|f| f.id.clone()).collect();
         self.refused = left.iter().filter_map(|id| self.put(id).err()).next().or(self.refused.take());
-        // 正在重连时点了要取的、要看的
+        // 取到一半断的、断着时点了要取的、要看的
         self.fetch_on();
         self.look_on();
         // 断开时正在开的几段：到底开没开成，拿同一个编号再来一遍就知道，开过了的大脑不会开两遍
@@ -3115,7 +3115,7 @@ impl Brain {
                     }
                     self.waiting = false;
                     self.reading.values_mut().for_each(Vec::clear);
-                    self.fetch_got(Err("断开了，没取完".into()));
+                    self.fetch.iter_mut().for_each(crate::opener::Fetch::resume);
                     let was = std::mem::take(&mut self.ready);
                     let mut conn = self.conn.take();
                     let code = conn.as_mut().and_then(|c| c.exit_code());
@@ -3862,7 +3862,7 @@ impl Brain {
             Req::Fetch { t, .. } => {
                 let bytes = proto::bytes(&r["data"]);
                 self.pace.took(bytes.len(), t.elapsed());
-                self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0))));
+                self.fetch_got(Ok((bytes, r["size"].as_u64().unwrap_or(0), r["modified"].as_u64().unwrap_or(0))));
             }
             Req::File { path, t } => {
                 let bytes = proto::bytes(&r["data"]);
@@ -5900,6 +5900,62 @@ pub mod tests {
         b.conn = w.conn().ok();
         b.conn.as_ref().unwrap().cut();
         until(&mut [b], "断开", |b| !b[0].has_conn());
+    }
+
+    /// 取到一半断了：连上了从断的那里接着取，文件变了就从头取；换到同一台的别的目录、别的窗口也接着取
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn a_file_half_fetched_goes_on() {
+        let w = World::new("half");
+        let (file, dir, next) = (w.root.join("大.bin"), w.root.join("取回来"), w.root.join("隔壁"));
+        std::fs::create_dir_all(&next).unwrap();
+        // 有的盘上什么时候改的只记到秒：明写开
+        let write = |seed: u32| {
+            let all: Vec<u8> = (0..12_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed << 20) >> 13) as u8).collect();
+            std::fs::write(&file, &all).unwrap();
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seed as u64);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+            all
+        };
+        let mut b = w.client();
+        until(&mut [&mut b], "连上", |b| idle(b[0]) && !b[0].models.is_empty());
+        let half = |b: &mut Brain| {
+            b.pace = Pace(64 << 10);
+            b.fetch_file(&file.to_string_lossy(), &dir, true).unwrap();
+            until(&mut [b], "取到一半", |b| b[0].fetch.as_ref().is_some_and(|f| f.got > 0));
+        };
+        let whole = |b: &mut Brain| {
+            until(&mut [b], "取完", |b| b[0].fetched.is_some());
+            std::fs::read(b.fetched.take().unwrap().unwrap().at).unwrap()
+        };
+        let first = write(1);
+        half(&mut b);
+        cut_off(&w, &mut b);
+        let had = b.fetch.as_ref().map(|f| f.got).unwrap();
+        assert!(had > 0 && had < first.len() as u64 && b.fetched.is_none(), "取了的留着：{had}");
+        b.attach(w.conn());
+        until(&mut [&mut b], "连回来", |b| b[0].connected());
+        assert!(b.pending.values().any(|r| matches!(r, Req::Fetch { offset, .. } if *offset == had)), "从断的那里接着要");
+        assert!(whole(&mut b) == first, "接得上");
+        // 断着的时候那边重写了一遍，一样大
+        half(&mut b);
+        cut_off(&w, &mut b);
+        let second = write(2);
+        b.attach(w.conn());
+        assert!(whole(&mut b) == second, "变了的从头取");
+        // 换到隔壁目录
+        half(&mut b);
+        let (line, mut there) = (b.leave().unwrap(), Brain::new());
+        there.take_fetch(b.fetch.take());
+        there.attach(Ok(line.go(&next.to_string_lossy())));
+        assert!(whole(&mut there) == second && b.fetch.is_none());
+        assert!(there.connected() && there.workspace.ends_with("隔壁"), "{}", there.workspace);
+        // 卡片换了窗口：那边已经连着，马上接着取
+        half(&mut there);
+        let mut b = w.client();
+        until(&mut [&mut b], "又连上", |b| b[0].connected());
+        b.take_fetch(there.fetch.take());
+        assert!(whole(&mut b) == second);
     }
 
     /// 设置里点的：断着点的说一声，不装作改了；没等到回音就断的也说，连上了看得到成没成

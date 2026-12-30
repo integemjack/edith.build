@@ -1,7 +1,7 @@
 //! 这里看不了的（视频、声音、PDF、Office 文档）交给系统的程序打开。
 //! 只认这几类：文件多半是模型写的，程序、脚本一打开就会跑。远程的先取回来；什么文件都能取回来存着。
 
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::places::leaf;
@@ -26,13 +26,16 @@ pub struct Fetch {
     file: std::fs::File,
     pub got: u64,
     pub size: u64,
+    /// 那边的什么时候改的；断过、要接着取：先看它变没变
+    stamp: u64,
+    resumed: bool,
     from: crate::Instant,
     /// 取回来是存着，不是打开看看
     keep: bool,
     done: bool,
 }
 
-/// 没取完就不要了的（停下、断了、换了地方）：半截的删掉
+/// 没取完就不要了的（停下、换了机器、退出）：半截的删掉
 impl Drop for Fetch {
     fn drop(&mut self) {
         if !self.done {
@@ -46,7 +49,7 @@ pub type Storing = (String, std::sync::mpsc::Receiver<std::io::Result<PathBuf>>)
 
 /// 取回来了：放在哪、是那台的哪个文件、是不是要存着
 pub struct Got {
-    at: PathBuf,
+    pub at: PathBuf,
     path: String,
     keep: bool,
 }
@@ -55,6 +58,16 @@ impl Fetch {
     /// 取了百分之几
     fn part(&self) -> f64 {
         self.got as f64 / self.size.max(1) as f64 * 100.0
+    }
+
+    /// 断了、换到同一台的别的目录：连上了接着取
+    pub fn resume(&mut self) {
+        self.resumed = true;
+    }
+
+    /// 要丢的时候怎么说它
+    pub fn said(&self) -> String {
+        format!("{} · 取了 {:.0}%", leaf(&self.path), self.part())
     }
 
     /// dir：放在哪（一天前取的顺手清掉）
@@ -69,14 +82,22 @@ impl Fetch {
         let name: String = leaf(path).chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
         let to = dir.join(format!("{stamp}-{name}"));
-        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, from: crate::Instant::now(), keep, done: false })
+        Ok(Fetch { path: path.into(), file: std::fs::File::create_new(&to)?, to, got: 0, size: 0, stamp: 0, resumed: false, from: crate::Instant::now(), keep, done: false })
     }
 
     /// 又来一截；取完了回放在哪
-    pub fn take(&mut self, bytes: &[u8], size: u64) -> Result<Option<PathBuf>, String> {
-        self.file.write_all(bytes).map_err(|e| format!("存不下：{e}"))?;
+    pub fn take(&mut self, bytes: &[u8], size: u64, stamp: u64) -> Result<Option<PathBuf>, String> {
+        let full = |e: std::io::Error| format!("存不下：{e}");
+        let new = (size, stamp) != (self.size, self.stamp);
+        (self.size, self.stamp) = (size, stamp);
+        // 断着的时候那边的变了：接上去是坏的，从头取
+        if std::mem::take(&mut self.resumed) && self.got > 0 && new {
+            self.file.set_len(0).and_then(|_| self.file.rewind()).map_err(full)?;
+            self.got = 0;
+            return Ok(None);
+        }
+        self.file.write_all(bytes).map_err(full)?;
         self.got += bytes.len() as u64;
-        self.size = size;
         self.done = self.got >= size;
         match (self.done, bytes.is_empty()) {
             (true, _) => Ok(Some(self.to.clone())),
@@ -261,6 +282,11 @@ impl State {
         }
     }
 
+    /// 退出就停了的：没取完的、还没放进「下载」的
+    pub fn fetching(&self) -> impl Iterator<Item = String> {
+        self.brain.fetch.iter().map(Fetch::said).chain(self.storing.iter().map(|s| format!("{} · 正在存", leaf(&s.0))))
+    }
+
     /// 存到这台：按钮上写什么
     pub fn keep_label(&self, full: &str) -> String {
         self.fetched_part(full).unwrap_or_else(|| "存到这台".into())
@@ -271,7 +297,7 @@ impl State {
             return Some("正在存…".into());
         }
         let f = self.brain.fetch.as_ref().filter(|f| f.path == full)?;
-        Some(format!("停下 · 取了 {:.0}%", f.part()))
+        Some(format!("停下 · {}取了 {:.0}%", if self.linked() { "" } else { "断着，" }, f.part()))
     }
 
     /// 按钮上写什么
@@ -289,15 +315,23 @@ impl brain::Brain {
         Ok(())
     }
 
+    /// 别处取到一半的接过来（换到同一台的另一个目录、卡片换了窗口）；没连上的连上了再取
+    pub fn take_fetch(&mut self, fetch: Option<Fetch>) {
+        let Some(mut fetch) = fetch else { return };
+        fetch.resume();
+        self.fetch = Some(fetch);
+        self.fetch_on();
+    }
+
     /// 等的就是这一截
     pub fn fetching(&self, path: &str, offset: u64) -> bool {
         self.fetch.as_ref().is_some_and(|f| f.path == path && f.got == offset)
     }
 
     /// 来了一截，或者没取成
-    pub fn fetch_got(&mut self, got: Result<(Vec<u8>, u64), String>) {
+    pub fn fetch_got(&mut self, got: Result<(Vec<u8>, u64, u64), String>) {
         let Some(fetch) = self.fetch.as_mut() else { return };
-        match got.and_then(|(bytes, size)| fetch.take(&bytes, size)) {
+        match got.and_then(|(bytes, size, stamp)| fetch.take(&bytes, size, stamp)) {
             Ok(None) => self.fetch_on(),
             done => {
                 let fetch = self.fetch.take().unwrap();
@@ -339,12 +373,19 @@ mod tests {
         }
         // 一截一截取；断在半路的删掉
         let mut f = Fetch::new("/那边/演:示.mp4", &dir.join("got"), false).unwrap();
-        assert_eq!(f.take(b"abc", 5), Ok(None));
-        let at = f.take(b"de", 5).unwrap().unwrap();
+        assert_eq!(f.take(b"abc", 5, 1), Ok(None));
+        let at = f.take(b"de", 5, 2).unwrap().unwrap();
         assert!(at.to_string_lossy().ends_with("-演示.mp4") && std::fs::read(&at).unwrap() == b"abcde");
         // 没取完就不要了：半截的不留
         let mut half = Fetch::new("/那边/b.mp4", &dir.join("half"), true).unwrap();
-        assert!(half.take(b"abc", 5).is_ok() && half.take(b"", 5).is_err());
+        assert!(half.take(b"abc", 5, 1).is_ok() && half.take(b"", 5, 1).is_err());
+        assert_eq!(half.said(), "b.mp4 · 取了 60%");
+        // 断过再接：没变的接着写，变了的（一样大也算）从头来
+        half.resume();
+        assert_eq!((half.take(b"d", 5, 1), half.got), (Ok(None), 4));
+        half.resume();
+        assert_eq!((half.take(b"e", 5, 2), half.got), (Ok(None), 0));
+        assert_eq!((half.take(b"ABC", 4, 2), half.got), (Ok(None), 3), "只看断开后头一截：平时就在长的文件照取");
         drop(half);
         assert_eq!(std::fs::read_dir(dir.join("half")).unwrap().count(), 0);
         drop(f);

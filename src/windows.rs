@@ -224,8 +224,8 @@ impl App {
         for st in &mut self.windows {
             st.closing |= st.orphaned();
         }
-        let lost = self.windows.iter().flat_map(|s| s.brain.loses()).collect();
-        if crate::ask::unsaved(lost) {
+        let loose = (self.windows.iter().flat_map(|s| s.brain.loses()).collect(), self.windows.iter().flat_map(State::fetching).collect());
+        if crate::ask::loose(loose) {
             // 正问着的跟着变
             self.windows.iter().filter(|s| s.asking.is_some()).for_each(|s| s.window.request_redraw());
         }
@@ -242,8 +242,8 @@ impl App {
             let Some(st) = self.windows.iter_mut().find(|s| !s.orphaned()) else { return el.exit() };
             (st.closing, st.quits) = (false, st.quits.or(Some((false, false))));
         }
-        // 别的还开着，关的这个里有没存上的：先问
-        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && !s.brain.loses().is_empty()) {
+        // 别的还开着，关的这个里有没存上的、没取完的：先问
+        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && (!s.brain.loses().is_empty() || s.brain.fetch.is_some())) {
             st.closing = false;
             st.ask_first(Hit::Leave);
         }
@@ -338,6 +338,7 @@ impl App {
                             st.panel.look = seen;
                             st.roster = roster.unwrap_or_default();
                             st.files = files.unwrap_or_default();
+                            st.brain.take_fetch(st.files.fetch.take());
                         }
                     }
                 },

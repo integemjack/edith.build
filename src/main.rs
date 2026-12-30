@@ -498,6 +498,8 @@ enum Hit {
     Quit(bool),
     /// 关掉这个窗口，别的还开着。只在弹窗里用
     Leave,
+    /// 换到别处、断开这台，要丢东西
+    Away,
     /// 文件卡片：开、收；里面的几个按钮
     Changes,
     Files(files::Do),
@@ -1380,7 +1382,19 @@ impl State {
 
     /// 选好了一个目录：打开它；在带会话的，看看要带什么
     fn choose_place(&mut self, place: Place, o: &Opts, proxy: &Post) {
-        if self.give_note().is_some() { self.give_to(place, o) } else { self.go_to(place, o, proxy) }
+        if self.give_note().is_some() { self.give_to(place, o) } else { self.head_to(place, o, proxy) }
+    }
+
+    /// 要去的还是这里，只是断着：这就再连，开着的对话、没存上的都留着
+    pub fn stays(&self, to: Option<&Place>) -> bool {
+        to.is_some() && to == self.place.as_ref() && !self.brain.has_conn()
+    }
+
+    /// 换过去；要丢东西的先问
+    fn head_to(&mut self, place: Place, o: &Opts, proxy: &Post) {
+        if !self.parts(ask::Exit::To(place.clone(), None)) {
+            self.go_to(place, o, proxy);
+        }
     }
 
     /// 菜单里点了的，剩下要做的
@@ -1390,7 +1404,8 @@ impl State {
             machines::After::Files => self.pick_files(proxy),
             machines::After::Browse => self.browse(proxy),
             machines::After::Add(id) => self.pick_more(id, proxy),
-            machines::After::Go(place) => self.go_to(place, o, proxy),
+            machines::After::Go(Some(place)) => self.head_to(place, o, proxy),
+            machines::After::Go(None) => self.go_to(None, o, proxy),
             machines::After::Carry => _ = self.press_bring(Hit::Carry, o),
         }
     }
@@ -1398,8 +1413,9 @@ impl State {
     /// 换到另一个目录：断开这边的，从头来。没给的是哪也不在了：回到选目录那页
     fn go_to(&mut self, place: impl Into<Option<Place>>, o: &Opts, proxy: &Post) {
         let place = place.into();
-        if !self.brain.connected() && !self.brain.loses().is_empty() {
-            self.say("没等连上就走开了，刚才在会话里改的没存上".into());
+        if self.stays(place.as_ref()) {
+            (self.menu, self.page, self.back, self.retries) = (None, None, None, 0);
+            return self.connect(o, proxy);
         }
         self.put_back_held();
         self.park();
@@ -1417,10 +1433,10 @@ impl State {
         let shells = self.aide.terminals.iter().filter(|t| t["conversationID"] == "").cloned().collect();
         self.drop_aide(same);
         self.line = self.brain.leave().filter(|_| same);
-        if let Some(left) = self.brain.fetch.take() {
-            self.say(format!("「{}」没取完，换了地方就停了", places::leaf(&left.path)));
+        let mut old = std::mem::replace(&mut self.brain, Brain::new());
+        if same {
+            self.brain.take_fetch(old.fetch.take());
         }
-        self.brain = Brain::new();
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
         } else if self.alone.is_none() {
@@ -4169,7 +4185,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                 }
                 Some(UserEvent::Added(m, done)) => {
                     if let Some(place) = st.added(m, done) {
-                        st.go_to(place, &o, &post);
+                        st.head_to(place, &o, &post);
                     }
                 }
                 Some(UserEvent::Gone(dirs)) => st.gone = dirs,
@@ -4645,8 +4661,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::Browse) => st.browse(&post),
                             Some(Hit::Give(give::Do::Follow)) => {
                                 if let Some((place, id)) = st.given_place() {
-                                    st.go_to(place, &o, &post);
-                                    st.open_there(Some(id));
+                                    st.go_there(place, Some(id), &o);
                                 }
                             }
                             Some(Hit::Machine(machines::Do::Key)) => st.pick_key(&post),

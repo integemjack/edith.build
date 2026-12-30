@@ -7,6 +7,7 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ask::Exit;
 use crate::brain::Pref;
 use crate::composer::Composer;
 use crate::far::{HELLO, Shell};
@@ -170,7 +171,7 @@ fn forget(host: &str) {
 /// 菜单里不是机器的那几项
 pub const ADD: &str = "+";
 const CARRY: &str = "+配置";
-const AWAY: &str = "-";
+pub const AWAY: &str = "-";
 
 /// 菜单里点了的，剩下的要窗口那头接着做（main.rs）
 #[derive(Debug, PartialEq)]
@@ -276,6 +277,7 @@ impl State {
         match value {
             ADD => self.add_machine(),
             CARRY => return After::Carry,
+            AWAY if self.parts(Exit::Off) => {}
             AWAY => {
                 self.fleet.borrow_mut().leave(self.host());
                 return After::Go(self.last_on(""));
@@ -308,9 +310,13 @@ impl State {
     /// 从列表里去掉（那台上的 EDITH 和会话都还在）；正看着的断开
     pub fn drop_machine(&mut self, i: usize) -> After {
         let Some(m) = all().into_iter().nth(i) else { return After::Nothing };
-        forget(&m.host);
-        self.places.forget_host(&m.host);
-        if self.host() == m.host { After::Go(self.last_on("")) } else { After::Nothing }
+        if self.host() == m.host && self.parts(Exit::Drop(m.host.clone())) { After::Nothing } else { self.drop_host(&m.host) }
+    }
+
+    pub fn drop_host(&mut self, host: &str) -> After {
+        forget(host);
+        self.places.forget_host(host);
+        if self.host() == host { After::Go(self.last_on("")) } else { After::Nothing }
     }
 
     /// 侧边栏最下面：在哪台、连得怎么样；点了出菜单

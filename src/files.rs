@@ -103,6 +103,8 @@ pub struct Files {
     looked: Option<Instant>,
     /// 读到了就把这个文件的改动复制走
     copying: Option<String>,
+    /// 换窗口的时候正取着的
+    pub fetch: Option<crate::opener::Fetch>,
     /// 刚点的是哪个文件、什么时候、鼠标在哪：马上又点一下是双击
     pub tapped: Option<(Instant, (f32, f32), String)>,
 }
@@ -282,15 +284,19 @@ impl State {
         }
     }
 
-    /// 搬去单独的窗口：看着的文件、展开着的目录跟着走
+    /// 搬去单独的窗口：看着的文件、展开着的目录、正取着的跟着走
     pub fn hand_files(&mut self) -> Files {
         self.close_find();
-        let f = &mut self.files;
-        Files { open: f.open.clone(), hidden: f.hidden, folded: f.folded, scroll: f.scroll, file: f.file.take(), ..Files::default() }
+        let (f, fetch) = (&mut self.files, self.brain.fetch.take());
+        Files { fetch, open: f.open.clone(), hidden: f.hidden, folded: f.folded, scroll: f.scroll, file: f.file.take(), ..Files::default() }
     }
 
     /// 单独的窗口放回来：原来看着的那段会话的记下
-    pub fn take_files(&mut self, files: Files, of: &str) {
+    pub fn take_files(&mut self, mut files: Files, of: &str) {
+        match (self.brain.fetch.as_ref().map(|f| leaf(&f.path)), files.fetch.take()) {
+            (Some(mine), Some(theirs)) => self.say(format!("还在取「{mine}」，「{}」停下了", leaf(&theirs.path))),
+            (_, theirs) => self.brain.take_fetch(theirs),
+        }
         let had = std::mem::take(&mut self.files);
         self.files = Files { seen: had.seen, of: Some(of.to_string()), ..files };
         if let (Some(id), Some(v)) = (had.of.filter(|id| id != of), had.file) {

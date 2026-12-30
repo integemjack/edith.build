@@ -335,7 +335,7 @@ impl State {
 
     /// Esc：从最上面的一层退；退了回 true
     pub fn leave(&mut self) -> bool {
-        if self.asking.take().is_some() {
+        if self.unasked() {
         } else if self.viewing.take().is_some() {
             self.pictures.drop_full();
         } else if matches!(self.focus_id(), Some(SEARCH | RENAME)) {

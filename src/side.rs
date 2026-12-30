@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
+use crate::ask::Exit;
 use crate::board::Row;
 use crate::brain::{Brain, Summary};
 use crate::composer::Composer;
@@ -55,6 +56,9 @@ pub struct Side {
     afoot: Vec<Afoot>,
     /// 要换到哪、打开那里的哪段
     pub going: Option<(Place, Option<String>)>,
+    /// 要走、正问着的；答应了的（ask.rs）
+    pub asked: Option<Exit>,
+    pub agreed: Option<Exit>,
     /// 要去别处说的：哪里、说什么；别的机器上的
     errands: Vec<(Place, &'static str, Value, bool)>,
 }
@@ -63,7 +67,7 @@ impl Side {
     pub fn new(fs: &mut glyphon::FontSystem) -> Side {
         let mut key = Composer::new(fs, 14.0);
         key.secret = true;
-        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, more: HashMap::new(), heads: Vec::new(), afoot: Vec::new(), going: None, errands: Vec::new() }
+        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, more: HashMap::new(), heads: Vec::new(), afoot: Vec::new(), going: None, asked: None, agreed: None, errands: Vec::new() }
     }
 
     /// 不在这边打字了
@@ -508,6 +512,7 @@ impl State {
         if let Some((place, id)) = self.side.going.take() {
             self.go_there(place, id, o);
         }
+        self.follow_way(o);
     }
 
     /// 换到这台机器的另一个目录，打开那段会话
@@ -516,8 +521,11 @@ impl State {
         self.go_there(Place { host, dir }, id, o);
     }
 
-    /// 换到列着的一个地方，打开那段会话；列表停在原来滚到的地方
+    /// 换到列着的一个地方，打开那段会话；列表停在原来滚到的地方。要丢东西的先问
     pub fn go_there(&mut self, place: Place, id: Option<String>, o: &Opts) {
+        if self.parts(Exit::To(place.clone(), id.clone())) {
+            return;
+        }
         let (proxy, at) = (self.proxy.clone(), self.side_scroll);
         self.go_to(place, o, &proxy);
         // 键盘走到的那一行已经不是原来那行了
