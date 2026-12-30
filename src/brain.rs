@@ -692,6 +692,8 @@ pub const FADE: Duration = Duration::from_secs(5);
 const READ_MAX: usize = 40 << 20;
 /// 断着时点了要大脑去做的
 pub const COMING: &str = "正在连回来，连上了再点一下";
+/// 点了、还没回音就断了
+pub const UNSURE: &str = "断开了，刚点的不知道成没成，连上了看一眼";
 /// 断着时给子智能体补的一句
 pub const LATER: &str = "正在连回来，连上了再交";
 pub const TOO_BIG: &str = "太大了";
@@ -975,6 +977,8 @@ pub struct Brain {
     /// 刚才是线路没反应了断的
     pub silent: bool,
     pending: HashMap<u64, Req>,
+    /// 等着回音的里哪些是人点了要做的（order）
+    acts: HashSet<u64>,
     pace: Pace,
     /// 连上的是谁（空的 = 还没连上）
     pub server: String,
@@ -1170,6 +1174,7 @@ impl Brain {
             conn: None,
             silent: false,
             pending: HashMap::new(),
+            acts: HashSet::new(),
             pace: Pace(64 << 10),
             server: String::new(),
             ready: false,
@@ -1595,20 +1600,24 @@ impl Brain {
 
     /// 还没握完手的不发：连上了 begin 会照打开着的重新要
     fn request(&mut self, method: &str, params: Value, req: Req) {
-        if let Some(c) = self.conn.as_mut().filter(|_| self.ready) {
-            let id = c.request(method, params);
-            self.pending.insert(id, req);
-        }
+        self.post(method, params, req);
     }
 
-    /// 点了要大脑去做的一件事：断着的不悄悄丢，说一声
+    /// 发出去了是第几个
+    fn post(&mut self, method: &str, params: Value, req: Req) -> Option<u64> {
+        let id = self.conn.as_mut().filter(|_| self.ready)?.request(method, params);
+        self.pending.insert(id, req);
+        Some(id)
+    }
+
+    /// 点了要大脑去做的一件事：断着的、没等到回音就断的都说一声，不悄悄丢
     fn order(&mut self, method: &str, params: Value, req: Req) -> bool {
-        let sent = self.connected();
-        match sent {
-            true => self.request(method, params, req),
-            false => self.refused = Some(COMING.into()),
+        let sent = self.connected().then(|| self.post(method, params, req)).flatten();
+        self.acts.extend(sent);
+        if sent.is_none() {
+            self.refused = Some(COMING.into());
         }
-        sent
+        sent.is_some()
     }
 
     fn list(&mut self) {
@@ -2371,7 +2380,8 @@ impl Brain {
             if let Some((url, secret)) = from {
                 params["from"] = json!({ "baseURL": url, "secret": secret });
             }
-            return self.ask_models("models.service", params, Req::SaveModel);
+            self.ask_models("models.service", params, Req::SaveModel);
+            return;
         }
         // 旧的 edith：一个一个来
         let mine = |m: &&Model| from.is_some_and(|(url, secret)| m.url == url && m.secret == secret);
@@ -2386,7 +2396,7 @@ impl Brain {
         for name in names.iter().filter(|name| !had.iter().any(|m| m.name == **name)) {
             self.save_model(None, url, key, name, "", from.map_or(secret, |f| f.1), json!({}));
         }
-        self.saved |= !self.waiting; // 什么都没变
+        self.saved |= !self.waiting && self.connected(); // 什么都没变
     }
 
     /// 整家打开、关掉
@@ -2455,10 +2465,11 @@ impl Brain {
         self.pending.values().any(|req| matches!(req, Req::Take))
     }
 
-    fn ask_models(&mut self, method: &str, params: Value, req: Req) {
+    /// 设置里点了要它做的：等着回话；断着、没送出去回 false
+    fn ask_models(&mut self, method: &str, params: Value, req: Req) -> bool {
         self.page_error.clear();
-        self.waiting = self.connected();
-        self.request(method, params, req);
+        self.waiting = self.order(method, params, req);
+        self.waiting
     }
 
     // ---------------- 工具、记忆 ----------------
@@ -2533,8 +2544,9 @@ impl Brain {
     }
 
     pub fn set_auto(&mut self, on: bool) {
-        self.ask_models("modes.default", json!({ "autoContinue": on }), Req::Usual { new: true });
-        self.auto = Some(on);
+        if self.ask_models("modes.default", json!({ "autoContinue": on }), Req::Usual { new: true }) {
+            self.auto = Some(on);
+        }
     }
 
     pub fn look_own(&mut self) {
@@ -2577,25 +2589,28 @@ impl Brain {
 
     /// 加一个，或者改 old
     pub fn add_server(&mut self, old: &str, name: &str, what: &str) {
-        if old.is_empty() {
-            return self.ask_models("mcp.add", json!({ "name": name, "what": what }), Req::AddServer);
-        }
         self.checked.remove(old);
-        self.ask_models("mcp.edit", json!({ "old": old, "name": name, "what": what }), Req::AddServer);
+        let (method, params) = match old {
+            "" => ("mcp.add", json!({ "name": name, "what": what })),
+            _ => ("mcp.edit", json!({ "old": old, "name": name, "what": what })),
+        };
+        self.ask_models(method, params, Req::AddServer);
     }
 
     pub fn check_server(&mut self, name: &str) {
-        self.checked.insert(name.to_string(), None);
-        self.request("mcp.check", json!({ "name": name }), Req::Check { name: name.to_string() });
+        if self.order("mcp.check", json!({ "name": name }), Req::Check { name: name.to_string() }) {
+            self.checked.insert(name.to_string(), None);
+        }
     }
 
     /// 登录：网页在这台打开、跳回这台，换令牌在大脑那边
     pub fn sign_in(&mut self, name: &str) {
         match crate::signin::wait() {
             Ok((redirect, rx)) => {
-                self.checked.insert(name.to_string(), None);
-                self.signing = Some((name.to_string(), rx));
-                self.request("mcp.login", json!({ "name": name, "redirect": redirect }), Req::Login { name: name.to_string() });
+                if self.order("mcp.login", json!({ "name": name, "redirect": redirect }), Req::Login { name: name.to_string() }) {
+                    self.checked.insert(name.to_string(), None);
+                    self.signing = Some((name.to_string(), rx));
+                }
             }
             Err(e) => drop(self.checked.insert(name.to_string(), Some(Err(e.to_string())))),
         }
@@ -2617,14 +2632,12 @@ impl Brain {
     }
 
     pub fn switch_tools(&mut self, names: Vec<String>, on: bool) {
+        let sent = match self.trusts {
+            true => self.ask_models("tools.switch", json!({ "names": names, "on": on }), Req::Change),
+            false => names.iter().all(|name| self.ask_models("tools.switch", json!({ "name": name, "on": on }), Req::Change)),
+        };
         // 马上变，不等回话
-        self.tools.iter_mut().filter(|t| names.contains(&t.name)).for_each(|t| t.off = !on);
-        if self.trusts {
-            return self.ask_models("tools.switch", json!({ "names": names, "on": on }), Req::Change);
-        }
-        for name in names {
-            self.ask_models("tools.switch", json!({ "name": name, "on": on }), Req::Change);
-        }
+        self.tools.iter_mut().filter(|t| sent && names.contains(&t.name)).for_each(|t| t.off = !on);
     }
 
     /// 记忆页的列表；上一次的还没回来就先等着
@@ -2648,10 +2661,11 @@ impl Brain {
 
     /// 存一条；id 空的是新记的
     pub fn save_memo(&mut self, id: &str, text: &str) {
-        match id {
-            "" => self.ask_models("memory.add", json!({ "text": text }), Req::SaveMemo),
-            id => self.ask_models("memory.set", json!({ "id": id, "text": text }), Req::SaveMemo),
-        }
+        let (method, params) = match id {
+            "" => ("memory.add", json!({ "text": text })),
+            id => ("memory.set", json!({ "id": id, "text": text })),
+        };
+        self.ask_models(method, params, Req::SaveMemo);
     }
 
     pub fn pin_memo(&mut self, id: &str, pinned: bool) {
@@ -3047,6 +3061,7 @@ impl Brain {
             match m {
                 Incoming::Reply { id, result } => {
                     let req = self.pending.remove(&id).unwrap_or(Req::Other);
+                    self.acts.remove(&id);
                     self.on_reply(req, result);
                 }
                 Incoming::Request { id, method, params } => self.on_request(id, &method, &params),
@@ -3077,8 +3092,8 @@ impl Brain {
                     self.reclaim(true);
                     let mut lost: Vec<_> = std::mem::take(&mut self.pending).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
-                    let mut told = Vec::new();
-                    for (_, req) in lost {
+                    let (mut told, acts) = (Vec::new(), std::mem::take(&mut self.acts));
+                    for (id, req) in lost {
                         match req {
                             Req::Made { text, .. } => self.returned = Some(text),
                             Req::Tell { text } => told.push(text),
@@ -3089,6 +3104,9 @@ impl Brain {
                                 self.signing.take_if(|s| s.0 == name);
                                 self.checked.insert(name, Some(Err("没登录成：断开了".into())));
                             }
+                            // 只是要来看的：再点一下就是了
+                            Req::Offered | Req::Def => self.refused = Some(COMING.into()),
+                            _ if acts.contains(&id) => self.refused = Some(UNSURE.into()),
                             _ => {}
                         }
                     }
@@ -5882,6 +5900,66 @@ pub mod tests {
         b.conn = w.conn().ok();
         b.conn.as_ref().unwrap().cut();
         until(&mut [b], "断开", |b| !b[0].has_conn());
+    }
+
+    /// 设置里点的：断着点的说一声，不装作改了；没等到回音就断的也说，连上了看得到成没成
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn settings_never_lose_a_press_silently() {
+        let w = World::new("presses");
+        let mut b = w.client();
+        b.look_tools();
+        let on = |b: &Brain| b.tools.iter().any(|t| t.name == "write_file" && !t.off);
+        until(&mut [&mut b], "都读来了", |b| idle(b[0]) && b[0].auto.is_some() && on(b[0]));
+        let acts: [fn(&mut Brain); 11] = [
+            |b| b.set_auto(b.auto == Some(false)),
+            |b| b.set_usual("plan"),
+            |b| b.switch_tools(vec!["write_file".into()], false),
+            |b| b.set_own("用中文"),
+            |b| b.set_stop("x", true),
+            |b| b.save_memo("", "记一条"),
+            |b| b.save_secret("A_KEY", "x"),
+            |b| b.save_def(Made::Skill, "", ["写周报", "写", "", "写"]),
+            |b| b.add_server("", "s", "没有这个程序"),
+            |b| b.check_server("s"),
+            |b| b.offered_models("http://127.0.0.1:1/v1", "k", ""),
+        ];
+        let looks = |b: &Brain| (b.auto, b.waiting, b.saved, on(b), b.checked.len(), b.pending.len() + b.acts.len());
+        cut_off(&w, &mut b);
+        let was = looks(&b);
+        assert_eq!((was.1, was.5), (false, 0));
+        for act in acts {
+            act(&mut b);
+            assert_eq!((b.refused.take().as_deref(), looks(&b)), (Some(COMING), was));
+        }
+        // 旧的 edith 一个一个存：断着的不算「什么都没变，存好了」
+        let off = b.off.take();
+        b.save_service(Some(("http://127.0.0.1:1/v1", "没有")), "http://127.0.0.1:1/v1", "", "", &[]);
+        assert!(!std::mem::take(&mut b.saved));
+        b.off = off;
+        // 送出去了、还没回就没了：要做的说不知道成没成；只是来看的，再点一下就是了
+        let presses: [(fn(&mut Brain), &str); 3] = [(|b| b.switch_tools(vec!["write_file".into()], false), UNSURE), (|b| b.offered_models("http://127.0.0.1:1/v1", "k", ""), COMING), (|b| b.look_space(), "")];
+        for (press, says) in presses {
+            b.attach(w.conn());
+            until(&mut [&mut b], "连上了", |b| b[0].connected() && idle(b[0]) && b[0].pending.is_empty());
+            w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-STOP", pid]).status()));
+            press(&mut b);
+            assert!(b.refused.is_none() && !b.pending.is_empty());
+            w.pids().iter().for_each(|pid| drop(Command::new("kill").args(["-9", pid]).status()));
+            until(&mut [&mut b], "断开", |b| !b[0].has_conn());
+            assert_eq!((b.refused.take().unwrap_or_default().as_str(), b.waiting, b.acts.len()), (says, false, 0));
+        }
+        // 没送到：连上了看，还是原来的样子；这回点了有回音，不再说什么
+        b.attach(w.conn());
+        b.tools.clear();
+        until(&mut [&mut b], "连上了", |b| b[0].connected() && idle(b[0]));
+        b.look_tools();
+        until(&mut [&mut b], "还开着", |b| on(b[0]));
+        b.switch_tools(vec!["write_file".into()], false);
+        until(&mut [&mut b], "关掉了", |b| !b[0].waiting && b[0].pending.is_empty());
+        assert!(!on(&b) && b.acts.is_empty());
+        cut_off(&w, &mut b);
+        assert_eq!(b.refused, None);
     }
 
     /// 新对话的第一句和建会话一次交：正好断开的，连上自己再交，不留空的、不说两遍；拿得回来

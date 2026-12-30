@@ -207,13 +207,15 @@ impl State {
             Hit::UseLocal(i) => {
                 let Some(m) = self.local_list("local").get(i).cloned() else { return true };
                 let chat = !matches!(m["kind"].as_str(), Some("image" | "video"));
-                // 跑它的「本地大模型」还没装的话，那头自己接着装
-                self.say(match (chat, self.aide.stock["chatAvailable"] == true) {
-                    (true, true) => "新对话默认用它了".into(),
-                    (true, false) => "新对话默认用它了；跑它的「本地大模型」还没装，正在装".into(),
-                    _ => "以后在那台生成时用它".into(),
-                });
-                ("models.use", json!({ "id": m["id"], "kind": m["kind"] }), "换模型")
+                if self.aide.order("换模型", "models.use", json!({ "id": m["id"], "kind": m["kind"] })) {
+                    // 跑它的「本地大模型」还没装的话，那头自己接着装
+                    self.say(match (chat, self.aide.stock["chatAvailable"] == true) {
+                        (true, true) => "新对话默认用它了".into(),
+                        (true, false) => "新对话默认用它了；跑它的「本地大模型」还没装，正在装".into(),
+                        _ => "以后在那台生成时用它".into(),
+                    });
+                }
+                return true;
             }
             Hit::DropLocal(i) => {
                 let Some(m) = self.local_list("local").get(i).cloned() else { return true };
@@ -236,7 +238,7 @@ impl State {
             }
             _ => return false,
         };
-        self.aide.ask(method, params, Ask::Do(what));
+        self.aide.tell(what, method, params);
         true
     }
 
@@ -356,7 +358,7 @@ impl State {
     /// 换一种：装着的重新下那一种，模型不用重下
     pub fn platform_assign(&mut self, target: &str) {
         if let Some(p) = self.tuned().filter(|p| p["target"] != target) {
-            self.aide.ask("powers.install", json!({ "id": p["id"], "target": target }), Ask::Do("装能力"));
+            self.aide.tell("装能力", "powers.install", json!({ "id": p["id"], "target": target }));
         }
     }
 

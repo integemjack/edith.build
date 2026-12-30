@@ -105,16 +105,16 @@ impl State {
             Hit::TrustHooks => {
                 let trusted = self.aide.hooks["projectTrust"] == "trusted";
                 let params = self.hooks_at(json!({ "trusted": !trusted }));
-                self.aide.ask("hooks.trust", params, Ask::Hooks);
+                self.aide.act("hooks.trust", params, Ask::Hooks);
             }
             Hit::SwitchHook(i) => {
                 let h = &self.aide.hooks["builtin"][i];
                 let params = self.hooks_at(json!({ "key": h["key"], "enabled": h["enabled"] == false }));
-                self.aide.ask("hooks.setBuiltin", params, Ask::Hooks);
+                self.aide.act("hooks.setBuiltin", params, Ask::Hooks);
             }
             Hit::HooksAgain => {
                 let params = self.hooks_at(json!({}));
-                self.aide.ask("hooks.state", params, Ask::Hooks);
+                self.aide.act("hooks.state", params, Ask::Hooks);
             }
             Hit::OpenHook(of, i) => {
                 let key = mark(of, &self.aide.hooks[of.key()][i]);

@@ -1992,15 +1992,6 @@ impl State {
         if self.linked() || self.retries == 0 && self.brain.has_conn() { now } else { "断着，连上了就读" }
     }
 
-    /// 画连着才点得了的：断着的照样写着，只是点不了
-    pub fn draw_held(&mut self, draw: impl FnOnce(&mut Self)) {
-        let from = self.hits.len();
-        draw(self);
-        if !self.brain.connected() {
-            self.hits.truncate(from);
-        }
-    }
-
     /// 输入框里面：左边加号（附件、权限、模式；助手的只有附件），右边语音，挨着停下和发送。aide：助手的，语音是直接跟它说话
     pub fn draw_box_keys(&mut self, cr: [f32; 4], stop: bool, aide: bool, quads: &mut Vec<Quad>) {
         let (word, talk, on) = match aide {

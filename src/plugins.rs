@@ -133,8 +133,7 @@ impl State {
             _ => return,
         };
         self.brain.page_error.clear();
-        self.aide.busy = true;
-        self.aide.ask(method, params, what);
+        self.aide.busy = self.aide.act(method, params, what);
     }
 
     /// 选好了文件夹：填上，马上看里面有什么
@@ -167,18 +166,17 @@ impl State {
                         self.save_plugin();
                         return true;
                     }
-                    self.aide.busy = true;
-                    self.aide.ask("plugins.update", json!({ "name": name }), Ask::PluginLook);
+                    self.aide.busy = self.aide.act("plugins.update", json!({ "name": name }), Ask::PluginLook);
                 }
             }
             Hit::SwitchPlugin(i) => {
                 if let Some((name, on, _)) = nth(self, i) {
-                    self.aide.ask("plugins.setEnabled", json!({ "name": name, "enabled": !on }), Ask::Plugins);
+                    self.aide.act("plugins.setEnabled", json!({ "name": name, "enabled": !on }), Ask::Plugins);
                 }
             }
             Hit::RemovePlugin(i) => {
                 if let Some((name, ..)) = nth(self, i) {
-                    self.aide.ask("plugins.uninstall", json!({ "name": name }), Ask::Plugins);
+                    self.aide.act("plugins.uninstall", json!({ "name": name }), Ask::Plugins);
                 }
             }
             _ => return false,

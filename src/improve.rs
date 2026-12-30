@@ -164,7 +164,7 @@ impl State {
             Do::Discard(i) => ("improve.discard", id(self, i)),
         };
         self.brain.page_error.clear();
-        self.aide.ask(method, params, Ask::Improve);
+        self.aide.act(method, params, Ask::Improve);
         true
     }
 
@@ -172,12 +172,13 @@ impl State {
     pub fn save_improve(&mut self) {
         let Some(p) = self.page.as_mut() else { return };
         let Some(path) = p.fields.first().map(|f| f.text.trim().to_string()) else { return };
-        p.fields.clear();
-        if let Kind::Improve(shown) = &mut p.kind {
-            shown.repo = false;
-        }
         self.brain.page_error.clear();
-        self.aide.ask("improve.setRepository", json!({ "path": path }), Ask::Improve);
+        if self.aide.act("improve.setRepository", json!({ "path": path }), Ask::Improve) {
+            p.fields.clear();
+            if let Kind::Improve(shown) = &mut p.kind {
+                shown.repo = false;
+            }
+        }
     }
 
     /// 还没拿到时说什么

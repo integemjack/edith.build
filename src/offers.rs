@@ -109,11 +109,11 @@ impl State {
             Job::Aide(key) => self.aide.tell("改设置", "assistant.settings.update", json!({ key: value })),
             Job::Organize => {
                 let params = self.hooks_at(json!({ "key": "organize", "model": value }));
-                self.aide.ask("hooks.setBuiltin", params, Ask::Hooks);
+                self.aide.act("hooks.setBuiltin", params, Ask::Hooks);
             }
             Job::Improve => {
                 self.brain.page_error.clear();
-                self.aide.ask("improve.setEngine", json!({ "id": value }), Ask::Improve);
+                self.aide.act("improve.setEngine", json!({ "id": value }), Ask::Improve);
             }
             Job::Staff => self.brain.set_staff(value),
             Job::Tool(i) => self.able_assign(i, value),

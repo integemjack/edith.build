@@ -292,10 +292,10 @@ impl State {
             }
             match (want, had) {
                 (Some((id, pw, ph)), _) => {
-                    self.aide.tell("看网页", "browser.container", json!({ "tab": id, "width": w, "height": h }));
-                    self.aide.tell("看网页", "browser.watch", json!({ "tab": id, "width": pw, "height": ph, "sharp": sharp }));
+                    self.aide.ask("browser.container", json!({ "tab": id, "width": w, "height": h }), Ask::Do("看网页"));
+                    self.aide.ask("browser.watch", json!({ "tab": id, "width": pw, "height": ph, "sharp": sharp }), Ask::Do("看网页"));
                 }
-                (None, Some((id, ..))) => self.aide.tell("看网页", "browser.unwatch", json!({ "tab": id })),
+                (None, Some((id, ..))) => self.aide.ask("browser.unwatch", json!({ "tab": id }), Ask::Do("看网页")),
                 _ => {}
             }
         }
@@ -338,7 +338,7 @@ impl State {
         }
         (self.web.shown, self.web.address, self.web.asked) = (true, Default::default(), None);
         if let Some((id, _)) = self.handed().filter(|_| self.aide.connected()) {
-            self.aide.tell("换网页", "browser.select", json!({ "tab": id }));
+            self.aide.ask("browser.select", json!({ "tab": id }), Ask::Do("换网页"));
         }
         self.enter_web();
         if self.web_tabs().is_empty() && self.cards.only.is_none() {

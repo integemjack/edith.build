@@ -38,7 +38,7 @@ pub struct Able {
     due: Option<Instant>,
     /// 从什么时候起在等
     since: Option<Instant>,
-    asked: bool,
+    pub asked: bool,
     pub error: Option<String>,
 }
 
@@ -69,6 +69,11 @@ impl Able {
             self.kinds.iter_mut().filter(|k| waiting(k)).for_each(|k| k["note"] = json!(SILENT));
         }
         self.due = more.then(|| Instant::now() + if long { LONG } else { Duration::from_secs(2) });
+    }
+
+    /// 重连上了：在问的不会回了，再问
+    pub fn again(&mut self) {
+        (self.asked, self.due) = (false, Some(Instant::now()));
     }
 
     pub fn failed(&mut self, why: String) {
@@ -176,7 +181,7 @@ impl State {
             Hit::AbilityOpen(i) => self.list_abilities(Some(i).filter(|i| open != Some(*i)), if fill == Fill::Key { fill } else { Fill::No }),
             Hit::AbilityVoice(n) => {
                 if let Some((value, entry)) = voice(self, n) {
-                    self.aide.ask("capabilities.setOption", json!({ "id": entry, "key": "speechVoice", "value": value }), Ask::Able);
+                    self.aide.act("capabilities.setOption", json!({ "id": entry, "key": "speechVoice", "value": value }), Ask::Able);
                 }
             }
             Hit::AbilityHear(n) => {
@@ -187,7 +192,7 @@ impl State {
             Hit::AbilityVoiceId => self.list_abilities(open, if fill == Fill::Voice { Fill::No } else { Fill::Voice }),
             Hit::AbilityService(i) => {
                 if let Some(e) = self.aide.able.services.get(i) {
-                    self.aide.ask("capabilities.setEnabled", json!({ "id": e["id"], "enabled": e["enabled"] == false }), Ask::Able);
+                    self.aide.act("capabilities.setEnabled", json!({ "id": e["id"], "enabled": e["enabled"] == false }), Ask::Able);
                 }
             }
             Hit::AbilityKey => self.list_abilities(open, if fill == Fill::Key { Fill::No } else { Fill::Key }),
@@ -203,7 +208,7 @@ impl State {
 
     pub fn able_assign(&mut self, i: usize, id: &str) {
         if let Some(kind) = self.aide.able.kinds.get(i) {
-            self.aide.ask("capabilities.setModel", json!({ "kind": kind["kind"], "id": id }), Ask::Able);
+            self.aide.act("capabilities.setModel", json!({ "kind": kind["kind"], "id": id }), Ask::Able);
         }
     }
 
@@ -211,16 +216,17 @@ impl State {
     pub fn save_ability(&mut self) {
         let Some(Page { kind: Kind::Abilities { open, fill }, fields, .. }) = &self.page else { return };
         let (open, fill, typed) = (*open, *fill, fields.first().map_or("", |f| f.text.trim()).to_string());
-        if typed.is_empty() || !self.aide.connected() {
+        if typed.is_empty() {
             return;
         }
-        if fill == Fill::Key {
-            self.aide.ask("services.install", json!({ "id": "volcspeech", "secret": typed }), Ask::Able);
-        } else if let Some(kind) = open.and_then(|i| self.aide.able.kinds.get(i)) {
-            let params = json!({ "id": kind["voice"]["entry"], "key": "speechVoice", "value": typed });
-            self.aide.ask("capabilities.setOption", params, Ask::Able);
+        let (method, params) = match open.and_then(|i| self.aide.able.kinds.get(i)) {
+            _ if fill == Fill::Key => ("services.install", json!({ "id": "volcspeech", "secret": typed })),
+            Some(kind) => ("capabilities.setOption", json!({ "id": kind["voice"]["entry"], "key": "speechVoice", "value": typed })),
+            None => return,
+        };
+        if self.aide.act(method, params, Ask::Able) {
+            self.list_abilities(open, Fill::No);
         }
-        self.list_abilities(open, Fill::No);
     }
 
     /// 念话那项展开后，模型下面的一段：选音色。回画到哪了

@@ -134,12 +134,12 @@ impl State {
     pub fn look_page(&mut self) {
         let b = &mut self.brain;
         match self.page.as_ref().map(|p| &p.kind) {
-            Some(Kind::Agents | Kind::Improve(_)) => {
+            Some(Kind::Agents | Kind::Improve(_) | Kind::Stops) => {
                 b.look_usual();
                 b.look_own();
                 b.look_stops();
             }
-            Some(Kind::Tools { .. }) => {
+            Some(Kind::Tools { .. } | Kind::Server(_)) => {
                 b.look_tools();
                 b.look_defs();
             }
@@ -426,18 +426,13 @@ impl State {
         self.corner(x + sw - 14.0, y + 12.0, "关闭", Hit::ClosePicker, look::SOFT, quads);
 
         let area = [split + 1.0, y + HEAD + 1.0, sw - LEFT - 1.0, sh - HEAD - 2.0];
-        let near = self.tab == Tab::General;
-        if !near && !self.in_reach() {
+        if self.tab != Tab::General && !self.in_reach() {
             let why = if self.place.is_none() { "先打开一个目录，连上那里的 EDITH 才看得到" } else if self.brain.connected() { "那台机器上的 EDITH 旧了，还不会这个：等它更新" } else { "还没连上那里的 EDITH，连上了才看得到" };
             self.words(why, 13.0, false, area[0] + 24.0, area[1] + 20.0, area[2] - 48.0, NO_CLIP, look::DIM);
             return;
         }
         let rails = self.rail_count();
-        if near {
-            self.draw_page(area, quads);
-        } else {
-            self.draw_held(|st| st.draw_page(area, quads));
-        }
+        self.draw_page(area, quads);
         self.draw_rails(rails, quads);
     }
 
@@ -593,7 +588,7 @@ impl State {
         }
         let mut left = x + w - 14.0;
         if self.linked() {
-            self.draw_held(|st| left = st.buttons(left, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads));
+            left = self.buttons(left, y + 12.0, &[("看看有什么", look::FILL3, Hit::Bring)], clip, quads);
         }
         self.words("从 Friday、Claude Code、Codex 这些导入", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
         self.words("对话、模型、记忆、设置、MCP 服务、技能；找的是大脑那台机器上的", 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
@@ -609,7 +604,7 @@ impl State {
         };
         self.words("它们里头有新的时", 14.0, false, x + 14.0, y + 7.0, left - x - 28.0, clip, look::INK);
         self.words(detail, 11.5, false, x + 14.0, y + 28.0, left - x - 28.0, clip, look::FAINT);
-        self.draw_held(|st| st.draw_space(x, y + row, w, clip, quads));
+        self.draw_space(x, y + row, w, clip, quads);
     }
 
     fn space_height(&self) -> f32 {

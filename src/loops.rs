@@ -109,7 +109,7 @@ impl State {
     pub fn press_loop(&mut self, hit: Hit) -> bool {
         if let Hit::Startup = hit {
             let on = self.aide.startup != Some(true);
-            self.aide.ask("loops.setStartup", json!({ "on": on }), Ask::Loops);
+            self.aide.act("loops.setStartup", json!({ "on": on }), Ask::Loops);
             return true;
         }
         let (Hit::LoopPause(i) | Hit::LoopRun(i) | Hit::LoopRemove(i)) = hit else { return false };
@@ -120,7 +120,7 @@ impl State {
             Hit::LoopRun(_) => ("loops.runNow", json!({ "id": id })),
             _ => ("loops.remove", json!({ "id": id })),
         };
-        self.aide.ask(method, params, Ask::Loops);
+        self.aide.act(method, params, Ask::Loops);
         true
     }
 

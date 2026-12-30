@@ -236,7 +236,7 @@ impl State {
                 self.pop_with(gears(on, self.lapses()), String::new(), None);
             }
             Hit::AfterBoot(also) => {
-                self.aide.ask("loops.setStartup", json!({ "on": true }), Ask::Boot);
+                self.aide.act("loops.setStartup", json!({ "on": true }), Ask::Boot);
                 if also {
                     self.press_next(Hit::AutoNext(true), o);
                 }

@@ -99,10 +99,8 @@ impl State {
                 let id = id(self, i);
                 let Some(shown) = self.prompted() else { return true };
                 shown.laid = None;
-                shown.open = Some(id.clone()).filter(|id| shown.open.as_ref() != Some(id));
-                if shown.open.is_some() {
-                    self.aide.ask("prompts.changes", json!({ "id": id }), Ask::PromptChanges(id));
-                }
+                shown.open = Some(id).filter(|id| shown.open.as_ref() != Some(id));
+                self.aide.opened = None;
                 return true;
             }
             Do::Auto => ("prompts.setAutoRollback", json!({ "value": self.aide.prompts["autoRollback"] != true })),
@@ -112,7 +110,7 @@ impl State {
             Do::Back(i) => ("prompts.rollback", json!({ "id": id(self, i) })),
         };
         self.brain.page_error.clear();
-        self.aide.ask(method, params, Ask::Prompts);
+        self.aide.act(method, params, Ask::Prompts);
         true
     }
 
@@ -145,10 +143,11 @@ impl State {
             shown.laid = Some((w, laid));
         }
         // 窗口宽度变了：再要一份重新折
-        let again = shown.open.clone().filter(|_| shown.laid.as_ref().is_some_and(|l| l.0 != w));
+        let stale = shown.laid.as_ref().is_some_and(|l| l.0 != w);
         let (all, open) = (shown.all, shown.open.clone());
         let laid = shown.laid.take().map_or_else(|| vec![(' ', "正在看…".to_string(), false)], |l| l.1);
-        if let Some(id) = again {
+        if let Some(id) = open.clone().filter(|_| self.aide.connected() && (stale || self.aide.opened != open)) {
+            self.aide.opened = open.clone();
             self.aide.ask("prompts.changes", json!({ "id": id }), Ask::PromptChanges(id));
         }
 

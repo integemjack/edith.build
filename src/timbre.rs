@@ -197,8 +197,9 @@ impl State {
         let here = matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Timbre(_)));
         match done {
             Ok(name) => {
-                self.aide.ask("assistant.settings.update", json!({ "voice": name }), Ask::Do("换声音"));
-                self.say(format!("加好了，以后用「{name}」念"));
+                if self.aide.order("换声音", "assistant.settings.update", json!({ "voice": name })) {
+                    self.say(format!("加好了，以后用「{name}」念"));
+                }
                 if here {
                     self.back_to_list();
                 }
@@ -272,6 +273,9 @@ impl State {
             return;
         }
         self.brain.page_error.clear();
+        if !self.aide.connected() {
+            return self.aide.put_off();
+        }
         let file = if ending(&path) == "gguf" { "voice.gguf" } else { "audio.wav" };
         let (tx, ready) = channel();
         let proxy = self.proxy.clone();
@@ -289,6 +293,9 @@ impl State {
         }
         if self.aide.on_call() {
             return self.say("正在和它说话，挂断了再试听".into());
+        }
+        if !self.aide.connected() {
+            return self.aide.put_off();
         }
         self.reading = None;
         self.aide.tries += 1;
@@ -358,7 +365,7 @@ impl State {
             }
             Hit::PickVoice(i) => {
                 let name = i.checked_sub(1).and_then(|i| voices(self.aide.speech()).get(i).cloned()).unwrap_or_default();
-                self.aide.ask("assistant.settings.update", json!({ "voice": name }), Ask::Do("换声音"));
+                self.aide.tell("换声音", "assistant.settings.update", json!({ "voice": name }));
             }
             Hit::TryVoice(i) => {
                 let name = i.checked_sub(1).and_then(|i| voices(self.aide.speech()).get(i).cloned()).unwrap_or_default();
@@ -366,8 +373,8 @@ impl State {
             }
             Hit::DropVoice(i) => {
                 if let Some(name) = voices(self.aide.speech()).get(i).filter(|n| self.aide.mine(n)).cloned() {
-                    self.aide.ask("powers.deleteVoice", json!({ "name": name }), Ask::Do("删声音"));
-                    self.aide.ask("assistant.settings.update", json!({ "voice": "" }), Ask::Do("换声音"));
+                    self.aide.tell("删声音", "powers.deleteVoice", json!({ "name": name }));
+                    self.aide.tell("换声音", "assistant.settings.update", json!({ "voice": "" }));
                 }
             }
             _ => return false,

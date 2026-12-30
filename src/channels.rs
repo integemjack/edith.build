@@ -136,7 +136,7 @@ impl State {
             Hit::ChannelCode | Hit::ChannelFlip(_) | Hit::ChannelUnpin | Hit::Unbind(_) => {
                 let Some(c) = self.room().cloned() else { return true };
                 match hit {
-                    Hit::ChannelCode => self.aide.ask("assistant.channels.bindCode", json!({ "id": c["id"] }), Ask::Code(text(&c, "id").into())),
+                    Hit::ChannelCode => _ = self.aide.act("assistant.channels.bindCode", json!({ "id": c["id"] }), Ask::Code(text(&c, "id").into())),
                     Hit::ChannelFlip("calls") => {
                         self.aide.tell("改设置", "assistant.channels.update", json!({ "id": c["id"], "options": { "calls": c["calls"] != true } }));
                     }

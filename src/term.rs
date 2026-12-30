@@ -1188,7 +1188,7 @@ impl State {
     }
 
     pub fn end_job(&mut self, id: &str) {
-        self.aide.ask("term.close", json!({ "id": id }), crate::aide::Ask::Do("停掉"));
+        self.aide.order("停掉", "term.close", json!({ "id": id }));
     }
 
     /// 终端那张卡片打开；单独开着的叫到前面

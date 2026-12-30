@@ -77,6 +77,10 @@ impl State {
                     self.say("正在用麦克风，停了再登记".into());
                     return true;
                 }
+                if !self.aide.connected() {
+                    self.aide.put_off();
+                    return true;
+                }
                 self.stop_enroll();
                 if !matches!(self.page.as_ref().map(|p| &p.kind), Some(Kind::Print)) {
                     self.sheet(Page::new(Kind::Print));
@@ -91,7 +95,7 @@ impl State {
                 self.aide.enroll = Some(e);
             }
             Hit::PrintDo(what) => {
-                self.aide.ask("voice.print", json!({ "do": what }), Ask::Print);
+                self.aide.act("voice.print", json!({ "do": what }), Ask::Print);
             }
             _ => return false,
         }

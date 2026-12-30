@@ -76,12 +76,12 @@ impl State {
             Do::Adopt => ("storage.adoptModels", json!({})),
             Do::Go => {
                 self.brain.page_error.clear();
-                self.aide.ask("storage.restart", json!({}), Ask::Restart);
+                self.aide.act("storage.restart", json!({}), Ask::Restart);
                 return true;
             }
         };
         self.brain.page_error.clear();
-        self.aide.ask(method, params, Ask::Storage);
+        self.aide.act(method, params, Ask::Storage);
         true
     }
 

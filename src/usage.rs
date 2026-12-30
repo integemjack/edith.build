@@ -354,8 +354,9 @@ impl State {
             Ok(Ok(token)) => {
                 let (k, params) = (k.clone(), json!({ "name": name, "value": token }));
                 self.aide.usage.signing = None;
-                self.aide.usage.asking.insert(k.clone());
-                self.aide.ask("secrets.set", params, Ask::Console(k.0, k.1));
+                if self.aide.act("secrets.set", params, Ask::Console(k.0.clone(), k.1.clone())) {
+                    self.aide.usage.asking.insert(k);
+                }
             }
             end => {
                 self.aide.usage.signing = None;
@@ -378,7 +379,7 @@ impl State {
     /// 输入框下面写着的模型：鼠标停在上面就记着，浮条由 draw_tip 画。问不了还剩多少的回 false
     pub fn hover_usage(&mut self, m: &Model, r: [f32; 4]) -> bool {
         self.aide.usage.shown = key(m);
-        let Some(k) = key(m).filter(|_| self.brain.manage && self.aide.connected()) else { return false };
+        let Some(k) = key(m).filter(|_| self.brain.manage && self.aide.linked()) else { return false };
         if self.over(r) {
             self.tip = Some((String::new(), r));
             self.aide.usage.over = Some((k, self.brain.model_name(m), shop(&m.url)));
@@ -393,7 +394,7 @@ impl State {
 
     /// 一家的额度画在菜单上面：几条进度，要说明的（查不了的没有）
     fn shop_usage(&self, m: &Model, room: f32) -> (Vec<Bar>, Vec<(String, bool)>) {
-        let Some(k) = key(m).filter(|_| self.aide.connected()) else { return Default::default() };
+        let Some(k) = key(m).filter(|_| self.aide.linked()) else { return Default::default() };
         let (at, asking) = (now(), self.aide.usage.asking.contains(&k));
         let Some(v) = self.aide.usage.seen.get(&k) else { return (Vec::new(), if asking { vec![("正在查…".into(), false)] } else { Vec::new() }) };
         let all = bars(v, at);

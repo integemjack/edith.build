@@ -271,7 +271,9 @@ impl State {
         if !source.is_empty() {
             params["source"] = json!(source);
         }
-        self.aide.ask(if after { "models.use" } else { "models.download" }, params, Ask::Do("下模型"));
+        if !self.aide.order("下模型", if after { "models.use" } else { "models.download" }, params) {
+            return;
+        }
         if after {
             self.say("下好了就用它".into());
         }

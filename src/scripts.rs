@@ -122,9 +122,8 @@ impl State {
             let page = self.page.as_mut().unwrap();
             page.fields[TAKES].set("{ \"type\": \"object\", \"properties\": { \"text\": { \"type\": \"string\", \"description\": \"要处理的字\" } } }");
             page.fields[TRY].set("{ \"text\": \"hello\" }");
-        } else {
-            self.aide.ask("tools.scriptVersions", json!({ "name": name }), Ask::ScriptBefore(name));
         }
+        self.aide.opened = None;
     }
 
     /// 把这一版填进去
@@ -167,11 +166,23 @@ impl State {
         }
         // 代码的头尾照写的留着
         let params = json!({ "manifest": manifest, "code": fields[CODE].text });
-        self.aide.busy = true;
-        self.aide.ask("tools.saveScript", params, Ask::ScriptSave(name));
+        self.aide.busy = self.aide.act("tools.saveScript", params, Ask::ScriptSave(name));
     }
 
     pub fn follow_script(&mut self) {
+        self.hear_script();
+        // 以前的几版：打开了、又存了一版、断过，都要一遍
+        let name = match self.page.as_ref().map(|p| &p.kind) {
+            Some(Kind::Script(script)) if self.aide.connected() => Some(script.name.clone()).filter(|name| !name.is_empty() && self.aide.opened.as_ref() != Some(name)),
+            _ => None,
+        };
+        if let Some(name) = name {
+            self.aide.opened = Some(name.clone());
+            self.aide.ask("tools.scriptVersions", json!({ "name": name }), Ask::ScriptBefore(name));
+        }
+    }
+
+    fn hear_script(&mut self) {
         let Some(news) = self.aide.ran.take() else { return };
         let Some(Kind::Script(script)) = self.page.as_mut().map(|p| &mut p.kind) else {
             self.aide.busy &= !matches!(news, (_, News::Saved(_)));
@@ -186,11 +197,11 @@ impl State {
                     Err(e) => self.brain.page_error = e,
                     Ok(v) => {
                         script.ran = Some((v["passed"] == true, v["summary"].as_str().unwrap_or("").into()));
-                        script.name = name.clone();
+                        script.name = name;
                         let p = self.page.as_mut().unwrap();
                         p.fields.truncate(NAME);
                         p.focus = p.focus.min(NAME - 1);
-                        self.aide.ask("tools.scriptVersions", json!({ "name": name }), Ask::ScriptBefore(name));
+                        self.aide.opened = None;
                     }
                 }
             }
@@ -213,12 +224,12 @@ impl State {
             }
             Hit::SwitchScript(i) => {
                 if let Some(t) = nth(self, i) {
-                    self.aide.ask("tools.setEnabled", json!({ "name": t["name"], "enabled": t["enabled"] == false }), Ask::Do("改开关"));
+                    self.aide.tell("改开关", "tools.setEnabled", json!({ "name": t["name"], "enabled": t["enabled"] == false }));
                 }
             }
             Hit::RemoveScript(i) => {
                 if let Some(t) = nth(self, i) {
-                    self.aide.ask("tools.deleteScript", json!({ "name": t["name"] }), Ask::Do("删"));
+                    self.aide.tell("删", "tools.deleteScript", json!({ "name": t["name"] }));
                 }
             }
             Hit::ScriptIn(to) | Hit::ScriptMay(to) => {

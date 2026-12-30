@@ -37,6 +37,7 @@ use crate::{keys_w, look, quiz, wrap, Hit, Opts, State, UserEvent, TEXT_X};
 const BATCH: usize = 60;
 /// 说着话的卡片里，图标占多宽
 const TALK: f32 = 30.0;
+const GONE: &str = "后台程序断开了，再试一次";
 /// 连着多久算稳：这之后断了自己再接
 const STEADY: std::time::Duration = std::time::Duration::from_secs(60);
 /// 那台没装助手：换目录时隔这么久才再看一眼
@@ -450,7 +451,8 @@ pub struct Aide {
     again: Option<Instant>,
     /// 什么时候看出来那台没装的
     lacked: Option<Instant>,
-    asked: HashMap<u64, Ask>,
+    /// 等着回音的；是不是人点了要做的（act）
+    asked: HashMap<u64, (Ask, bool)>,
     /// 那台机器上开着的终端；它们说的、接上了的，等着交给 term.rs
     /// 断线时留着，接上了换成新的
     pub terminals: Vec<Value>,
@@ -561,6 +563,8 @@ pub struct Aide {
     pub hooks: Value,
     pub plugged: bool,
     pub busy: bool,
+    /// 页上点开的那个（哪一版提示词、哪个脚本）的细处要过了没有：断过的再要
+    pub opened: Option<String>,
     pub news: Option<News>,
     /// 绑定码：哪个聊天工具、几位数
     pub code: Option<(String, String)>,
@@ -932,8 +936,19 @@ impl Aide {
     pub fn ask(&mut self, method: &str, params: Value, what: Ask) {
         if let Some(conn) = self.conn.as_mut() {
             let id = conn.request(method, params);
-            self.asked.insert(id, what);
+            self.asked.insert(id, (what, false));
         }
+    }
+
+    /// 点了要后台程序去做的一件事：断着的、没等到回音就断的都说一声，不悄悄丢；没送出去回 false（同 Brain::order）
+    pub fn act(&mut self, method: &str, params: Value, what: Ask) -> bool {
+        let Some(conn) = self.conn.as_mut().filter(|_| self.status.is_empty()) else {
+            self.put_off();
+            return false;
+        };
+        let id = conn.request(method, params);
+        self.asked.insert(id, (what, true));
+        true
     }
 
     /// 跟它说一句
@@ -1061,14 +1076,9 @@ impl Aide {
         self.order(what, method, params);
     }
 
-    /// 点了要后台程序去做的一件事：断着的不悄悄丢，说一声，回 false（同 Brain::order）
+    /// 只看成没成的
     pub fn order(&mut self, what: &'static str, method: &str, params: Value) -> bool {
-        let sent = self.connected();
-        match sent {
-            true => self.ask(method, params, Ask::Do(what)),
-            false => self.put_off(),
-        }
-        sent
+        self.act(method, params, Ask::Do(what))
     }
 
     /// 刚点的那下做不了：说为什么；连过的马上再去连（它自己退了的本来不追着连）
@@ -1097,6 +1107,8 @@ impl Aide {
         (self.improved, self.startup) = (false, None);
         (self.looped, self.powered, self.plugged, self.stocked, self.busy, self.voiceless, self.seen) = (false, false, false, false, false, false, None);
         (self.stored, self.sized, self.marked, self.watching) = (false, false, false, None);
+        self.able.again();
+        self.opened = None;
         match conn {
             Ok(conn) => {
                 self.conn = Some(conn);
@@ -1133,7 +1145,7 @@ impl Aide {
         while let Some(message) = self.conn.as_ref().and_then(|c| c.rx.try_recv().ok()) {
             match message {
                 Incoming::Reply { id, result } => {
-                    if let Some(what) = self.asked.remove(&id) {
+                    if let Some((what, _)) = self.asked.remove(&id) {
                         self.answered(what, result);
                     }
                 }
@@ -1157,13 +1169,15 @@ impl Aide {
                     }
                     let mut lost: Vec<_> = std::mem::take(&mut self.asked).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
-                    let gone = || Some(Err((0, "后台程序断开了，再试一次".into())));
                     let mut told = Vec::new();
-                    for (_, what) in lost {
+                    for (_, (what, act)) in lost {
                         match what {
-                            Ask::Bring => self.bring = gone(),
-                            Ask::Brought => self.brought = gone(),
                             Ask::Tell(text) => told.push(text),
+                            // 填的那页在等：写在那页上
+                            Ask::Bring | Ask::Brought | Ask::PluginLook | Ask::PluginInstall | Ask::HooksSave | Ask::ScriptSave(_) | Ask::Console(..) => {
+                                self.answered(what, Err((0, GONE.into())));
+                            }
+                            _ if act => self.note = Some(crate::brain::UNSURE.into()),
                             _ => {}
                         }
                     }
@@ -1171,10 +1185,10 @@ impl Aide {
                         self.crew.told = Some(Err((told.join(" "), crate::crew::UNSURE.into())));
                     }
                     self.hold_words();
-                    self.added = Some(Err("后台程序断开了，再试一次".into()));
+                    self.added = Some(Err(GONE.into()));
                     self.trying = None;
-                    self.read = Some((self.tries, Err((0, "后台程序断开了，再试一次".into()))));
-                    self.hunted = Some((self.hunts, Err((0, "后台程序断开了，再试一次".into()))));
+                    self.read = Some((self.tries, Err((0, GONE.into()))));
+                    self.hunted = Some((self.hunts, Err((0, GONE.into()))));
                     self.stop_talk();
                     self.dictated = Some(json!({ "active": false, "error": "后台程序断开了" }));
                     self.enrolled.push(json!({ "active": false, "error": "后台程序断开了" }));
@@ -1463,7 +1477,7 @@ impl Aide {
 
     /// 往上翻到头了：再要一批
     fn load_older(&mut self) {
-        if self.older && !self.asked.values().any(|a| matches!(a, Ask::History)) && let Some(at) = self.entries.first().map(|e| e.at.clone()) {
+        if self.older && !self.asked.values().any(|a| matches!(a.0, Ask::History)) && let Some(at) = self.entries.first().map(|e| e.at.clone()) {
             self.ask("assistant.history", json!({ "before": at, "limit": BATCH }), Ask::History);
         }
     }
@@ -1478,7 +1492,7 @@ impl Aide {
 
     pub fn hang_up(&mut self) {
         if self.talk.is_some() {
-            self.tell("挂断", "voice.stop", json!({}));
+            self.ask("voice.stop", json!({}), Ask::Do("挂断"));
         }
         self.stop_talk();
     }
@@ -1736,7 +1750,7 @@ impl State {
             self.update_aide(o);
             let now = self.brain.current().filter(|_| self.focused && self.page.is_none() && !self.card_full()).map(str::to_string);
             if now != self.aide.seen {
-                self.aide.tell("报在看哪段", "assistant.presence", json!({ "conversationID": now }));
+                self.aide.ask("assistant.presence", json!({ "conversationID": now }), Ask::Do("报在看哪段"));
                 self.aide.seen = now;
             }
         }
@@ -2515,6 +2529,44 @@ for line in sys.stdin:
         assert_eq!(a.crew.told.take(), Some(Err(("快点 再看看乙".into(), crate::crew::UNSURE.into()))));
     }
 
+    /// 点了、没等到回音就断的：说一声；填着的那页写在页上，不一直「正在…」
+    #[cfg(unix)]
+    #[test]
+    fn what_was_pressed_is_never_lost_silently() {
+        use crate::brain::{COMING, UNSURE};
+        let lost = |press: &dyn Fn(&mut Aide)| {
+            let mut a = Aide::default();
+            (a.able.asked, a.opened) = (true, Some("甲".into()));
+            a.attach(Conn::spawn("sh", &["-c".into(), "read a; read b".into()], &[], "没回就断".into(), || {}));
+            assert!(!a.able.asked && a.opened.is_none(), "上一条线上问的不会回了");
+            // 还没握完手：不送
+            assert_eq!((a.act("x", json!({}), Ask::Hooks), a.note.take().as_deref()), (false, Some(COMING)));
+            a.status.clear();
+            press(&mut a);
+            until(&mut a, "断了", |a| a.conn.is_none());
+            a
+        };
+        let act = |what: fn() -> Ask| lost(&|a| assert!(a.act("x", json!({}), what())));
+        for what in [|| Ask::Hooks, || Ask::Plugins, || Ask::Able, || Ask::Do("改设置")] as [fn() -> Ask; 4] {
+            assert_eq!(act(what).note.take().as_deref(), Some(UNSURE));
+        }
+        // 自己去问的，没人点过
+        assert_eq!(lost(&|a| a.ask("hooks.state", json!({}), Ask::Hooks)).note, None);
+        // 填着的那几页在等：写在页上，不再说一遍
+        let said = |a: Aide| match (a.news, a.ran) {
+            (Some(News::Found(Err(e)) | News::Installed(Err(e)) | News::Saved(e)), None) => (e, a.note),
+            (None, Some((_, crate::scripts::News::Saved(Err(e))))) => (e, a.note),
+            _ => panic!("没说"),
+        };
+        for what in [|| Ask::PluginLook, || Ask::PluginInstall, || Ask::HooksSave, || Ask::ScriptSave("甲".into())] as [fn() -> Ask; 4] {
+            assert_eq!(said(act(what)), (GONE.into(), None));
+        }
+        // 断着点的：没送出去，不记着
+        let mut a = act(|| Ask::Hooks);
+        a.again = Some(Instant::now());
+        assert_eq!((a.act("x", json!({}), Ask::Hooks), a.note.take().as_deref(), a.asked.len()), (false, Some(COMING), 0));
+    }
+
     /// 点派子智能体的那行，找到的是它派的那几个；有的服务每一轮的调用都从头编号，不能认到别的轮去
     #[test]
     fn a_row_leads_to_the_helpers_it_sent() {
@@ -2899,7 +2951,7 @@ for line in sys.stdin:
     fn says_what_cannot_be_done_now() {
         use crate::brain::{COMING, LATER};
         let mut a = Aide::default();
-        let mut press = |a: &mut Aide| (a.order("改设置", "x", json!({})), a.note.take());
+        let press = |a: &mut Aide| (a.order("改设置", "x", json!({})), a.note.take());
         assert_eq!(press(&mut a), (false, Some(COMING.into())));
         assert_eq!(a.awaits("空的"), "正在连…");
         // 它自己退了，没在连：点一下就去连
