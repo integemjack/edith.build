@@ -11,8 +11,9 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes};
 
 use crate::State;
-use crate::brain::{Attachment, Blank};
-use crate::proto::Conn;
+use crate::brain::{Attachment, Blank, Brain};
+use crate::haul::Haul;
+use crate::places::Place;
 use crate::roster::Look;
 
 /// 最多记几段会话的（旧的先丢）
@@ -138,10 +139,22 @@ fn turn(shut: &mut BTreeSet<String>, key: &str) {
 /// 按了发送、还发不了的一句：在哪段（还没说过话的那段认编号）、什么样子
 pub struct Eager {
     pub of: String,
-    blank: Option<Blank>,
+    pub blank: Option<Blank>,
     pub text: String,
-    files: usize,
-    later: bool,
+    pub files: usize,
+    pub later: bool,
+}
+
+impl Eager {
+    /// 问要不要丢时怎么叫它
+    pub fn said(&self) -> String {
+        if self.text.trim().is_empty() { "看看附件".into() } else { self.text.clone() }
+    }
+}
+
+/// 新对话那页写着的记在哪
+fn page(p: &Place) -> String {
+    format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir)
 }
 
 /// 写了一半的：字、附件
@@ -171,7 +184,7 @@ impl Kept {
         self.data.me.clone()
     }
 
-    fn put(&mut self, key: &str, text: &str) {
+    pub fn put(&mut self, key: &str, text: &str) {
         if self.data.drafts.iter().any(|d| d.0 == key && d.1 == text) {
             return;
         }
@@ -201,15 +214,15 @@ impl Kept {
         }
     }
 
-    fn draft(&self, key: &str) -> &str {
+    pub fn draft(&self, key: &str) -> &str {
         self.data.drafts.iter().find(|d| d.0 == key).map_or("", |d| &d.1)
     }
 
-    fn files(&self, key: &str) -> &[Attachment] {
+    pub fn files(&self, key: &str) -> &[Attachment] {
         self.data.files.iter().find(|f| f.0 == key).map_or(&[], |f| &f.1)
     }
 
-    fn hold(&mut self, key: &str, files: &[Attachment]) {
+    pub fn hold(&mut self, key: &str, files: &[Attachment]) {
         self.data.files.retain(|f| f.0 != key);
         if !files.is_empty() {
             self.data.files.push((key.into(), files.to_vec()));
@@ -227,6 +240,46 @@ impl Kept {
         if had && now.path.is_some() {
             self.save();
         }
+        had
+    }
+
+    /// 走开了的那段收着的一句，能发了就发，还要等的还回来。又改了、有附件没传成的不替人发，回 false
+    pub fn press(&mut self, e: Eager, brain: &mut Brain) -> Result<bool, Eager> {
+        let (text, files) = (self.draft(&e.of).to_string(), self.files(&e.of).to_vec());
+        if text.trim() != e.text.trim() || files.len() != e.files || files.iter().any(|f| f.path.is_none() && !brain.carries(&f.id)) {
+            return Ok(false);
+        }
+        if !brain.connected() || crate::loops::is_loop(&text) || files.iter().any(|f| f.path.is_none()) {
+            return Err(e);
+        }
+        brain.send_there(&e.of, e.blank, text, &files, e.later);
+        self.put(&e.of, "");
+        self.hold(&e.of, &[]);
+        self.save();
+        Ok(true)
+    }
+
+    /// 不等了：没开成的几段，卡片放回去；没说成的几句留着当草稿。有放回去的回 true
+    pub fn put_back(&mut self, place: &Place, brain: &mut Brain) -> bool {
+        let (kids, said, rest) = brain.drop_held();
+        let had = !(kids.is_empty() && said.is_empty() && rest.is_empty());
+        kids.iter().for_each(|id| self.unstart(id));
+        rest.into_iter().for_each(|(id, (text, files))| self.add(&id, &text, files));
+        if !said.is_empty() {
+            let (texts, files): (Vec<_>, Vec<_>) = said.into_iter().unzip();
+            self.add(&page(place), &texts.join("\n\n"), files.concat());
+        }
+        had
+    }
+
+    /// 走开以后没做成、还回来的，都进草稿。有的话回 true
+    pub fn take_back(&mut self, place: &Place, brain: &mut Brain) -> bool {
+        let said = brain.returned.take().map(|text| (page(place), (text, std::mem::take(&mut brain.files).into_iter().filter_map(|f| f.path).collect())));
+        let all: Vec<_> = std::mem::take(&mut brain.unsaid).into_iter().chain(said).collect();
+        let lost = std::mem::take(&mut brain.lost);
+        lost.iter().for_each(|id| self.unstart(id));
+        let had = !(all.is_empty() && lost.is_empty());
+        all.into_iter().for_each(|(key, (text, files))| self.add(&key, &text, files));
         had
     }
 
@@ -575,7 +628,7 @@ impl State {
             // 等着打开的那段：这会儿打的字就是给它的
             _ if self.to_open().is_some() => self.to_open().unwrap_or_default(),
             (Some(id), _) if !self.brain.blank() => id.to_string(),
-            (_, Some(p)) => format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir),
+            (_, Some(p)) => page(p),
             _ => String::new(),
         }
     }
@@ -609,9 +662,11 @@ impl State {
             if self.composer.text != text {
                 self.composer.set(text);
             }
-            let of = self.draft_key();
+            // 等着打开的那段不是新对话
+            let (of, new) = (self.draft_key(), self.to_open().is_none());
+            let blank = new.then(|| self.brain.blank_here()).flatten();
             self.eager.retain(|e| e.of != of);
-            self.eager.push(Eager { of, blank: self.brain.blank_here(), text: text.into(), files: self.brain.files.len(), later });
+            self.eager.push(Eager { of, blank, text: text.into(), files: self.brain.files.len(), later });
             self.say(why.into());
         }
         true
@@ -626,17 +681,7 @@ impl State {
     pub fn follow_eager(&mut self) {
         for e in std::mem::take(&mut self.eager) {
             if e.of != self.draft_key() {
-                let (text, files) = { let kept = self.kept.borrow(); (kept.draft(&e.of).to_string(), kept.files(&e.of).to_vec()) };
-                // 在别的窗口里改了、发了
-                if text != e.text || files.len() != e.files {
-                    continue;
-                }
-                if !self.brain.connected() || crate::loops::is_loop(&text) || files.iter().any(|f| f.path.is_none()) {
-                    self.eager.push(e);
-                    continue;
-                }
-                self.brain.send_there(&e.of, e.blank, text, &files, e.later);
-                self.done_with(&e.of);
+                self.eager.extend(self.kept.borrow_mut().press(e, &mut self.brain).err());
                 continue;
             }
             // 新对话那页换过一段：选的可能不一样了
@@ -718,11 +763,48 @@ impl State {
         self.brain.unstow(files);
     }
 
-    /// 不在这里了：没传完的附件在后面接着传
-    pub fn haul(&mut self, files: Vec<Attachment>, line: Option<Conn>) {
+    /// 人走开了它也发得出去：正在改的以前的一句、要定时的不行
+    pub fn goes_on(&self, e: &Eager) -> bool {
+        !crate::loops::is_loop(&e.text) && !(self.editing.is_some() && e.of == self.draft_key())
+    }
+
+    /// 人走开了也要做完的，除了只是没传完的附件
+    pub fn owes(&self) -> bool {
+        self.brain.owes() || !self.eager.is_empty()
+    }
+
+    /// 不在这里了：old 手上没做完的、收着的几句、没传完的附件，连着它那条线在后面接着做
+    pub fn leave_behind(&mut self, old: Brain, files: Vec<Attachment>) {
+        let eager = std::mem::take(&mut self.eager);
         if let Some(place) = self.place.clone() {
-            self.fleet.borrow_mut().haul(place, files, line);
+            self.fleet.borrow_mut().hauls.push(Haul::new(place, old, files, eager));
         }
+    }
+
+    /// 后面做着的交得过来：是这个地方，它要发的那段这里没在写别的
+    pub fn takes(&self, h: &Haul) -> bool {
+        let clear = |e: &Eager| match (self.composer.text.as_str(), self.brain.files.len()) {
+            ("", 0) => true,
+            now => now == (&e.text, e.files),
+        };
+        self.place.as_ref() == Some(&h.place) && h.eager.iter().all(|e| e.of != self.draft_key() || clear(e))
+    }
+
+    /// 人又在这里了：后面做着的拿过来，在这里接着
+    pub fn take_up(&mut self, h: Haul) {
+        self.brain.take_up(h.brain);
+        for e in h.eager {
+            if e.of == self.draft_key() {
+                if let Some(b) = &e.blank {
+                    self.brain.blank_again(b);
+                }
+                if self.composer.text.is_empty() && self.brain.files.is_empty() {
+                    self.unpark();
+                }
+            }
+            self.eager.push(e);
+        }
+        self.follow_eager();
     }
 
     /// 打开着的这段写着的。正在改以前的一句：是改之前的那些

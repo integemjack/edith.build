@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::gfx::{self, NO_CLIP, Quad, rgba};
 use crate::text::Src;
 use crate::files::bytes;
+use crate::kept::Eager;
 use crate::places::Place;
 use crate::{Hit, Opts, State, improve, look, machines, peek, prompts, services, wrap};
 
@@ -31,10 +32,17 @@ pub fn loose(now: Loose) -> bool {
     new
 }
 
+pub fn add(all: &mut Loose, more: Loose) {
+    all.iter_mut().zip(more).for_each(|(all, more)| all.extend(more));
+}
+
 /// 退出会丢东西，要先问：终端里还有在跑的、有没存上的、有没取完的
 pub fn holds() -> bool {
     peek::check() || *LOOSE.lock().unwrap() != Loose::default()
 }
+
+/// 怎么走：不在这台机器上了；后面也不接着做了（断开、退出）
+pub type Gone = (bool, bool);
 
 /// 走开就要丢东西、先问着的：去哪（打开那里的哪段）、断开这台、把这台从列表里去掉
 #[derive(Clone)]
@@ -218,7 +226,7 @@ impl State {
                 let loose = LOOSE.lock().unwrap().clone();
                 question("", title.into(), stops(does, &peek::running(), loose), does)
             }
-            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], self.at_stake(true)), "关掉"),
+            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], self.at_stake((true, false))), "关掉"),
             Hit::Away => {
                 let way = self.side.asked.as_ref()?;
                 let (title, does) = match way {
@@ -274,20 +282,26 @@ impl State {
         self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 
-    /// 走开就没了的。还在这台机器上（far 是 false）的：取着的、跟助手说的都接着
-    pub fn at_stake(&self, far: bool) -> Loose {
-        let waits = self.eager.iter().map(|e| if e.text.trim().is_empty() { "看看附件".into() } else { e.text.clone() });
+    /// 走开就没了的。按了发送的、改了没存上的在后面接着做（haul.rs），断开、退出的才算；取着的、跟助手说的，还在这台机器上就接着
+    pub fn at_stake(&self, (far, gone): Gone) -> Loose {
+        let waits = self.eager.iter().filter(|e| gone || !self.goes_on(e)).map(Eager::said);
         let told = far.then(|| self.aide.unsent().ok()).flatten();
-        [
-            self.brain.loses().into_iter().collect(),
-            self.brain.unsent().into_iter().chain(waits).chain(told).collect(),
+        let mut all: Loose = [
+            self.brain.loses().into_iter().filter(|_| gone).collect(),
+            self.brain.unsent().into_iter().filter(|_| gone).chain(waits).chain(told).collect(),
             self.brain.fetch.iter().filter(|_| far).map(|f| f.said()).collect(),
-        ]
+        ];
+        if gone && let Some(host) = self.place.as_ref().and_then(|p| p.host.as_deref()) {
+            add(&mut all, self.fleet.borrow().at_stake(Some(host)));
+        }
+        all
     }
 
-    /// 这么走就不在这台机器上了
-    fn far(&self, way: &Exit) -> bool {
-        !matches!(way, Exit::To(to, _) if self.place.as_ref().is_some_and(|p| p.host == to.host))
+    fn far(&self, way: &Exit) -> Gone {
+        match way {
+            Exit::To(to, _) => (self.place.as_ref().is_none_or(|p| p.host != to.host), false),
+            _ => (true, true),
+        }
     }
 
     /// 走开要丢东西：先问，回 true
@@ -358,7 +372,7 @@ impl State {
                 (Hit::EndShell, _) => self.end_asked(),
                 (Hit::Quit(again), _) => self.quits = Some((again, true)),
                 (Hit::Leave, _) => {
-                    self.let_go_of(true);
+                    self.let_go_of((true, false));
                     self.closing = true;
                 }
                 (Hit::Away, _) => {
@@ -373,13 +387,15 @@ impl State {
         None
     }
 
-    /// 要丢的不要了
-    fn let_go_of(&mut self, far: bool) {
-        self.brain.give_up();
+    /// 要丢的不要了；没发出去的留着当草稿
+    fn let_go_of(&mut self, (far, gone): Gone) {
+        let goes = std::mem::take(&mut self.eager).into_iter().filter(|e| !gone && self.goes_on(e)).collect();
+        self.eager = goes;
         self.brain.fetch.take_if(|_| far);
-        // 没发出去的留着当草稿
-        self.eager.clear();
-        self.put_back_held();
+        if gone {
+            self.brain.give_up();
+            self.put_back_held();
+        }
         if far {
             self.park_aide();
             self.aide.leave();

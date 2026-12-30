@@ -1418,32 +1418,32 @@ impl State {
             (self.menu, self.page, self.back, self.retries) = (None, None, None, 0);
             return self.connect(o, proxy);
         }
-        self.put_back_held();
-        self.eager.clear();
+        self.put_back_said();
         self.park();
         self.wanted = None;
         // 同一台机器上助手还是那个：跟它说了一半的留着
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
         let same = from.is_some() && from == to;
         let kept = same.then(|| self.unsaid());
-        let left = if same { Vec::new() } else { self.brain.undone() };
+        let (owes, left) = (self.owes(), self.brain.undone());
+        let waits = !self.eager.is_empty() || !self.brain.unsent().is_empty();
         if !same {
             self.park_aide();
         }
         // 列表先接着用，那边的到了再换上，不闪一下
-        let here = self.here();
+        let (here, rows) = (self.here(), if owes { self.brain.summaries.clone() } else { Vec::new() });
         let (mut lists, mut board) = (self.brain.hand_lists(here), std::mem::take(&mut self.aide.board));
         let shells = self.aide.terminals.iter().filter(|t| t["conversationID"] == "").cloned().collect();
         self.drop_aide(same);
-        self.line = self.brain.leave();
-        if !same {
-            let line = self.line.take();
-            self.haul(left, line);
-        }
         let mut old = std::mem::replace(&mut self.brain, Brain::new());
         if same {
             self.brain.take_fetch(old.fetch.take());
-            self.brain.tow = std::mem::take(&mut old.tow);
+        }
+        if owes || !same && !left.is_empty() {
+            old.summaries = rows;
+            self.leave_behind(old, left);
+        } else if same {
+            (self.line, self.brain.tow) = (old.leave(), left);
         }
         if let Some((draft, files)) = kept {
             (self.aide.draft, self.brain.aside) = (draft, files);
@@ -1476,7 +1476,16 @@ impl State {
         if self.place.is_none() {
             self.pick_place();
         }
+        // 走开时留在后面做着的：在这里接着，它那条线也接着用
+        let back: Vec<_> = self.fleet.borrow_mut().hauls.extract_if(.., |h| self.place.as_ref() == Some(&h.place)).collect();
+        for mut h in back {
+            self.line = self.line.take().or_else(|| h.brain.leave());
+            self.take_up(h);
+        }
         self.connect(o, proxy);
+        if waits {
+            self.say("没发出去的，在后面接着发".into());
+        }
     }
 
     /// 系统的选文件夹窗口：在主线程起、在别的线程等（在事件处理里等会把窗口的事件卡死）
@@ -5086,6 +5095,9 @@ fn board() -> Result<arboard::Clipboard, arboard::Error> {
 impl App {
     /// 要退了：草稿存下，有准备好的新版本就换上
     fn leaving(&mut self) {
+        if let Some(st) = self.windows.first() {
+            self.fleet.borrow_mut().drop_hauls(&mut st.kept.borrow_mut());
+        }
         for st in &mut self.windows {
             st.put_back_held();
             st.park_aide();

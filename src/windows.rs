@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
+use crate::brain::Brain;
 use crate::cards::Card;
 use crate::fleet::{self, raw};
+use crate::haul::Haul;
 use crate::places::Place;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::text::Src;
@@ -226,9 +228,10 @@ impl App {
         }
         let mut loose = crate::ask::Loose::default();
         for st in &self.windows {
-            loose.iter_mut().zip(st.at_stake(true)).for_each(|(all, own)| all.extend(own));
+            crate::ask::add(&mut loose, st.at_stake((true, true)));
             loose[2].extend(st.putting());
         }
+        crate::ask::add(&mut loose, self.fleet.borrow().at_stake(None));
         if crate::ask::loose(loose) {
             // 正问着的跟着变
             self.windows.iter().filter(|s| s.asking.is_some()).for_each(|s| s.window.request_redraw());
@@ -247,7 +250,7 @@ impl App {
             (st.closing, st.quits) = (false, st.quits.or(Some((false, false))));
         }
         // 别的还开着，关的这个里有会丢的：先问
-        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && s.at_stake(true) != crate::ask::Loose::default()) {
+        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && s.at_stake((true, false)) != crate::ask::Loose::default()) {
             st.closing = false;
             st.ask_first(Hit::Leave);
         }
@@ -272,13 +275,18 @@ impl App {
         }
         self.windows.retain_mut(|st| {
             if st.closing {
-                st.put_back_held();
+                st.put_back_said();
                 let left = st.brain.undone();
                 st.park_aide();
                 st.keep(!sized && st.alone.is_none());
                 st.leave_lists();
-                let line = st.brain.leave();
-                st.haul(left, line);
+                if st.orphaned() {
+                    st.eager.clear(); // 那段没了
+                }
+                if st.owes() || !left.is_empty() {
+                    let old = std::mem::replace(&mut st.brain, Brain::new());
+                    st.leave_behind(old, left);
+                }
             }
             !st.closing
         });
@@ -391,9 +399,23 @@ impl App {
 
     /// 别的机器上的会话：各个窗口不在的那几台后台连着，有变化的给它们
     fn follow_fleet(&mut self) {
+        for st in &mut self.windows {
+            let back: Vec<Haul> = self.fleet.borrow_mut().hauls.extract_if(.., |h| st.takes(h)).collect();
+            back.into_iter().for_each(|h| st.take_up(h));
+        }
         if let Some(st) = self.windows.first() {
             let own = self.windows.iter().flat_map(|s| s.brain.undone());
-            self.fleet.borrow_mut().haul_on(&self.o, &mut st.kept.borrow_mut(), own);
+            let told = self.fleet.borrow_mut().haul_on(&self.o, &mut st.kept.borrow_mut(), own);
+            let at = self.windows.iter().position(|s| s.focused).unwrap_or(0);
+            if let Some(told) = told {
+                self.windows[at].say(told);
+                self.windows[at].window.request_redraw();
+            }
+            // 别的目录的大脑不会来说：发出去的那段自己去取
+            let landed = std::mem::take(&mut self.fleet.borrow_mut().landed);
+            for st in self.windows.iter_mut().filter(|s| s.place.as_ref().is_some_and(|p| landed.contains(&p.host))) {
+                st.brain.look_talks();
+            }
         }
         let full = || self.windows.iter().filter(|s| s.alone.is_none() && !s.closing && s.place.is_some());
         let mut fleet = self.fleet.borrow_mut();

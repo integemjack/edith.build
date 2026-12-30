@@ -102,17 +102,12 @@ impl State {
         all.into_iter().filter_map(one).collect()
     }
 
-    /// 换地方、要退了，还没连上：没开成的几段，卡片放回去；没说成的几句留着当草稿
+    /// 要断开、要退了，还没连上：没开成的几段，卡片放回去；没说成的几句留着当草稿
     pub fn put_back_held(&mut self) {
-        let (kids, said, rest) = self.brain.drop_held();
-        self.put_back_said();
-        let mut kept = self.kept.borrow_mut();
-        kids.iter().for_each(|id| kept.unstart(id));
-        rest.into_iter().for_each(|(id, (text, files))| kept.add(&id, &text, files));
-        if let Some(p) = self.place.as_ref().filter(|_| !said.is_empty()) {
-            let (texts, files): (Vec<_>, Vec<_>) = said.into_iter().unzip();
-            kept.add(&format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir), &texts.join("\n\n"), files.concat());
+        if let Some(place) = &self.place {
+            self.kept.borrow_mut().put_back(place, &mut self.brain);
         }
+        self.put_back_said();
     }
 
     /// 没发成的放回输入框；已经又写了别的就接在前面

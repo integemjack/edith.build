@@ -2021,6 +2021,62 @@ impl Brain {
         self.files.iter().chain(&self.aside).chain(&self.tow).filter(|f| f.path.is_none()).cloned().collect()
     }
 
+    /// 这个附件在传（没传成的就不在了）
+    pub fn carries(&self, id: &str) -> bool {
+        self.files.iter().chain(&self.aside).chain(&self.tow).any(|f| f.id == id)
+    }
+
+    // ---------------- 人走开了，在后面接着做（haul.rs） ----------------
+
+    /// 走开了也得做完的：按了发送没交到的、答了没收下的、改了没存上的
+    pub fn owes(&self) -> bool {
+        let asked = |req: &Req| match req {
+            Req::First(_) | Req::Settle(_) | Req::Branch(_) | Req::Ready(_) | Req::Sense(_) => true,
+            Req::Prefs { sent, .. } => !sent.is_empty(),
+            _ => false,
+        };
+        !(self.held.is_empty() && self.after.is_empty() && self.given.is_empty() && self.unsaved.is_empty()) || self.pending.values().any(asked)
+    }
+
+    /// 人走开了：打开着的放下，只剩没做完的。files 是没传完的附件
+    pub fn leave_behind(&mut self, files: Vec<Attachment>) {
+        (self.conv, self.fetch, self.tow) = (None, None, files);
+        (self.files, self.aside) = (Vec::new(), Vec::new());
+    }
+
+    /// 人又回到这里了：后面那个手上没做完的拿过来，先说的在前
+    pub fn take_up(&mut self, mut old: Brain) {
+        old.reclaim(true);
+        self.held.splice(0..0, old.held);
+        self.after.splice(0..0, old.after);
+        self.unsaved.splice(0..0, old.unsaved);
+        self.unsaid.append(&mut old.unsaid);
+        old.tow.retain(|f| !self.carries(&f.id));
+        self.tow.append(&mut old.tow);
+        if self.ready {
+            self.go_ahead(); // 正等着答的，这里也摆着
+        } else {
+            self.given.splice(0..0, old.given);
+        }
+    }
+
+    /// 连着了，攒着的都接着做
+    fn go_ahead(&mut self) {
+        // 断着时改的先存：收回了「都行」的，排着的话再说就得问了
+        let ids: HashSet<String> = self.unsaved.iter().map(|c| c.id.clone()).collect();
+        ids.iter().for_each(|id| self.ask_prefs(id));
+        self.put_on();
+        // 断开时正在开的几段：到底开没开成，拿同一个编号再来一遍就知道，开过了的大脑不会开两遍
+        std::mem::take(&mut self.held).into_iter().for_each(|f| self.send_off(f));
+        // 断开时没应的几句也是；换成了旧的大脑，问不出说没说过的还回来
+        if !self.once {
+            let doubt = self.after.extract_if(.., |l| l.again).collect();
+            self.bounce(doubt);
+        }
+        let waiting: Vec<String> = self.after.iter().map(|l| l.id.clone()).collect();
+        waiting.iter().for_each(|id| self.go_on(id));
+    }
+
     // ---------------- 改了重发、切分支 ----------------
 
     /// 打开着的会话里的第几条（画着的）能不能改了重发：存好的、没在干活
@@ -2132,11 +2188,15 @@ impl Brain {
     }
 
     pub fn new_conversation(&mut self) {
-        self.start_blank(None);
+        self.start_blank(proto::new_id(), None);
     }
 
-    fn start_blank(&mut self, under: Option<String>) {
-        let id = proto::new_id();
+    /// 回到走开了的那段新对话
+    pub fn blank_again(&mut self, b: &Blank) {
+        self.start_blank(b.id.clone(), b.parent.clone());
+    }
+
+    fn start_blank(&mut self, id: String, under: Option<String>) {
         self.conv = Some(Conv { under, ..Conv::new(id.clone(), true) });
         self.hint.clear();
         self.agents.clear();
@@ -2149,7 +2209,7 @@ impl Brain {
 
     /// 在这段会话下面新开一段
     pub fn new_under(&mut self, parent: &str) {
-        self.start_blank(Some(parent.to_string()));
+        self.start_blank(proto::new_id(), Some(parent.to_string()));
     }
 
     /// 在 parent 下面另开一段做这件事，打开着的还是原来那段。模型空着是默认的；没开成的报在 lost
@@ -2215,6 +2275,9 @@ impl Brain {
     /// 交过去没应的收回来，连上了再交。全部，或者只收等了好一会儿的（要走了：刚交的多半到了，不留第二份）
     fn reclaim(&mut self, all: bool) {
         let late = |say: &Say| all || say.at.elapsed() >= LATE;
+        // 改了的存没存上不知道：连上了再送一回，后来又改的在它后面
+        let sent = self.pending.values_mut().filter(|_| all).filter_map(|req| if let Req::Prefs { sent, .. } = req { Some(std::mem::take(sent)) } else { None });
+        self.unsaved.splice(0..0, sent.flatten().collect::<Vec<_>>());
         let mut left: Vec<(u64, Req)> = self.pending.extract_if(|_, req| match req {
             Req::First(f) | Req::Settle(f) => late(&f.say),
             Req::Branch(l) | Req::Ready(l) | Req::Sense(l) => late(&l.say),
@@ -2270,7 +2333,10 @@ impl Brain {
     }
 
     /// 打开着的是还没说过话的：走开以后还要往里发，凭这个
-    pub fn blank_here(&self) -> Option<Blank> {
+    pub fn blank_here(&mut self) -> Option<Blank> {
+        if self.conv.is_none() {
+            self.new_conversation(); // 一打开的那页还没有编号
+        }
         let conv = self.conv.as_ref().filter(|c| c.blank)?;
         Some(Blank { id: conv.id.clone(), parent: conv.under.clone() })
     }
@@ -3138,9 +3204,6 @@ impl Brain {
             return;
         }
         self.status.clear();
-        // 断着时改的先存：收回了「都行」的，排着的话再说就得问了
-        let ids: HashSet<String> = self.unsaved.iter().map(|c| c.id.clone()).collect();
-        ids.iter().for_each(|id| self.ask_prefs(id));
         self.list();
         self.look_models();
         self.look_commands();
@@ -3149,19 +3212,10 @@ impl Brain {
         if self.space.is_some() {
             self.look_space();
         }
-        self.put_on();
+        self.go_ahead();
         // 取到一半断的、断着时点了要取的、要看的
         self.fetch_on();
         self.look_on();
-        // 断开时正在开的几段：到底开没开成，拿同一个编号再来一遍就知道，开过了的大脑不会开两遍
-        std::mem::take(&mut self.held).into_iter().for_each(|f| self.send_off(f));
-        // 断开时没应的几句也是；换成了旧的大脑，问不出说没说过的还回来
-        if !self.once {
-            let doubt = self.after.extract_if(.., |l| l.again).collect();
-            self.bounce(doubt);
-        }
-        let waiting: Vec<String> = self.after.iter().map(|l| l.id.clone()).collect();
-        waiting.iter().for_each(|id| self.go_on(id));
         // 等着你的、答了没送到的几件：它会再问起的
         self.given.iter_mut().for_each(|g| g.old = true);
         if !self.given.is_empty() || !self.approvals.is_empty() || !self.questions.is_empty() {
@@ -3221,7 +3275,7 @@ impl Brain {
                 Incoming::Closed(why) => {
                     closed = true;
                     self.silent = why == crate::proto::SILENT;
-                    // 不知道到没到的话留着，连上了自己再交；那边认不出说没说过的（旧的大脑）还回来
+                    // 不知道到没到的留着，连上了自己再交；那边认不出说没说过的（旧的大脑）还回来
                     self.reclaim(true);
                     let mut lost: Vec<_> = std::mem::take(&mut self.pending).into_iter().collect();
                     lost.sort_by_key(|l| l.0);
@@ -3230,8 +3284,6 @@ impl Brain {
                         match req {
                             Req::Made { text, .. } => self.returned = Some(text),
                             Req::Tell { text } => told.push(text),
-                            // 存没存上不知道：连上了再送一回，后来又改的在它后面
-                            Req::Prefs { sent, .. } => drop(self.unsaved.splice(0..0, sent)),
                             Req::Check { name } => drop(self.checked.remove(&name)),
                             Req::Login { name } | Req::LoggedIn { name } => {
                                 self.signing.take_if(|s| s.0 == name);
@@ -3723,7 +3775,7 @@ impl Brain {
                 if f.path.is_none()
                     && let Err(e) = self.put(&file)
                 {
-                    self.status = e;
+                    self.refused = Some(e);
                 }
             }
             Req::SaveModel => {
@@ -5689,15 +5741,15 @@ pub mod tests {
         }
     }
 
-    fn shows(b: &Brain) -> Vec<String> {
+    pub fn shows(b: &Brain) -> Vec<String> {
         b.messages().0.iter().zip(b.rows()).map(|(m, rows)| crate::kin::mentions(&format!("{}{}", if m.user { "> " } else { "" }, lines(m, &rows).join("\n"))).0).collect()
     }
 
-    fn idle(b: &Brain) -> bool {
+    pub fn idle(b: &Brain) -> bool {
         b.pending.is_empty() && !b.generating()
     }
 
-    fn say(b: &mut Brain, text: &str) {
+    pub fn say(b: &mut Brain, text: &str) {
         let had = shows(b).len();
         assert!(b.send(text.into(), false));
         until(&mut [b], "做完", |b| idle(b[0]) && shows(b[0]).len() >= had + 2);
@@ -6475,9 +6527,18 @@ pub mod tests {
         assert_eq!(b.loses(), ["目录、模式、思考 · 说甲", "权限、模型 · 说乙"]);
         b.gone("甲");
         assert_eq!(b.loses(), ["权限、模型 · 说乙"]);
+        // 走开了：没回话的也得等，接过去的那个再送一回；只是问一声的不等
+        b.unsaved.clear();
+        assert!(b.owes());
+        let mut c = Brain::new();
+        c.summaries = b.summaries.clone();
+        c.take_up(std::mem::replace(&mut b, Brain::new()));
+        assert_eq!((c.unsaved.len(), c.loses()), (2, vec!["权限 · 说乙".to_string()]));
         // 答应了不要：不再问第二遍
-        b.give_up();
-        assert!(b.loses().is_empty());
+        c.give_up();
+        assert!(c.loses().is_empty() && !c.owes());
+        c.pending.insert(2, Req::Prefs { id: "丙".into(), sent: Vec::new(), again: false });
+        assert!(!c.owes());
     }
 
     /// 断着时换的模型、权限、加的目录：马上写着，翻到别的会话也不丢，连上了存；存不成的说一声，别的照样存
