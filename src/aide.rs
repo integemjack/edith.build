@@ -722,6 +722,13 @@ impl Aide {
         Rest::of(&self.state["rests"]["kind"], &self.state["rests"]["resumeAt"]).filter(|_| self.reacting())
     }
 
+    /// 它这会儿用的是设置里哪一项的：打字的单选了一个就是那个，说话的照「用哪个模型」。停下来等的时候那头会说
+    pub fn engine_key(&self) -> &'static str {
+        let told = self.state["restsKey"].as_str().filter(|_| self.resting().is_some());
+        let typed = told.map_or(!self.on_call() && !crate::proto::text(&self.state["config"], "textEngineID").is_empty(), |key| key == "textEngineID");
+        if typed { "textEngineID" } else { "brainEngineID" }
+    }
+
     /// 派出去还没交回的：几个、里面停在那儿的几个和等什么、最早那个开始多少秒了
     pub fn helpers(&self) -> Option<(usize, Option<(usize, Rest)>, f32)> {
         let all = self.state["helpers"].as_array().filter(|all| !all.is_empty())?;
@@ -2293,12 +2300,18 @@ impl State {
         field.draw(Src::Field(source), r[0] + TEXT_X, r[1] + 12.0, r[3] - 24.0, clip, text, quads, hint, on);
         self.draw_sends(r, (Hit::AideSay, can), stop.then_some((Hit::AideStop, false)), quads);
         self.draw_box_keys(r, stop, true, quads);
-        // 框下面同对话那边：它替你开的会话用哪个模型（同 Friday）
-        let (all, now) = self.choices(Pref::OPENED);
-        if all.len() > 1 {
-            let one = &all[now];
-            let name = if now == 0 && !one.2.is_empty() { &one.2 } else { &one.1 };
-            self.draw_named(&format!("开会话用 {name}"), [r[0] + r[2] - 6.0, r[1] + r[3] + 5.0, r[2] - 24.0], Pref::OPENED, "助手替你开会话时用它；没选就跟新对话一样", quads);
+        // 框下面同对话那边：它自己用哪个、替你开的会话用哪个。两个都写出来，不然容易以为换的是它自己的
+        let mut right = r[0] + r[2] - 6.0;
+        for (lead, pref, about) in [
+            ("开会话用 ", Pref::OPENED, "助手替你开会话时用它；没选就跟新对话一样"),
+            ("助手用 ", Pref::For(Job::Aide(self.aide.engine_key())), "它自己回你、派活都用它；在等额度时换一个，马上接着做"),
+        ] {
+            let (all, now) = self.choices(pref);
+            if all.len() > 1 {
+                let one = &all[now];
+                let name = if now == 0 && !one.2.is_empty() { &one.2 } else { &one.1 };
+                right = self.draw_named(lead, name, [right, r[1] + r[3] + 5.0, r[2] / 2.0 - 12.0], pref, about, quads) - 4.0;
+            }
         }
         if self.chat.near_top(area[3]) {
             self.aide.load_older();
@@ -2829,6 +2842,31 @@ for line in sys.stdin:
         assert!(a.crew.all[1].task.contains("补给它的话：「顺便看看乙」"), "{}", a.crew.all[1].task);
         assert!(a.crew.all[1].reply.contains("看到补的话了"), "{}", a.crew.all[1].reply);
         assert!(std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap().contains("别忘了丙"));
+    }
+
+    /// 它自己在等额度：换了它用的模型，马上用新的接着做，不等到点；替你开的会话用哪个换了不相干
+    #[test]
+    #[ignore = "要 edith、edith-friday 的程序"]
+    fn a_new_model_ends_the_wait() {
+        let mut w = crate::brain::tests::World::new("aide-model");
+        (w.hub, w.fresh) = (true, true);
+        let base = w.base();
+        let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": base, "model": name, "apiKeySecret": "none" });
+        // 同一家的两个：一个用完了，另一个还能用
+        let config = json!({ "defaultEngine": "main", "engines": [engine("main", "used-up"), engine("other", "glm-5.4")], "quotaFallback": "wait" });
+        std::fs::write(w.root.join("home/config.json"), config.to_string()).unwrap();
+        let mut a = open(&w);
+        a.put("只聊天".into(), Vec::new());
+        wait(&mut a, "在等额度", |a| a.resting().is_some());
+        assert_eq!(a.engine_key(), "brainEngineID");
+        a.tell("改设置", "assistant.settings.update", json!({ "sessionEngineID": "other" }));
+        wait(&mut a, "改好了", |a| a.state["config"]["sessionEngineID"] == "other");
+        assert!(a.resting().is_some());
+        a.tell("改设置", "assistant.settings.update", json!({ "brainEngineID": "other" }));
+        wait(&mut a, "接着做完", |a| !a.reacting() && a.resting().is_none());
+        assert!(a.entries.last().is_some_and(|e| e.kind == "assistant" && !e.text.is_empty()), "{:?}", a.entries.last().map(|e| &e.text));
+        let asked = std::fs::read_to_string(w.root.join("requests.jsonl")).unwrap();
+        assert!(asked.contains(r#""model": "glm-5.4""#) || asked.contains(r#""model":"glm-5.4""#));
     }
 
     /// 在等额度的补了两句，大脑忽然没了：起来还是它，两句都在、还能撤回；额度来了接着干，看到留着的那句

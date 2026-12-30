@@ -2198,11 +2198,11 @@ impl State {
             item(self, quads, right, &engine, look::DIM, Hit::Models, true, 200.0);
             return;
         }
-        self.draw_named(&engine, [right, y, right - x - 24.0], Pref::Engine, "", quads);
+        self.draw_named("", &engine, [right, y, right - x - 24.0], Pref::Engine, "", quads);
     }
 
     /// 靠右的一个「名字 ▾」，点了出菜单：窄了只截名字，停上去看全的（about 是另外要说明的）
-    pub fn draw_named(&mut self, name: &str, [right, y, room]: [f32; 3], pref: Pref, about: &str, quads: &mut Vec<Quad>) {
+    pub fn draw_named(&mut self, lead: &str, name: &str, [right, y, room]: [f32; 3], pref: Pref, about: &str, quads: &mut Vec<Quad>) -> f32 {
         let model = self.brain.model_of(match pref {
             Pref::For(Job::Aide(key)) => self.aide.state["config"][key].as_str().unwrap_or(""),
             _ => self.brain.conv.as_ref().map_or("", |c| c.prefs.engine.as_str()),
@@ -2211,7 +2211,7 @@ impl State {
         // 额度用完了、换了一个顶着：写顶着的那个（同 Friday），停上去说是替谁
         let model = self.brain.acting(&chosen).clone();
         let stands = (model.id != chosen.id).then(|| chosen.clone());
-        let named = if stands.is_some() { self.brain.model_name(&model) } else { name.to_string() };
+        let named = format!("{lead}{}", if stands.is_some() { self.brain.model_name(&model) } else { name.to_string() });
         let name = named.as_str();
         self.aide.usage.stands(stands.as_ref());
         let meter = self.aide.usage.meter(&model);
@@ -2249,6 +2249,7 @@ impl State {
             self.explain(name, r, NO_CLIP);
         }
         self.hits.push((r, Hit::Menu(pref)));
+        r[0]
     }
 
     /// 灰色的小「新」：左边、中线
