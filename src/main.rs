@@ -98,6 +98,7 @@ mod peek;
 mod pictures;
 mod plugins;
 mod places;
+mod film;
 mod player;
 mod proto;
 mod quiz;
@@ -439,6 +440,8 @@ enum Hit {
     /// 去看在等你的那段子会话
     KidWaits,
     RetryNow,
+    /// 用系统的程序放：画着的第几个
+    Elsewhere(usize),
     /// 设置 › 通用 › 对话内容：完整 / 精简
     Full(bool),
     /// 别的工具里有新东西时：提一句、直接导入、不管；这回的不要
@@ -897,6 +900,8 @@ struct State {
     player: Option<player::Player>,
     playing: Option<(String, Option<String>)>,
     bars: Vec<([f32; 4], String)>,
+    /// 这一帧画着的声音、视频是哪几个
+    stages: Vec<String>,
     /// 导入分几头：大脑搬完了还要助手搬的（bring.rs）
     rest: Option<bring::Rest>,
     /// 别的工具里有、这里没有的（bring.rs）
@@ -2872,6 +2877,7 @@ impl State {
         let mut over: Vec<Quad> = Vec::new();
         self.hits.clear();
         self.bars.clear();
+        self.stages.clear();
         if let Some(why) = self.brain.refused.take().or_else(|| self.aide.note.take()) {
             self.say(why); // 刚点的那下没做成
         }
@@ -3332,7 +3338,7 @@ impl State {
         self.tell_reader(words);
         (self.text.top, self.text.sheet) = (false, false);
         for path in self.pictures.wanted() {
-            self.brain.read_file(&path);
+            if player::media(&path).is_some() { self.poster(path) } else { self.brain.read_file(&path) }
         }
         self.watch_web();
 
@@ -4002,6 +4008,7 @@ impl App {
             player: None,
             playing: None,
             bars: Vec::new(),
+            stages: Vec::new(),
             rest: None,
             news: None,
             over: None,
@@ -4746,6 +4753,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
                             Some(Hit::StopKids) => st.brain.stop_all(),
                             Some(Hit::RetryNow) if st.at_aide() => st.aide.tell("再试", "assistant.retry", serde_json::json!({})),
                             Some(Hit::RetryNow) => st.brain.retry_now(),
+                            Some(Hit::Elsewhere(n)) => st.elsewhere(n),
                             Some(Hit::Send) => {
                                 let text = st.composer.text.clone();
                                 if st.composer.preedit.is_none() {

@@ -308,7 +308,7 @@ impl Piece {
             Kind::Code { first, last, .. } => (if *first { CODE_HEAD } else { 0.0 }, if *last { CODE_FOOT } else { 0.0 }),
             Kind::Cell { .. } => (CELL_GAP, CELL_GAP),
             Kind::Picture { .. } => (PIC_H + 10.0, 2.0),
-            Kind::Media(_) => (player::HIGH + 6.0, 0.0),
+            Kind::Media(path) => (player::size(path).1 + 6.0, 0.0),
             Kind::Row(_) => (ROW_V, ROW_V),
             Kind::Detail { first } => (if *first { 8.0 } else { 2.0 }, 8.0),
             Kind::Cap => (0.0, CAP_GAP),
@@ -403,7 +403,7 @@ pub fn layout(pieces: &mut [Piece], w: f32, fs: &mut FontSystem) -> (f32, f32) {
         }
         match p.kind {
             Kind::Picture { .. } => mw = mw.max(PIC_W),
-            Kind::Media(_) => mw = player::WIDE.min(pw),
+            Kind::Media(ref path) => mw = player::size(path).0.min(pw),
             _ => {}
         }
         let (top, bottom) = p.pads();

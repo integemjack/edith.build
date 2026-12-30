@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::chat::MsgView;
 use crate::doc::{Line, Row, State, Tone};
+use crate::film;
 use crate::fleet::{Lists, There};
 use crate::icon::Icon;
 use crate::look;
@@ -514,6 +515,9 @@ impl Pace {
         }
     }
 }
+
+/// 只读头尾两截的，reading 里名字前面加上它
+const ENDS: &str = "\0头尾";
 
 /// 传了一半的那份，那边已经清掉了：它回的话里有这句
 pub const AFRESH: &str = "从头传";
@@ -1225,6 +1229,8 @@ pub struct Brain {
     /// 读着的文件、读完的（没读成的写着原因）
     reading: HashMap<String, Vec<u8>>,
     pub read: Vec<(String, Result<Vec<u8>, String>)>,
+    /// 读好了头尾的视频：原来多大、两截接在一起
+    pub ends: Vec<(String, usize, Vec<u8>)>,
     /// 在问哪段会话的哪个文件改了什么、在照名字找谁：断了的连上再问
     comparing: Option<(String, String)>,
     seeking: Option<String>,
@@ -1359,6 +1365,7 @@ impl Brain {
             comparing: None,
             seeking: None,
             read: Vec::new(),
+            ends: Vec::new(),
             sought: None,
             files: Vec::new(),
             aside: Vec::new(),
@@ -3062,8 +3069,23 @@ impl Brain {
     }
 
     fn read_on(&mut self, path: &str) {
-        let offset = self.reading.get(path).map_or(0, Vec::len);
-        self.request("files.get", json!({ "path": self.full(path), "offset": offset, "limit": self.pace.0 }), Req::File { path: path.to_string(), t: Instant::now() });
+        self.read_past(path, 0);
+    }
+
+    /// 接着读，中间空过这么多
+    fn read_past(&mut self, path: &str, gap: usize) {
+        let got = self.reading.get(path).map_or(0, Vec::len);
+        let (of, most) = match path.strip_prefix(ENDS) {
+            Some(of) if got < film::END => (of, film::END - got),
+            Some(of) => (of, usize::MAX),
+            None => (path, usize::MAX),
+        };
+        self.request("files.get", json!({ "path": self.full(of), "offset": got + gap, "limit": self.pace.0.min(most) }), Req::File { path: path.to_string(), t: Instant::now() });
+    }
+
+    /// 那台机器上的视频：只要头尾两截，够露出第一张。读完放进 ends
+    pub fn read_ends(&mut self, path: &str) {
+        self.read_file(&format!("{ENDS}{path}"));
     }
 
     /// 停下打开着的这段：它自己说完了、只剩派出去的在干的也停
@@ -3504,7 +3526,10 @@ impl Brain {
                     }
                     Req::File { path, .. } => {
                         self.reading.remove(&path);
-                        self.read.push((path, Err(msg)));
+                        match path.strip_prefix(ENDS) {
+                            Some(of) => self.ends.push((of.into(), 0, Vec::new())),
+                            None => self.read.push((path, Err(msg))),
+                        }
                     }
                     _ => {}
                 }
@@ -4082,7 +4107,17 @@ impl Brain {
                 let Some(all) = self.reading.get_mut(&path) else { return };
                 all.extend(&bytes);
                 let size = r["size"].as_u64().unwrap_or(0) as usize;
-                if crate::opener::kind(&path).is_some() {
+                if let Some(of) = path.strip_prefix(ENDS) {
+                    let want = size.min(film::END * 2);
+                    if !bytes.is_empty() && all.len() < want && size <= film::HUGE {
+                        let gap = if all.len() < film::END { 0 } else { size - want };
+                        self.read_past(&path, gap);
+                    } else {
+                        let of = of.to_string();
+                        let all = self.reading.remove(&path).unwrap();
+                        self.ends.push((of, size, all));
+                    }
+                } else if crate::opener::kind(&path).is_some() {
                     // 只要知道有它、多大
                     self.sized = size as u64;
                     let all = self.reading.remove(&path).unwrap();
@@ -6249,6 +6284,44 @@ pub mod tests {
         until(&mut [&mut b], "又连上", |b| b[0].connected());
         b.take_fetch(there.fetch.take());
         assert!(whole(&mut b) == second);
+    }
+
+    /// 那台机器上的视频只要头尾两截：大的跳过中间，小的整个；断了连上重新要，没有的、太大的说没有
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn reads_the_two_ends_of_a_film() {
+        let w = World::new("ends");
+        let write = |name: &str, size: usize| {
+            let all: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            std::fs::write(w.root.join(name), &all).unwrap();
+            all
+        };
+        let (big, some, small) = (write("大.mp4", 5_000_000), write("中.mp4", film::END + 300_000), write("小.mp4", 70_000));
+        std::fs::File::create(w.root.join("巨.mp4")).unwrap().set_len(film::HUGE as u64 + 1).unwrap();
+        let ends = |all: &[u8]| [&all[..film::END], &all[all.len() - film::END..]].concat();
+        let mut b = w.client();
+        until(&mut [&mut b], "连上", |b| idle(b[0]) && !b[0].models.is_empty());
+        let one = |b: &mut Brain, name: &str, cut: bool| {
+            b.pace = Pace(64 << 10);
+            b.read_ends(&w.root.join(name).to_string_lossy());
+            if cut {
+                until(&mut [b], "读了一些", |b| b[0].reading.values().any(|all| !all.is_empty()));
+                cut_off(&w, b);
+                b.attach(w.conn());
+            }
+            until(&mut [b], name, |b| !b[0].ends.is_empty());
+            assert!(b.reading.is_empty() && b.read.is_empty() && b.refused.is_none());
+            let (path, size, all) = b.ends.pop().unwrap();
+            assert!(b.ends.is_empty() && std::path::Path::new(&path) == w.root.join(name));
+            (size, all)
+        };
+        assert!(one(&mut b, "大.mp4", false) == (big.len(), ends(&big)));
+        assert!(one(&mut b, "大.mp4", true) == (big.len(), ends(&big)), "断过的不接错");
+        assert!(one(&mut b, "中.mp4", false) == (some.len(), some));
+        assert!(one(&mut b, "小.mp4", false) == (small.len(), small));
+        assert!(one(&mut b, "没有.mp4", false) == (0, Vec::new()));
+        let (size, got) = one(&mut b, "巨.mp4", false);
+        assert!(size > film::HUGE && got.len() <= film::END, "太大的不接着读");
     }
 
     /// 设置各页断着时照样画上回读来的：断了、又没连成过一次都不丢；记忆那页分得出列着的是不是正在搜的那句

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 use crate::crash::guarded;
+use crate::film::Frame;
 
 /// 缩略图的框、放大看时最长的一边（像素）
 const THUMB: (u32, u32) = (2 * crate::doc::PIC_W as u32, 2 * crate::doc::PIC_H as u32);
@@ -26,14 +27,16 @@ pub const LIVE: &str = "\0网页";
 struct Decoded {
     key: Key,
     image: Option<(u32, u32, Vec<u8>)>,
+    /// 会动的（网页、放着的视频）：来一张换一张
+    moves: bool,
 }
 
 enum Entry {
     /// 要读、在读、在解码
     Wanted,
     Loading,
-    /// bind：从上到下几块（多半一块）、各从第几行起
-    Ready { bind: Vec<(wgpu::BindGroup, f32)>, w: f32, h: f32, used: u64 },
+    /// bind：从上到下几块（多半一块）、各从第几行起；texture：第一块，会动的一样大就接着用
+    Ready { bind: Vec<(wgpu::BindGroup, f32)>, texture: wgpu::Texture, w: f32, h: f32, used: u64 },
     Failed,
 }
 
@@ -102,8 +105,7 @@ pub struct Pictures {
     frame: u64,
     /// 放大看的那张的文件原样（复制时再解一遍，不缩）
     raw: Option<Vec<u8>>,
-    /// 网页的画面放在哪张纹理上（一样大就接着用）；正在解一张、后面等着的只留最新的
-    live: Option<(u32, u32, wgpu::Texture)>,
+    /// 网页的画面：看着没有；正在解一张、后面等着的只留最新的
     watched: bool,
     solving: bool,
     next: Option<String>,
@@ -133,7 +135,7 @@ impl Pictures {
         let instances = crate::gfx::instances::<Inst>(device, MAX);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let (tx, rx) = channel();
-        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, live: None, watched: false, solving: false, next: None, draws: Vec::new(), top: false }
+        Pictures { pipeline, uniform, bind, layout, sampler, instances, cache: HashMap::new(), tx, rx, wake: Arc::new(wake), frame: 0, raw: None, watched: false, solving: false, next: None, draws: Vec::new(), top: false }
     }
 
     /// 换了显卡设备：图重新要
@@ -164,24 +166,34 @@ impl Pictures {
                     self.live(data);
                 }
                 // 不看了才解好的不要
-                if let Some((w, h, pixels)) = d.image.filter(|_| self.watched) {
-                    self.put_live(device, queue, w, h, &pixels);
+                if !self.watched {
+                    continue;
+                }
+                self.cache.entry(d.key.clone()).or_insert(Entry::Loading);
+            }
+            // 等的时候清掉了的不要；视频放起来了的，慢一步的封面不要
+            let Some(slot) = self.cache.get_mut(&d.key).filter(|slot| d.moves || matches!(slot, Entry::Loading)) else { continue };
+            let Some((w, h, pixels)) = d.image else {
+                if !d.moves {
+                    *slot = Entry::Failed;
                 }
                 continue;
+            };
+            let used = if d.key.0 == LIVE { u64::MAX } else { self.frame };
+            if let Entry::Ready { bind, texture, w: had, h: high, .. } = &*slot && d.moves && bind.len() == 1 && (*had, *high) == (w as f32, h as f32) {
+                fill(queue, texture, w, h, &pixels);
+                continue;
             }
-            // 等的时候清掉了的不要
-            if let Some(slot) = self.cache.get_mut(&d.key) {
-                *slot = match d.image {
-                    Some((w, h, pixels)) => {
-                        let row = w as usize * 4;
-                        let piece = |(i, part): (usize, &[u8])| {
-                            let (_, bind) = upload(device, queue, &self.layout, &self.sampler, w, (part.len() / row) as u32, part);
-                            (bind, (i as u32 * PIECE) as f32)
-                        };
-                        Entry::Ready { bind: pixels.chunks(row * PIECE as usize).enumerate().map(piece).collect(), w: w as f32, h: h as f32, used: self.frame }
-                    }
-                    None => Entry::Failed,
-                };
+            let row = w as usize * 4;
+            let mut first = None;
+            let piece = |(i, part): (usize, &[u8])| {
+                let (texture, bind) = upload(device, queue, &self.layout, &self.sampler, w, (part.len() / row) as u32, part);
+                first.get_or_insert(texture);
+                (bind, (i as u32 * PIECE) as f32)
+            };
+            let bind = pixels.chunks(row * PIECE as usize).enumerate().map(piece).collect();
+            if let Some(texture) = first {
+                *slot = Entry::Ready { bind, texture, w: w as f32, h: h as f32, used };
             }
         }
         if self.cache.len() > KEEP {
@@ -225,28 +237,37 @@ impl Pictures {
         std::thread::spawn(move || {
             use base64::Engine;
             let image = base64::prelude::BASE64_STANDARD.decode(data).ok().and_then(|b| guarded(|| decode(&b, (3840, 3840))));
-            let _ = tx.send(Decoded { key: (LIVE.into(), false), image });
+            let _ = tx.send(Decoded { key: (LIVE.into(), false), image, moves: true });
             wake();
         });
     }
 
-    fn put_live(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, pixels: &[u8]) {
-        if let Some((_, _, texture)) = self.live.as_ref().filter(|l| (l.0, l.1) == (w, h)) {
-            return fill(queue, texture, w, h, pixels);
-        }
-        let (texture, bind) = upload(device, queue, &self.layout, &self.sampler, w, h, pixels);
-        self.live = Some((w, h, texture));
-        self.cache.insert((LIVE.into(), false), Entry::Ready { bind: vec![(bind, 0.0)], w: w as f32, h: h as f32, used: u64::MAX });
+    /// 放着的视频又一张
+    pub fn film(&self, path: &str, f: Frame) {
+        let _ = self.tx.send(Decoded { key: (path.into(), false), image: Some((f.w, f.h, f.pixels)), moves: true });
+    }
+
+    /// 视频还没放：后台去解第一张
+    pub fn poster(&self, path: String, work: impl FnOnce() -> Option<Frame> + Send + 'static) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let image = guarded(work).map(|f| (f.w, f.h, f.pixels));
+            let _ = tx.send(Decoded { key: (path, false), image, moves: false });
+            wake();
+        });
     }
 
     /// 有画面没有、多大
     pub fn live_size(&self) -> Option<(f32, f32)> {
-        self.live.as_ref().map(|l| (l.0 as f32, l.1 as f32))
+        match self.cache.get(&(LIVE.to_string(), false)) {
+            Some(Entry::Ready { w, h, .. }) => Some((*w, *h)),
+            _ => None,
+        }
     }
 
     /// 不看了、换了一个网页
     pub fn drop_live(&mut self) {
-        (self.live, self.next, self.watched) = (None, None, false);
+        (self.next, self.watched) = (None, false);
         self.cache.remove(&(LIVE.to_string(), false));
     }
 
@@ -298,7 +319,7 @@ impl Pictures {
             for key in keys {
                 // 坏图让解码的库崩了也只是这张看不了
                 let image = guarded(|| decode(&bytes, if key.1 { (FULL, FULL) } else { THUMB }));
-                let _ = tx.send(Decoded { key, image });
+                let _ = tx.send(Decoded { key, image, moves: false });
             }
             wake();
         });

@@ -153,7 +153,7 @@ impl State {
             out.extend(said.map(|text| Chore::aide(place.host.clone(), &text, self.aide.linked())));
         }
         let shown = self.files.file.as_ref().filter(|_| self.card_on(Card::Files)).map(|v| self.brain.full(v.path()));
-        out.retain(|c| !matches!(&c.what, What::Fetch(path, _) if Some(path) == shown.as_ref() && Some(&c.place) == self.place.as_ref()));
+        out.retain(|c| !matches!(&c.what, What::Fetch(path, _) if (Some(path) == shown.as_ref() || self.stages.contains(path)) && Some(&c.place) == self.place.as_ref()));
         out
     }
 

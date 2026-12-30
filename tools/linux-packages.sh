@@ -47,6 +47,7 @@ URL: https://github.com/integemjack/edith.build
 AutoReqProv: no
 Requires: libc.so.6(GLIBC_$LIBC)(64bit), curl, xdg-utils
 Recommends: mesa-vulkan-drivers, google-noto-sans-cjk-fonts, polkit, xdg-desktop-portal, openssh-clients, pulseaudio-utils
+Suggests: ffmpeg-free
 SPEC
     for so in X11.so.6 X11-xcb.so.1 xcb.so.1 Xcursor.so.1 Xi.so.6 xkbcommon.so.0 xkbcommon-x11.so.0 wayland-client.so.0 wayland-egl.so.1 EGL.so.1 vulkan.so.1; do echo "Requires: lib$so()(64bit)"; done
     printf '%s\n' '%description' 'The desktop app for the EDITH agent. Comes with EDITH itself.' '%install' "cp -a '$D/.' %{buildroot}/" '%files' '%defattr(-,root,root)' /opt/edith-desktop
@@ -65,6 +66,7 @@ Maintainer: integemjack <integemjack@users.noreply.github.com>
 Installed-Size: $(du -sk "$D/opt" | cut -f1)
 Depends: libc6 (>= $LIBC), libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1, libvulkan1, curl, xdg-utils
 Recommends: mesa-vulkan-drivers, fonts-noto-cjk | fonts-wqy-microhei | fonts-droid-fallback, pkexec | policykit-1, xdg-desktop-portal, openssh-client, pulseaudio-utils
+Suggests: ffmpeg
 Section: devel
 Priority: optional
 Homepage: https://github.com/integemjack/edith.build

@@ -1164,7 +1164,10 @@ pub fn draw_row(row: &doc::Row, icon: bool, [x, y, words, h]: [f32; 4], clip: [f
 fn placed_media(p: &Piece) -> Option<([f32; 4], Target)> {
     match &p.kind {
         Kind::Picture { path, .. } => Some(([p.x, p.y - doc::PIC_H - 6.0, doc::PIC_W, doc::PIC_H], Target::Picture(path.clone()))),
-        Kind::Media(path) => Some(([p.x, p.y - player::HIGH - 2.0, p.line_w, player::HIGH], Target::Media(path.clone()))),
+        Kind::Media(path) => {
+            let high = player::size(path).1;
+            Some(([p.x, p.y - high - 2.0, p.line_w, high], Target::Media(path.clone())))
+        }
         _ => None,
     }
 }
@@ -1487,7 +1490,7 @@ mod tests {
         let mut chat = Chat::new();
         (chat.width, chat.clip) = (800.0, [0.0, 0.0, 800.0, 2000.0]);
         let picture = |n: usize| Line::Picture { path: format!("{n}.png"), alt: String::new() };
-        let lines = vec![picture(0), Line::File("1.png".into()), picture(2), picture(3), Line::Media("说.mp3".into()), picture(4), picture(5), Line::File("念.wav".into()), Line::Body("好了".into())];
+        let lines = vec![picture(0), Line::File("1.png".into()), picture(2), picture(3), Line::Media("说.mp3".into()), Line::Media("片.mp4".into()), picture(4), picture(5), Line::File("念.wav".into()), Line::Body("好了".into())];
         chat.push_message(MsgView { id: "h1".into(), user: false, lines }, false);
         chat.layout_sync(0, &mut fs, 800.0);
         chat.shown = vec![(0, 0.0, 0.0)];
@@ -1497,13 +1500,15 @@ mod tests {
             assert_eq!((target, r[0], r[2]), (&Target::Picture(format!("{n}.png")), (n % across) as f32 * step, doc::PIC_W));
             assert_eq!(r[1] == at[0].0[1], n < across, "{at:?}");
         }
-        let (heard, last) = (&at[4], &at[5]);
-        assert_eq!((&heard.1, heard.0[0], heard.0[2], heard.0[3]), (&Target::Media("说.mp3".into()), 0.0, player::WIDE, player::HIGH));
-        assert!(heard.0[1] >= at[3].0[1] + doc::PIC_H && last.0[1] >= heard.0[1] + player::HIGH && last.0[0] == 0.0, "{at:?}");
+        for (i, name) in [(4, "说.mp3"), (5, "片.mp4")] {
+            let (wide, high) = player::size(name);
+            assert_eq!((&at[i].1, at[i].0[0], at[i].0[2], at[i].0[3]), (&Target::Media(name.into()), 0.0, wide, high));
+        }
+        assert!(at[3..7].windows(2).all(|two| two[1].0[1] >= two[0].0[1] + two[0].0[3]) && at[6].0[0] == 0.0, "{at:?}");
         // 隔着别的：另起一排
-        assert_eq!((at[6].0[0], at[6].0[1]), (step, last.0[1]));
+        assert_eq!((at[7].0[0], at[7].0[1]), (step, at[6].0[1]));
         // 附件里的声音一样能放
-        assert_eq!(at[7].1, Target::Media("念.wav".into()));
+        assert_eq!(at[8].1, Target::Media("念.wav".into()));
         // 窄了：一张一行，声音的跟着窄
         chat.layout_sync(0, &mut fs, 300.0);
         let at: Vec<_> = chat.areas().into_iter().filter(|a| !matches!(a.1, Target::Toggle(_))).collect();

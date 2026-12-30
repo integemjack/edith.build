@@ -72,7 +72,7 @@ class Model(BaseHTTPRequestHandler):
         if "接口坏了" in said or ("停在半路" in said and used):
             return self.reply(json.dumps({"error": {"message": "upstream rejected the request", "type": "invalid_request_error"}}).encode(), "application/json", 400)
         done = used >= len(steps)
-        delta = {"content": SAMPLE if "样子" in said else "好了，**都做完了**。"} if done else steps[used]
+        delta = {"content": SAMPLE if "样子" in said else "![片子](片.mp4)" if "看片子" in said else "好了，**都做完了**。"} if done else steps[used]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
