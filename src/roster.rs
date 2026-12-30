@@ -42,6 +42,8 @@ pub enum Do {
     Copy(bool),
     /// 第几步的全文
     Step(usize),
+    /// 第几步的第几个图片、声音、视频
+    Media(usize, usize),
     Stop(usize),
     /// 等额度、等网的这一个现在再试
     Retry(usize),
@@ -224,6 +226,32 @@ fn count(all: usize, busy: usize, what: &str) -> String {
     if busy > 0 { format!("{all} 个 · {what} {busy}") } else { format!("{all} 个") }
 }
 
+/// 每一步下面放哪几个：前面哪一步放过的不再放
+fn shows(steps: &[crate::timeline::Entry]) -> Vec<Vec<usize>> {
+    let mut seen = HashSet::new();
+    steps.iter().map(|s| (0..s.media.len()).filter(|n| seen.insert(s.media[*n].as_str())).collect()).collect()
+}
+
+/// 各放在哪（从左上角算）、一共多高：图几张的排两列，声音、视频一个一行
+fn seats(all: &[String], wide: f32) -> (Vec<[f32; 4]>, f32) {
+    const GAP: f32 = 8.0;
+    let many = all.iter().filter(|p| brain::is_image(p)).count() > 1;
+    let tile = if many { (wide - GAP) / 2.0 } else { wide }.min(crate::doc::PIC_W);
+    let (mut x, mut y, mut low) = (0.0, 0.0, 0.0);
+    let mut out = Vec::new();
+    for path in all {
+        let image = brain::is_image(path);
+        let (w, h) = if image { (tile, tile * crate::doc::PIC_H / crate::doc::PIC_W) } else { crate::player::fitted(path, wide) };
+        if x > 0.0 && (!image || x + w > wide + 0.5) {
+            (x, y) = (0.0, low + GAP);
+        }
+        out.push([x, y, w, h]);
+        low = low.max(y + h);
+        x = if image { x + w + GAP } else { wide };
+    }
+    (out, low)
+}
+
 impl State {
     /// 点开着的那个是第几个
     fn opened_agent(&self) -> Option<usize> {
@@ -311,6 +339,17 @@ impl State {
             Do::Step(i) => {
                 if !ro.steps.remove(&i) {
                     ro.steps.insert(i);
+                }
+            }
+            Do::Media(k, n) => {
+                let steps = self.opened_agent().map(|i| &self.crew()[i].track.steps);
+                if let Some(path) = steps.and_then(|s| s.get(k)?.media.get(n)).cloned() {
+                    if brain::is_image(&path) {
+                        self.viewing = Some(path);
+                    } else {
+                        self.heard = self.roster.at.clone().map(|id| (Card::Tree, id));
+                        self.play(&path);
+                    }
                 }
             }
             Do::Stop(i) => {
@@ -777,10 +816,37 @@ impl State {
         if count > 0 {
             y = self.section("过程", x, y, clip);
         }
+        let shows = shows(&self.crew()[i].track.steps);
         for k in (0..count).rev() {
             y = self.draw_step(i, k, x, y, w, clip, quads);
+            y = self.draw_shows(i, k, &shows[k], x + 24.0, y, w - 24.0, clip, quads);
         }
         y
+    }
+
+    /// 这一步读到、写出来的，接在它下面。只画、只去读露着的
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shows(&mut self, i: usize, k: usize, shows: &[usize], x: f32, y: f32, w: f32, clip: [f32; 4], quads: &mut Vec<Quad>) -> f32 {
+        if shows.is_empty() {
+            return y;
+        }
+        let all: Vec<String> = shows.iter().map(|n| self.crew()[i].track.steps[k].media[*n].clone()).collect();
+        let (seats, tall) = seats(&all, w);
+        for ((path, n), s) in all.iter().zip(shows).zip(seats) {
+            let r = [x + s[0], y + 4.0 + s[1], s[2], s[3]];
+            if r[1] + r[3] < clip[1] || r[1] > clip[3] {
+                continue;
+            }
+            self.hit_in(r, clip, Hit::Agents(Do::Media(k, *n)));
+            if brain::is_image(path) {
+                self.name(&format!("图 {}", crate::places::leaf(path)), r, None);
+                self.draw_thumb(path, r, false, clip, quads);
+            } else {
+                self.name(&self.play_label(path), r, None);
+                self.draw_player(path, r, clip, quads);
+            }
+        }
+        y + tall + 12.0
     }
 
     /// 一段字：先写几行，点「展开全文」都写出来；标题后面能复制
@@ -972,6 +1038,32 @@ mod tests {
             }
         }
         assert!(seen > 2);
+    }
+
+    /// 图几张的排两列，声音、视频一个一行；放过的不再放
+    #[test]
+    fn seats_what_a_step_shows() {
+        let all = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let (at, tall) = seats(&all(&["a.png"]), 400.0);
+        assert_eq!((at, tall), (vec![[0.0, 0.0, 240.0, 150.0]], 150.0));
+        assert_eq!(seats(&all(&["a.png"]), 160.0).0, [[0.0, 0.0, 160.0, 100.0]]);
+        let (at, tall) = seats(&all(&["a.png", "b.png", "c.png", "说.mp3", "d.png", "片.mp4"]), 328.0);
+        assert_eq!(at[..5], [[0.0, 0.0, 160.0, 100.0], [168.0, 0.0, 160.0, 100.0], [0.0, 108.0, 160.0, 100.0], [0.0, 216.0, 300.0, 52.0], [0.0, 276.0, 160.0, 100.0]]);
+        assert_eq!((at[5][0], at[5][1], at[5][2], tall), (0.0, 384.0, 328.0, 384.0 + at[5][3]));
+        // 视频的画面一直是 16 比 9
+        assert_eq!(at[5][3] - 58.0, (328.0 - 12.0) * 9.0 / 16.0);
+        assert_eq!(seats(&[], 300.0), (vec![], 0.0));
+        // 宽得很：图挨着排，声音前后还是各一行
+        let at = seats(&all(&["a.png", "b.png", "说.mp3", "d.png"]), 1000.0).0;
+        assert_eq!(at.iter().map(|s| (s[0], s[1])).collect::<Vec<_>>(), [(0.0, 0.0), (248.0, 0.0), (0.0, 158.0), (0.0, 218.0)]);
+
+        let mut r = rec("甲", None, 1, "done");
+        for (n, media) in [vec!["/w/图.png"], vec![], vec!["/w/图.png", "/w/片.mp4", "/w/片.mp4"]].into_iter().enumerate() {
+            let id = n.to_string();
+            r.track.push("tool", (&id, "write_file"), 1000, Some(0), "写", true);
+            r.track.steps[n].media = all(&media);
+        }
+        assert_eq!(shows(&r.track.steps), [vec![0], vec![], vec![1]]);
     }
 
     #[test]

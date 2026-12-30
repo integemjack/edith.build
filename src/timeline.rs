@@ -31,6 +31,8 @@ pub struct Entry {
     /// 点开看的：给工具的参数；写的、想的、工具的结果。只有子智能体的留（主智能体的在对话里）
     pub input: Value,
     pub said: String,
+    /// 读到、写出来的图片、声音、视频，也只有子智能体的留
+    pub media: Vec<String>,
 }
 
 /// 一个智能体做过的每一步
@@ -125,20 +127,20 @@ impl Track {
                             (last.label, last.cut) = (short(&all), done(&all));
                         }
                     }
-                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(more), cut: done(more), name: String::new(), ok: true, input: Value::Null, said: String::new() }),
+                    _ => self.steps.push(Entry { kind, call: String::new(), at, ms: Some(0), label: short(more), cut: done(more), name: String::new(), ok: true, input: Value::Null, said: String::new(), media: Vec::new() }),
                 }
                 if let Some(last) = self.steps.last_mut().filter(|s| keep && s.said.len() < FULL) {
                     last.said.push_str(more);
                 }
             }
             "tool" => self.tool(text("id"), at, text("name"), &d["arguments"]),
-            "result" => self.settle(text("id"), at, d["ok"] == true, text("text")),
+            "result" => self.settle(text("id"), at, d["ok"] == true, text("text"), &d["media"]),
             "external" => {
                 if !self.steps.iter().any(|s| s.kind == "tool" && s.call == text("id")) {
                     self.tool(text("id"), at, text("name"), &d["input"]);
                 }
                 if text("status") != "running" {
-                    self.settle(text("id"), at, text("status") == "success", "");
+                    self.settle(text("id"), at, text("status") == "success", "", &Value::Null);
                 }
             }
             "input" => self.turn(at, text("text")),
@@ -149,7 +151,7 @@ impl Track {
     fn tool(&mut self, call: &str, at: i64, name: &str, input: &Value) {
         let label = short(&format!("{} {}", brain::tool_title(name), brain::brief(input)));
         let input = if self.keep { given(&brain::parsed(input)) } else { Value::Null };
-        self.steps.push(Entry { kind: "tool", call: call.to_string(), at, ms: None, label, cut: true, name: name.to_string(), ok: true, input, said: String::new() });
+        self.steps.push(Entry { kind: "tool", call: call.to_string(), at, ms: None, label, cut: true, name: name.to_string(), ok: true, input, said: String::new(), media: Vec::new() });
     }
 
     /// 这次调用从什么时候起；做完了的没有
@@ -166,13 +168,14 @@ impl Track {
         }
     }
 
-    fn settle(&mut self, call: &str, at: i64, ok: bool, result: &str) {
+    fn settle(&mut self, call: &str, at: i64, ok: bool, result: &str, media: &Value) {
         let keep = self.keep;
         if let Some(step) = self.steps.iter_mut().rev().find(|s| s.kind == "tool" && s.call == call) {
             step.ms = Some(at - step.at);
             step.ok = ok;
             if keep {
                 step.said = result.chars().take(FULL).collect();
+                step.media = brain::media_of(media);
             }
         }
     }
@@ -186,7 +189,7 @@ impl Track {
             _ => return,
         };
         if at > 0 {
-            self.steps.push(Entry { kind, call: call.to_string(), at, ms, label: short(label), cut: true, name: name.to_string(), ok, input: Value::Null, said: String::new() });
+            self.steps.push(Entry { kind, call: call.to_string(), at, ms, label: short(label), cut: true, name: name.to_string(), ok, input: Value::Null, said: String::new(), media: Vec::new() });
         }
     }
 
@@ -248,6 +251,7 @@ impl Rec {
                 let said = if kind == "tool" { &p["result"] } else { &p["text"] };
                 step.said = said.as_str().unwrap_or("").chars().take(FULL).collect();
                 step.input = if kind == "tool" { given(&brain::parsed(&p["arguments"])) } else { Value::Null };
+                step.media = brain::media_of(&p["media"]);
             }
         }
         rec.update(v, now);
@@ -466,6 +470,25 @@ mod tests {
         let again = json!([{ "type": "text", "text": "没人补话", "at": 1000, "ms": 1 }, { "type": "text", "text": "看到了", "apart": true, "at": 1002, "ms": 1 }]);
         assert_eq!(said(&all[0]), [("text", "没人补话".into(), "没人补话".into()), ("text", "看到了".into(), "看到了".into())]);
         assert_eq!(said(&all[0]), said(&Rec::new(&agent(again), 0)));
+    }
+
+    /// 它读到、写出来的图片、声音、视频：边做边收的和重新读来的一样
+    #[test]
+    fn keeps_what_a_helper_saw_and_made() {
+        let agent = |transcript: Value| json!({ "id": "a1", "name": "小助手", "state": "running", "transcript": transcript });
+        let seen = |rec: &Rec| rec.track.steps.iter().map(|s| s.media.clone()).collect::<Vec<_>>();
+        let mut all = vec![Rec::new(&agent(json!([])), 0)];
+        hear(&mut all, "agent.event", &json!({ "agent": "a1", "type": "tool", "data": { "id": "x", "name": "write_file", "arguments": {} } }), 1000);
+        assert_eq!(seen(&all[0]), [Vec::<String>::new()]);
+        hear(&mut all, "agent.event", &json!({ "agent": "a1", "type": "result", "data": { "id": "x", "ok": true, "text": "好", "media": ["/w/图.png", "/w/片.mp4"] } }), 2000);
+        assert_eq!(seen(&all[0]), [["/w/图.png", "/w/片.mp4"]]);
+        let again = json!([{ "type": "tool", "call": "x", "name": "write_file", "status": "succeeded", "at": 1000, "ms": 1000, "media": ["/w/图.png", "/w/片.mp4"] }]);
+        assert_eq!(seen(&all[0]), seen(&Rec::new(&agent(again), 0)));
+        // 主智能体的在对话里，这里不留
+        let mut main = Track::default();
+        main.event("tool", &json!({ "id": "x", "name": "write_file" }), 1000);
+        main.event("result", &json!({ "id": "x", "ok": true, "media": ["/w/图.png"] }), 2000);
+        assert!(main.steps[0].media.is_empty());
     }
 
     #[test]

@@ -899,6 +899,8 @@ struct State {
     /// 放着的声音；取回来就放的（哪个、在哪段里点的）；能拖着跳的进度条在哪
     player: Option<player::Player>,
     playing: Option<(String, Option<String>)>,
+    /// 在哪张卡片里点的放：智能体的记哪个，文件的记哪份；对话里点的没有
+    heard: Option<(Card, String)>,
     bars: Vec<([f32; 4], String)>,
     /// 这一帧画着的声音、视频是哪几个
     stages: Vec<String>,
@@ -3827,7 +3829,10 @@ impl State {
                 }
             }
             Target::Picture(path) => self.viewing = Some(path),
-            Target::Media(path) => self.play(&path),
+            Target::Media(path) => {
+                self.heard = None;
+                self.play(&path);
+            }
             Target::CopyCode(seg, piece) => {
                 let code = self.chat.code_at(seg, piece);
                 self.copy(code);
@@ -4007,6 +4012,7 @@ impl App {
             storing: Vec::new(),
             player: None,
             playing: None,
+            heard: None,
             bars: Vec::new(),
             stages: Vec::new(),
             rest: None,

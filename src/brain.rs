@@ -4411,6 +4411,7 @@ impl Brain {
             }
             // 哪家额度用完了、恢复了：选的那个这会儿由谁顶着跟着变
             "usage" if data["observed"] == true => self.look_models(),
+            "agent.event" if data["type"] == "result" && data["data"]["name"] != "read_file" => self.remade.extend(media_of(&data["data"]["media"])),
             "usage" | "approval" | "question" | "agent.event" => {}
             // 派出去了；回来了的等它说都了结了（rest），或者看完再开的那一轮
             "agent" => {
@@ -4550,7 +4551,7 @@ fn lines_of(v: &Value) -> Option<(u64, u64)> {
     Some((v["added"].as_u64().unwrap_or(0), v["removed"].as_u64().unwrap_or(0))).filter(|l| *l != (0, 0))
 }
 
-fn media_of(v: &Value) -> Vec<String> {
+pub fn media_of(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|path| Some(path.as_str()?.to_string())).collect()
 }
 
@@ -6618,6 +6619,19 @@ pub mod tests {
         assert_eq!(b.remade.iter().map(|p| crate::places::leaf(p)).collect::<Vec<_>>(), ["新.png"]);
         same_after_reopen(&mut b);
         assert_eq!(seen(&b), ["有.png", "说.wav", "新.png"]);
+        // 子智能体的记在它自己的步骤上，写过的一样说一声
+        b.remade.clear();
+        let task = format!("一起做 {}", json!([{ "name": "read_file", "arguments": { "path": "说.wav" } }, { "name": "run_shell", "arguments": { "command": copy.replace("新", "又") } }]));
+        say(&mut b, &format!("按活派活 {}", json!([{ "task": task, "name": "画图的" }])));
+        let its = |b: &Brain| {
+            let names = |s: &timeline::Entry| s.media.iter().map(|p| crate::places::leaf(p).to_string()).collect::<Vec<_>>();
+            b.agents.iter().flat_map(|a| a.track.steps.iter().flat_map(names)).collect::<Vec<_>>()
+        };
+        until(&mut [&mut b], "它做完", |b| its(&b[0]).len() == 2 && idle(b[0]) && shows(b[0]).last().is_some_and(|m| m.contains("\n做完了")));
+        assert_eq!(its(&b), ["说.wav", "又.png"]);
+        assert_eq!(b.remade.iter().map(|p| crate::places::leaf(p)).collect::<Vec<_>>(), ["又.png"]);
+        same_after_reopen(&mut b);
+        assert_eq!(its(&b), ["说.wav", "又.png"]);
     }
 
     /// 新开的一段，第一句还没交到就翻走了，又翻回来：断着、正交着都行，还是那段，只说一遍

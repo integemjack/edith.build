@@ -212,6 +212,7 @@ impl State {
         }
         let shown = self.viewer().map(|v| v.path().to_string());
         let Some(path) = shown.map(|p| self.brain.full(&p)).filter(|p| kind(p).is_some()) else { return true };
+        self.heard = (!self.in_sheet()).then(|| (crate::cards::Card::Files, path.clone()));
         self.play(&path);
         true
     }

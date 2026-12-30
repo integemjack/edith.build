@@ -799,21 +799,26 @@ impl State {
 
     // ---------------- 图 ----------------
 
-    /// 对话里的图：框里靠左上，没读到的先占着
+    /// 对话里的图
     pub fn draw_pictures(&mut self, list: [f32; 4], quads: &mut Vec<Quad>) {
         let clip = [list[0], list[1], list[0] + list[2], list[1] + list[3]];
         for (path, r, named) in std::mem::take(&mut self.chat.pictures) {
-            match self.pictures.look(&path, false) {
-                Look::Ready(w, h) => {
-                    let scale = self.scale();
-                    let (w, h) = fit(w / scale.max(1.0), h / scale.max(1.0), r[2], r[3]);
-                    self.pictures.push(&path, false, [r[0], if named { r[1] + r[3] - h } else { r[1] }, w, h], clip, 6.0);
-                }
-                look => {
-                    quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
-                    let text = if matches!(look, Look::Failed) { "图看不了" } else { self.awaiting("正在读图…") };
-                    self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, look::FAINT);
-                }
+            self.draw_thumb(&path, r, named, clip, quads);
+        }
+    }
+
+    /// 一张小的：框里靠左上（low：靠左下，挨着下面的名字），没读到的先占着
+    pub fn draw_thumb(&mut self, path: &str, r: [f32; 4], low: bool, clip: [f32; 4], quads: &mut Vec<Quad>) {
+        match self.pictures.look(path, false) {
+            Look::Ready(w, h) => {
+                let scale = self.scale();
+                let (w, h) = fit(w / scale.max(1.0), h / scale.max(1.0), r[2], r[3]);
+                self.pictures.push(path, false, [r[0], if low { r[1] + r[3] - h } else { r[1] }, w, h], clip, 6.0);
+            }
+            look => {
+                quads.push(Quad::fill(r, look::FILL1, 6.0, clip));
+                let text = if matches!(look, Look::Failed) { "图看不了" } else { self.awaiting("正在读图…") };
+                self.words(text, 12.0, false, r[0] + 14.0, r[1] + r[3] / 2.0 - 8.0, r[2] - 28.0, clip, look::FAINT);
             }
         }
     }
