@@ -31,7 +31,7 @@ pub struct Fetch {
     resumed: bool,
     from: crate::Instant,
     /// 取回来是存着，不是打开看看
-    keep: bool,
+    pub keep: bool,
     done: bool,
 }
 
@@ -56,7 +56,7 @@ pub struct Got {
 
 impl Fetch {
     /// 取了百分之几
-    fn part(&self) -> f64 {
+    pub fn part(&self) -> f64 {
         self.got as f64 / self.size.max(1) as f64 * 100.0
     }
 

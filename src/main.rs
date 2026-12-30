@@ -21,6 +21,7 @@ mod brain;
 mod bundle;
 mod bring;
 mod calm;
+mod chores;
 #[cfg(windows)]
 mod caption;
 mod cards;
@@ -726,6 +727,9 @@ enum Hit {
     /// 列着的第几件终端里的事、它的菜单
     Afoot(usize),
     AfootMenu(usize),
+    /// 在后面做着的第几件；都列出来、收起
+    Chore(usize),
+    Chores,
     NewIn(usize),
     /// 第几组在的那台没连上：再连
     Again(usize),
@@ -2777,7 +2781,7 @@ impl State {
         // 断了：写在最下面那行上面，点了再连。自己在重连的一直摆着（一连一断的不跳），头一下就连回来的不提
         let trying = self.redialing();
         let cut = self.place.is_some() && self.setup.is_none() && if trying { self.retries > 1 } else { !self.brain.has_conn() };
-        let floor = h - 36.0 - if cut { 42.0 } else { 0.0 };
+        let floor = h - 36.0 - self.chores_high() - if cut { 42.0 } else { 0.0 };
         let high = self.update_high();
         let news = floor - if high > 0.0 { high + 12.0 } else { 0.0 };
         let bottom = news - if high > 0.0 { 2.0 } else { 0.0 } - if self.has_news() { 44.0 } else { 0.0 };
@@ -2789,7 +2793,7 @@ impl State {
         self.draw_update(floor - 8.0 - high, quads);
         if cut {
             let (k, lw, lh) = self.text.label(self.cut_says(), 12.5, false, Some(wide - 44.0));
-            let r = [8.0, h - 78.0, wide - 17.0, 34.0];
+            let r = [8.0, floor, wide - 17.0, 34.0];
             if self.over(r) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], wash(look::FILL1), 10.0, clip));
             }
@@ -2798,6 +2802,7 @@ impl State {
             self.hint(&self.state_line().0, r, clip);
             self.hits.push((r, Hit::Connect));
         }
+        self.draw_chores(h - 36.0 - self.chores_high(), quads);
         quads.push(Quad::new(0.0, h - 36.0, wide - 1.0, 1.0, wash(look::FILL2), 0.0, clip));
         let r = [wide - 38.0, h - 32.0, 28.0, 28.0];
         if self.over(r) {

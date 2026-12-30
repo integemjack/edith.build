@@ -317,6 +317,7 @@ impl State {
     pub fn unasked(&mut self) -> bool {
         if self.side.asked.take().is_some() {
             self.terms.turn_back();
+            self.side.then = None;
         }
         self.asking.take().is_some()
     }

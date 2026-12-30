@@ -256,7 +256,7 @@ impl State {
     // ---------------- 开、关、跟着变 ----------------
 
     /// 换了会话：这边看着的记下，那边原来看着的接着看
-    fn follow_files(&mut self) {
+    fn turn_files(&mut self) {
         let now = self.brain.current().map(str::to_string);
         if self.files.of != now {
             let had = std::mem::replace(&mut self.files.of, now.clone());
@@ -272,6 +272,10 @@ impl State {
                 }
             }
         }
+    }
+
+    fn follow_files(&mut self) {
+        self.turn_files();
         // 卡片开着：隔几秒看一眼。窗口不在前面、断着的时候不看
         if self.focused && self.brain.connected() && !self.behind {
             let at = self.files.looked.get_or_insert_with(Instant::now);
@@ -306,6 +310,8 @@ impl State {
 
     /// 在卡片里看一个文件：line 是跳到第几行，diff 是看改动
     pub fn open_file(&mut self, path: &str, line: usize, diff: bool) {
+        // 卡片关着的时候换过会话：先换过来，不然一画就把它当成那边看着的收走了
+        self.turn_files();
         self.close_find();
         self.brain.sought = None;
         let full = self.brain.full(path);

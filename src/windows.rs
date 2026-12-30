@@ -386,6 +386,7 @@ impl App {
             let popped: Vec<Card> = crate::cards::ALL.into_iter().filter(|c| self.popped(i, *c).is_some()).collect();
             self.windows[i].cards.out = popped;
             self.windows[i].came_for();
+            self.windows[i].follow_then(&self.o);
             let out: HashSet<String> = self.windows.iter().filter(|s| s.cards.only.is_none()).filter_map(|s| s.alone_as(&place)).collect();
             let st = &mut self.windows[i];
             if st.alone.is_none() {
@@ -423,6 +424,7 @@ impl App {
                 st.brain.look_talks();
             }
         }
+        self.windows.iter_mut().filter(|s| s.alone.is_none()).for_each(State::follow_chores);
         let full = || self.windows.iter().filter(|s| s.alone.is_none() && !s.closing && s.place.is_some());
         let mut fleet = self.fleet.borrow_mut();
         // 头一次等窗口自己的连好了再说，不和它抢；跑分的不连

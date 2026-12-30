@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::ask::Exit;
 use crate::board::Row;
 use crate::brain::{Brain, Summary};
+use crate::chores::{Chore, Then};
 use crate::composer::Composer;
 use crate::fleet::{Lists, There, raw};
 use crate::gfx::{NO_CLIP, Quad, rgba};
@@ -59,6 +60,11 @@ pub struct Side {
     /// 要走、正问着的；答应了的（ask.rs）
     pub asked: Option<Exit>,
     pub agreed: Option<Exit>,
+    /// 还在做的几件，各从什么时候起看到的；点了一件，到了那里再做的（chores.rs）
+    pub chores: Vec<(Instant, Chore)>,
+    pub then: Option<Then>,
+    /// 都列出来
+    pub spread: bool,
     /// 要去别处说的：哪里、说什么；别的机器上的
     errands: Vec<(Place, &'static str, Value, bool)>,
 }
@@ -67,7 +73,7 @@ impl Side {
     pub fn new(fs: &mut glyphon::FontSystem) -> Side {
         let mut key = Composer::new(fs, 14.0);
         key.secret = true;
-        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, more: HashMap::new(), heads: Vec::new(), afoot: Vec::new(), going: None, asked: None, agreed: None, errands: Vec::new() }
+        Side { search: Composer::new(fs, 13.0), key, keying: false, searching: false, rename: None, more: HashMap::new(), heads: Vec::new(), afoot: Vec::new(), going: None, asked: None, agreed: None, chores: Vec::new(), then: None, spread: false, errands: Vec::new() }
     }
 
     /// 不在这边打字了
@@ -577,6 +583,8 @@ impl State {
             }
             Hit::RowMenu(i) => self.pop_row(i),
             Hit::AfootMenu(n) => self.pop_afoot(n),
+            Hit::Chore(i) => self.see_chore(i),
+            Hit::Chores => self.side.spread ^= true,
             Hit::Under(i) => {
                 if let Some(id) = self.brain.summaries.get(i).map(|s| s.id.clone()) {
                     self.new_conversation();

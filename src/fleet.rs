@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::ask::{self, Loose};
 use crate::board::{Board, News};
 use crate::brain::{Attachment, Summary, introduce, summary};
+use crate::chores::{self, Chore};
 use crate::far::HELLO;
 use crate::haul::{Haul, Words};
 use crate::kept::Kept;
@@ -420,6 +421,12 @@ impl Fleet {
         all
     }
 
+    /// 后面还在做的
+    pub fn chores(&self, kept: &Kept) -> Vec<Chore> {
+        let words = self.words.iter().filter_map(|w| Some(Chore::aide(w.place.host.clone(), &w.aide.unsent().ok()?, w.aide.connected())));
+        self.hauls.iter().flat_map(|h| chores::all(&h.place, &h.brain, &h.eager, kept, h.brain.connected(), &[])).chain(words).collect()
+    }
+
     /// 要退了：没发出去的都放回草稿
     pub fn drop_hauls(&mut self, kept: &mut Kept) {
         self.hauls.drain(..).for_each(|mut h| _ = h.put_back(kept));
@@ -685,6 +692,10 @@ mod tests {
         f.words = vec![words(Some("去掉了的那台"), "跟助手说的"), words(None, "本机的")];
         assert!(f.due().is_some_and(|at| at <= Instant::now()));
         assert_eq!((stake(&f, Some("去掉了的那台")), stake(&f, None).len()), (vec!["跟助手说的".to_string()], 2));
+        f.hauls.push(Haul::new(at(Some("那台")), Brain::new(), files.to_vec(), Vec::new()));
+        let said: Vec<String> = f.chores(&kept).iter().map(Chore::says).collect();
+        assert_eq!(said, ["附件连上接着传，和草稿一起留着：录像.mp4 等 2 个 · 0%\n那台 · /w", "连上就跟助手说：跟助手说的\n去掉了的那台", "连上就跟助手说：本机的\n本机"]);
+        f.hauls.clear();
         assert_eq!(f.haul_on(&o, &mut kept, std::iter::empty()).as_deref(), Some("去掉了的那台：没发出去的放回草稿里了"));
         assert!(f.words.len() == 1 && f.words[0].place == at(None) && kept.draft("@去掉了的那台") == "跟助手说的");
         let mut b = Brain::new();

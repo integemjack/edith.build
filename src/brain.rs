@@ -485,6 +485,7 @@ fn plain<S: serde::Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
 }
 
 /// 走开了的新对话：它的第一句等附件传完了再发，还是开在那里
+#[derive(Clone)]
 pub struct Blank {
     pub id: String,
     parent: Option<String>,
@@ -1734,6 +1735,10 @@ impl Brain {
     // ---------------- 界面要做的 ----------------
 
     pub fn open(&mut self, id: &str) {
+        // 第一句还没交到的：那边还没有它
+        if let Some(under) = self.unborn(id) {
+            return self.start_blank(id.to_string(), under);
+        }
         self.conv = Some(Conv::new(id.to_string(), false));
         self.over_prefs(id);
         self.unseen.remove(id);
@@ -2241,6 +2246,12 @@ impl Brain {
         self.request("sessions.create", params, Req::First(First { prefs: Some(prefs), ..f }));
     }
 
+    /// 人自己新开的一段，第一句还没交到：开在哪段下面
+    fn unborn(&self, id: &str) -> Option<Option<String>> {
+        let sent = self.pending.values().filter_map(|req| if let Req::First(f) | Req::Settle(f) = req { Some(f) } else { None });
+        sent.chain(&self.held).find(|f| f.id == id && !f.kid).map(|f| f.parent.clone())
+    }
+
     /// 这段的第一句交过去了没回音，或者等着连上再交
     fn starting(&self, id: &str) -> bool {
         let sent = self.pending.values().any(|req| matches!(req, Req::First(f) | Req::Settle(f) if f.id == id));
@@ -2355,14 +2366,23 @@ impl Brain {
 
     /// 按了发送、还没交到的：断着排着的，交出去好一会儿没应的；答了还没收下的
     pub fn unsent(&self) -> Vec<String> {
+        self.owing().into_iter().map(|o| o.1).collect()
+    }
+
+    /// 同上，各是哪段会话的
+    pub fn owing(&self) -> Vec<(String, String)> {
+        // 从卡片另开的：在开它的那段里看
+        fn first(f: &First) -> (&String, &Say) {
+            (f.parent.as_ref().filter(|_| f.kid).unwrap_or(&f.id), &f.say)
+        }
         let late = self.pending.values().filter_map(|req| match req {
-            Req::First(f) | Req::Settle(f) => Some(&f.say),
-            Req::Branch(l) | Req::Ready(l) | Req::Sense(l) => Some(&l.say),
+            Req::First(f) | Req::Settle(f) => Some(first(f)),
+            Req::Branch(l) | Req::Ready(l) | Req::Sense(l) => Some((&l.id, &l.say)),
             _ => None,
         });
-        let late = late.filter(|say| say.at.elapsed() >= LATE);
-        let says = late.chain(self.held.iter().map(|f| &f.say)).chain(self.after.iter().map(|l| &l.say)).map(|say| say.text.clone());
-        says.chain(self.given.iter().filter(|g| !self.ready || g.at.elapsed() >= LATE).map(|g| g.shown.clone())).collect()
+        let late = late.filter(|(_, say)| say.at.elapsed() >= LATE);
+        let says = late.chain(self.held.iter().map(first)).chain(self.after.iter().map(|l| (&l.id, &l.say))).map(|(id, say)| (id.clone(), say.text.clone()));
+        says.chain(self.given.iter().filter(|g| !self.ready || g.at.elapsed() >= LATE).map(|g| (g.card.session().to_string(), g.shown.clone()))).collect()
     }
 
     /// 打开着的会话还没轮到的几句
@@ -6431,6 +6451,33 @@ pub mod tests {
         b.once = false;
         b.begin();
         assert_eq!((b.returned.take().as_deref(), b.unsaid.pop(), b.after.len()), (Some("只聊天 戊"), Some(("别的".to_string(), ("己".to_string(), vec!["/那台/图.png".to_string()]))), 0));
+    }
+
+    /// 新开的一段，第一句还没交到就翻走了，又翻回来：断着、正交着都行，还是那段，只说一遍
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn comes_back_to_one_not_yet_there() {
+        let w = World::new("unborn");
+        let mut b = w.client();
+        for (cut, text) in [(true, "只聊天 断着开的"), (false, "只聊天 正开着的")] {
+            if cut {
+                cut_off(&w, &mut b);
+            }
+            b.new_conversation();
+            assert!(b.send(text.into(), false));
+            let id = b.current().unwrap().to_string();
+            b.new_conversation();
+            b.open(&id);
+            assert_eq!((b.current(), b.owing().iter().any(|o| *o == (id.clone(), text.to_string()))), (Some(id.as_str()), cut));
+            if cut {
+                b.attach(w.conn());
+            }
+            until(&mut [&mut b], text, |b| idle(b[0]) && shows(b[0]).join("\n").contains("我是 EDITH") && b[0].summaries.iter().any(|s| s.id == id));
+            assert!(!b.blank() && b.refused.is_none() && b.owing().is_empty());
+            assert_eq!(shows(&b).iter().filter(|m| m.contains(text)).count(), 1, "{:?}", shows(&b));
+            same_after_reopen(&mut b);
+        }
+        assert_eq!(b.summaries.len(), 2);
     }
 
     /// 卡片上点「开始」：在后台开一段子会话，人还在原来那段；用挑的模型，做完了提醒；没开成的说一声，不留空的

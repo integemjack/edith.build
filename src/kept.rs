@@ -158,7 +158,7 @@ pub fn aside(host: Option<&str>) -> String {
 }
 
 /// 新对话那页写着的记在哪
-fn page(p: &Place) -> String {
+pub fn page(p: &Place) -> String {
     format!("{}:{}", p.host.as_deref().unwrap_or(""), p.dir)
 }
 
@@ -225,6 +225,11 @@ impl Kept {
 
     pub fn files(&self, key: &str) -> &[Attachment] {
         self.data.files.iter().find(|f| f.0 == key).map_or(&[], |f| &f.1)
+    }
+
+    /// 挂着附件的各段草稿
+    pub fn hung(&self) -> impl Iterator<Item = &(String, Vec<Attachment>)> {
+        self.data.files.iter()
     }
 
     pub fn hold(&mut self, key: &str, files: &[Attachment]) {
