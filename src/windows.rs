@@ -228,7 +228,7 @@ impl App {
         }
         let mut loose = crate::ask::Loose::default();
         for st in &self.windows {
-            crate::ask::add(&mut loose, st.at_stake((true, true)));
+            crate::ask::add(&mut loose, st.at_stake(true));
             loose[2].extend(st.putting());
         }
         crate::ask::add(&mut loose, self.fleet.borrow().at_stake(None));
@@ -250,7 +250,7 @@ impl App {
             (st.closing, st.quits) = (false, st.quits.or(Some((false, false))));
         }
         // 别的还开着，关的这个里有会丢的：先问
-        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && s.at_stake((true, false)) != crate::ask::Loose::default()) {
+        for st in self.windows.iter_mut().filter(|s| s.closing && !s.orphaned() && s.at_stake(false) != crate::ask::Loose::default()) {
             st.closing = false;
             st.ask_first(Hit::Leave);
         }
@@ -277,6 +277,7 @@ impl App {
             if st.closing {
                 st.put_back_said();
                 let left = st.brain.undone();
+                st.leave_words();
                 st.park_aide();
                 st.keep(!sized && st.alone.is_none());
                 st.leave_lists();
@@ -402,6 +403,9 @@ impl App {
         for st in &mut self.windows {
             let back: Vec<Haul> = self.fleet.borrow_mut().hauls.extract_if(.., |h| st.takes(h)).collect();
             back.into_iter().for_each(|h| st.take_up(h));
+            // 单独的窗口看不到助手那页，没交成的还给它看不见
+            let words: Vec<_> = self.fleet.borrow_mut().words.extract_if(.., |w| st.alone.is_none() && st.place.as_ref().is_some_and(|p| p.host == w.place.host)).collect();
+            words.into_iter().for_each(|w| st.aide.take_up(w.aide));
         }
         if let Some(st) = self.windows.first() {
             let own = self.windows.iter().flat_map(|s| s.brain.undone());
@@ -411,6 +415,8 @@ impl App {
                 self.windows[at].say(told);
                 self.windows[at].window.request_redraw();
             }
+            let got = std::mem::take(&mut self.fleet.borrow_mut().fetched);
+            got.into_iter().for_each(|got| self.windows[at].landed(got));
             // 别的目录的大脑不会来说：发出去的那段自己去取
             let landed = std::mem::take(&mut self.fleet.borrow_mut().landed);
             for st in self.windows.iter_mut().filter(|s| s.place.as_ref().is_some_and(|p| landed.contains(&p.host))) {

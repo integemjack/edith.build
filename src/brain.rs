@@ -2028,19 +2028,19 @@ impl Brain {
 
     // ---------------- 人走开了，在后面接着做（haul.rs） ----------------
 
-    /// 走开了也得做完的：按了发送没交到的、答了没收下的、改了没存上的
+    /// 走开了也得做完的：按了发送没交到的、答了没收下的、改了没存上的、没取完的
     pub fn owes(&self) -> bool {
         let asked = |req: &Req| match req {
             Req::First(_) | Req::Settle(_) | Req::Branch(_) | Req::Ready(_) | Req::Sense(_) => true,
             Req::Prefs { sent, .. } => !sent.is_empty(),
             _ => false,
         };
-        !(self.held.is_empty() && self.after.is_empty() && self.given.is_empty() && self.unsaved.is_empty()) || self.pending.values().any(asked)
+        self.fetch.is_some() || self.fetched.is_some() || !(self.held.is_empty() && self.after.is_empty() && self.given.is_empty() && self.unsaved.is_empty()) || self.pending.values().any(asked)
     }
 
     /// 人走开了：打开着的放下，只剩没做完的。files 是没传完的附件
     pub fn leave_behind(&mut self, files: Vec<Attachment>) {
-        (self.conv, self.fetch, self.tow) = (None, None, files);
+        (self.conv, self.tow) = (None, files);
         (self.files, self.aside) = (Vec::new(), Vec::new());
     }
 
@@ -2053,6 +2053,7 @@ impl Brain {
         self.unsaid.append(&mut old.unsaid);
         old.tow.retain(|f| !self.carries(&f.id));
         self.tow.append(&mut old.tow);
+        self.take_fetch(old.fetch);
         if self.ready {
             self.go_ahead(); // 正等着答的，这里也摆着
         } else {

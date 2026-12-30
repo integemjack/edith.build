@@ -51,7 +51,7 @@ pub type Storing = (String, std::sync::mpsc::Receiver<std::io::Result<PathBuf>>)
 pub struct Got {
     pub at: PathBuf,
     path: String,
-    keep: bool,
+    pub keep: bool,
 }
 
 impl Fetch {
@@ -268,8 +268,15 @@ impl State {
                 Err(e) => self.say(format!("存不下：{e}")),
             }
         }
-        match self.brain.fetched.take() {
-            Some(Ok(got)) if got.keep => {
+        if let Some(got) = self.brain.fetched.take() {
+            self.landed(got);
+        }
+    }
+
+    /// 取回来的一个：打开、存着，没取成的说一声
+    pub fn landed(&mut self, got: Result<Got, String>) {
+        match got {
+            Ok(got) if got.keep => {
                 let ((tx, rx), proxy) = (std::sync::mpsc::channel(), self.proxy.clone());
                 self.storing.push((got.path, rx));
                 std::thread::spawn(move || {
@@ -277,13 +284,12 @@ impl State {
                     let _ = proxy.send_event(crate::UserEvent::Wake);
                 });
             }
-            Some(Ok(got)) => {
+            Ok(got) => {
                 if let Err(why) = open_file(&got.at) {
                     self.say(why);
                 }
             }
-            Some(Err(why)) => self.say(why),
-            None => {}
+            Err(why) => self.say(why),
         }
     }
 

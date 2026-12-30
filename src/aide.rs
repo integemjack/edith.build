@@ -525,6 +525,8 @@ pub struct Aide {
     /// 没连上时说什么（空的是连上了）；没装
     pub status: String,
     pub missing: bool,
+    /// 上回为什么断的、没连上（ssh、那头的原话）
+    pub why: String,
     /// 大脑这回连上后招呼过它了
     hailed: bool,
     /// 什么时候连稳的；好好的什么时候断的
@@ -647,7 +649,7 @@ impl Aide {
     }
 
     /// 断着，也没在连
-    fn cold(&self) -> bool {
+    pub fn cold(&self) -> bool {
         self.conn.is_none() && self.installing.is_none()
     }
 
@@ -1011,7 +1013,9 @@ impl Aide {
     fn resume(&mut self) {
         for word in std::mem::take(&mut self.words) {
             let done = self.entries.iter().rev().find(|e| word.about(e)).is_some_and(|e| !e.waiting());
-            if done && word.tries == 0 {
+            if word.out {
+                self.words.push_back(word);
+            } else if done && word.tries == 0 {
                 self.note = Some("刚才答的没用上：它已经不等这个了".into());
                 self.give_back(word.text, word.files);
             } else if word.tries == 0 || word.card().is_some() && !done || word.card().is_none() && self.once {
@@ -1052,6 +1056,41 @@ impl Aide {
             }
             self.give_back(word.text, word.files);
         }
+    }
+
+    /// 人走开了：没交到的几句连着它那条线拿出去，在后面接着交（haul.rs），别的都放下。没有的是 None
+    pub fn carry(&mut self) -> Option<Aide> {
+        if self.words.is_empty() {
+            return None;
+        }
+        self.hang_up();
+        let asked = self.asked.extract_if(|_, a| matches!(a.0, Ask::Hello | Ask::Subscribe | Ask::Word)).collect();
+        let (words, entries) = (std::mem::take(&mut self.words), std::mem::take(&mut self.entries));
+        Some(Aide { conn: self.conn.take(), asked, words, entries, state: self.state.take(), status: self.status.clone(), ..Aide::default() })
+    }
+
+    /// 都交到了（没交成的 give_up 拿走）
+    pub fn idle(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// 人又在这台上了：后面没交到的几句接过来，排在前面（正等着回话的那句不动）
+    pub fn take_up(&mut self, mut old: Aide) {
+        old.words.iter_mut().for_each(|w| w.out = false);
+        if !self.met {
+            // 还没连上：前面说的、等着交的先摆着
+            (self.met, self.state, self.entries, self.changed) = (true, old.state, old.entries, Changed::Reset);
+        }
+        let at = self.words.iter().take_while(|w| w.out).count();
+        old.words.into_iter().rev().for_each(|w| self.words.insert(at, w));
+        if self.connected() {
+            self.resume();
+        }
+    }
+
+    /// 没交成、还回来的
+    pub fn give_up(&mut self) -> Option<(String, Vec<Attachment>)> {
+        self.returned.take()
     }
 
     /// 要走了：没交成的、写着的都拿走。刚交出去的多半到了，不留第二份
@@ -1110,7 +1149,7 @@ impl Aide {
         }
     }
 
-    fn attach(&mut self, conn: std::io::Result<Conn>) {
+    pub fn attach(&mut self, conn: std::io::Result<Conn>) {
         self.asked.clear();
         self.crew.watching = None;
         self.missing = false;
@@ -1125,11 +1164,11 @@ impl Aide {
                 self.status = "正在连助手…".into();
                 self.ask("hello", greeting(), Ask::Hello);
             }
-            Err(e) => self.status = format!("起不了助手的连接：{e}"),
+            Err(e) => (self.status, self.why) = (format!("起不了助手的连接：{e}"), e.to_string()),
         }
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) {
         if let Some(done) = self.installing.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.installing = None;
             (self.missing, self.status) = match done {
@@ -1216,6 +1255,7 @@ impl Aide {
                     } else {
                         Some(&why).filter(|w| !w.is_empty() && !w.starts_with("hello：")).map_or("后台程序断开了".into(), |w| format!("后台程序断开了：{w}"))
                     };
+                    self.why = why;
                     return;
                 }
             }
@@ -2355,8 +2395,15 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    impl Aide {
+        /// haul.rs 的测试：跟它说一句
+        pub fn say_line(&mut self, text: &str) {
+            self.put(text.into(), Vec::new());
+        }
+    }
 
     /// 那头：说 Friday 远程协议里助手和语音那几句，收到的记下来
     #[cfg(unix)]
@@ -2917,7 +2964,7 @@ for line in sys.stdin:
 
     /// 收到一句就断开（cut 在的时候）；old：不认编号的旧网关
     #[cfg(unix)]
-    const CUTS: &str = r#"
+    pub const CUTS: &str = r#"
 import json, os, sys
 root = sys.argv[1]
 have = lambda name: os.path.exists(root + "/" + name)
@@ -2929,6 +2976,7 @@ for line in sys.stdin:
             f.write(json.dumps([p.get("once"), p.get("text") or nod or p["answer"]["answers"][0]], ensure_ascii=False) + "\n")
         if "id" in p or nod and not have("deaf"): open(root + ("/nodded" if nod else "/answered"), "w").close()
         if have("cut"): sys.exit()
+        if have("mute"): continue
     card = {"id": "Q", "state": "answered" if have("answered") else "pending"}
     nod = {"id": "2", "at": "2026-12-22T09:00:00Z", "kind": "receipt", "text": "等确认", "data": {"approvalEventID": "E", **({"approval": {"state": "approved"}} if have("nodded") else {})}}
     result = {"once": not have("old"), "state": {"enabled": True}, "entries": [nod] * have("ask") + [{"id": "1", "at": "2026-12-22T10:00:00Z", "kind": "receipt", "text": "问", "data": {"question": card}}]}
@@ -3120,6 +3168,51 @@ for line in sys.stdin:
         a.draft = "写一半".into();
         assert_eq!(a.leave().0, "没交的\n写一半");
         a.conn = None;
+
+        // 走开时后面拿着的几句，回来了接过来：先说的在前，正等着回话的那句不动
+        let texts = |a: &Aide| a.words.iter().map(|w| (w.text.clone(), w.out)).collect::<Vec<_>>();
+        assert!(a.carry().is_none(), "没有要交的不用留");
+        say(&mut a, "先说的");
+        say(&mut a, "再说的");
+        a.draft = "又写一半".into();
+        let old = a.carry().unwrap();
+        assert!(a.unsent() == Err(None) && a.draft == "又写一半" && !old.idle());
+        say(&mut a, "回来说的");
+        a.take_up(old);
+        assert_eq!(texts(&a), [("先说的", false), ("再说的", false), ("回来说的", false)].map(|(t, out)| (t.to_string(), out)));
+        let old = a.carry().unwrap();
+        join(&mut a);
+        log();
+        say(&mut a, "已经交着的");
+        say(&mut a, "排着的");
+        a.take_up(old);
+        assert_eq!(texts(&a), [("已经交着的", true), ("先说的", false), ("再说的", false), ("回来说的", false), ("排着的", false)].map(|(t, out)| (t.to_string(), out)));
+        until(&mut a, "都交了", |a| a.words.is_empty());
+        assert_eq!(log().iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["已经交着的", "先说的", "再说的", "回来说的", "排着的"]);
+        // 交出去了、没等到回话就回来：连着的马上再交一遍，编号不变；还没连上的看得到等着的那句
+        on("mute");
+        off("old");
+        join(&mut a);
+        say(&mut a, "没回音的");
+        let old = a.carry().unwrap();
+        let t = Instant::now();
+        while !std::fs::read_to_string(root.join("log")).is_ok_and(|l| l.contains("没回音的")) {
+            assert!(t.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        off("mute");
+        join(&mut a);
+        a.state["now"] = json!(1);
+        a.take_up(old);
+        assert_eq!(a.state["now"], 1, "连着的照它自己的");
+        until(&mut a, "又交了", |a| a.words.is_empty());
+        let got = log();
+        assert!(got.len() == 2 && got[0] == got[1], "{got:?}");
+        a.conn = None;
+        say(&mut a, "又断了说的");
+        let (old, mut a) = (a.carry().unwrap(), Aide::default());
+        a.take_up(old);
+        assert!(a.usable() && a.enabled() && !a.entries.is_empty() && a.unsent() == Ok("又断了说的".into()));
         let _ = std::fs::remove_dir_all(&root); // 那头可能还在记最后一句
     }
 
@@ -3189,6 +3282,15 @@ for line in sys.stdin:
         assert!(during.iter().any(|l| l.starts_with("voice.feed")), "{during:?}");
         let pcm = std::fs::read(&said).unwrap();
         assert_eq!(pcm.chunks_exact(2).filter(|b| b == b"\x10\x20").count(), 12000, "该放的都放了");
+
+        // 通着话、刚说了一句就走开：那句接着等回话，电话挂了
+        a.call(true, || {});
+        until(&mut a, "又接通", |a| a.talking());
+        a.put("走开前说的".into(), Vec::new());
+        let mut old = a.carry().unwrap();
+        assert!(!a.on_call() && a.conn.is_none() && old.unsent().is_err(), "线还通着，刚交出去的不说没交到");
+        until(&mut old, "交了、挂了", |a| a.words.is_empty() && lines().iter().filter(|l| l.starts_with("voice.stop")).count() == 2);
+        a.conn = old.conn.take();
 
         // 语音输入：听到的、旧的那头不认得、断了
         a.ask("voice.dictate", json!({ "sampleRate": 16000 }), Ask::Dictate);

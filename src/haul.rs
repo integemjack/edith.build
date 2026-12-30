@@ -1,20 +1,55 @@
-//! 人去了别处、关了窗口，手上没做完的在后面接着做：按了发送没交到的、等附件传完再发的、改了没存上的、没传完的附件。
+//! 人去了别处、关了窗口，手上没做完的在后面接着做：按了发送没交到的（跟助手说的也是）、等附件传完再发的、改了没存上的、没传完的附件、没取完的文件。
 //! 原来那条线还通着就接着用，不用再登录一次；断了的自己再连，越隔越久。做完就散。
 //! 附件传到哪了、没发成的话都记在草稿里（kept.rs）；人又回到那里的，交还给那个窗口。
 
 use std::io;
 use std::time::Instant;
 
+use crate::aide::Aide;
 use crate::ask::Loose;
 use crate::brain::{Attachment, Brain};
 use crate::fleet::next_try;
-use crate::kept::{Eager, Kept};
+use crate::kept::{Eager, Kept, aside};
 use crate::places::Place;
 use crate::proto::Conn;
 
 /// 不是没网、没回应的，再试也多半一样：试这么几次
 const TRIES: u32 = 3;
 const BACK: &str = "没发出去的放回草稿里了";
+
+/// 断了几时再连：隔得越来越久
+#[derive(Default)]
+struct Redial {
+    due: Option<Instant>,
+    /// 一连几次没连上了
+    tries: u32,
+}
+
+impl Redial {
+    fn now(&mut self) -> bool {
+        self.due.take_if(|at| *at <= Instant::now()).is_some()
+    }
+
+    /// 连着（on）的重新数，没线了（cold）的过一会儿再连。不再试了的回 false
+    fn goes_on(&mut self, on: bool, cold: bool, why: &str) -> bool {
+        if on {
+            self.tries = 0;
+        } else if cold && self.due.is_none() {
+            self.due = next_try(why, self.tries, TRIES);
+            self.tries += 1;
+        }
+        !cold || self.due.is_some()
+    }
+}
+
+/// 出了什么事、有没有放回草稿的：怎么说
+fn told(why: Option<String>, back: bool) -> Option<String> {
+    match (why, back) {
+        (Some(why), true) => Some(format!("{why}。{BACK}")),
+        (None, true) => Some(BACK.into()),
+        (why, false) => why,
+    }
+}
 
 pub struct Haul {
     pub place: Place,
@@ -24,9 +59,7 @@ pub struct Haul {
     pub eager: Vec<Eager>,
     /// 有话要发：做完了列表里会多一段、换先后
     pub talks: bool,
-    /// 什么时候（再）连；一连几次没连上了
-    due: Option<Instant>,
-    tries: u32,
+    redial: Redial,
 }
 
 impl Haul {
@@ -34,7 +67,7 @@ impl Haul {
         brain.leave_behind(files);
         let due = (!brain.has_conn()).then(Instant::now);
         let talks = !eager.is_empty() || !brain.unsent().is_empty();
-        Haul { place, brain, eager, talks, due, tries: 0 }
+        Haul { place, brain, eager, talks, redial: Redial { due, tries: 0 } }
     }
 
     pub fn drop_file(&mut self, id: &str) {
@@ -46,38 +79,34 @@ impl Haul {
     }
 
     pub fn due(&self) -> Option<Instant> {
-        self.due.into_iter().chain(self.brain.doubt).min()
+        self.redial.due.into_iter().chain(self.brain.doubt).min()
     }
 
     /// 退出就没了的
     pub fn at_stake(&self) -> Loose {
-        [self.brain.loses().into_iter().collect(), self.brain.unsent().into_iter().chain(self.eager.iter().map(Eager::said)).collect(), Default::default()]
+        let said = self.brain.unsent().into_iter().chain(self.eager.iter().map(Eager::said));
+        [self.brain.loses().into_iter().collect(), said.collect(), self.brain.fetch.iter().map(|f| f.said()).collect()]
     }
 
     /// 不做了：没发出去的放回草稿。回要跟人说的
     pub fn put_back(&mut self, kept: &mut Kept) -> Option<String> {
-        let lost = self.brain.loses();
+        let (lost, half) = (self.brain.loses().join("、"), self.brain.fetch.as_ref().map_or(String::new(), |f| f.said()));
         let had = kept.take_back(&self.place, &mut self.brain) | kept.put_back(&self.place, &mut self.brain) | !self.eager.is_empty();
         self.eager.clear();
         self.brain = Brain::new();
-        let said: Vec<String> = had.then(|| BACK.to_string()).into_iter().chain((!lost.is_empty()).then(|| format!("没存上：{}", lost.join("、")))).collect();
+        let named = [("没存上", lost), ("没取完", half)].into_iter().filter(|(_, what)| !what.is_empty()).map(|(how, what)| format!("{how}：{what}"));
+        let said: Vec<String> = had.then(|| BACK.to_string()).into_iter().chain(named).collect();
         (!said.is_empty()).then(|| said.join("；"))
     }
 
     /// 往下做：到时候的去连，来了回话的接着。有要跟人说的（没发成、没连上）回一句
     pub fn follow(&mut self, connect: impl Fn(&Place) -> io::Result<Conn>, kept: &mut Kept) -> Option<String> {
-        if self.due.take_if(|at| *at <= Instant::now()).is_some() {
+        if self.redial.now() {
             self.brain.attach(connect(&self.place));
         }
         self.brain.poll();
-        if self.brain.connected() {
-            self.tries = 0;
-        } else if !self.brain.has_conn() && self.due.is_none() {
-            self.due = next_try(&self.brain.why, self.tries, TRIES);
-            self.tries += 1;
-            if self.due.is_none() {
-                return self.put_back(kept).map(|said| format!("没连上，{said}"));
-            }
+        if !self.redial.goes_on(self.brain.connected(), !self.brain.has_conn(), &self.brain.why) {
+            return self.put_back(kept).map(|said| format!("没连上，{said}"));
         }
         // 草稿里没有它了的不传
         self.brain.tow.retain(|f| kept.sent(f) && f.path.is_none());
@@ -89,11 +118,53 @@ impl Haul {
             }
         }
         back |= kept.take_back(&self.place, &mut self.brain);
-        match (self.brain.refused.take(), back) {
-            (Some(why), true) => Some(format!("{why}。{BACK}")),
-            (None, true) => Some(BACK.into()),
-            (why, false) => why,
+        told(self.brain.refused.take(), back)
+    }
+}
+
+/// 跟那台的助手说了、还没交到的几句。助手一台一个，和在哪个目录没关系
+pub struct Words {
+    pub place: Place,
+    pub aide: Aide,
+    redial: Redial,
+}
+
+impl Words {
+    pub fn new(place: Place, aide: Aide) -> Words {
+        let due = aide.cold().then(Instant::now);
+        Words { place, aide, redial: Redial { due, tries: 0 } }
+    }
+
+    pub fn due(&self) -> Option<Instant> {
+        self.redial.due
+    }
+
+    /// 不交了：放回草稿；点的没有字，说一声
+    pub fn put_back(&mut self, kept: &mut Kept) -> Option<String> {
+        let shown = self.aide.unsent().ok();
+        let (text, files) = self.aide.leave();
+        self.keep(kept, text, files).then(|| BACK.into()).or_else(|| shown.map(|what| format!("没送到：{what}")))
+    }
+
+    fn keep(&self, kept: &mut Kept, text: String, files: Vec<Attachment>) -> bool {
+        let had = !(text.is_empty() && files.is_empty());
+        if had {
+            kept.add(&aside(self.place.host.as_deref()), &text, files.into_iter().filter_map(|f| f.path).collect());
         }
+        had
+    }
+
+    /// 往下做，同 Haul::follow
+    pub fn follow(&mut self, connect: impl Fn(&Place) -> io::Result<Conn>, kept: &mut Kept) -> Option<String> {
+        if self.redial.now() {
+            self.aide.attach(connect(&self.place));
+        }
+        self.aide.poll();
+        if !self.redial.goes_on(self.aide.connected(), self.aide.cold(), &self.aide.why) {
+            return self.put_back(kept).map(|said| format!("没连上，{said}"));
+        }
+        let back = self.aide.give_up().is_some_and(|(text, files)| self.keep(kept, text, files));
+        told(self.aide.note.take(), back)
     }
 }
 
@@ -113,7 +184,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(12), "做不完：{:?} {:?}", h.at_stake(), h.brain.tow);
             std::thread::sleep(Duration::from_millis(2));
             // 不等那几秒
-            h.due = h.due.map(|at| at.min(Instant::now()));
+            h.redial.due = h.redial.due.map(|at| at.min(Instant::now()));
             told = h.follow(|_| connect(), kept).or(told);
             each(kept);
         }
@@ -332,6 +403,155 @@ mod tests {
             until(&mut [&mut c], "交了", |c| idle(c[0]) && !c[0].owes());
             said(n, &text, "full");
         }
+    }
+
+    /// 正取着文件走开了：原来那条线接着取，断了自己再连，从断的地方接着；一直连不上的说停在哪
+    #[test]
+    #[ignore = "要 edith 的程序"]
+    fn fetches_after_you_left() {
+        let w = World::new("fetched");
+        let (path, all) = file(&w, "大.bin", 1);
+        let mut kept = Kept::load(&w.root.join("cfg"));
+        let half = |keep: bool| {
+            let mut b = w.client();
+            until(&mut [&mut b], "连上", |b| idle(b[0]));
+            b.fetch_file(&path.to_string_lossy(), &w.root.join("取回来"), keep).unwrap();
+            until(&mut [&mut b], "取了一些", |b| b[0].fetch.as_ref().is_some_and(|f| f.got > 0));
+            assert!(b.owes());
+            Haul::new(place(&w), b, Vec::new(), Vec::new())
+        };
+        for cut in [false, true] {
+            let mut h = half(cut);
+            assert!(!h.talks && !h.idle() && h.at_stake()[2].iter().all(|f| f.starts_with("大.bin · 取了")) && h.at_stake()[2].len() == 1);
+            let (t, dialed) = (Instant::now(), Cell::new(0));
+            if cut {
+                w.crash();
+            }
+            while h.brain.fetched.is_none() {
+                assert!(t.elapsed() < Duration::from_secs(12), "取不完");
+                std::thread::sleep(Duration::from_millis(2));
+                h.redial.due = h.redial.due.map(|at| at.min(Instant::now()));
+                let told = h.follow(|_| { dialed.set(dialed.get() + 1); w.conn() }, &mut kept);
+                assert!(told.is_none());
+            }
+            assert!(!h.idle(), "取回来的还没交出去，不能就这么丢了");
+            let got = h.brain.fetched.take().unwrap().unwrap();
+            assert!((got.keep, dialed.get()) == (cut, cut as u32) && std::fs::read(&got.at).unwrap() == all && h.idle());
+        }
+        let mut h = half(true);
+        w.crash();
+        let told = run(&mut h, &mut kept, dead, |_| ()).unwrap();
+        assert!(told.starts_with("没连上，没取完：大.bin · 取了"), "{told}");
+        // 又回到那里：那个窗口接着取
+        let (h, mut b) = (half(true), w.client());
+        b.take_up(h.brain);
+        until(&mut [&mut b], "取完", |b| b[0].fetched.is_some());
+        assert!(std::fs::read(b.fetched.take().unwrap().unwrap().at).unwrap() == all);
+    }
+
+    /// 跟助手说了没交到就走开：那条线接着交，断了自己再连，只说一遍；一直连不上的、它不收的放回跟那台助手写着的里
+    #[test]
+    #[cfg(unix)]
+    fn tells_the_assistant_after_you_left() {
+        use crate::aide::tests::CUTS;
+        let root = std::env::temp_dir().join(format!("edith-words-{}", crate::proto::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut kept = Kept::load(&root.join("cfg"));
+        let args = ["-u", "-c", CUTS, &root.to_string_lossy()].map(str::to_string);
+        let line = || Conn::spawn("python3", &args, &[], "测试".into(), || {});
+        let log = || {
+            let all = std::fs::read_to_string(root.join("log")).unwrap_or_default();
+            let _ = std::fs::remove_file(root.join("log"));
+            all.lines().map(|l| serde_json::from_str::<(String, String)>(l).unwrap()).collect::<Vec<_>>()
+        };
+        let place = Place { host: Some("那台".into()), dir: String::new() };
+        // 走开的时候：连着的，或者正断着的
+        let left = |texts: &[&str], on: bool| {
+            let mut a = Aide::default();
+            if on {
+                a.attach(line());
+                let t = Instant::now();
+                while !a.connected() {
+                    assert!(t.elapsed() < Duration::from_secs(12), "连不上");
+                    a.poll();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            texts.iter().for_each(|t| a.say_line(t));
+            Words::new(place.clone(), a.carry().unwrap())
+        };
+        let run = |w: &mut Words, kept: &mut Kept, connect: &dyn Fn() -> io::Result<Conn>| {
+            let (t, mut told) = (Instant::now(), None);
+            while !w.aide.idle() {
+                assert!(t.elapsed() < Duration::from_secs(12), "交不完");
+                std::thread::sleep(Duration::from_millis(2));
+                w.redial.due = w.redial.due.map(|at| at.min(Instant::now()));
+                told = w.follow(|at| { assert_eq!(at.host.as_deref(), Some("那台")); connect() }, kept).or(told);
+            }
+            told
+        };
+        // 线通着：接着用，不再连
+        let mut w = left(&["头一句", "第二句"], true);
+        assert!(w.due().is_none() && w.aide.unsent().is_err(), "刚交出去的先不算没交到");
+        assert!(run(&mut w, &mut kept, &|| panic!("线还通着，不用再连")).is_none());
+        assert_eq!(log().iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["头一句", "第二句"]);
+        // 还没连好就走开：连好了再交
+        let mut a = Aide::default();
+        a.attach(line());
+        a.say_line("还没连好");
+        let mut w = Words::new(place.clone(), a.carry().unwrap());
+        assert!(!w.aide.connected() && w.due().is_none());
+        assert!(run(&mut w, &mut kept, &|| panic!("正连着，不用再连")).is_none() && log().len() == 1);
+        // 正断着：这就去连。交到一半又断：编号不变，那头认得
+        std::fs::write(root.join("cut"), "").unwrap();
+        let mut w = left(&["断着说的"], false);
+        assert!(w.due().is_some_and(|at| at <= Instant::now()) && w.aide.unsent() == Ok("断着说的".into()));
+        let dialed = Cell::new(0);
+        let told = run(&mut w, &mut kept, &|| {
+            dialed.set(dialed.get() + 1);
+            if dialed.get() == 2 {
+                std::fs::remove_file(root.join("cut")).unwrap();
+            }
+            line()
+        });
+        let said = log();
+        assert!(told.is_none() && dialed.get() == 2 && said.len() == 2 && said[0] == said[1], "{said:?}");
+        assert!(kept.draft("@那台").is_empty());
+        // 一直连不上：放回去，接在写着的前面
+        kept.put("@那台", "写了一半");
+        dialed.set(0);
+        let told = run(&mut left(&["说不出去"], false), &mut kept, &|| {
+            dialed.set(dialed.get() + 1);
+            dead()
+        });
+        assert_eq!((told.as_deref(), dialed.get()), (Some("没连上，没发出去的放回草稿里了"), TRIES + 1));
+        assert_eq!(kept.draft("@那台"), "说不出去\n\n写了一半");
+        assert!(kept.draft("@").is_empty() && log().is_empty());
+        // 交了三回都断在它上面：不再交，说一声，放回去
+        kept.put("@那台", "");
+        std::fs::write(root.join("cut"), "").unwrap();
+        let told = run(&mut left(&["弄断它的"], false), &mut kept, &line).unwrap();
+        assert!(told.starts_with("和助手断开了") && told.ends_with(BACK), "{told}");
+        assert_eq!((kept.draft("@那台"), log().len()), ("弄断它的", 3));
+        // 没网、没回应的一直等着，不是试几次就算了；起都起不来的才算
+        kept.put("@那台", "");
+        let mut w = left(&["等网来的"], false);
+        dialed.set(0);
+        let told = run(&mut w, &mut kept, &|| {
+            dialed.set(dialed.get() + 1);
+            if dialed.get() > 9 {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Conn::spawn("sh", &["-c".into(), "echo 'ssh: connect to host x port 22: Operation timed out' >&2; exit 255".into()], &[], "测试".into(), || {})
+        });
+        assert_eq!((told.as_deref(), dialed.get(), kept.draft("@那台")), (Some("没连上，没发出去的放回草稿里了"), 10, "等网来的"));
+        // 点的回答没有字能放回去：写清楚哪个没送到
+        let mut a = Aide::default();
+        a.answer(serde_json::json!({ "id": "Q", "answer": { "answers": ["甲"] } }), String::new());
+        let mut w = Words::new(place.clone(), a.carry().unwrap());
+        assert_eq!(w.put_back(&mut kept).as_deref(), Some("没送到：甲"));
+        assert!(w.aide.idle() && kept.draft("@那台") == "等网来的");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 接过来的附件：这里已经挂着的不多传一份

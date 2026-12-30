@@ -41,15 +41,19 @@ pub fn holds() -> bool {
     peek::check() || *LOOSE.lock().unwrap() != Loose::default()
 }
 
-/// 怎么走：不在这台机器上了；后面也不接着做了（断开、退出）
-pub type Gone = (bool, bool);
-
 /// 走开就要丢东西、先问着的：去哪（打开那里的哪段）、断开这台、把这台从列表里去掉
 #[derive(Clone)]
 pub enum Exit {
     To(Place, Option<String>),
     Off,
     Drop(String),
+}
+
+impl Exit {
+    /// 走了，后面也不接着做了
+    fn ends(&self) -> bool {
+        !matches!(self, Exit::To(..))
+    }
 }
 
 /// 问的一句。who 认的是哪一个：列表自己会变，第几个对不上人就不问了
@@ -226,7 +230,7 @@ impl State {
                 let loose = LOOSE.lock().unwrap().clone();
                 question("", title.into(), stops(does, &peek::running(), loose), does)
             }
-            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], self.at_stake((true, false))), "关掉"),
+            Hit::Leave => question("", "关掉这个窗口？".into(), stops("关掉", &[], self.at_stake(false)), "关掉"),
             Hit::Away => {
                 let way = self.side.asked.as_ref()?;
                 let (title, does) = match way {
@@ -234,7 +238,7 @@ impl State {
                     Exit::Off => (format!("断开「{}」？", short(self.host())), "断开"),
                     Exit::Drop(host) => (format!("去掉「{}」？", short(host)), "去掉"),
                 };
-                question("", title, stops(does, &[], self.at_stake(self.far(way))), does)
+                question("", title, stops(does, &[], self.at_stake(way.ends())), does)
             }
             Hit::Fit => {
                 let (title, said, does) = self.fit_question()?;
@@ -282,31 +286,26 @@ impl State {
         self.asking = self.question(hit).map(|q| (hit, q.who));
     }
 
-    /// 走开就没了的。按了发送的、改了没存上的在后面接着做（haul.rs），断开、退出的才算；取着的、跟助手说的，还在这台机器上就接着
-    pub fn at_stake(&self, (far, gone): Gone) -> Loose {
-        let waits = self.eager.iter().filter(|e| gone || !self.goes_on(e)).map(Eager::said);
-        let told = far.then(|| self.aide.unsent().ok()).flatten();
+    /// 走开就没了的。没交到的、没存上的、没取完的，换到别处、关了窗口都在后面接着做（haul.rs）；gone：断开、退出，后面也不做了
+    pub fn at_stake(&self, gone: bool) -> Loose {
+        let waits = |all: bool| self.eager.iter().filter(move |e| all || !self.goes_on(e)).map(Eager::said);
+        if !gone {
+            return [BTreeSet::new(), waits(false).collect(), BTreeSet::new()];
+        }
         let mut all: Loose = [
-            self.brain.loses().into_iter().filter(|_| gone).collect(),
-            self.brain.unsent().into_iter().filter(|_| gone).chain(waits).chain(told).collect(),
-            self.brain.fetch.iter().filter(|_| far).map(|f| f.said()).collect(),
+            self.brain.loses().into_iter().collect(),
+            self.brain.unsent().into_iter().chain(waits(true)).chain(self.aide.unsent().ok()).collect(),
+            self.brain.fetch.iter().map(|f| f.said()).collect(),
         ];
-        if gone && let Some(host) = self.place.as_ref().and_then(|p| p.host.as_deref()) {
+        if let Some(host) = self.place.as_ref().and_then(|p| p.host.as_deref()) {
             add(&mut all, self.fleet.borrow().at_stake(Some(host)));
         }
         all
     }
 
-    fn far(&self, way: &Exit) -> Gone {
-        match way {
-            Exit::To(to, _) => (self.place.as_ref().is_none_or(|p| p.host != to.host), false),
-            _ => (true, true),
-        }
-    }
-
     /// 走开要丢东西：先问，回 true
     pub fn parts(&mut self, way: Exit) -> bool {
-        if matches!(&way, Exit::To(to, _) if self.stays(Some(to))) || self.at_stake(self.far(&way)) == Loose::default() {
+        if matches!(&way, Exit::To(to, _) if self.stays(Some(to))) || self.at_stake(way.ends()) == Loose::default() {
             return false;
         }
         (self.side.asked, self.menu) = (Some(way), None);
@@ -372,12 +371,12 @@ impl State {
                 (Hit::EndShell, _) => self.end_asked(),
                 (Hit::Quit(again), _) => self.quits = Some((again, true)),
                 (Hit::Leave, _) => {
-                    self.let_go_of((true, false));
+                    self.let_go_of(false);
                     self.closing = true;
                 }
                 (Hit::Away, _) => {
                     let way = self.side.asked.take()?;
-                    self.let_go_of(self.far(&way));
+                    self.let_go_of(way.ends());
                     self.side.agreed = Some(way);
                 }
                 (hit, _) => return Some(hit),
@@ -388,15 +387,13 @@ impl State {
     }
 
     /// 要丢的不要了；没发出去的留着当草稿
-    fn let_go_of(&mut self, (far, gone): Gone) {
+    fn let_go_of(&mut self, gone: bool) {
         let goes = std::mem::take(&mut self.eager).into_iter().filter(|e| !gone && self.goes_on(e)).collect();
         self.eager = goes;
-        self.brain.fetch.take_if(|_| far);
         if gone {
+            self.brain.fetch = None;
             self.brain.give_up();
             self.put_back_held();
-        }
-        if far {
             self.park_aide();
             self.aide.leave();
         }

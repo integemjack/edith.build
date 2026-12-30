@@ -12,7 +12,7 @@ use winit::window::{Window, WindowAttributes};
 
 use crate::State;
 use crate::brain::{Attachment, Blank, Brain};
-use crate::haul::Haul;
+use crate::haul::{Haul, Words};
 use crate::places::Place;
 use crate::roster::Look;
 
@@ -150,6 +150,11 @@ impl Eager {
     pub fn said(&self) -> String {
         if self.text.trim().is_empty() { "看看附件".into() } else { self.text.clone() }
     }
+}
+
+/// 跟那台的助手写了一半的记在哪
+pub fn aside(host: Option<&str>) -> String {
+    format!("@{}", host.unwrap_or(""))
 }
 
 /// 新对话那页写着的记在哪
@@ -714,7 +719,7 @@ impl State {
 
     /// 跟这台的助手写了一半的记在哪
     pub fn aide_key(&self) -> String {
-        format!("@{}", self.place.as_ref().and_then(|p| p.host.as_deref()).unwrap_or(""))
+        aside(self.place.as_ref().and_then(|p| p.host.as_deref()))
     }
 
     /// 要去别的机器、要退了：跟助手写了一半的、没交成的留着
@@ -781,17 +786,27 @@ impl State {
         }
     }
 
-    /// 后面做着的交得过来：是这个地方，它要发的那段这里没在写别的
+    /// 不在这台了：跟助手说了、没交到的，连着它那条线在后面接着交
+    pub fn leave_words(&mut self) {
+        let place = self.place.clone().map(|p| Place { dir: String::new(), ..p });
+        let words = place.and_then(|place| Some(Words::new(place, self.aide.carry()?)));
+        self.fleet.borrow_mut().words.extend(words);
+    }
+
+    /// 后面做着的交得过来：是这个地方，它要发的那段这里没在写别的，它没取完的这里没在取别的
     pub fn takes(&self, h: &Haul) -> bool {
         let clear = |e: &Eager| match (self.composer.text.as_str(), self.brain.files.len()) {
             ("", 0) => true,
             now => now == (&e.text, e.files),
         };
-        self.place.as_ref() == Some(&h.place) && h.eager.iter().all(|e| e.of != self.draft_key() || clear(e))
+        self.place.as_ref() == Some(&h.place) && (h.brain.fetch.is_none() || self.brain.fetch.is_none()) && h.eager.iter().all(|e| e.of != self.draft_key() || clear(e))
     }
 
     /// 人又在这里了：后面做着的拿过来，在这里接着
-    pub fn take_up(&mut self, h: Haul) {
+    pub fn take_up(&mut self, mut h: Haul) {
+        if let Some(got) = h.brain.fetched.take() {
+            self.landed(got);
+        }
         self.brain.take_up(h.brain);
         for e in h.eager {
             if e.of == self.draft_key() {

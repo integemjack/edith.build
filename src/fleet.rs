@@ -14,8 +14,9 @@ use crate::ask::{self, Loose};
 use crate::board::{Board, News};
 use crate::brain::{Attachment, Summary, introduce, summary};
 use crate::far::HELLO;
-use crate::haul::Haul;
+use crate::haul::{Haul, Words};
 use crate::kept::Kept;
+use crate::opener::Got;
 use crate::places::{Place, Places};
 use crate::proto::{Answer, Conn, Incoming};
 use crate::windows::Post;
@@ -130,6 +131,10 @@ pub struct Fleet {
     told: Option<(Sender<Told>, Receiver<Told>)>,
     /// 人走开了，那台没传完的附件
     pub hauls: Vec<Haul>,
+    /// 跟那几台的助手说了、还没交到的
+    pub words: Vec<Words>,
+    /// 走开以后取回来的、没取成的：交给眼前的窗口
+    pub fetched: Vec<Result<Got, String>>,
     /// 在后面把话发出去了的那几台：在那台的窗口重取一次列表
     pub landed: Vec<Option<String>>,
     /// 有消息时叫醒界面用。留着一份：macOS 上复制它就会把事件循环叫醒，每圈都复制的话一直转
@@ -156,6 +161,15 @@ fn visit(o: &Opts, host: &Option<String>, dir: &str, first: Option<(&str, Value)
         lists.insert(0, (dir, near));
     }
     Ok((all.pop(), lists))
+}
+
+/// 接那台的助手程序
+fn aide_of(o: &Opts, place: &Place, label: &str, post: Post) -> std::io::Result<Conn> {
+    let (program, mut args, envs) = crate::edith_command(o, place, &["tools", "run", "edith-friday", "--attach"]);
+    if place.host.is_some() {
+        args.splice(0..0, ["-o".into(), ASK.into()]); // ssh 只认头一个
+    }
+    Conn::spawn(&program, &args, &envs, label.into(), move || _ = post.send_event(UserEvent::Fleet))
 }
 
 /// 那台有变化：隔开一会儿再去问
@@ -188,13 +202,8 @@ impl Line {
 
     /// 接上那台的助手程序：只要状态板
     fn attach(&mut self, o: &Opts, post: Post) {
-        let place = Place { host: self.there.host.clone(), dir: String::new() };
-        let (program, mut args, envs) = crate::edith_command(o, &place, &["tools", "run", "edith-friday", "--attach"]);
-        if place.host.is_some() {
-            args.splice(0..0, ["-o".into(), ASK.into()]); // ssh 只认头一个
-        }
         self.heard = false;
-        self.conn = Conn::spawn(&program, &args, &envs, "别的机器".into(), move || _ = post.send_event(UserEvent::Fleet)).ok();
+        self.conn = aide_of(o, &Place { host: self.there.host.clone(), dir: String::new() }, "别的机器", post).ok();
         if let Some(c) = &mut self.conn {
             c.request("hello", crate::aide::greeting());
             c.request("assistant.subscribe", json!({ "count": 1 }));
@@ -364,27 +373,35 @@ impl Fleet {
 
     /// 最早什么时候该醒
     pub fn due(&self) -> Option<Instant> {
-        self.lines.iter().filter(|l| l.on && !l.asking).filter_map(|l| l.due).chain(self.hauls.iter().filter_map(Haul::due)).min()
+        self.lines.iter().filter(|l| l.on && !l.asking).filter_map(|l| l.due).chain(self.hauls.iter().filter_map(Haul::due)).chain(self.words.iter().filter_map(Words::due)).min()
     }
 
     /// 每批事件之后：后面做着的往下做，有要跟人说的回一句。own 是各个窗口自己在传的（又打开那段草稿了）；点了「断开」的、去掉了的那台不做了
     pub fn haul_on(&mut self, o: &Opts, kept: &mut Kept, own: impl Iterator<Item = Attachment>) -> Option<String> {
-        if self.hauls.is_empty() {
+        if self.hauls.is_empty() && self.words.is_empty() {
             return None;
         }
         own.for_each(|f| self.hauls.iter_mut().for_each(|h| h.drop_file(&f.id)));
+        let post = || self.post.clone().ok_or(std::io::ErrorKind::NotConnected);
         let connect = |place: &Place| {
-            let post = self.post.clone().ok_or(std::io::ErrorKind::NotConnected)?;
+            let post = post()?;
             let (program, args, envs) = crate::command_of(o, place);
             let conn = Conn::spawn(&program, &args, &envs, "后面的".into(), move || _ = post.send_event(UserEvent::Fleet))?;
             Ok(if place.host.is_some() { conn.watched() } else { conn })
         };
+        let gone = |at: &Place| at.host.as_ref().is_some_and(|host| self.away.contains(host) || !machines::known(host));
         let mut told = None;
+        let mut say = |at: &Place, said: Option<String>| told = said.map(|why| format!("{}：{why}", at.host.as_deref().map_or("本机".into(), machines::title))).or(told.take());
         for h in &mut self.hauls {
-            let gone = h.place.host.as_ref().is_some_and(|host| self.away.contains(host) || !machines::known(host));
-            let said = if gone { h.put_back(kept) } else { h.follow(connect, kept) };
-            told = said.map(|why| format!("{}：{why}", h.place.host.as_deref().map_or("本机".into(), machines::title))).or(told);
+            let said = if gone(&h.place) { h.put_back(kept) } else { h.follow(connect, kept) };
+            say(&h.place, said);
+            self.fetched.extend(h.brain.fetched.take());
         }
+        for w in &mut self.words {
+            let said = if gone(&w.place) { w.put_back(kept) } else { w.follow(|at| aide_of(o, at, "后面的助手", post()?), kept) };
+            say(&w.place, said);
+        }
+        self.words.retain(|w| !w.aide.idle());
         for host in self.hauls.extract_if(.., |h| h.idle()).filter(|h| h.talks).map(|h| h.place.host) {
             if let Some(l) = self.lines.iter_mut().find(|l| l.on && l.there.host == host) {
                 l.due = Some(soon(&l.there, l.looked));
@@ -397,13 +414,16 @@ impl Fleet {
     /// 退出就没了的（only：只看这台上的）
     pub fn at_stake(&self, only: Option<&str>) -> Loose {
         let mut all = Loose::default();
-        self.hauls.iter().filter(|h| only.is_none() || h.place.host.as_deref() == only).for_each(|h| ask::add(&mut all, h.at_stake()));
+        let on = |at: &Place| only.is_none() || at.host.as_deref() == only;
+        self.hauls.iter().filter(|h| on(&h.place)).for_each(|h| ask::add(&mut all, h.at_stake()));
+        all[1].extend(self.words.iter().filter(|w| on(&w.place)).filter_map(|w| w.aide.unsent().ok()));
         all
     }
 
     /// 要退了：没发出去的都放回草稿
     pub fn drop_hauls(&mut self, kept: &mut Kept) {
         self.hauls.drain(..).for_each(|mut h| _ = h.put_back(kept));
+        self.words.drain(..).for_each(|mut w| _ = w.put_back(kept));
     }
 
     /// 人回到窗口来了：没连上的再试；没有助手程序推来的，隔久了再问一次
@@ -537,6 +557,7 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aide::Aide;
     use crate::brain::Brain;
     use crate::kept::Eager;
 
@@ -653,6 +674,25 @@ mod tests {
         f.hauls.push(Haul::new(at(Some("那台")), Brain::new(), Vec::new(), Vec::new()));
         f.hauls[0].talks = true;
         assert!(f.haul_on(&o, &mut kept, std::iter::empty()).is_none() && f.due().is_some() && f.landed.len() == 1);
+        // 跟助手说的、正取着的也算；取回来的交出去才算完
+        let words = |host: Option<&str>, text: &str| {
+            let mut a = Aide::default();
+            a.say_line(text);
+            Words::new(at(host), a.carry().unwrap())
+        };
+        (f.hauls, f.landed, f.lines) = Default::default();
+        assert!(f.due().is_none());
+        f.words = vec![words(Some("去掉了的那台"), "跟助手说的"), words(None, "本机的")];
+        assert!(f.due().is_some_and(|at| at <= Instant::now()));
+        assert_eq!((stake(&f, Some("去掉了的那台")), stake(&f, None).len()), (vec!["跟助手说的".to_string()], 2));
+        assert_eq!(f.haul_on(&o, &mut kept, std::iter::empty()).as_deref(), Some("去掉了的那台：没发出去的放回草稿里了"));
+        assert!(f.words.len() == 1 && f.words[0].place == at(None) && kept.draft("@去掉了的那台") == "跟助手说的");
+        let mut b = Brain::new();
+        b.fetched = Some(Err("读不了".into()));
+        f.hauls.push(Haul::new(at(None), b, Vec::new(), Vec::new()));
+        assert!(f.haul_on(&o, &mut kept, std::iter::empty()).is_none() && f.hauls.is_empty() && f.fetched.len() == 1);
+        f.drop_hauls(&mut kept);
+        assert!(f.words.is_empty() && kept.draft("@") == "本机的");
         let _ = std::fs::remove_dir_all(&dir);
         // 没网、没回应的一直试，最多隔一分钟；别的试几次就算了
         let wait = |why: &str, tries| next_try(why, tries, 3).map(|at| (at - Instant::now()).as_secs_f64().round());

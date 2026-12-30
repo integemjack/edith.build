@@ -1425,9 +1425,11 @@ impl State {
         let (from, to) = (self.place.as_ref().map(|p| p.host.clone()), place.as_ref().map(|p| p.host.clone()));
         let same = from.is_some() && from == to;
         let kept = same.then(|| self.unsaid());
+        let fetch = self.brain.fetch.take_if(|_| same);
         let (owes, left) = (self.owes(), self.brain.undone());
-        let waits = !self.eager.is_empty() || !self.brain.unsent().is_empty();
+        let (waits, fetching) = (!self.eager.is_empty() || !self.brain.unsent().is_empty() || !same && self.aide.unsent().is_ok(), self.brain.fetch.is_some());
         if !same {
+            self.leave_words();
             self.park_aide();
         }
         // 列表先接着用，那边的到了再换上，不闪一下
@@ -1436,9 +1438,7 @@ impl State {
         let shells = self.aide.terminals.iter().filter(|t| t["conversationID"] == "").cloned().collect();
         self.drop_aide(same);
         let mut old = std::mem::replace(&mut self.brain, Brain::new());
-        if same {
-            self.brain.take_fetch(old.fetch.take());
-        }
+        self.brain.take_fetch(fetch);
         if owes || !same && !left.is_empty() {
             old.summaries = rows;
             self.leave_behind(old, left);
@@ -1477,14 +1477,17 @@ impl State {
             self.pick_place();
         }
         // 走开时留在后面做着的：在这里接着，它那条线也接着用
-        let back: Vec<_> = self.fleet.borrow_mut().hauls.extract_if(.., |h| self.place.as_ref() == Some(&h.place)).collect();
+        let back: Vec<_> = self.fleet.borrow_mut().hauls.extract_if(.., |h| self.takes(h)).collect();
         for mut h in back {
             self.line = self.line.take().or_else(|| h.brain.leave());
             self.take_up(h);
         }
         self.connect(o, proxy);
-        if waits {
-            self.say("没发出去的，在后面接着发".into());
+        match (waits, fetching) {
+            (true, false) => self.say("没发出去的，在后面接着发".into()),
+            (false, true) => self.say("没取完的，在后面接着取".into()),
+            (true, true) => self.say("没做完的，在后面接着做".into()),
+            _ => {}
         }
     }
 
