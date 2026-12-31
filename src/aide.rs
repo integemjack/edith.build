@@ -2369,7 +2369,7 @@ impl State {
             "" => (format!("这台用不了：{}", Some(self.aide.powers["indexError"].as_str().unwrap_or("")).filter(|e| !e.is_empty()).unwrap_or("还没有给这种机器的本地语音")), false),
             "notInstalled" => {
                 let how = if speech["slow"] == true { "听写在那台机器上做；它没有显卡，念不过来，只写不念" } else { "听写和念话都在那台机器上做" };
-                (format!("还没装。{how}（{}）", speech["downloadSizeText"].as_str().unwrap_or("")), true)
+                (format!("还没装。{how}（{}）", crate::local::to_get(&speech)), true)
             }
             "downloading" => (format!("正在装：{}", speech["statusText"].as_str().unwrap_or("")), false),
             "failed" => (format!("没起来：{}", speech["error"].as_str().unwrap_or("")), true),
@@ -2379,7 +2379,7 @@ impl State {
         // 这台系统自带的顶着用
         let line = match speech["status"].as_str() {
             None if parley::usual() => "说话用这台自带的听和念，在助手页点「说话」".into(),
-            Some("notInstalled") if parley::usual() => format!("没装也能说：听和念用这台自带的。装上能只认你的声音、换声音（{}）", speech["downloadSizeText"].as_str().unwrap_or("")),
+            Some("notInstalled") if parley::usual() => format!("没装也能说：听和念用这台自带的。装上能只认你的声音、换声音（{}）", crate::local::to_get(&speech)),
             _ => line,
         };
         let left = if install { self.buttons(x + w, ry - 2.0, &[("装上", look::TINT, Hit::AideSpeech)], clip, quads) } else { x + w };

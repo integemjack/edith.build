@@ -1,6 +1,6 @@
 //! 设置 › 通用 › 从别的工具导入：Friday 里的对话、模型、记忆这些，Claude Code、Codex、Xcode、Hermes 里的记忆、MCP 服务、技能，按哪来的、哪一类、哪个项目分成几组，
 //! 默认全选，能展开一条条挑。找和拷都在大脑那台（`import.list` / `import.take`）。
-//! Friday 的还有两份接在后面：定时任务、助手、聊天工具、脚本工具、钩子、声纹归助手那头管（`bring.list` / `bring.take`，两个目录是大脑说的），
+//! Friday 的还有两份接在后面：定时任务、助手、聊天工具、脚本工具、钩子、声纹、本地能力归助手那头管（`bring.list` / `bring.take`，两个目录是大脑说的），
 //! 等大脑搬完再搬——定时任务要认得那段对话，助手的设置要认得那个模型；远程机器、配色这些（taste.rs）记在这个窗口的配置里，看着本机时自己加上。
 //! 看着远程时还能把这台电脑上的配置带过去：同一张单子，本机的 `edith --pack` 接到那台的 `edith --unpack` 上，密钥不经过这里。
 
@@ -125,6 +125,7 @@ fn groups(found: &Value) -> Vec<Group> {
                 "channel" => "聊天工具 · 搬过来先关着",
                 "voiceprint" => "声纹",
                 "voice" => "音色",
+                "power" => "本地能力（语音、大模型这些，连下好的模型）",
                 "machine" => "远程机器",
                 "setting" => "设置",
                 _ => "技能",
@@ -174,7 +175,7 @@ fn sum(mut a: Value, b: &Value) -> Value {
 fn done(v: &Value, carry: bool) -> (String, String) {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
     let all = [("session", "段对话"), ("model", "个模型"), ("service", "个在线服务"), ("key", "个新密钥"), ("secret", "个密钥"), ("memory", "条记忆"), ("mcp", "个 MCP 服务"), ("plugin", "个插件"), ("skill", "个技能"), ("command", "个命令"), ("agent", "个子智能体"),
-        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器"), ("voice", "个音色"), ("setting", "样设置")];
+        ("loop", "个定时任务"), ("script", "个脚本工具"), ("hook", "个钩子"), ("channel", "个聊天工具"), ("machine", "台远程机器"), ("voice", "个音色"), ("power", "个本地能力"), ("setting", "样设置")];
     // 只有一份的不数
     let whole = [("assistant", "助手的设置"), ("journal", "助手聊过的"), ("voiceprint", "声纹")];
     let did = if carry { "带过去了" } else { "导入了" };
@@ -187,6 +188,8 @@ fn done(v: &Value, carry: bool) -> (String, String) {
     // 会自己动手的先停着：Friday 还开着的话一件事会做两遍
     let held: Vec<&str> = [("loop", "定时任务"), ("channel", "聊天工具")].iter().filter(|(key, _)| n(key) > 0).map(|(_, what)| *what).collect();
     let held = if held.is_empty() { String::new() } else { format!("；{}先停着，在设置里打开", held.join("、")) };
+    // 在后台装：拷模型、下缺的要一会儿
+    let held = held + if n("power") > 0 { "；本地能力正在装，好没好在设置的「模型 › 能力」里看" } else { "" };
     (format!("{did} {}{held}", all.join("、")), failed)
 }
 
@@ -817,6 +820,9 @@ mod tests {
         assert_eq!(done(&json!({}), true).0, "没有带过去新的");
         let all = json!({ "session": 1, "loop": 2, "journal": 1, "channel": 0, "machine": 1 });
         assert_eq!(done(&all, false).0, "导入了 1 段对话、2 个定时任务、1 台远程机器、助手聊过的；定时任务先停着，在设置里打开");
+        assert_eq!(done(&json!({ "power": 2, "channel": 1 }), false).0, "导入了 1 个聊天工具、2 个本地能力；聊天工具先停着，在设置里打开；本地能力正在装，好没好在设置的「模型 › 能力」里看");
+        let power = groups(&json!({ "items": [{ "id": "1", "from": "Friday", "kind": "power", "name": "本地语音", "text": "0.5.2 · 1.9 GB，不用再下" }] }));
+        assert_eq!((power[0].title.as_str(), power[0].count.as_str(), power[0].items[0].2.as_str()), ("Friday 的本地能力（语音、大模型这些，连下好的模型）", "1 个", "0.5.2 · 1.9 GB，不用再下"));
         let carried = groups(&json!({ "items": [{ "id": "1", "kind": "model", "name": "深", "text": "m · a.com" }, { "id": "2", "kind": "memory", "name": "", "text": "用中文" }] }));
         assert_eq!(carried.iter().map(|g| (g.title.as_str(), g.items[0].1.as_str(), g.items[0].2.as_str())).collect::<Vec<_>>(), [("模型（带密钥）", "深", "m · a.com"), ("记忆", "用中文", "")]);
     }

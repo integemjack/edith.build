@@ -122,6 +122,15 @@ pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map_or(&[], Vec::as_slice)
 }
 
+/// 没装的装上要下多少；那台的 Friday 里全有就一点不用下。还不知道是空的
+pub fn to_get(p: &Value) -> String {
+    match p["downloadSizeText"].as_str().unwrap_or("") {
+        "" if p["status"] == "notInstalled" => "不用下载，Friday 里有".into(),
+        "" => String::new(),
+        size => format!("要下 {size}"),
+    }
+}
+
 /// 一项能力：小标记、第二行、是不是出错了
 fn power(p: &Value) -> (String, String, bool) {
     let s = |key: &str| p[key].as_str().unwrap_or("");
@@ -134,7 +143,7 @@ fn power(p: &Value) -> (String, String, bool) {
     };
     match s("status") {
         "failed" => (tag, format!("没成：{}", s("error")), true),
-        "notInstalled" => (tag, [s("downloadSizeText"), s("detail")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "), false),
+        "notInstalled" => (tag, [&*to_get(p), s("detail")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "), false),
         "downloading" => (tag, format!("正在装：{}", s("statusText")), false),
         "starting" | "running" => (tag, format!("{} · {}", s("statusText"), s("detail")), false),
         _ => (tag, s("detail").into(), false),
@@ -385,7 +394,7 @@ impl State {
             "failed" => (look::RED, format!("没成：{}", s("error"))),
             "running" => (look::GREEN, s("statusText").to_string()),
             "installed" if off => (look::FAINT, "关着：不会自己启动，用到它的地方也不用它".into()),
-            _ if !installed && !getting => (look::FAINT, ["还没装", s("downloadSizeText")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("，要下 ")),
+            _ if !installed && !getting => (look::FAINT, ["还没装", &*to_get(&p)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("，")),
             _ => (look::FAINT, s("statusText").to_string()),
         };
         let mut all = Vec::new();
@@ -497,6 +506,8 @@ mod tests {
         assert_eq!((chosen(&o), chosen(&json!({ "value": "x", "choices": [{ "value": "off" }] })), chosen(&json!({}))), (Some(1), None, None));
         let p = json!({ "title": "本地语音", "detail": "听写", "status": "installed", "installedVersion": "0.4", "latestVersion": "0.5", "updateAvailable": true });
         assert_eq!(power(&p), ("0.4，有 0.5".into(), "听写".into(), false));
-        assert_eq!(power(&json!({ "status": "notInstalled", "installedVersion": "", "downloadSizeText": "1.2 GB", "detail": "听写" })).1, "1.2 GB · 听写");
+        assert_eq!(power(&json!({ "status": "notInstalled", "installedVersion": "", "downloadSizeText": "1.2 GB", "detail": "听写" })).1, "要下 1.2 GB · 听写");
+        assert_eq!(power(&json!({ "status": "notInstalled", "installedVersion": "", "downloadSizeText": "", "detail": "听写" })).1, "不用下载，Friday 里有 · 听写");
+        assert_eq!(to_get(&json!({ "status": "failed", "downloadSizeText": "" })), "");
     }
 }

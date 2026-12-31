@@ -148,7 +148,7 @@ impl State {
         let there = if self.host().is_empty() { "这台".to_string() } else { format!("「{}」", crate::machines::title(self.host())) };
         let voice = self.aide.speech();
         // 后台程序还没装、刚起来时不知道多大：那也得先说一声是个大的
-        let size = voice["downloadSizeText"].as_str().filter(|s| !s.is_empty()).map_or("将近 2 GB".into(), |s| format!("要下 {s}"));
+        let size = Some(crate::local::to_get(voice)).filter(|s| !s.is_empty()).unwrap_or("将近 2 GB".into());
         let program = if self.aide.missing { "后台程序（四十多 MB）" } else { "" };
         let and = if program.is_empty() { "" } else { "和" };
         // 已经开着的不用说这句
