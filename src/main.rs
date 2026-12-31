@@ -106,6 +106,7 @@ mod proto;
 mod quiz;
 mod rail;
 mod reader;
+mod renew;
 mod ring;
 mod roster;
 mod scene3d;
@@ -1083,7 +1084,7 @@ struct State {
     /// 上次替哪台看有没有新的 edith、什么时候
     upgraded: HashMap<Option<String>, Instant>,
     /// 哪台的助手什么时候看过新版
-    refreshed: HashMap<Option<String>, Instant>,
+    refreshed: HashMap<Option<String>, (Instant, bool)>,
     /// 客户端的新版本：点了就换上重开，没点就退出时换
     update: update::Step,
     updater: Option<std::sync::mpsc::Sender<update::Ask>>,
@@ -1390,6 +1391,13 @@ impl State {
                 Err(e) => self.brain.status = e,
             }
             return;
+        }
+        if matches!(done, Ok(Some(_))) {
+            // 旧的可能管不到放在旁边的后台程序，或者下到一半卡住了：用新的再看一次
+            self.refreshed.remove(&host);
+            if here {
+                self.aide.look_again();
+            }
         }
         match done {
             // 正在跑的那个手上没活时自己退，退了就重连，起的是新的

@@ -84,15 +84,11 @@ fn windows_proxy(text: &str) -> Option<String> {
     Some(if one.contains("://") { one.to_string() } else { format!("http://{one}") })
 }
 
-/// head：响应头写到哪个文件（在它跑的那个目录里）
-fn curl(url: &str, head: Option<&str>) -> Command {
+fn curl(url: &str, more: &[&str]) -> Command {
     let mut c = command(system("curl"));
-    c.args(["-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "200", "--speed-time", "60"]);
+    c.args(["-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--connect-timeout", "20"]).args(more);
     if let Some(p) = proxy() {
         c.args(["--proxy", &p]);
-    }
-    if let Some(head) = head {
-        c.args(["-D", head]);
     }
     c.args(["--", url]).stderr(Stdio::piped());
     c
@@ -115,7 +111,7 @@ fn failed(out: &Output) -> String {
 
 /// 小文件：读成字
 pub fn text(url: &str) -> Result<String, String> {
-    let out = output(&mut curl(url, None)).map_err(|e| format!("跑不了 curl：{e}"))?;
+    let out = output(&mut curl(url, &["--retry", "2", "--speed-limit", "200", "--speed-time", "60"])).map_err(|e| format!("跑不了 curl：{e}"))?;
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(failed(&out)) }
 }
 
@@ -124,6 +120,51 @@ fn told(head: &Path) -> u64 {
     let text = std::fs::read(head).unwrap_or_default();
     let text = String::from_utf8_lossy(&text).to_lowercase();
     text.lines().filter_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).next_back().unwrap_or(0)
+}
+
+/// 慢得反常的换几回连接
+const SWITCHES: u32 = 4;
+
+/// 一段段下到 part。去 GitHub 的线路时好时坏：同一个包这条连接几秒、那条几分钟，慢的、断了的换一条从断的地方接着下；
+/// 换了几回还慢就是线路慢，由它慢慢下。go：从哪接着、是不是由它慢（写到标准输出）；on：这一段从哪起、下到哪了
+fn pieces(part: &Path, sha256: &str, go: impl Fn(u64, bool) -> Command, on: impl Fn(u64, u64)) -> Result<(), String> {
+    let size = || std::fs::metadata(part).map_or(0, |m| m.len());
+    let open = |new: bool| std::fs::OpenOptions::new().create(true).write(true).append(!new).truncate(new).open(part).map_err(|e| format!("写不了 {}：{e}", part.display()));
+    open(true)?;
+    for n in 0.. {
+        let from = size();
+        let mut child = spawn(go(from, n >= SWITCHES).stdout(open(false)?).stderr(Stdio::piped())).map_err(|e| format!("跑不了 curl：{e}"))?;
+        while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            on(from, size());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if matches(part, sha256) {
+            return Ok(());
+        }
+        let last = n >= SWITCHES + 2;
+        if out.status.success() {
+            // 接起来的不对：不认从哪接着的，从头来
+            if from == 0 || last {
+                return Err("下载的包校验不对（SHA-256），没有用它".into());
+            }
+            open(true)?;
+        } else if last || !passing(&out) {
+            return Err(failed(&out));
+        } else if out.status.code() != Some(28) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    unreachable!()
+}
+
+/// 再来一次也许就行：连不上、断了、太慢，服务器一时忙不过来
+fn passing(out: &Output) -> bool {
+    match out.status.code() {
+        Some(22) => [" 429", " 500", " 502", " 503", " 504"].iter().any(|n| String::from_utf8_lossy(&out.stderr).contains(n)),
+        Some(code) => [5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92].contains(&code),
+        None => false,
+    }
 }
 
 /// 下载到 file，核对 SHA-256；以前下过、对得上的不再下。progress 收到下了多少字节、一共多少（不知道是 0）
@@ -137,21 +178,20 @@ pub fn download(url: &str, file: &Path, sha256: &str, progress: impl Fn(u64, u64
     // 到那个目录里去写：英文 Windows 上的 curl 打不开写着中文的路径
     let name = format!("head-{}-{}", std::process::id(), &sha256[..sha256.len().min(8)]);
     let head = dir.join(&name);
-    let to = std::fs::File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?;
-    let mut child = spawn(curl(url, Some(&name)).current_dir(dir).stdout(to)).map_err(|e| format!("跑不了 curl：{e}"))?;
-    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        progress(std::fs::metadata(&part).map_or(0, |m| m.len()), told(&head));
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let all = std::cell::Cell::new(0);
+    let result = pieces(&part, sha256, |from, slow| {
+        let _ = std::fs::remove_file(&head); // 上一段的不算
+        let (from, [speed, time]) = (format!("{from}-"), if slow { ["200", "60"] } else { ["50000", "8"] });
+        let mut c = curl(url, &["-D", &name, "-r", &from, "--speed-limit", speed, "--speed-time", time]);
+        c.current_dir(dir);
+        c
+    }, |from, now| {
+        // 换连接的那一下还不知道：用上一段知道的
+        all.set(match told(&head) { 0 => all.get(), rest => from + rest });
+        progress(now, all.get())
+    })
+    .and_then(|_| std::fs::rename(&part, file).map_err(|e| e.to_string()));
     let _ = std::fs::remove_file(&head);
-    let result = if !out.status.success() {
-        Err(failed(&out))
-    } else if !matches(&part, sha256) {
-        Err("下载的包校验不对（SHA-256），没有用它".into())
-    } else {
-        std::fs::rename(&part, file).map_err(|e| e.to_string())
-    };
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -275,6 +315,43 @@ mod tests {
         extract(&root.join("包.tar.gz"), &into).unwrap();
         assert_eq!(std::fs::read_to_string(into.join("a.txt")).unwrap(), "在");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 慢的、断了的从断的地方接着下；换几回还慢就由它慢。假的 curl：第几回来的、从哪接着
+    #[cfg(unix)]
+    #[test]
+    fn goes_on_over_another_connection() {
+        let part = std::env::temp_dir().join(crate::proto::new_id());
+        let sha = |text: &str| Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let get = |says: &[&str]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let done = pieces(&part, &sha("abcdef"), |from, slow| {
+                let mut all = asked.borrow_mut();
+                all.push((from, slow));
+                let mut c = command("sh");
+                c.args(["-c", says[(all.len() - 1).min(says.len() - 1)]]);
+                c
+            }, |_, _| {});
+            (done, asked.into_inner())
+        };
+        // 慢了、断了
+        let (done, asked) = get(&["printf ab; exit 28", "printf cd; exit 56", "printf ef"]);
+        assert_eq!((done, asked), (Ok(()), vec![(0, false), (2, false), (4, false)]));
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "abcdef");
+        // 下全了才说断了的：也算
+        assert_eq!(get(&["printf abcdef; exit 56"]), (Ok(()), vec![(0, false)]));
+        // 不认从哪接着的：从头来
+        assert_eq!(get(&["printf ab; exit 28", "printf abcdef"]), (Ok(()), vec![(0, false), (2, false), (0, false)]));
+        // 一直慢：后来由它慢
+        let (done, asked) = get(&["printf a; exit 28", "exit 28", "exit 28", "exit 28", "printf bcdef"]);
+        assert_eq!((done, asked.last()), (Ok(()), Some(&(1, true))));
+        // 总不行的有个头；没有这个文件、包不对的不再试；服务器忙的再试
+        let (done, asked) = get(&["exit 28"]);
+        assert!(done.unwrap_err().contains("网太慢") && asked.len() == 7);
+        assert_eq!(get(&["echo 'curl: (22) The requested URL returned error: 404' >&2; exit 22"]).1.len(), 1);
+        assert_eq!(get(&["printf xx"]).1.len(), 1);
+        assert_eq!(get(&["echo 'curl: (22) The requested URL returned error: 503' >&2; exit 22", "printf abcdef"]).0, Ok(()));
+        let _ = std::fs::remove_file(&part);
     }
 
     /// 转过一道的看最后那道；没说多大是 0

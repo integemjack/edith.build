@@ -123,7 +123,7 @@ impl State {
                 if server.is_empty() {
                     self.aide.scan = json!({ "stage": "blank", "text": BLANK });
                 } else {
-                    self.aide.scan = json!({ "stage": "connecting", "text": format!("在连 {server}…") });
+                    self.aide.scan = json!({ "stage": "connecting", "text": format!("在连 {server}…"), "server": server });
                     self.aide.ask("assistant.channels.scan", json!({ "server": server }), Ask::Scan);
                 }
             }
@@ -162,7 +162,7 @@ impl State {
 
     fn stop_scan(&mut self) {
         // 没开始的、没成的、接好了的，那头没有在扫的
-        if self.aide.connected() && !["blank", "failed", "done", ""].contains(&text(&self.aide.scan, "stage")) {
+        if self.aide.connected() && !["blank", "failed", "done", "renewing", ""].contains(&text(&self.aide.scan, "stage")) {
             self.aide.tell("不扫了", "assistant.channels.scan.cancel", json!({}));
         }
         self.aide.scan = Value::Null;

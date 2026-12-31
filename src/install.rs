@@ -336,6 +336,17 @@ fn latest(platform: &str) -> Result<(Package, Option<PathBuf>), String> {
     Ok((net::pick(&sums, "edith", platform).ok_or_else(|| format!("最新的 edith 发布里没有 {platform} 的包"))?, None))
 }
 
+/// 传到哪了。ssh 先读进来一两兆攒着：读完了还没全送到
+pub fn sent(mut file: &File, all: u64) -> String {
+    let sent = file.stream_position().unwrap_or(0) * 100 / all.max(1);
+    if sent < 100 { format!("传了 {sent}%") } else { "快传完了".into() }
+}
+
+/// 下了多少
+pub fn got(got: u64, all: u64) -> String {
+    if all > 0 { format!("{:.0}%", got.min(all) as f64 / all as f64 * 100.0) } else { format!("{:.1} MB", got as f64 / 1048576.0) }
+}
+
 /// 装上 / 升级，回装好的标签（不用装的回 None）。host 空的是本机。cache：下载的包放哪
 pub fn ensure(host: Option<&str>, mut want: Want, cache: &Path, say: &dyn Fn(String)) -> Result<Option<String>, String> {
     let name = host.unwrap_or("本机");
@@ -368,10 +379,7 @@ pub fn ensure(host: Option<&str>, mut want: Want, cache: &Path, say: &dyn Fn(Str
         None => {
             let file = cache.join(&package.file);
             let url = format!("{RELEASES}/download/{}/{}", package.tag, package.file);
-            net::download(&url, &file, &package.sha256, |got, all| {
-                let much = if all > 0 { format!("{:.0}%", got.min(all) as f64 / all as f64 * 100.0) } else { format!("{:.1} MB", got as f64 / 1048576.0) };
-                say(format!("正在下载 edith {}（{much}）…", package.tag))
-            })
+            net::download(&url, &file, &package.sha256, |have, all| say(format!("正在下载 edith {}（{}）…", package.tag, got(have, all))))
             .map_err(|e| format!("下载 edith 没成功：{e}"))?;
             file
         }
@@ -399,13 +407,11 @@ pub fn ensure(host: Option<&str>, mut want: Want, cache: &Path, say: &dyn Fn(Str
             let said = std::thread::scope(|s| {
                 let job = s.spawn(|| there(&to, &Script { sh: &sh, windows: &windows }, Some(&file), None));
                 // 慢的线路上要传好一会儿：ssh 读到哪了，两边看的是同一个位置
-                let mut told = 0;
+                let mut told = String::new();
                 while !job.is_finished() {
                     std::thread::sleep(Duration::from_millis(100));
-                    let sent = (&file).stream_position().unwrap_or(0) * 100 / all;
-                    if sent != std::mem::replace(&mut told, sent) {
-                        // ssh 先读进来一两兆攒着：读完了还没全送到
-                        let much = if sent < 100 { format!("传了 {sent}%") } else { "快传完了".into() };
+                    let much = sent(&file, all);
+                    if much != std::mem::replace(&mut told, much.clone()) {
                         say(format!("正在把 edith {} 装到 {name}（{much}）…", package.tag));
                     }
                 }

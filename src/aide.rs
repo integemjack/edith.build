@@ -537,6 +537,8 @@ pub struct Aide {
     since: Option<Instant>,
     cut: Option<Instant>,
     pub installing: Option<Receiver<Result<(), String>>>,
+    /// 换上新版（renew.rs）
+    pub renew: crate::renew::Renew,
     /// 说话：正开着的、那头报的（在听、在想、听到的字）
     pub talk: Option<Talk>,
     pub wave: Arc<Mutex<Wave>>,
@@ -1160,6 +1162,19 @@ impl Aide {
         }
     }
 
+    /// 没有等着回音的、要交的，没在回、没在说话、没在装东西
+    pub fn idles(&self) -> bool {
+        let still = self.asked.is_empty() && self.words.is_empty() && !self.reacting() && self.helpers().is_none();
+        still && self.talk.is_none() && self.enroll.is_none() && self.adding.is_none() && self.trying.is_none()
+    }
+
+    /// 断开，马上再连：用上换了的程序。当闪了一下
+    pub fn rejoin(&mut self) {
+        (self.cut, self.conn, self.since, self.hailed) = (Some(Instant::now()), None, None, false);
+        self.printed = false;
+        self.status.clear();
+    }
+
     pub fn attach(&mut self, conn: std::io::Result<Conn>) {
         self.asked.clear();
         self.crew.watching = None;
@@ -1285,6 +1300,9 @@ impl Aide {
     }
 
     fn answered(&mut self, what: Ask, result: Answer) {
+        if matches!(result, Err((-32601, _))) {
+            self.cannot();
+        }
         match (what, result) {
             (Ask::Hello, Ok(v)) => {
                 self.hellos += 1;
@@ -1306,6 +1324,7 @@ impl Aide {
                 (self.once, self.met) = (v["once"] == true, true);
                 self.crew.able = v["crew"] == true;
                 self.resume();
+                self.scan_again();
             }
             (Ask::History, Ok(v)) => {
                 self.older = v["hasOlder"] == true;
@@ -1428,8 +1447,7 @@ impl Aide {
             }
             (Ask::Scripts, r) => self.scripts = r.ok().and_then(|v| v["scriptTools"].as_array().cloned()),
             (Ask::Scan, Err((code, e))) => {
-                let text = if code == -32601 { "那台的助手程序太旧，还不会扫码接入，等它自己升级".into() } else { e };
-                self.scan = json!({ "stage": "failed", "text": text });
+                if code == -32601 { self.scan_later() } else { self.scan = json!({ "stage": "failed", "text": e }) }
             }
             (Ask::Scan, Ok(_)) => {}
             (Ask::Marks, r) => self.marks = r.unwrap_or_default(),
@@ -1693,19 +1711,6 @@ impl State {
         self.aide.watched_by(self.brain.watch());
     }
 
-    /// 连着助手时每台一天悄悄看一次有没有新版（没有就什么也不做；装上的下回生效）
-    fn update_aide(&mut self, o: &Opts) {
-        let Some(place) = self.place.as_ref().filter(|_| self.settled()) else { return };
-        if self.refreshed.get(&place.host).is_some_and(|t| t.elapsed() < crate::UPGRADE_EVERY) {
-            return;
-        }
-        self.refreshed.insert(place.host.clone(), Instant::now());
-        let (program, args, envs) = crate::edith_command(o, place, &["tools", "update", "edith-friday"]);
-        std::thread::spawn(move || {
-            let _ = crate::net::output(crate::net::command(program).args(args).envs(envs));
-        });
-    }
-
     pub fn install_aide(&mut self, o: &Opts) {
         let Some(place) = &self.place else { return };
         let (program, args, envs) = crate::edith_command(o, place, &["tools", "install", "edith-friday"]);
@@ -1810,7 +1815,7 @@ impl State {
         }
         // 正看着哪段：它就不用再来说一遍
         if self.aide.connected() {
-            self.update_aide(o);
+            self.renew_aide(o);
             let now = self.brain.current().filter(|_| self.focused && self.page.is_none() && !self.card_full()).map(str::to_string);
             if now != self.aide.seen {
                 self.aide.ask("assistant.presence", json!({ "conversationID": now }), Ask::Do("报在看哪段"));

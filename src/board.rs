@@ -93,6 +93,11 @@ pub struct News {
 }
 
 impl Board {
+    /// 那台有会话在忙
+    pub fn busy(&self) -> bool {
+        self.rows.iter().any(Row::busy)
+    }
+
     pub fn set(&mut self, board: &Value) {
         let text = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
         let all = board["machines"].as_array().into_iter().flatten().flat_map(|m| m["entries"].as_array().into_iter().flatten());
