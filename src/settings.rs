@@ -565,8 +565,8 @@ impl State {
         self.draw_version([x, y, w], clip, quads);
         y += row;
         if mine {
-            self.words("自动下载新版本", 14.0, false, x + 14.0, y + 7.0, w - 90.0, clip, look::INK);
-            self.words("每小时看一次；关着就只提一句，点了才下", 11.5, false, x + 14.0, y + 28.0, w - 90.0, clip, look::FAINT);
+            self.words("自动更新", 14.0, false, x + 14.0, y + 7.0, w - 90.0, clip, look::INK);
+            self.words("每小时看一次，下好了等没人用、没在跑的时候换上；关着就只提一句，点了才下", 11.5, false, x + 14.0, y + 28.0, w - 90.0, clip, look::FAINT);
             let on = self.kept.borrow().updates();
             self.switch(x + w - 14.0, y + 16.0, on, Hit::AutoUpdate, clip, quads);
             y += row;

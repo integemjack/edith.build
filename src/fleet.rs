@@ -467,6 +467,16 @@ impl Fleet {
         }
     }
 
+    /// 各台做完了还没看的；换新版重开前记着，开了再放回来
+    pub fn finished(&self) -> Vec<(Option<String>, HashSet<String>)> {
+        self.lines.iter().map(|l| (l.there.host.clone(), l.there.board.finished.clone())).collect()
+    }
+
+    pub fn left(&mut self, host: Option<String>, ids: HashSet<String>) {
+        Rc::make_mut(&mut self.line(host.as_deref()).there.board).finished = ids;
+        self.rev += 1;
+    }
+
     /// 那台没连着写什么（There::lost）
     pub fn lost(&self, host: &str) -> &str {
         self.lines.iter().find(|l| l.on && l.there.host.as_deref().unwrap_or("") == host).map_or("", |l| l.there.lost())
@@ -584,6 +594,19 @@ mod tests {
         let named = name_all(list("a", Some("b")), |id| tagged(id, Some("x")));
         assert_eq!((named[0].1[0].id.as_str(), named[0].1[0].parent.as_deref()), ("a@x", Some("b@x")));
         assert!(name_all(named, |id| raw(id).into()) == list("a", Some("b")));
+    }
+
+    #[test]
+    fn hands_over_what_was_not_seen_yet() {
+        let ids = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let mut old = Fleet { lines: vec![on("甲"), on("乙")], ..Fleet::default() };
+        Rc::make_mut(&mut old.lines[1].there.board).finished = ids(&["b"]);
+        let mut new = Fleet::default();
+        old.finished().into_iter().for_each(|(host, ids)| new.left(host, ids));
+        // 窗口过去那台时还标着；看过了就没了
+        assert!(new.take(Some("乙")).1.finished == ids(&["b"]) && new.take(Some("甲")).1.finished.is_empty());
+        new.saw(Some("乙"), "B");
+        assert!(new.take(Some("乙")).1.finished.is_empty());
     }
 
     #[test]

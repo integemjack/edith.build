@@ -110,7 +110,7 @@ jobs:
         run: |
           go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
           "${go[@]}" tools/look.py "target/$TARGET/release/edith-desktop$EXE" "brain/edith$EXE" shots/notice
-      # 打出 v0.0.1、v0.0.2 两版，装旧的，看它自己换成新的，再卸掉
+      # 打出几版，装旧的，看它换成新的（点的、没人点自己换的），再卸掉
       - name: Installers
         if: always()
         timeout-minutes: 30
@@ -118,7 +118,7 @@ jobs:
         env:
           EDITH_PACKAGES: brain
         run: |
-          for tag in v0.0.1 v0.0.2; do
+          for tag in v0.0.1 v0.0.2 ${EXE:+v0.0.3}; do
             if [ -n "$EXE" ]; then pwsh tools/package.ps1 $tag "$TARGET"; else tools/package.sh $tag "$TARGET"; fi
           done
           go=(python); [ -n "$EXE" ] || go=(dbus-run-session -- tools/gnome.sh /usr/bin/python3)
@@ -220,7 +220,7 @@ jobs:
             look-macos-x64-
             cargo-macos-x64-
       - run: sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)" # 同 build.yml
-      - run: tools/package.sh v0.0.1 && tools/package.sh v0.0.2
+      - run: for tag in v0.0.1 v0.0.2 v0.0.3; do tools/package.sh $tag; done
       - run: |
           mkdir -p shots && open dist/EDITH-v0.0.1-*.dmg && sleep 6 && screencapture -x shots/dmg.png; ls -la /Volumes/EDITH*
           swiftc -O tools/axread.swift -o axread && AXREAD="$PWD/axread" python3 tools/install_look.py dist shots/install

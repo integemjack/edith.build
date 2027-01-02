@@ -1,19 +1,24 @@
-//! 客户端自己的更新：每小时看一次发布，有新的就下好、核对好、解在旁边等着；点了「点击更新」或者退出时换上。
+//! 客户端自己的更新：每小时看一次发布，有新的就下好、核对好、解在旁边等着；没人在用、没在跑的时候自己换上再打开（`App::renews`），
+//! 点了「点击更新」或者退出时也换。自己换的回到原来那段，不抢到前面来，藏着的还藏着（`Back`）。
 //! 等着的时候也接着看，又有新的就换成那一版等着。
-//! 设置里关了自动下载的，有新的只提一句，点了才下，下好马上换。到哪一步了写在会话列表下面和设置 › 通用 › 关于。
+//! 设置里关了自动更新的，有新的只提一句，点了才下，下好马上换。到哪一步了写在会话列表下面和设置 › 通用 › 关于。
 //! 只有打包出来的（编的时候给了 EDITH_DESKTOP_TAG）才查；开发时编的不查。
 //! 核对：下载走 HTTPS，对发布里的 SHA-256；macOS 再要求签名完好、和正在跑的是同一个开发者签的；新程序先试跑 --version。
 //! 用 .deb、.rpm 装的、Windows 上给所有人装的在系统目录里，自己写不了：下新的那种包，点了「点击更新」才装，密码由系统来问；
-//! 窗口开着装，装好了才重开，没给密码的接着用。
+//! 窗口开着装，装好了才重开，没给密码的接着用。这种没人点不会自己换。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+use crate::cards::Card;
 use crate::gfx::{NO_CLIP, Quad, rgba};
 use crate::icon::Icon;
 use crate::text::Src;
-use crate::{Hit, State, look, net};
+use crate::{App, Hit, State, look, net};
 
 pub const TAG: Option<&str> = option_env!("EDITH_DESKTOP_TAG");
 
@@ -24,6 +29,17 @@ pub fn version() -> &'static str {
 
 const RELEASES: &str = "https://github.com/integemjack/edith.build/releases";
 const EXE: &str = if cfg!(windows) { "edith-desktop.exe" } else { "edith-desktop" };
+
+/// 多久没人动鼠标、键盘才算没人在用；窗口在最前面的可能正看着，等久一点
+const AWAY: Duration = Duration::from_secs(5 * 60);
+const READING: Duration = Duration::from_secs(30 * 60);
+/// 测试用：EDITH_AWAY=几秒，不等那么久
+fn waits(usual: Duration) -> Duration {
+    std::env::var("EDITH_AWAY").ok().and_then(|s| s.parse().ok()).map_or(usual, Duration::from_secs)
+}
+
+/// 没人用，可是还有在跑的：过多久再看
+const AGAIN: Duration = Duration::from_secs(60);
 
 /// 下好、核对过、等着换上的
 #[derive(Clone, Debug)]
@@ -71,6 +87,36 @@ pub enum Ask {
     Auto(bool),
 }
 
+/// 换新版前在哪，重新打开时照着回去
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Back {
+    /// 打开着哪段；在助手那页
+    open: Option<String>,
+    aide: bool,
+    /// 开着的卡片：智能体、文件（终端、网页的不替人开）
+    tree: bool,
+    files: bool,
+    pub seat: Seat,
+    /// 做完了还没看的：这个目录里的；各台的（空的是本机）
+    unseen: HashSet<String>,
+    finished: Vec<(Option<String>, HashSet<String>)>,
+}
+
+/// 窗口原来怎么放着
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Seat {
+    /// 在最前面
+    #[default]
+    Front,
+    /// 开着，在别的程序后面
+    Behind,
+    /// 收在程序坞、任务栏里
+    Down,
+    /// 关着窗口，只在菜单栏、托盘里
+    Hidden,
+}
+
 impl Step {
     pub fn ready(&self) -> Option<&Ready> {
         if let Step::Ready(r) = self { Some(r) } else { None }
@@ -94,8 +140,8 @@ impl Step {
         })
     }
 
-    /// 设置里写的
-    fn about(&self) -> String {
+    /// 设置里写的；auto：开着自动更新
+    fn about(&self, auto: bool) -> String {
         match self {
             Step::Idle => "还没检查过".into(),
             Step::Checking => "正在检查…".into(),
@@ -104,6 +150,7 @@ impl Step {
             Step::Ready(r) => match &r.last {
                 Some(why) => format!("{} 下好了。上次没换成：{why}", r.tag),
                 None if r.package.is_some() => format!("{} 下好了，更新时要管理员同意", r.tag),
+                None if auto => format!("{} 下好了，没人用、没在跑的时候自己换上", r.tag),
                 None => format!("{} 下好了，不点的话退出时换上", r.tag),
             },
             Step::Failed(why) => format!("失败：{why}"),
@@ -480,14 +527,15 @@ impl Ready {
         done
     }
 
-    /// 再打开；没换成的开的还是旧的，让它说一声为什么
-    pub fn relaunch(&self, failed: Option<&str>) {
+    /// 再打开，回到原来的样子；没换成的开的还是旧的，让它说一声为什么。front：到最前面来
+    pub fn relaunch(&self, failed: Option<&str>, front: bool) {
         let mut c = if cfg!(target_os = "macos") { net::command("open") } else { net::command(self.root.join(EXE)) };
         if cfg!(target_os = "macos") {
-            c.arg("-n").arg(&self.root);
+            c.args(if front { &["-n"][..] } else { &["-n", "-g"] }).arg(&self.root).arg("--args");
         }
+        c.arg("--back");
         if let Some(why) = failed {
-            c.args(if cfg!(target_os = "macos") { &["--args"][..] } else { &[] }).args(["--update-failed", why]);
+            c.args(["--update-failed", why]);
         }
         if let Err(e) = net::spawn(&mut c) {
             eprintln!("起不来新版本：{e}");
@@ -495,7 +543,89 @@ impl Ready {
     }
 }
 
+impl App {
+    /// 新版下好了，没人在用、没在跑的：自己换上再打开。这会儿还不行的回什么时候再看
+    pub fn renews(&mut self) -> Option<Instant> {
+        // 开着好几个窗口的不替人关：再打开只有一个
+        let [st] = &mut self.windows[..] else { return None };
+        // 要管理员的等人点；上次没换成的别一遍遍试
+        st.update.ready().filter(|r| r.package.is_none() && r.last.is_none())?;
+        if st.quits.is_some() || st.relaunch || !st.kept.borrow().updates() {
+            return None;
+        }
+        let due = st.stirred + waits(if st.focused { READING } else { AWAY });
+        let now = Instant::now();
+        if due > now {
+            return Some(due);
+        }
+        if st.in_use() || crate::ask::holds() {
+            return Some(now + waits(AGAIN));
+        }
+        eprintln!("没人在用，自己换上新版");
+        st.quits = Some((true, false));
+        self.unasked = true;
+        None
+    }
+}
+
 impl State {
+    /// 换新版会打断的：在跑的会话、开着的终端、说着的话、放着的影音、打开着的弹窗
+    fn in_use(&self) -> bool {
+        let b = &self.brain;
+        // 等你点头、等你回答的不算：大脑记着，换完还在
+        let waits = |id: &str| b.approvals.iter().any(|a| a.session == id) || b.questions.iter().any(|q| q.session == id);
+        let works = b.summaries.iter().any(|s| s.working && !waits(&s.id)) || self.aide.board.working().0 > 0 || b.afar.1.iter().any(|t| t.board.working().0 > 0);
+        let says = self.dictation.is_some() || self.reading.is_some() || self.player.as_ref().is_some_and(|p| p.on()) || !self.aide.idles();
+        let open = self.covered() || self.menu.is_some() || self.popup.is_some() || self.editing.is_some() || self.setup.is_some() || self.window.fullscreen().is_some();
+        let dials = b.has_conn() && !b.connected();
+        works || says || open || dials || b.fetch.is_some() || crate::peek::any()
+    }
+
+    /// 要重新打开了：记下现在在哪
+    pub fn leaves_from(&self) -> Back {
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        let mut finished = self.fleet.borrow().finished();
+        finished.retain(|f| f.0 != host);
+        finished.push((host, self.aide.board.finished.clone()));
+        finished.retain(|f| !f.1.is_empty());
+        Back {
+            open: self.to_open().or(self.brain.current().filter(|_| !self.brain.blank()).map(str::to_string)),
+            aide: self.at_aide(),
+            tree: self.card_on(Card::Tree),
+            files: self.card_on(Card::Files),
+            seat: match () {
+                _ if self.hidden => Seat::Hidden,
+                _ if self.window.is_minimized() == Some(true) => Seat::Down,
+                _ if self.focused => Seat::Front,
+                _ => Seat::Behind,
+            },
+            unseen: self.brain.unseen.clone(),
+            finished,
+        }
+    }
+
+    /// 刚打开、还没连：回到换新版前的样子
+    pub fn comes_back(&mut self, back: Back, o: &crate::Opts) {
+        let host = self.place.as_ref().and_then(|p| p.host.clone());
+        for (at, ids) in back.finished {
+            if at == host { self.aide.board.finished = ids } else { self.fleet.borrow_mut().left(at, ids) }
+        }
+        self.brain.unseen = back.unseen;
+        if self.place.is_none() {
+            return;
+        }
+        self.open_there(back.open);
+        if back.tree {
+            self.show_card(Card::Tree);
+        }
+        if back.files {
+            self.show_card(Card::Files);
+        }
+        if back.aide {
+            self.open_aide(o);
+        }
+    }
+
     /// 会话列表下面占多高
     pub fn update_high(&mut self) -> f32 {
         let Some(text) = self.update.news() else { return 0.0 };
@@ -535,14 +665,15 @@ impl State {
         }
         self.name(&text, r, None);
         if !loading {
-            self.hint(&if failed { text } else { self.update.about() }, r, NO_CLIP);
+            let auto = self.kept.borrow().updates();
+            self.hint(&if failed { text } else { self.update.about(auto) }, r, NO_CLIP);
             self.hits.push((r, Hit::Update));
         }
     }
 
     /// 设置 › 通用 › 关于的头一行：版本、到哪一步了、按钮
     pub fn draw_version(&mut self, [x, y, w]: [f32; 3], clip: [f32; 4], quads: &mut Vec<Quad>) {
-        let about = if TAG.is_none() { "自己编的，不会自动更新".into() } else { self.update.about() };
+        let about = if TAG.is_none() { "自己编的，不会自动更新".into() } else { self.update.about(self.kept.borrow().updates()) };
         let act = [(self.update.act(), if self.update.ready().is_some() { look::TINT } else { look::FILL3 }, Hit::Update)];
         let mut left = self.buttons(x + w - 14.0, y + 12.0, if TAG.is_none() || self.update.busy() { &[] } else { &act }, clip, quads);
         if let Step::Loading(_, Some(part)) = self.update {
@@ -605,7 +736,8 @@ mod tests {
         assert_eq!(news(&Step::Failed("没网".into())), "更新失败，点击重试：没网");
         assert_eq!(news(&Step::Putting("v0.0.2".into())), "正在更新到 v0.0.2，系统会问管理员");
         assert_eq!((news(&ready(None)).as_str(), ready(None).act()), ("点击更新到 v0.0.2", "更新并重启"));
-        assert_eq!(ready(Some("盘满了")).about(), "v0.0.2 下好了。上次没换成：盘满了");
+        assert_eq!((ready(None).about(true), ready(None).about(false)), ("v0.0.2 下好了，没人用、没在跑的时候自己换上".into(), "v0.0.2 下好了，不点的话退出时换上".into()));
+        assert_eq!(ready(Some("盘满了")).about(true), "v0.0.2 下好了。上次没换成：盘满了");
         assert!(ready(None).ready().is_some() && Step::Checking.busy() && !Step::Failed(String::new()).busy());
     }
 
