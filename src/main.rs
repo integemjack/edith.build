@@ -204,8 +204,8 @@ const MANAGE: &str = "+";
 const CONSOLE: &str = "+登录";
 /// 刚连上远程，多久以后才算闲下来
 const SETTLE: Duration = Duration::from_secs(40);
-/// 多久看一次大脑有没有新版
-const UPGRADE_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// 多久看一次大脑、后台程序有没有新版
+const UPGRADE_EVERY: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -290,6 +290,8 @@ struct Opts {
     quit: bool,
     /// 刚才更新没换成，为什么（重启自己时带上的）
     update_failed: Option<String>,
+    /// 换了新版重新打开的：回到原来在的地方
+    back: bool,
 }
 
 impl Opts {
@@ -315,6 +317,7 @@ fn opts() -> Opts {
         let mut took = true;
         match a[i].as_str() {
             "--quit" => (o.quit, took) = (true, false),
+            "--back" => (o.back, took) = (true, false),
             "--update-failed" => o.update_failed = Some(v),
             "--bench" => o.bench = Some(v),
             "--frames" => o.frames = v.parse().unwrap_or(600),
@@ -1113,6 +1116,8 @@ struct App {
     one: Option<PathBuf>,
     /// 正问着要不要退
     asks_quit: bool,
+    /// 没人点、自己换新版的（update.rs）
+    unasked: bool,
 }
 
 /// 窗口的图标（Windows 用程序里带着的，frame::badge；macOS 用 .app 里的）
@@ -1348,13 +1353,13 @@ impl State {
         }
     }
 
-    /// 每天看一次有没有新版：刚连上远程时先不忙，过一会儿再登录过去看（有的服务器半分钟里登录多了就挡）
+    /// 每小时看一次有没有新版：刚连上远程时先不忙，过一会儿再登录过去看（有的服务器半分钟里登录多了就挡）
     pub fn settled(&self) -> bool {
         let near = self.place.as_ref().is_none_or(|p| p.host.is_none());
         near || self.met.is_some_and(|t| t.elapsed() >= SETTLE)
     }
 
-    /// 每台一天看一次：有更新的 edith 就装上（窗口能一直开着，不能只在头一次连上时看）。开发时编的客户端不替人升级，除非给了包
+    /// 每台一小时看一次：有更新的 edith 就装上（窗口能一直开着，不能只在头一次连上时看）。开发时编的客户端不替人升级，除非给了包
     fn keep_new(&mut self, o: &Opts, proxy: &Post) {
         let ours = update::TAG.is_some() || std::env::var_os("EDITH_PACKAGES").is_some();
         let Some(place) = self.place.as_ref().filter(|_| ours && o.edith.is_none() && self.settled()) else { return };
@@ -1362,6 +1367,8 @@ impl State {
             let host = place.host.clone();
             self.upgraded.insert(host.clone(), Instant::now());
             self.install(host, install::Want::Upgrade, proxy);
+            // 什么动静都没有的时候也到点再看
+            later(UPGRADE_EVERY, UserEvent::Wake, proxy);
         }
     }
 
@@ -3900,7 +3907,9 @@ impl App {
         }
         // 指定了深浅色的：垫在侧边栏后面的那层跟着
         let theme = o.look.as_ref().map(|l| if l.ends_with("dark") { winit::window::Theme::Dark } else { winit::window::Theme::Light });
-        let attrs = frame::bare(Window::default_attributes()).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height));
+        let back = Some(()).filter(|_| from.is_none()).and_then(|_| kept.borrow_mut().returns()).filter(|_| o.back);
+        let seat = back.as_ref().map_or(Default::default(), |b| b.seat);
+        let attrs = frame::bare(Window::default_attributes().with_active(seat == update::Seat::Front)).with_title("EDITH").with_theme(theme).with_inner_size(LogicalSize::new(o.width, o.height));
         let attrs = match (from, at) {
             (None, _) if o.sized => attrs,
             (None, _) => kept.borrow().place(attrs, (o.width, o.height), el),
@@ -3933,7 +3942,9 @@ impl App {
             caption::looks(&window, side * zoom * dpi as f32, [0.0; 2]);
             frame::seat(&window);
         }
-        window.set_visible(true);
+        if seat != update::Seat::Hidden {
+            window.set_visible(true);
+        }
         // X11 上还没露出来时说「铺满」没人理：露出来再说一遍
         #[cfg(target_os = "linux")]
         if from.is_none() && !o.sized && kept.borrow().maximized() && on_x11(el) {
@@ -3956,6 +3967,10 @@ impl App {
         // 已经开着别的窗口的：显卡这会儿正好没了，过一会儿自己画上
         let gpu = Gpu::new(&window, el.owned_display_handle(), wake.clone()).unwrap_or_else(|e| if self.windows.is_empty() { crash::no_picture(&e) } else { Gpu::none(&window, el.owned_display_handle(), wake) });
         eprintln!("GPU：{}（{:?}），能截图：{}", gpu.adapter_name, gpu.config.format, gpu.can_capture);
+        // 收着的没有大小，备好了画的地方再收
+        if seat == update::Seat::Down {
+            window.set_minimized(true);
+        }
         drop(step);
         let step = proto::slow("备好画的");
         let quads = QuadRenderer::new(&gpu.device, gpu.config.format);
@@ -4150,7 +4165,7 @@ impl App {
             elsewhere: HashSet::new(),
             want: None,
             closing: false,
-            hidden: false,
+            hidden: seat == update::Seat::Hidden,
             anew: false,
             covered: false,
             dressed: false,
@@ -4177,6 +4192,10 @@ impl App {
             let (lists, _) = st.fleet.borrow_mut().take(place.host.as_deref());
             st.brain.take_lists(lists, &place.dir);
         }
+        if let Some(back) = back {
+            st.comes_back(back, &o);
+        }
+        st.brain.away = st.hidden;
         st.connect(&o, &post);
         if from.is_none() {
             if let Some(log) = crash::last(&st.places.dir()) {
@@ -5094,6 +5113,7 @@ impl ApplicationHandler<(u32, UserEvent)> for App {
         }
         {
             let _s = proto::slow("收拾");
+            later = later.into_iter().chain(self.renews()).min();
             self.settle(el);
         }
         // 刚说了要退：Windows 上 winit 照样接着等，等到下一次有动静才走。藏在托盘里的一直没有动静
@@ -5142,6 +5162,19 @@ fn board() -> Result<arboard::Clipboard, arboard::Error> {
 impl App {
     /// 要退了：草稿存下，有准备好的新版本就换上
     fn leaving(&mut self) {
+        let ready = self.windows.iter().find_map(|s| s.update.ready().cloned());
+        let again = ready.is_some() && self.windows.iter().any(|s| s.relaunch);
+        // 看着的那个窗口；下面存的时候一起存上
+        let mut front = true;
+        if let Some(st) = self.windows.iter().filter(|s| s.alone.is_none()).max_by_key(|s| s.focused).filter(|_| again) {
+            let mut back = st.leaves_from();
+            if self.unasked {
+                front = back.seat == update::Seat::Front;
+            } else {
+                back.seat = update::Seat::Front; // 人点的：换好了给人看
+            }
+            st.kept.borrow_mut().set_back(back);
+        }
         if let Some(st) = self.windows.first() {
             self.fleet.borrow_mut().drop_hauls(&mut st.kept.borrow_mut());
         }
@@ -5154,14 +5187,13 @@ impl App {
         if let Some(dir) = &self.one {
             tray::hush(dir);
         }
-        let Some(ready) = self.windows.iter().find_map(|s| s.update.ready().cloned()) else { return };
-        let again = self.windows.iter().any(|s| s.relaunch);
+        let Some(ready) = ready else { return };
         let failed = ready.apply().err();
         if let Some(e) = &failed {
             eprintln!("更新没成功：{e}");
         }
         if again {
-            ready.relaunch(failed.as_deref());
+            ready.relaunch(failed.as_deref(), front);
         }
     }
 }
@@ -5199,8 +5231,13 @@ fn main() {
     fonts::start();
     codes::sweep();
     // 没有桌面（Linux 上从 ssh 里开、DISPLAY 不对）：不是崩了，说一声
+    let mut maker = EventLoop::<(u32, UserEvent)>::with_user_event();
+    // 自己换的新版：人在用别的，不抢到前面
+    let kept = o.back.then(|| kept::Kept::load(&dir).back()).flatten();
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::EventLoopBuilderExtMacOS::with_activate_ignoring_other_apps(&mut maker, kept.is_none_or(|b| b.seat == update::Seat::Front));
     #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
-    let mut el = EventLoop::<(u32, UserEvent)>::with_user_event().build().unwrap_or_else(|e| {
+    let mut el = maker.build().unwrap_or_else(|e| {
         eprintln!("连不上桌面，开不了窗口：{e}");
         std::process::exit(1)
     });
@@ -5233,7 +5270,7 @@ fn main() {
         }
     }
     let fleet = Rc::new(RefCell::new(fleet::Fleet::new(Post { proxy: proxy.clone(), win: 0 })));
-    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), left: Default::default(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir), asks_quit: false };
+    let mut app = App { o, proxy, windows: Vec::new(), opened: 0, fleet, news: Vec::new(), left: Default::default(), tray: Default::default(), #[cfg(target_os = "macos")] bar: Default::default(), #[cfg(target_os = "linux")] drops: None, one: one.then_some(dir), asks_quit: false, unasked: false };
     // 前面开过小窗口的，再跑一遍得这么跑（run_app 会当成已经退了）
     #[cfg(target_os = "macos")]
     let ran = winit::platform::run_on_demand::EventLoopExtRunOnDemand::run_app_on_demand(&mut el, &mut app);

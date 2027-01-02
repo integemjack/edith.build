@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """照人的样子装一遍、自动更新一次、卸掉。用法：install_look.py <放包的目录> <放截图的目录>
 放包的目录里有 v0.0.1、v0.0.2 两版（tools/package.sh、package.ps1 打的）：装旧的，等它自己下好新的，点「点击更新到…」。
+还有 v0.0.3 的（Windows、macOS）：没人碰它，看它自己换上，不抢到前面、藏着的还藏着。
 用的是缺省的数据目录，在一次性的机器上跑。macOS 从「下载」、从 .dmg 里打开，看它移到「应用程序」；要先编好 tools/axread.swift，放在 AXREAD。"""
-import glob, hashlib, os, pathlib, shutil, subprocess, sys, time
+import glob, hashlib, json, os, pathlib, shutil, subprocess, sys, time
 
 DIST, OUT = (os.path.abspath(p) for p in sys.argv[1:3])
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,13 +15,19 @@ said = lambda *a, **k: subprocess.run(a, capture_output=True, **k).stdout.decode
 package = lambda end: glob.glob(os.path.join(DIST, "EDITH-v0.0.1-*" + end))[0]
 # 当成发布的地方：最新的是 v0.0.2
 RELEASE = os.path.join(OUT, "release")
-new = os.path.join(RELEASE, "download", "v0.0.2")
-os.makedirs(new)
 os.makedirs(os.path.join(RELEASE, "latest", "download"))
-with open(os.path.join(RELEASE, "latest", "download", "SHA256SUMS"), "w", newline="\n") as sums:
-    for file in sorted(glob.glob(os.path.join(DIST, "EDITH-v0.0.2-*"))):
-        shutil.copy(file, new)
-        sums.write(f"{hashlib.sha256(open(file, 'rb').read()).hexdigest()}  {os.path.basename(file)}\n")
+
+
+def publish(tag):
+    new = os.path.join(RELEASE, "download", tag)
+    os.makedirs(new)
+    with open(os.path.join(RELEASE, "latest", "download", "SHA256SUMS"), "w", newline="\n") as sums:
+        for file in sorted(glob.glob(os.path.join(DIST, f"EDITH-{tag}-*"))):
+            shutil.copy(file, new)
+            sums.write(f"{hashlib.sha256(open(file, 'rb').read()).hexdigest()}  {os.path.basename(file)}\n")
+
+
+publish("v0.0.2")
 os.environ["EDITH_DESKTOP_RELEASES"] = pathlib.Path(RELEASE).as_uri()
 AT = os.path.join(OUT, "我的 程序")  # 名字里有中文、有空格的地方
 if WIN:
@@ -119,6 +126,68 @@ def update(name, word="点击更新到"):
     about(name + "以后")
 
 
+def front():
+    """最前面的是哪个程序"""
+    if WIN:
+        return said("powershell", "-NoProfile", "-Command", """Add-Type -Name F -Namespace L -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);'
+$p = [uint32]0; [void][L.F]::GetWindowThreadProcessId([L.F]::GetForegroundWindow(), [ref]$p); (Get-Process -Id $p).ProcessName""")
+    return said("sh", "-c", 'lsappinfo info -only name "$(lsappinfo front)"')
+
+
+def itself():
+    """没人点：自己换上。Windows 上先关了窗口（藏着），macOS 上窗口开着、人在用别的"""
+    print("现在的关掉：", said("taskkill", "/F", "/IM", "edith-desktop.exe") if WIN else said("pkill", "-x", "edith-desktop"))
+    wait("退了", 20, lambda: not running())
+    publish("v0.0.3")
+    if WIN:
+        os.environ["EDITH_AWAY"] = "25"
+        subprocess.Popen([EXE])
+    else:
+        said("launchctl", "setenv", "EDITH_AWAY", "25")
+        said("open", ROOT)
+    old = wait("打开了", 60, running)[0]
+    wait("界面出来了", 60, lambda: "设置" in do(old, "tree"))
+    if WIN:
+        print(do(old, "key:%{F4}", "sleep:1500"))
+    subprocess.Popen(["notepad"] if WIN else ["open", "-a", "TextEdit"])
+    time.sleep(5)
+    print("换之前最前面的：", front(), flush=True)
+    fresh = wait("自己换了、又起来一个", 180, lambda: [i for i in running() if i != old])
+    wait("前一个退了", 30, lambda: old not in running())
+    time.sleep(8)
+    print("换了以后最前面的：", front())
+    if WIN:
+        print("窗口（0 是藏着）：", said("powershell", "-NoProfile", "-Command", "(Get-Process edith-desktop).MainWindowHandle"))
+    shot("自己换了以后", *fresh or [])
+    about("自己换了以后")
+    if WIN:
+        # 再点开：叫出来的还是它
+        subprocess.Popen([EXE])
+        time.sleep(4)
+        shot("藏着换的再点开")
+        print("再点开：", running() == fresh, "窗口：", said("powershell", "-NoProfile", "-Command", "(Get-Process edith-desktop).MainWindowHandle"))
+        said("taskkill", "/F", "/IM", "notepad.exe")
+        del os.environ["EDITH_AWAY"]
+        return
+    # 藏着换的：照换之前那样再打开，窗口不出来；再点开才出来
+    said("launchctl", "unsetenv", "EDITH_AWAY")
+    said("pkill", "-x", "edith-desktop")
+    wait("退了", 20, lambda: not running())
+    file = os.path.expanduser("~/Library/Application Support/EDITH Desktop/state.json")
+    state = json.load(open(file))
+    print("换的时候记下的用掉了：", state.get("back") is None)
+    state["back"] = {"seat": "Hidden"}
+    json.dump(state, open(file, "w"))
+    said("open", "-n", "-g", ROOT, "--args", "--back")
+    wait("藏着打开了", 60, running)
+    time.sleep(8)
+    shot("藏着打开")
+    print("藏着时有窗口吗：", "设置" in do(running()[0], "tree"))
+    said("open", ROOT)
+    print("再点开，窗口出来了：", bool(wait("出来了", 20, lambda: "设置" in do(running()[0], "tree"))), "几个：", len(running()))
+    shot("藏着的再点开")
+
+
 if WIN:
     setup("装", [package("-setup.exe"), f"/D={ROOT}"], ("立即安装", "立即安装"), ("安装完成", "开始使用"))
     print(said("powershell", "-NoProfile", "-Command", r"Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -like 'EDITH*' | Format-List DisplayName, DisplayVersion, InstallLocation, UninstallString, EstimatedSize"))
@@ -170,6 +239,8 @@ if not WIN and not MAC:
     subprocess.run(["sudo", "tee", "/etc/polkit-1/rules.d/49-look.rules"], input=rule.encode(), stdout=subprocess.DEVNULL)
     time.sleep(2)
 update("更新", "点击更新到" if WIN or MAC else "更新失败，点击重试")
+if WIN or MAC:
+    itself()
 if WIN:
     # 窗口关了、藏在右下角的时候卸
     print(do(running()[0], "key:%{F4}", "sleep:1500"), "藏起来还在跑：", running())

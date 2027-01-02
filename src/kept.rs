@@ -14,6 +14,7 @@ use crate::State;
 use crate::brain::{Attachment, Blank, Brain};
 use crate::haul::{Haul, Words};
 use crate::places::Place;
+use crate::update::Back;
 use crate::roster::Look;
 
 /// 最多记几段会话的（旧的先丢）
@@ -113,6 +114,8 @@ struct Data {
     open: Vec<(String, Vec<String>)>,
     /// 各段草稿带着的附件（没传完的也在，回去接着传）
     files: Vec<(String, Vec<Attachment>)>,
+    /// 换新版重开前在哪（update.rs）
+    back: Option<Back>,
     /// 这台电脑：留在别的机器上的终端编号都是它开头，下回认得出是自己的
     me: String,
 }
@@ -308,6 +311,20 @@ impl Kept {
 
     pub fn updates(&self) -> bool {
         !self.data.no_updates
+    }
+
+    /// 要重新打开了；跟着退出时那次一起存
+    pub fn set_back(&mut self, back: Back) {
+        self.data.back = Some(back);
+    }
+
+    pub fn back(&self) -> Option<Back> {
+        self.data.back.clone()
+    }
+
+    /// 只用一次
+    pub fn returns(&mut self) -> Option<Back> {
+        self.data.back.take().inspect(|_| self.save())
     }
 
     pub fn set_updates(&mut self, on: bool) {
@@ -895,6 +912,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goes_back_only_once() {
+        let dir = std::env::temp_dir().join(format!("edith-back-{}", crate::proto::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let back: Back = serde_json::from_value(serde_json::json!({ "open": "3f2a", "seat": "Hidden", "unseen": ["a"], "finished": [["me@x", ["b"]]] })).unwrap();
+        let mut old = Kept::load(&dir);
+        old.set_back(back.clone());
+        old.save();
+        // 先看一眼（要不要到前面来），再用；用过就没了，下回自己打开的不照着来
+        let mut new = Kept::load(&dir);
+        assert!(new.back().as_ref() == Some(&back) && back.seat == crate::update::Seat::Hidden);
+        assert_eq!((new.returns(), new.returns()), (Some(back), None));
+        assert!(Kept::load(&dir).back().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn fits_small_screens() {

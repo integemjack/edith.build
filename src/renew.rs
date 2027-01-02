@@ -1,4 +1,4 @@
-//! 那台的后台程序（edith-friday）有新版就换上：每台一天看一次；它说不会做的，当场看一次。
+//! 那台的后台程序（edith-friday）有新版就换上：每台一小时看一次；它说不会做的，当场看一次。
 //! 包在这台下好、核对过再送过去（同 install.rs）：那台上不了 GitHub、下得慢都不要紧；这台下不了的才让它自己下。
 //! 装好以后要重连才用得上，等那台手上没活了再重连。
 
@@ -204,6 +204,8 @@ impl State {
             let Some(found) = found else { return self.wake_by(at) };
             self.aide.renew.looking = None;
             self.refreshed.insert(host, (Instant::now(), found.is_ok()));
+            // 什么动静都没有的时候也到点再看
+            crate::later(if found.is_ok() { crate::UPGRADE_EVERY } else { SOON }, UserEvent::Wake, &self.proxy);
             self.aide.looked(&found);
         } else if !self.aide.renew.ready {
             let last = self.refreshed.get(&host).map(|(t, done)| (t.elapsed(), *done));
@@ -252,10 +254,10 @@ mod tests {
 
     #[test]
     fn when_to_look() {
-        let day = crate::UPGRADE_EVERY;
+        let hour = crate::UPGRADE_EVERY;
         let min = |n: u64| Duration::from_secs(n * 60);
         assert!(due(None, false, false));
-        assert!(!due(Some((min(60), true)), false, false) && due(Some((day, true)), false, false));
+        assert!(!due(Some((min(59), true)), false, false) && due(Some((hour, true)), false, false));
         // 没看成的、碰上不会做的：过一会儿就再看
         assert!(!due(Some((min(9), false)), false, false) && due(Some((min(10), false)), false, false));
         assert!(!due(Some((min(9), true)), true, false) && due(Some((min(10), true)), true, false));

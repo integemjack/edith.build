@@ -195,6 +195,11 @@ pub fn said(name: &str, paused: bool) -> String {
     format!("{}：{name}", if paused { "停着" } else { "后台" })
 }
 
+/// 开着终端没有（在不在跑都算）
+pub fn any() -> bool {
+    !all().is_empty()
+}
+
 /// 现看一眼，有没有在跑的
 pub fn check() -> bool {
     all().iter().filter(|p| p.check()).count() > 0
